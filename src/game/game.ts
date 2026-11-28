@@ -107,6 +107,18 @@ function localRectsOverlap(
   return true;
 }
 
+/** What an offline bot shoots at: a body (player or bot) or an enemy build. */
+type BotTarget = {
+  pos: THREE.Vector3;
+  isPlayer: boolean;
+  bot?: Bot;
+  emplacement?: EmplacementSnapshot;
+};
+
+/** The server's bots engage a structure out to `EMPLACEMENT_SIGHT_RANGE`
+ *  (serverBot.ts), well past the 140m they use for a body. */
+const BOT_BUILD_SIGHT_RANGE = 130;
+
 /** Offline Beta runs one bot jeep errand per team at a time, like the server. */
 const BOT_JEEP_MAX_DRIVERS_PER_TEAM = 1;
 const BOT_JEEP_COOLDOWN_SECONDS = 30;
@@ -1911,7 +1923,9 @@ export class Game {
     // the team limit and the "nest already near" check keep the map readable.
     if (!this.workshops) return false;
     const enemy = this.findNearestEnemy(bot);
-    if (enemy && Math.hypot(enemy.pos.x - bot.position.x, enemy.pos.z - bot.position.z) < 35) return false;
+    // Only a body cancels a nest site: a distant build is not a threat walking in.
+    if (enemy && !enemy.emplacement
+      && Math.hypot(enemy.pos.x - bot.position.x, enemy.pos.z - bot.position.z) < 35) return false;
     const ownFlag = bot.team === 'blue' ? BLUE_FLAG_POS : RED_FLAG_POS;
     const enemyFlag = bot.team === 'blue' ? RED_FLAG_POS : BLUE_FLAG_POS;
     // Only on the enemy side of the midpoint: a nest behind your own spawn
@@ -7397,8 +7411,8 @@ export class Game {
     this.renderer.render(this.scene, this.player.camera);
   };
 
-  private findNearestEnemy(bot: Bot): { pos: THREE.Vector3; isPlayer: boolean; bot?: Bot } | null {
-    let nearest: { pos: THREE.Vector3; isPlayer: boolean; bot?: Bot } | null = null;
+  private findNearestEnemy(bot: Bot): BotTarget | null {
+    let nearest: BotTarget | null = null;
     let nearestDist = Infinity;
 
     const botForward = new THREE.Vector3(-Math.sin(bot.mesh.rotation.y), 0, -Math.cos(bot.mesh.rotation.y));
@@ -7453,6 +7467,22 @@ export class Game {
           nearestDist = dist;
           nearest = { pos: otherBot.position.clone(), isPlayer: false, bot: otherBot };
         }
+      }
+    }
+
+    // Enemy builds are targets in their own right, as they are on the server: a
+    // manned nest outguns a rifle, and any enemy structure is a thing to shoot
+    // down. Same sight range and the same nearest-wins scoring the server uses,
+    // so a build competes with a body instead of only catching stray rounds.
+    for (const emplacement of this.localEmplacements) {
+      if (emplacement.wreck || emplacement.team === bot.team) continue;
+      const pos = new THREE.Vector3(emplacement.position.x, emplacement.position.y, emplacement.position.z);
+      const dist = bot.position.distanceTo(pos);
+      if (dist >= nearestDist || dist >= BOT_BUILD_SIGHT_RANGE) continue;
+      const toBuild = pos.clone().sub(bot.position).normalize();
+      if (dist < 24 || wasRecentlyHit || botForward.dot(toBuild) > -0.25) {
+        nearestDist = dist;
+        nearest = { pos, isPlayer: false, emplacement };
       }
     }
 
@@ -8372,7 +8402,9 @@ export class Game {
       // Combat Shooting Logic (Rifle vs SMG)
       if (enemyTarget && distToEnemy < combatDistThreshold && !bot.isDigging && !bot.isBuilding) {
         // Human reaction delay handling when acquiring a new target or switching targets
-        const targetKey = enemyTarget.isPlayer ? 'player' : (enemyTarget.bot?.name || 'bot');
+        const targetKey = enemyTarget.isPlayer
+          ? 'player'
+          : enemyTarget.bot ? enemyTarget.bot.name : `build:${enemyTarget.emplacement?.id}`;
         if (bot.currentTargetKey !== targetKey) {
           bot.currentTargetKey = targetKey;
           bot.reactionDelay = 0.16 + (1.0 - bot.skill) * 0.28 + Math.random() * 0.12;
@@ -8427,7 +8459,7 @@ export class Game {
     }
   }
 
-  private executeBotShot(bot: Bot, target: { pos: THREE.Vector3; isPlayer: boolean; bot?: Bot }): void {
+  private executeBotShot(bot: Bot, target: BotTarget): void {
     // Update bot mesh world matrix to ensure pinpoint gun barrel & receiver locators
     bot.mesh.updateMatrixWorld(true);
     let muzzlePos = new THREE.Vector3();
@@ -8448,7 +8480,8 @@ export class Game {
       receiverPos = muzzlePos.clone();
     }
 
-    const targetHeight = target.isPlayer ? 1.1 : 1.15;
+    // The server aims a bot at a build's centre (position.y + 0.8), not at a body.
+    const targetHeight = target.emplacement ? 0.8 : (target.isPlayer ? 1.1 : 1.15);
     const centerTargetPos = target.pos.clone().add(new THREE.Vector3(0, targetHeight, 0));
     const toTarget = centerTargetPos.clone().sub(muzzlePos);
     const idealDir = toTarget.clone().normalize();
@@ -8517,7 +8550,14 @@ export class Game {
     const dz = target.pos.z - muzzlePos.z;
     const horizDirSq = actualDir.x * actualDir.x + actualDir.z * actualDir.z;
 
-    if (horizDirSq > 0.0001) {
+    if (target.emplacement) {
+      // A build is the oriented box the shared ray already resolves, not a 0.52m
+      // body cylinder: the round hits when that ray lands on this build.
+      if (structureHit && structureHit.emplacement.id === target.emplacement.id) {
+        isHit = true;
+        hitPoint = muzzlePos.clone().add(actualDir.clone().multiplyScalar(structureHit.distance));
+      }
+    } else if (horizDirSq > 0.0001) {
       const t = (dx * actualDir.x + dz * actualDir.z) / horizDirSq;
       if (t > 0.4 && t < 300 && (!terrainHit || terrainHit.distance >= t - 0.2)
         && (!structureHit || t < structureHit.distance)) {
@@ -8553,7 +8593,14 @@ export class Game {
       this.createImpactSparks(hitPoint);
 
       const headshotMult = isHeadshot ? 1.65 : 1.0;
-      if (target.isPlayer) {
+      if (target.emplacement) {
+        // Bots fight structures on purpose, with the same distance-falloff
+        // weapon damage the server's botShoot() applies to one.
+        this.damageLocalEmplacement(
+          target.emplacement.id,
+          weaponDamage(WEAPONS[bot.weapon], false, hitPoint.distanceTo(muzzlePos)),
+        );
+      } else if (target.isPlayer) {
         const baseDmg = bot.weapon === 'rifle' ? 28 + Math.random() * 16 : 14 + Math.random() * 8;
         const dmg = Math.round(baseDmg * headshotMult);
         this.player.takeDamage(dmg);
