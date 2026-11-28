@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Game, GameState } from './game/game';
-import { WORKSHOP_REACH, JEEP_COST, JEEP_MAX_HP, JEEP_TEAM_LIMIT, SUPPLY_CRATE_CAPACITY, SUPPLY_CRATE_DRAW, SHELL_PACK_COST, SHELL_PACK_LIMIT, emplacementSpec, type EmplacementKind } from './shared/types';
+import { WORKSHOP_REACH, JEEP_COST, JEEP_MAX_HP, JEEP_TEAM_LIMIT, SUPPLY_CRATE_CAPACITY, SUPPLY_CRATE_DRAW, SHELL_PACK_COST, SHELL_PACK_LIMIT, EMPLACEMENT_DISMANTLE_SECONDS, emplacementSpec, type EmplacementKind } from './shared/types';
 import { Globe, Shield, ArrowLeft, Play, Check, Crosshair, Copy, Link2, Volume2, VolumeX, RadioTower, RefreshCw } from 'lucide-react';
 
 /** HUD names for the bench blueprints; the shared table only carries numbers. */
@@ -181,7 +181,8 @@ function App() {
     blueprintCatalogue: ['mgNest', 'supplyCrate', 'spottingPost'],
     benchMenuOpen: false, benchFeedback: '',
     manningEmplacement: false, manningKind: null, manningAmmo: null, manningAim: null, emplacementNearby: false,
-    crateNearby: false, crateStock: null, dismantleTarget: null, shellPacks: 0, shellGunNearby: false,
+    crateNearby: false, crateStock: null, dismantleTarget: null, dismantleProgress: null, dismantleLabel: null,
+    shellPacks: 0, shellGunNearby: false,
     jeepNearby: false, jeepDriving: false, jeepRiding: false, jeepHp: 0, jeepSpeed: 0,
     isDead: false, respawnTimer: 0, hitMarker: false, targetInfo: '',
     message: '', messageTimer: 0, buildMode: false, buildValid: true,
@@ -593,7 +594,7 @@ function App() {
               <div className="mt-3 pt-3 border-t border-gray-700">
                 <p className="text-gray-300"><b>Left Click</b> — Shoot / Use tool</p>
                 <p className="text-gray-300"><b>Right Click</b> — Toggle iron sights / Place block (instant)</p>                  <p className="text-gray-300"><b>R</b> — Reload weapon</p>
-                  <p className="text-gray-300"><b>X</b> — Dismantle own build / scuttle own jeep (online &amp; Beta)</p>
+                  <p className="text-gray-300"><b>X</b> — Dismantle own build ({EMPLACEMENT_DISMANTLE_SECONDS}s) / scuttle own jeep (online &amp; Beta)</p>
                   <p className="text-gray-300"><b>M</b> — Mute / unmute audio</p>
                 <p className="text-gray-300"><b>Mouse Wheel</b> — Switch equipment</p>
                 <div className="mt-2 text-xs text-gray-400 space-y-1">
@@ -1472,9 +1473,19 @@ function App() {
 
               {(gameMode === 'online' || gameMode === 'beta') && gameState.dismantleTarget && (
                 <div className="absolute bottom-52 left-1/2 -translate-x-1/2 z-20 bg-gray-900/90 border border-rose-500/50 rounded-xl px-4 py-2 text-sm text-white text-center">
-                  {gameState.dismantleTarget === 'jeep'
+                  {gameState.dismantleProgress != null ? (
+                    <>
+                      <div className="mb-1">DISMANTLING {gameState.dismantleLabel ?? 'BUILD'}…</div>
+                      <div className="mx-auto h-2 w-56 overflow-hidden rounded-full bg-gray-700">
+                        <div
+                          className="h-full rounded-full bg-rose-400 transition-[width] duration-100"
+                          style={{ width: `${Math.round(gameState.dismantleProgress * 100)}%` }}
+                        />
+                      </div>
+                    </>
+                  ) : gameState.dismantleTarget === 'jeep'
                     ? 'Press X to scuttle this jeep · cost returns to the workshop'
-                    : 'Press X to dismantle this build · cost returns to the workshop'}
+                    : `Press X to dismantle this build · ${EMPLACEMENT_DISMANTLE_SECONDS}s · cost returns to the workshop`}
                 </div>
               )}
 

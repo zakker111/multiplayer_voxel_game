@@ -148,12 +148,18 @@ test('every emplacement kind places, takes player and bot damage, and dismantles
     for (let rounds = 0; rounds < 200 && !second.wreck; rounds++) fire(bot, target, botLine.dir, 1.6);
     assert.ok(second.wreck, `${kind} is wrecked by bot fire`);
 
-    // X: dismantle clears the build and refunds the craft cost
-    const third = craftAndPlace(game, ctx, kind, spots[2]);
-    const stockBefore = game.workshopStock.blue;
-    ctx.player.position = { ...third.position };
-    game.handleMessage(ctx.id, { type: 'dismantleEmplacement', emplacementId: third.id });
-    assert.equal(game.emplacements.get(third.id), undefined, `${kind} comes down with X`);
-    assert.equal(game.workshopStock.blue, stockBefore + spec.cost, `${kind} refunds its cost on X`);
+    // X: dismantle clears the build and refunds the craft cost. A fresh, botless
+    // match, because the teardown now takes five seconds of server time and the
+    // hostile bot from the damage step would chip the build (and its refund)
+    // while the owner works.
+    const quiet = setup();
+    const quietSpot = findSpots(quiet.game, 1)[0];
+    const third = craftAndPlace(quiet.game, quiet, kind, quietSpot);
+    const stockBefore = quiet.game.workshopStock.blue;
+    quiet.player.position = { ...third.position };
+    quiet.game.handleMessage(quiet.id, { type: 'dismantleEmplacement', emplacementId: third.id });
+    for (let i = 0; i < 60; i++) quiet.game.update(0.1); // X costs five seconds of work
+    assert.equal(quiet.game.emplacements.get(third.id), undefined, `${kind} comes down with X`);
+    assert.equal(quiet.game.workshopStock.blue, stockBefore + spec.cost, `${kind} refunds its cost on X`);
   }
 });

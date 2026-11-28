@@ -26,7 +26,7 @@ import {
   WORKSHOP_CENTERS, WORKSHOP_CAPACITY, WORLD_HALF, vehicleSpec, WRECK_LIFETIME_SECONDS,
   VOXEL_AIR, VOXEL_DIRT, VOXEL_GRASS, GROUND_LEVEL,
   VOXEL_MAX_DURABILITY, VOXEL_SHOT_DAMAGE,
-  emplacementSpec, emplacementDismantleRefund, EMPLACEMENTS, type EmplacementKind, type BlueprintSlots, type EmplacementSnapshot,
+  emplacementSpec, emplacementDismantleRefund, EMPLACEMENTS, EMPLACEMENT_DISMANTLE_SECONDS, type EmplacementKind, type BlueprintSlots, type EmplacementSnapshot,
   MANNED_EMPLACEMENTS, EMPLACEMENT_MOUNT_REACH, EMPLACEMENT_SHELL_GRAVITY,
   EMPLACEMENT_USE_REACH, EMPLACEMENT_MAX_PITCH, EMPLACEMENT_ROUND_DAMAGE, emplacedShotDirection,
   CANNON_BLAST_RADIUS, MORTAR_BLAST_RADIUS, CANNON_BLAST_DAMAGE, MORTAR_BLAST_DAMAGE,
@@ -246,6 +246,10 @@ export interface GameState {
   crateStock: number | null;
   /** What the dismantle key would tear down from here, or null. */
   dismantleTarget: 'build' | 'jeep' | null;
+  /** 0..1 while a build is coming apart with X, null when the key is idle. */
+  dismantleProgress: number | null;
+  /** Human name of the build being dismantled, for the bar's caption. */
+  dismantleLabel: string | null;
   /** Shell packs carried for the next cannon or mortar resupply. */
   shellPacks: number;
   /** A friendly cannon or mortar is in reach (or manned) for an R reload. */
@@ -1507,6 +1511,49 @@ export class Game {
     if (refund <= 0) return 0;
     workshop.stock += refund;
     return refund;
+  }
+
+  /** A build being taken apart with X: which one, and how long it still needs.
+   *  The HUD bar reads from here, and the same five seconds are the server's own
+   *  timer, so the build drops as the bar fills. */
+  private dismantling: { id: string; endsAt: number; label: string } | null = null;
+
+  /** X: begin the teardown. A second press on the same build is ignored so the
+   *  bar cannot be restarted into an instant removal. */
+  private startDismantle(id: string): void {
+    if (this.dismantling?.id === id) return;
+    const snapshot = this.emplacedSnapshots.get(id);
+    if (!snapshot || snapshot.wreck) return;
+    this.dismantling = {
+      id,
+      // Wall clock, not accumulated frames: the server drops the build at five
+      // real seconds, so a slow client's bar must not still be filling then.
+      endsAt: performance.now() + EMPLACEMENT_DISMANTLE_SECONDS * 1000,
+      label: snapshot.kind === 'mgNest' ? 'MG nest' : snapshot.kind,
+    };
+  }
+
+  /** Advance the teardown. Offline the build comes down here; online the server
+   *  removes it on the same five seconds and pays the refund, so the client only
+   *  owns the bar and the cancel rules. */
+  private updateDismantle(): void {
+    const pending = this.dismantling;
+    if (!pending) return;
+    const snapshot = this.emplacedSnapshots.get(pending.id);
+    const lost = !snapshot || snapshot.wreck || snapshot.team !== this.playerTeam
+      || this.player.isDead || this.isSpectating || this.drivingJeepId || this.ridingJeepId
+      || Boolean(this.mountedEmplacementId);
+    if (lost) { this.dismantling = null; return; }
+    if (distanceSquared(this.player.position, snapshot.position) > EMPLACEMENT_USE_REACH * EMPLACEMENT_USE_REACH) {
+      this.dismantling = null;
+      // Online the server says the same thing a beat later; one toast is enough.
+      if (this.gameMode !== 'online') this.showMessage('Step back to the build to dismantle it');
+      return;
+    }
+    if (performance.now() < pending.endsAt) return;
+    this.dismantling = null;
+    if (this.gameMode === 'online') return;
+    this.dismantleLocalEmplacement(pending.id);
   }
 
   /** X offline: the server's dismantle, run here. Every rule — own team, in
@@ -5650,7 +5697,7 @@ export class Game {
       const target = this.dismantleCandidate();
       if (target?.type === 'build') {
         if (this.gameMode === 'online') this.networkClient?.send({ type: 'dismantleEmplacement', emplacementId: target.id });
-        else this.dismantleLocalEmplacement(target.id);
+        this.startDismantle(target.id);
       } else if (target?.type === 'jeep') {
         if (this.gameMode === 'online') this.networkClient?.send({ type: 'scuttleJeep', vehicleId: target.id });
         else this.scuttleLocalJeep(target.id);
@@ -6777,6 +6824,7 @@ export class Game {
       this.updateLocalVehicles(dt);
       this.updateLocalEmplacements(dt);
     }
+    this.updateDismantle();
     for (const { state, mesh } of this.jeeps.values()) {
       mesh.position.lerp(new THREE.Vector3(state.position.x, state.position.y, state.position.z), Math.min(dt * 14, 1));
       const delta = Math.atan2(Math.sin(state.yaw - mesh.rotation.y), Math.cos(state.yaw - mesh.rotation.y));
@@ -8796,6 +8844,10 @@ export class Game {
         crateNearby: crate !== null,
         crateStock: crate ? crate.stock : null,
         dismantleTarget: this.dismantleCandidate()?.type ?? null,
+        dismantleProgress: this.dismantling
+          ? Math.min(1, Math.max(0, 1 - (this.dismantling.endsAt - performance.now()) / (EMPLACEMENT_DISMANTLE_SECONDS * 1000)))
+          : null,
+        dismantleLabel: this.dismantling?.label ?? null,
         isDead: this.player.isDead,
         respawnTimer: this.player.respawnTimer,
         hitMarker: this.hitMarkerTimer > 0,

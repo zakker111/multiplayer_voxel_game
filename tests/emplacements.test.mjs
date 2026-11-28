@@ -69,6 +69,9 @@ const craft = (game, id, kind, slot) =>
 const place = (game, id, kind, spot, yaw = 0, slot = 0) =>
   game.handleMessage(id, { type: 'placeEmplacement', kind, position: spot, yaw, slot });
 
+/** X is five seconds of hands-on work: run the server clock that far. */
+const finishDismantle = (game) => { for (let i = 0; i < 60; i++) game.update(0.1); };
+
 const message = (frames, text) =>
   frames.filter((f) => f.type === 'emplacementMessage' && f.message === text);
 
@@ -374,6 +377,7 @@ test('dismantling a friendly build clears it and returns its cost to the stock',
 
   game.players.get(id).position = { ...nest.position };
   game.handleMessage(id, { type: 'dismantleEmplacement', emplacementId: nest.id });
+  finishDismantle(game);
 
   assert.equal(game.emplacements.size, 0, 'the build is gone');
   assert.equal(game.workshopStock.blue, 200, 'the full craft cost came back');
@@ -386,9 +390,40 @@ test('dismantling a friendly build clears it and returns its cost to the stock',
   crate.stock = 7;
   game.players.get(id).position = { ...crate.position };
   game.handleMessage(id, { type: 'dismantleEmplacement', emplacementId: crate.id });
+  finishDismantle(game);
 
   assert.equal(game.workshopStock.blue, 150 + emplacementSpec('supplyCrate').cost + 7, 'cost plus contents');
   assert.equal(game.emplacements.size, 0, 'the crate is gone too');
+});
+
+test('a dismantle takes five seconds at the build, and walking off abandons it', () => {
+  const { game, id, frames } = setup();
+  const [spot] = findSpots(game, 1);
+  game.workshopStock.blue = 200;
+  craft(game, id, 'mgNest', 0);
+  place(game, id, 'mgNest', spot, 0, 0);
+  const nest = [...game.emplacements.values()][0];
+  game.players.get(id).position = { ...nest.position };
+
+  game.handleMessage(id, { type: 'dismantleEmplacement', emplacementId: nest.id });
+  assert.ok(game.emplacements.has(nest.id), 'pressing X does not remove the build');
+
+  // Walking out of reach drops the work: the build stays and nothing is paid.
+  game.players.get(id).position = { x: nest.position.x + 30, y: nest.position.y, z: nest.position.z };
+  for (let i = 0; i < 80; i++) game.update(0.1);
+  assert.ok(game.emplacements.has(nest.id), 'an abandoned dismantle leaves the build up');
+  assert.equal(game.workshopStock.blue, 200 - emplacementSpec('mgNest').cost, 'nothing was refunded');
+  assert.equal(message(frames, 'Step back to the build to dismantle it').length, 1, 'the player is told why');
+
+  // Back at the build, the same press finishes after five full seconds.
+  game.players.get(id).position = { ...nest.position };
+  game.handleMessage(id, { type: 'dismantleEmplacement', emplacementId: nest.id });
+  for (let i = 0; i < 45; i++) game.update(0.1);
+  assert.ok(game.emplacements.has(nest.id), 'still standing at four and a half seconds');
+  for (let i = 0; i < 10; i++) game.update(0.1);
+  assert.equal(game.emplacements.has(nest.id), false, 'five seconds finishes the job');
+  assert.equal(game.workshopStock.blue, 200, 'the full craft cost came back');
+  assert.equal(message(frames, 'Dismantled MG nest (+70 blocks)').length, 1, 'the payout is announced once');
 });
 
 test('a dismantle refuses enemy and out-of-reach builds', () => {
@@ -422,6 +457,7 @@ test('dismantling a nest a friendly bot mans evicts the bot instead of refusing'
 
   game.players.get(id).position = { ...nest.position };
   game.handleMessage(id, { type: 'dismantleEmplacement', emplacementId: nest.id });
+  finishDismantle(game);
 
   assert.equal(game.emplacements.size, 0, 'a crewed build still comes down');
   assert.equal(nest.gunnerId, null, 'the seat is released');

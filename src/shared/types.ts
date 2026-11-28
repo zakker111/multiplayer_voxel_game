@@ -471,6 +471,9 @@ export const MANNED_EMPLACEMENTS: EmplacementKind[] = ['mgNest', 'cannon', 'mort
 export const EMPLACEMENT_MOUNT_REACH = 3.5;
 /** How close a team must stand to fill or draw from a supply crate. */
 export const EMPLACEMENT_USE_REACH = 4;
+/** Hands-on work before a build comes apart. The HUD bar and the server's own
+ *  teardown timer read the same number, so the bar ends as the build drops. */
+export const EMPLACEMENT_DISMANTLE_SECONDS = 5;
 /** How far a live spotting post marks enemies for its owning team. */
 export const SPOTTING_POST_RADIUS = 45;
 /** Mined blocks a forward supply crate can hold before it is full. */

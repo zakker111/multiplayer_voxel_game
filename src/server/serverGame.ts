@@ -65,7 +65,7 @@ import {
   MANNED_EMPLACEMENTS, EMPLACEMENT_MOUNT_REACH, EMPLACEMENT_USE_REACH,
   SUPPLY_CRATE_CAPACITY, SUPPLY_CRATE_DRAW, SPOTTING_POST_RADIUS,
   SHELL_PACK_COST, SHELL_PACK_LIMIT, SHELL_PACK_ROUNDS, WRECK_LIFETIME_SECONDS,
-  emplacementAmmoCap, emplacementDismantleRefund,
+  emplacementAmmoCap, emplacementDismantleRefund, EMPLACEMENT_DISMANTLE_SECONDS,
   EMPLACEMENT_FIRE_INTERVAL, EMPLACEMENT_ROUND_DAMAGE, EMPLACEMENT_MAX_PITCH, emplacedShotDirection,
   EMPLACEMENT_SHELL_GRAVITY, CANNON_BLAST_RADIUS, CANNON_BLAST_DAMAGE, MORTAR_BLAST_RADIUS, MORTAR_BLAST_DAMAGE,
   type Footprint, type EmplacementSpec, type EmplacementSnapshot, type BlueprintSlots, type SpotContact,
@@ -229,6 +229,8 @@ export class ServerGame {
   private emplacementPreviewAt = new Map<string, number>();
   /** Last round fired per emplacement, on the server clock. */
   private emplacementFireAt = new Map<string, number>();
+  /** Dismantles in progress, one per player: which build, and when it drops. */
+  private dismantles = new Map<string, { emplacementId: string; endsAt: number }>();
   private shells = new Map<string, ServerShell>();
   private shellSequence = 0;
   private emplacementSync = 0;
@@ -441,9 +443,24 @@ export class ServerGame {
     );
     if (distance > EMPLACEMENT_USE_REACH) return this.emplacementMessage(playerId, 'Walk up to the build to dismantle it');
 
-    // The build's cost comes back less the rounds it has already fired, plus
-    // anything a supply crate held. Without that deduction a drained gun could
-    // be torn down and rebuilt for full value, refilling its belt for free.
+    // Tearing a build down is hands-on work: five seconds standing at it, traced
+    // by the HUD bar, before the blocks come back. An instant keypress made a
+    // misplaced nest free to undo and impossible to punish.
+    const pending = this.dismantles.get(playerId);
+    if (pending?.emplacementId === emplacement.id) return; // already under way
+    this.dismantles.set(playerId, {
+      emplacementId: emplacement.id,
+      endsAt: this.world.serverTime + EMPLACEMENT_DISMANTLE_SECONDS,
+    });
+  }
+
+  /** The build's cost comes back less the rounds it has already fired, plus
+   *  anything a supply crate held. Without that deduction a drained gun could
+   *  be torn down and rebuilt for full value, refilling its belt for free. */
+  private completeDismantle(playerId: string, emplacement: EmplacementSnapshot): void {
+    const player = this.players.get(playerId);
+    const spec = emplacementSpec(emplacement.kind);
+    if (!player || !spec) return;
     const refund = this.refundWorkshop(
       player.team,
       emplacementDismantleRefund(spec, emplacement.ammo, emplacement.stock, emplacement.hp),
@@ -454,6 +471,36 @@ export class ServerGame {
       playerId,
       refund > 0 ? `Dismantled ${label} (+${refund} blocks)` : `Dismantled ${label} (workshop full)`,
     );
+  }
+
+  /** Finish or drop every dismantle a player started with X. The work counts
+   *  only while they stand at the build: walking off, dying, boarding a vehicle
+   *  or losing the build cancels it, and nothing is refunded. */
+  private updateDismantles(): void {
+    if (this.dismantles.size === 0) return;
+    const now = this.world.serverTime;
+    for (const [playerId, pending] of [...this.dismantles]) {
+      const player = this.players.get(playerId);
+      const emplacement = this.emplacements.get(pending.emplacementId);
+      if (!player || player.isDead || player.isSpectating || this.jeepOf(playerId)
+        || !emplacement || emplacement.wreck || emplacement.team !== player.team) {
+        this.dismantles.delete(playerId);
+        continue;
+      }
+      const distance = Math.hypot(
+        player.position.x - emplacement.position.x,
+        player.position.y - emplacement.position.y,
+        player.position.z - emplacement.position.z,
+      );
+      if (distance > EMPLACEMENT_USE_REACH) {
+        this.dismantles.delete(playerId);
+        this.emplacementMessage(playerId, 'Step back to the build to dismantle it');
+        continue;
+      }
+      if (now < pending.endsAt) continue;
+      this.dismantles.delete(playerId);
+      this.completeDismantle(playerId, emplacement);
+    }
   }
 
   /**
@@ -2164,6 +2211,7 @@ export class ServerGame {
         if (emplacement.gunnerId) this.dismountEmplacement(emplacement.gunnerId, true);
       }
       this.emplacements.clear();
+      this.dismantles.clear();
       this.emplacementWreckUntil.clear();
       this.emplacementFireAt.clear();
       this.shells.clear();
@@ -3817,6 +3865,7 @@ export class ServerGame {
     this.updateRound(dt);
     this.updateJeeps(dt);
     this.updateEmplacements();
+    this.updateDismantles();
     this.updateShells(dt);
     // A manned nest turns with its gunner; 10Hz is enough to read as smooth and
     // keeps aim updates off the per-message broadcast path.

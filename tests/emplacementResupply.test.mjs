@@ -201,6 +201,7 @@ test('a damaged gun refunds less, so rebuilding is not a free repair', () => {
   gun.hp = spec.maxHp / 2;
 
   game.handleMessage(id, { type: 'dismantleEmplacement', emplacementId: gun.id });
+  for (let i = 0; i < 60; i++) game.update(0.1); // X is five seconds of hands-on work
 
   // Half the 30-block hardware value plus the full 60-block belt.
   assert.equal(game.workshopStock.blue, 75, 'damage is not refunded');
@@ -221,6 +222,7 @@ test('dismantling refunds the rounds still in the belt, not the whole build', ()
   const expected = spec.cost - 4 * (SHELL_PACK_COST / 5);
 
   game.handleMessage(id, { type: 'dismantleEmplacement', emplacementId: gun.id });
+  for (let i = 0; i < 60; i++) game.update(0.1); // X is five seconds of hands-on work
 
   assert.equal(game.emplacements.size, 0, 'the gun is gone');
   assert.equal(game.workshopStock.blue, expected, 'fired shells are not refunded');
@@ -231,6 +233,7 @@ test('dismantling refunds the rounds still in the belt, not the whole build', ()
   empty.ammo = 0;
   player.position = { ...empty.position };
   game.handleMessage(id, { type: 'dismantleEmplacement', emplacementId: empty.id });
+  for (let i = 0; i < 60; i++) game.update(0.1); // X is five seconds of hands-on work
   assert.equal(game.workshopStock.blue, expected + spec.cost - spec.ammo * (SHELL_PACK_COST / 5));
 });
 
@@ -253,6 +256,7 @@ test('firing a gun dry and rebuilding it costs the belt instead of reloading fre
   assert.equal(gun.ammo, 0, 'the belt is empty');
 
   game.handleMessage(id, { type: 'dismantleEmplacement', emplacementId: gun.id });
+  for (let i = 0; i < 60; i++) game.update(0.1); // X is five seconds of hands-on work
   const afterDismantle = 200 - spec.cost + 30;
   assert.equal(game.workshopStock.blue, afterDismantle, 'an empty gun refunds only its hardware');
 
