@@ -2064,7 +2064,7 @@ export class Game {
     // manned nest chewed the scenery and the jeeps offline and left every enemy
     // structure untouched.
     const structureHit = this.hitLocalEmplacement(
-      new THREE.Vector3(origin.x, origin.y, origin.z), rayDir, maxDist,
+      new THREE.Vector3(origin.x, origin.y, origin.z), rayDir, maxDist, emplacement.team,
     );
     if (structureHit && (!best || structureHit.distance <= best.distance)
       && (!jeepHit || structureHit.distance <= jeepHit.distance)) {
@@ -2252,13 +2252,16 @@ export class Game {
   }
 
   /** Ray versus an enemy build offline; the same oriented box the server uses,
-   *  so a shot that hits online hits in the Beta too. */
+   *  so a shot that hits online hits in the Beta too. One ray for every shooter
+   *  (player, manned nest, bot) and one nearest-hit distance, so the three paths
+   *  cannot disagree about which build is in front of which body. */
   private hitLocalEmplacement(
     origin: THREE.Vector3, direction: THREE.Vector3, maxDist: number,
+    shooterTeam: Team = this.playerTeam,
   ): { emplacement: EmplacementSnapshot; distance: number } | null {
     let best: { emplacement: EmplacementSnapshot; distance: number } | null = null;
     for (const emplacement of this.localEmplacements) {
-      if (emplacement.wreck || emplacement.team === this.playerTeam) continue;
+      if (emplacement.wreck || emplacement.team === shooterTeam) continue;
       const spec = emplacementSpec(emplacement.kind);
       if (!spec) continue;
       let near = 0;
@@ -6101,7 +6104,7 @@ export class Game {
     // A placed structure stops the round like the server's own ray does: same
     // oriented box, same priority against a body behind it. Jeeps died offline
     // but builds did not, because this test was missing.
-    const structureHit = this.hitLocalEmplacement(cameraPos, dir, closestTargetDist);
+    const structureHit = this.hitLocalEmplacement(cameraPos, dir, closestTargetDist, this.playerTeam);
     if (structureHit) {
       closestTargetDist = structureHit.distance;
       actualImpactPoint = cameraPos.clone().add(dir.clone().multiplyScalar(structureHit.distance));
@@ -8493,6 +8496,15 @@ export class Game {
     // Terrain line-of-sight raycast along the actual fired trajectory
     const terrainHit = this.world.raycast(muzzlePos, actualDir, 300);
 
+    // An enemy build stops a bot's round exactly as it stops the player's and a
+    // manned nest's: same shared ray, same nearest-hit distance, and the same
+    // distance-falloff weapon damage the server's botShoot() applies to a
+    // structure. A bot's rifle used to chew terrain and bodies while every
+    // enemy build it fired through stood untouched.
+    const structureHit = this.hitLocalEmplacement(
+      muzzlePos, actualDir, terrainHit ? terrainHit.distance : 300, bot.team,
+    );
+
     // Target cylinder intersection test:
     let isHit = false;
     let hitPoint = new THREE.Vector3();
@@ -8505,7 +8517,8 @@ export class Game {
 
     if (horizDirSq > 0.0001) {
       const t = (dx * actualDir.x + dz * actualDir.z) / horizDirSq;
-      if (t > 0.4 && t < 300 && (!terrainHit || terrainHit.distance >= t - 0.2)) {
+      if (t > 0.4 && t < 300 && (!terrainHit || terrainHit.distance >= t - 0.2)
+        && (!structureHit || t < structureHit.distance)) {
         const cx = muzzlePos.x + actualDir.x * t;
         const cz = muzzlePos.z + actualDir.z * t;
         const cy = muzzlePos.y + actualDir.y * t;
@@ -8523,7 +8536,9 @@ export class Game {
     }
 
     // Visual tracer and muzzle flash right from the gun barrel tip!
-    const botTracerDist = isHit ? hitPoint.distanceTo(muzzlePos) : (terrainHit ? terrainHit.distance : 300);
+    const botTracerDist = isHit
+      ? hitPoint.distanceTo(muzzlePos)
+      : structureHit ? structureHit.distance : (terrainHit ? terrainHit.distance : 300);
     const botTracerSpeed = bot.weapon === 'rifle' ? 300 : 230;
     this.createMuzzleFlash(muzzlePos, actualDir);
     this.createBulletTracer(muzzlePos, actualDir, botTracerDist, botTracerSpeed);
@@ -8598,6 +8613,14 @@ export class Game {
           this.showMessage(`🎯 ${bot.name} eliminated ${target.bot.name}!`);
         }
       }
+    } else if (structureHit) {
+      // The build caught the round before any body behind it.
+      const structurePoint = muzzlePos.clone().add(actualDir.clone().multiplyScalar(structureHit.distance));
+      this.createImpactSparks(structurePoint);
+      this.damageLocalEmplacement(
+        structureHit.emplacement.id,
+        weaponDamage(WEAPONS[bot.weapon], false, structureHit.distance),
+      );
     } else {
       // MISSED SHOT / TERRAIN IMPACT!
       // Bot bullets damage voxels in the world!
