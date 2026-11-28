@@ -2251,13 +2251,15 @@ export class Game {
     this.applyJeeps(this.localJeeps);
   }
 
-  /** Ray versus an enemy build offline; the same oriented box the server uses,
-   *  so a shot that hits online hits in the Beta too. One ray for every shooter
-   *  (player, manned nest, bot) and one nearest-hit distance, so the three paths
-   *  cannot disagree about which build is in front of which body. */
+  /** Ray versus a build that is hostile to `shooterTeam`; the same oriented box
+   *  the server uses, so a shot that hits online hits in the Beta too. One ray
+   *  for every shooter (player, manned nest, bot) and one nearest-hit distance,
+   *  so the three paths cannot disagree about which build is in front of which
+   *  body. The team is required: defaulting it to the local player's is what
+   *  stopped an enemy nest from ever damaging the player's builds. */
   private hitLocalEmplacement(
     origin: THREE.Vector3, direction: THREE.Vector3, maxDist: number,
-    shooterTeam: Team = this.playerTeam,
+    shooterTeam: Team,
   ): { emplacement: EmplacementSnapshot; distance: number } | null {
     let best: { emplacement: EmplacementSnapshot; distance: number } | null = null;
     for (const emplacement of this.localEmplacements) {
