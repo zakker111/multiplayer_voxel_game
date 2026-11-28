@@ -19,6 +19,7 @@
     "test": "node --test tests/*.test.mjs",
     "smoke": "node scripts/smoke.mjs",
     "measure:bots": "node scripts/measure-bots.mjs",
+    "report:match": "node scripts/match-report.mjs",
     "verify:live": "node scripts/verify-deploy.mjs"
   },
   "dependencies": {
