@@ -2059,6 +2059,22 @@ export class Game {
       if (perp > 1.6) continue;
       if (!jeepHit || along < jeepHit.distance) jeepHit = { jeep, distance: along };
     }
+    // A hostile build stops the burst exactly as it does on the server: the same
+    // oriented box, the same priority against a body behind it. Without this a
+    // manned nest chewed the scenery and the jeeps offline and left every enemy
+    // structure untouched.
+    const structureHit = this.hitLocalEmplacement(
+      new THREE.Vector3(origin.x, origin.y, origin.z), rayDir, maxDist,
+    );
+    if (structureHit && (!best || structureHit.distance <= best.distance)
+      && (!jeepHit || structureHit.distance <= jeepHit.distance)) {
+      this.createMuzzleFlash(muzzle, rayDir);
+      this.createBulletTracer(muzzle, rayDir, structureHit.distance, 300);
+      this.createImpactSparks(muzzle.clone().add(rayDir.clone().multiplyScalar(structureHit.distance)));
+      this.damageLocalEmplacement(structureHit.emplacement.id, EMPLACEMENT_ROUND_DAMAGE);
+      return;
+    }
+
     if (jeepHit && (!best || jeepHit.distance <= best.distance)) {
       this.createMuzzleFlash(muzzle, rayDir);
       this.createBulletTracer(muzzle, rayDir, jeepHit.distance, 300);
