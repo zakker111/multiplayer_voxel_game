@@ -2,12 +2,13 @@
 //
 // The WebSocket path registers a player per socket and feeds every frame into
 // the 20Hz loop, so it needs the same bounds the SSE fallback already has: a
-// connection cap (global and per IP) and a per-socket message budget.
+// connection cap (global and per IP) and a per-socket message budget. The HTTP
+// fallback has no socket to bind that budget to, so it spends one per session.
 import { test } from 'node:test';
 import assert from 'node:assert';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
-const { TokenBucket, ConnectionLimiter } = require('../dist/tests/limits.cjs');
+const { TokenBucket, ConnectionLimiter, SessionRateLimiter } = require('../dist/tests/limits.cjs');
 
 test('a burst is allowed, then the sustained rate applies', () => {
   const bucket = new TokenBucket(10, 5, 0); // 10/s, burst 5
@@ -44,6 +45,40 @@ test('each socket gets its own budget', () => {
   assert.strictEqual(noisy.tryConsume(0), false);
 
   assert.ok(quiet.tryConsume(0), 'one client exhausting its budget must not affect another');
+});
+
+test('a session spends its own budget, starting from a full burst', () => {
+  const limiter = new SessionRateLimiter(10, 3, 60_000);
+  for (let i = 0; i < 3; i++) assert.ok(limiter.tryConsume('session-a', 0), `burst message ${i}`);
+
+  assert.strictEqual(limiter.tryConsume('session-a', 0), false, 'the burst is exhausted');
+  assert.ok(limiter.tryConsume('session-b', 0), 'another session is unaffected');
+});
+
+test('a session bucket refills at the sustained rate', () => {
+  const limiter = new SessionRateLimiter(20, 1, 60_000);
+  assert.ok(limiter.tryConsume('session-a', 0));
+  assert.strictEqual(limiter.tryConsume('session-a', 0), false);
+  assert.strictEqual(limiter.tryConsume('session-a', 40), false, '40ms is not a token yet');
+  assert.ok(limiter.tryConsume('session-a', 120), 'the 20/s refill has landed');
+});
+
+test('an idle session loses its bucket when a new one arrives', () => {
+  const limiter = new SessionRateLimiter(10, 2, 1000);
+  limiter.tryConsume('old', 0);
+  assert.strictEqual(limiter.size, 1);
+
+  limiter.tryConsume('fresh', 1000);
+  assert.strictEqual(limiter.size, 1, 'the bucket idle for the whole window is dropped');
+});
+
+test('a session still in use keeps its bucket', () => {
+  const limiter = new SessionRateLimiter(10, 2, 1000);
+  limiter.tryConsume('a', 0);
+  limiter.tryConsume('b', 900);
+  limiter.tryConsume('c', 950);
+
+  assert.strictEqual(limiter.size, 3, 'only sessions idle past the window are pruned');
 });
 
 test('per-IP cap refuses the extra connection', () => {

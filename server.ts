@@ -6,16 +6,21 @@ import express from 'express';
 import http from 'http';
 import path from 'path';
 import { WebSocketServer, WebSocket } from 'ws';
-import { createServer as createViteServer } from 'vite';
+// `vite` is a devDependency, imported only in the development branch below.
+// A static import would put require('vite') at the top of the bundled
+// dist/server.cjs, so a production install (npm ci --omit=dev, the Docker
+// image) would crash before serving anything.
 import { ServerGame, GameConnection } from './src/server/serverGame';
 import { normalizeIp } from './src/server/banStore';
-import { ConnectionLimiter, TokenBucket } from './src/server/limits';
+import { ConnectionLimiter, SessionRateLimiter, TokenBucket } from './src/server/limits';
 import { TickClock } from './src/server/tickClock';
 import { GAME_VERSION, type ClientMessage } from './src/shared/types';
 import { createLogger } from './src/server/logger';
 import { openInBrowser, serverBanner } from './src/server/banner';
 import type { ConsoleContext } from './src/server/consoleCommands';
 import { attachConsole } from './src/server/consoleCommands';
+import { createShutdown } from './src/server/shutdown';
+import { LoopHealth } from './src/server/loopHealth';
 
 const log = createLogger('server');
 /** Host-facing record; joins/kicks/bans land in the same file as the game log. */
@@ -50,6 +55,8 @@ async function startServer() {
   // validated. Hosted platforms (Render, Railway, Fly.io) still win via PORT.
   const PORT = activeSettings.port;
   const startedAt = Date.now();
+  // Answers /api/health; boot counts as its first beat (see loopHealth.ts).
+  const loopHealth = new LoopHealth();
   for (const warning of settingsWarnings) log.warn(warning);
 
   app.use(express.json());
@@ -78,7 +85,17 @@ async function startServer() {
 
   // Health and status check endpoints
   app.get('/api/health', (_req, res) => {
-    res.json({ status: 'ok', time: Date.now() });
+    // Health means the game loop is advancing, not just that Express is up: a
+    // loop whose frames all throw still answers HTTP but simulates nothing.
+    // 503 (not a 200 carrying a flag) is what `curl -f` in the Docker
+    // HEALTHCHECK and Render's probe fail on.
+    const loop = loopHealth.check();
+    res.status(loop.ok ? 200 : 503).json({
+      status: loop.ok ? 'ok' : 'unhealthy',
+      time: Date.now(),
+      lastTickAgoMs: loop.lastOkAgoMs,
+      staleAfterMs: loop.staleMs,
+    });
   });
 
   app.get('/api/status', (_req, res) => {
@@ -215,6 +232,18 @@ async function startServer() {
   const sseSessions = new Map<string, { ip: string; res: express.Response }>();
   let lastSseRejectLog = 0;
 
+  // ---------------- Message budget (both transports) ----------------
+  // One player's input stream — 20Hz input plus shooting, building and driving —
+  // fits comfortably in 60/s sustained. A WebSocket spends this budget per
+  // socket. The HTTP fallback authenticates by session token and can be driven
+  // from many connections at once, so it spends the same budget per session.
+  // The WS_MSG_* names are what existing deploys already set for the socket
+  // budget; both transports now share them.
+  const MSG_RATE = Number(process.env.WS_MSG_RATE) || 60;
+  const MSG_BURST = Number(process.env.WS_MSG_BURST) || 120;
+  const httpLimiter = new SessionRateLimiter(MSG_RATE, MSG_BURST);
+  let lastHttpOverBudgetLog = 0;
+
   /** Tear down one fallback session: close its stream and drop its player. */
   const closeSseSession = (playerId: string, reason: string): void => {
     const session = sseSessions.get(playerId);
@@ -294,6 +323,19 @@ async function startServer() {
     if (!message || typeof message !== 'object') {
       return res.status(400).json({ error: 'Missing message' });
     }
+    // The same budget a socket gets: one token can be POSTed from any number of
+    // connections, so without this the fallback fed the 20Hz loop at whatever
+    // rate the caller liked. 429 rather than a dropped frame, because HTTP has
+    // no silent-drop channel; the client's next frame simply retries.
+    if (!httpLimiter.tryConsume(playerId)) {
+      const now = Date.now();
+      if (now - lastHttpOverBudgetLog >= 10_000) {
+        lastHttpOverBudgetLog = now;
+        log.warn(`HTTP message over budget id=${playerId} (${MSG_RATE}/s, burst ${MSG_BURST})`);
+      }
+      res.setHeader('Retry-After', '1');
+      return res.status(429).json({ error: 'Message rate exceeded' });
+    }
     try {
       game.handleMessage(playerId, message as ClientMessage);
       return res.json({ ok: true });
@@ -327,13 +369,10 @@ async function startServer() {
   // ---------------- WebSocket limits ----------------
   // Every socket registers a player and every frame is handled on the 20Hz
   // loop, so one client could otherwise open thousands of sockets or spam
-  // input. Bound the sockets (globally and per IP) and give each socket a
-  // message budget: 60/s sustained comfortably covers the client's 20Hz input
-  // stream plus shooting, building and driving actions.
+  // input. Bound the sockets (globally and per IP); the message budget they
+  // also spend is declared once above, next to the HTTP fallback that shares it.
   const WS_MAX_CLIENTS = Number(process.env.WS_MAX_CLIENTS) || 64;
   const WS_MAX_PER_IP = Number(process.env.WS_MAX_PER_IP) || 32;
-  const WS_MSG_RATE = Number(process.env.WS_MSG_RATE) || 60;
-  const WS_MSG_BURST = Number(process.env.WS_MSG_BURST) || 120;
   const wsLimiter = new ConnectionLimiter(WS_MAX_CLIENTS, WS_MAX_PER_IP);
   let lastWsRejectLog = 0;
 
@@ -355,7 +394,7 @@ async function startServer() {
 
     // Per-socket message budget: a flood is dropped here so it never reaches
     // the game loop.
-    const messageBudget = new TokenBucket(WS_MSG_RATE, WS_MSG_BURST);
+    const messageBudget = new TokenBucket(MSG_RATE, MSG_BURST);
     let droppedFrames = 0;
     let playerId: string | undefined;
 
@@ -474,6 +513,9 @@ async function startServer() {
     try {
       for (let i = 0; i < steps; i++) game.update(STEP_SECONDS);
       game.broadcastState();
+      // Only a frame that finished counts: a throw above leaves the last beat
+      // behind, so /api/health goes stale instead of reporting ok.
+      loopHealth.beat(now);
     } catch (error) {
       // A throw from one frame used to escape this callback and take the whole
       // process with it: one bad tick (bots, a build, a broadcast) ended every
@@ -507,6 +549,7 @@ async function startServer() {
       .split(',')
       .map((h) => h.trim())
       .filter(Boolean);
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
@@ -518,7 +561,18 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.join(process.cwd(), 'dist');
-    app.use(express.static(distPath));
+    // Vite fingerprints everything under /assets with a content hash, so those
+    // URLs never change meaning and can be cached for a year. The shell and
+    // unhashed public files (index.html, favicon) keep revalidating, otherwise
+    // a deploy could be hidden behind a stale cached shell.
+    app.use(
+      express.static(distPath, {
+        setHeaders(res, filePath) {
+          const immutable = filePath.includes(path.join('dist', 'assets') + path.sep);
+          res.setHeader('Cache-Control', immutable ? 'public, max-age=31536000, immutable' : 'no-cache');
+        },
+      }),
+    );
     // Express 5 (path-to-regexp v8) has no bare `*` route, so the old
     // `app.get('*all')` fallback never matched: any deep link (a shared
     // /?mode=online URL with a path, a bookmark) answered 404 instead of the
@@ -530,31 +584,84 @@ async function startServer() {
       // its dotfile rule to the whole path, so an install under a dotted folder
       // (~/.local/app, this repo's .freebuff worktree) answered 404 for every
       // deep link even though the file was there.
-      res.sendFile('index.html', { root: distPath }, (error) => {
-        if (error && !res.headersSent) next(error);
-      });
+      res.sendFile(
+        'index.html',
+        { root: distPath, headers: { 'Cache-Control': 'no-cache' } },
+        (error) => {
+          if (error && !res.headersSent) next(error);
+        },
+      );
     });
   }
 
   let detachConsole: () => void = () => {};
-  /** One exit path for `stop` in the console and a closed HTTP server. */
-  const shutdown = (code = 0) => {
-    log.info('stopping server');
-    detachConsole();
-    clearInterval(heartbeatInterval);
-    clearInterval(gameInterval);
-    for (const client of wss.clients) {
-      try {
-        client.close();
-      } catch {
-        /* already gone */
+  /**
+   * One ordered exit for `stop`, SIGTERM/SIGINT and a listener that closed on
+   * its own. `docker stop`, a Render redeploy and systemd all send SIGTERM, and
+   * without a handler the process was killed mid-tick with live sockets and a
+   * half-written stdout pipe. The order and the run-once rule live in
+   * createShutdown() so tests/shutdown.test.mjs can pin them without a port.
+   */
+  const shutdown = createShutdown({
+    stopIntake: () => {
+      log.info('stopping server');
+      detachConsole();
+      clearInterval(heartbeatInterval);
+      clearInterval(gameInterval);
+    },
+    closeClients: () => {
+      // 1001 ("going away") so a browser reads a deploy as an intentional
+      // restart rather than a network fault. SSE streams are long-lived HTTP
+      // responses, not idle sockets, so server.close() would wait on them for
+      // as long as the page is open; end them with their players.
+      for (const client of wss.clients) {
+        try {
+          client.close(1001, 'server shutting down');
+        } catch {
+          /* already gone */
+        }
       }
-    }
-    wss.close();
-    server.close(() => process.exit(code));
-    // A keepalive socket must not hold a stopped process open forever.
-    setTimeout(() => process.exit(code), 1500).unref();
-  };
+      for (const playerId of [...sseSessions.keys()]) {
+        closeSseSession(playerId, 'server shutting down');
+      }
+    },
+    closeListener: (done) => {
+      wss.close();
+      server.close(() => done());
+      // Keepalive sockets are not live players; without this a browser tab
+      // idling on /api/status held the listener open until its own timeout.
+      server.closeIdleConnections();
+    },
+    exit: (code) => {
+      // process.exit() discards stdout still queued in a pipe, which is exactly
+      // how `docker logs` and Render's viewer read it: give both streams one
+      // turn to drain before the process goes.
+      let pending = 2;
+      const drained = () => {
+        if (--pending === 0) process.exit(code);
+      };
+      try {
+        process.stdout.write('', drained);
+      } catch {
+        drained();
+      }
+      try {
+        process.stderr.write('', drained);
+      } catch {
+        drained();
+      }
+    },
+    onError: (step, error) =>
+      log.error(`shutdown step failed: ${step}`, (error as Error)?.stack ?? String(error)),
+  });
+
+  // Exit code 0 on both: a requested stop is a clean stop, whatever signalled it.
+  for (const signal of ['SIGTERM', 'SIGINT'] as const) {
+    process.on(signal, () => {
+      log.info(`received ${signal}`);
+      if (!shutdown(0)) log.warn(`${signal} while already stopping — waiting for the shutdown to finish`);
+    });
+  }
 
   // The same rules as the admin API, typed in the host's terminal.
   const consoleContext: ConsoleContext = {

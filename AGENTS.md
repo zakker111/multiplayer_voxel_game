@@ -10,7 +10,7 @@ Welcome to the **Voxel FPS** codebase. This guide provides artificial intelligen
 
 - **Frontend Tech Stack**: React 18, Three.js (`^0.186.0`), Tailwind CSS v4, Lucide React icons, Vite.
 - **Backend Tech Stack**: Node.js, Express (`^5.2.1`), `ws` (`^8.21.3`), `esbuild`, `tsx`.
-- **Target Runtime**: Node.js 18+ binding host `0.0.0.0`, port from **environment > `server-settings.json` > default** (`3000`; Render injects its own `PORT`).
+- **Target Runtime**: Node.js 26+ (`engines` in `package.json`; CI and the Dockerfile pin 26) binding host `0.0.0.0`, port from **environment > `server-settings.json` > default** (`3000`; Render injects its own `PORT`).
 - **Game Balance**: Server maintains a full `SERVER_BOT_COUNT` (default 10) roster per team at all times — humans retiring bots on join, bot backfills spawning on leave/kick/disconnect.
 - **Authority Model**: The server is authoritative for damage, deaths, respawns, inventories, voxel edits, and all CTF events. Clients render state; they never decide it.
 
@@ -415,6 +415,9 @@ Any frame is untrusted input: `server.ts` rejects non-JSON and missing `type`, a
 shape-checks every payload (vectors, team ids, equipment ids, audio values) before it reaches
 state. The HTTP/SSE fallback (`POST /api/game/message`) is not bound to a socket, so it must
 present the `sessionToken` from `init`; a client-supplied `playerId` is rejected with 401.
+It spends the same `WS_MSG_RATE`/`WS_MSG_BURST` budget the socket path uses, but per session
+(`SessionRateLimiter`, because one token can be POSTed from many connections at once);
+an over-budget POST answers **429** with `Retry-After: 1` and never reaches the game loop.
 
 All messages are JSON. The server REJECTS `playerInput`/`shoot`/`build`/`useTool`/`pickupFlag` from dead or spectating clients (ghost-update protection) and validates every voxel edit through `serverWorld.canBuild()` / mining rules.
 
@@ -480,7 +483,7 @@ The single source of truth is `ClientMessage` in `src/shared/types.ts`.
 ```bash
 npm install
 npm run lint        # tsc --noEmit (client + server)
-npm test            # node --test tests/ — 364 regression tests (voxel rules, bots, rounds,
+npm test            # node --test tests/ — 378 regression tests (voxel rules, bots, rounds,
                     # workshop/jeep/logistics, spawn shield/regen, feedback, integrity)
                     # (pretest bundles src/server/serverWorld.ts, serverBot.ts, shared/types.ts into dist/tests/)
 npm run smoke       # live check against an already-running server (SMOKE_PORT, default 3110):
@@ -560,6 +563,17 @@ every command is unit-testable; `attachConsole()` binds stdin only when it is a
 TTY (Docker/systemd get no prompt and no closed-stdin spin), and Ctrl+C stops the
 server. The `[audit]` log lines record joins (name + IP), leaves, round
 start/end, captures, kicks and bans; `logDeaths` adds one line per death.
+
+### Shutdown (`src/server/shutdown.ts`)
+
+`SIGTERM` (`docker stop`, Render, systemd), `SIGINT` and the console's `stop` all
+run one ordered, run-once shutdown: stop the tick loop, heartbeat and console →
+close WebSocket clients with **1001 "going away"** and end SSE streams (their
+players leave) → close the listener and drop idle HTTP keepalives → exit 0,
+draining stdout/stderr first so a piped `docker logs` keeps the last lines. A
+1.5 s grace exit covers a half-open socket that never finishes closing. The order
+lives in `createShutdown()` so `tests/shutdown.test.mjs` asserts it without
+binding a port; a second signal only logs that a stop is already running.
 
 ---
 

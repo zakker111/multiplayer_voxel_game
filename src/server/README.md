@@ -73,7 +73,7 @@ settings keys. The build version shown in the HUD and `/api/status` is
 | `TRUST_PROXY` | `0` | `1` only behind a reverse proxy; honours `X-Forwarded-For` for caps and IP bans |
 | `MOVE_VALIDATION` | `on` | `off` disables anti-teleport/speed validation (only for scripted harnesses) |
 | `WS_MAX_CLIENTS` / `WS_MAX_PER_IP` | `64` / `32` | WebSocket socket caps |
-| `WS_MSG_RATE` / `WS_MSG_BURST` | `60` / `120` | Per-socket message budget |
+| `WS_MSG_RATE` / `WS_MSG_BURST` | `60` / `120` | Message budget: per socket on WebSocket, per session on the HTTP fallback |
 | `SSE_MAX_SESSIONS` / `SSE_MAX_PER_IP` | `32` / `16` | HTTP/SSE fallback caps |
 
 ## Simulation model
@@ -161,7 +161,7 @@ Client → server: `join`, `playerInput`, `shoot`, `useTool`, `build`, `reload`,
 
 ## Tests
 
-From the repository root: `npm test` (364 `node:test` cases). The suites load the
+From the repository root: `npm test` (378 `node:test` cases). The suites load the
 real `serverGame` / `serverWorld` / `serverBot` bundles from `dist/tests/`, so
 they exercise real behaviour: voxel build/mine rules, bot trench building and
 stuck-state handling, engineer assignment and forward-base/annex construction,

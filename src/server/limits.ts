@@ -37,6 +37,49 @@ export class TokenBucket {
 }
 
 /**
+ * Token buckets keyed by session.
+ *
+ * The WebSocket transport is one socket per conversation, so a `TokenBucket`
+ * per socket is enough. `POST /api/game/message` is authenticated by a session
+ * token and can be driven from any number of connections at once, so its budget
+ * has to follow the session instead. Buckets are created on first use and idle
+ * ones are dropped, so a missed teardown cannot grow the map forever.
+ */
+export class SessionRateLimiter {
+  private readonly buckets = new Map<string, { bucket: TokenBucket; lastUsedMs: number }>();
+
+  constructor(
+    private readonly ratePerSecond: number,
+    private readonly burst: number,
+    private readonly idleMs: number = 60_000,
+  ) {}
+
+  /** Spend one message from `key`'s budget; a new key starts with a full burst. */
+  tryConsume(key: string, nowMs: number = Date.now()): boolean {
+    const existing = this.buckets.get(key);
+    if (existing) {
+      existing.lastUsedMs = nowMs;
+      return existing.bucket.tryConsume(nowMs);
+    }
+    this.prune(nowMs);
+    const bucket = new TokenBucket(this.ratePerSecond, this.burst, nowMs);
+    this.buckets.set(key, { bucket, lastUsedMs: nowMs });
+    return bucket.tryConsume(nowMs);
+  }
+
+  /** A session that has been silent for `idleMs` no longer holds a bucket. */
+  private prune(nowMs: number): void {
+    for (const [key, entry] of this.buckets) {
+      if (nowMs - entry.lastUsedMs >= this.idleMs) this.buckets.delete(key);
+    }
+  }
+
+  get size(): number {
+    return this.buckets.size;
+  }
+}
+
+/**
  * Counts live connections per key (client IP) with a global ceiling as well, so
  * one client cannot open thousands of sockets and starve everyone else.
  *

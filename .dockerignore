@@ -1,0 +1,21 @@
+# Keep the build context to what the build actually reads: append-only history,
+# an installed node_modules (the image installs its own) and .tools diagnostics
+# would otherwise be streamed to the daemon and end up in COPY . . layers.
+.git
+.github
+node_modules
+.tools
+.vite
+
+# Build output and test bundles: `npm run build` regenerates dist/ inside the
+# image, so a stale local dist must never be copied in.
+dist
+
+# Host state and secrets: a local server-settings.json can hold a password, and
+# bans.json / logs/ are this machine's runtime data, not the image's.
+.env
+.env.*
+server-settings.json
+bans.json
+logs
+*.log

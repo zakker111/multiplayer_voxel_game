@@ -34,7 +34,7 @@ How to get the game live for developers and playtesters. **Render is the primary
 | `LOG_DEATHS` | `0` | One audit line per death |
 | `BAN_FILE` | `bans.json` | Persistent ban store path |
 | `WS_MAX_CLIENTS` / `WS_MAX_PER_IP` | `64` / `32` | Socket caps (global / per IP) |
-| `WS_MSG_RATE` / `WS_MSG_BURST` | `60` / `120` | Per-socket message budget |
+| `WS_MSG_RATE` / `WS_MSG_BURST` | `60` / `120` | Message budget: per socket on WebSocket, per session on the HTTP fallback |
 | `SSE_MAX_SESSIONS` / `SSE_MAX_PER_IP` | `32` / `16` | HTTP/SSE fallback caps |
 
 Set these in the platform's environment (Render dashboard, Docker/Compose, or
@@ -63,7 +63,7 @@ This repo ships [`render.yaml`](render.yaml), so Render configures the whole ser
    - `game loop started tickRate=20Hz`
    - `Voxel FPS server listening on 0.0.0.0:<port> (admin: localhost-only)` — the suffix reads `token-protected` when you supplied a token
 
-   Render marks the deploy **Live** once the service answers its health check on `/api/status`. That only proves the HTTP side is up, so open the page as well.
+   Render marks the deploy **Live** once the service answers its health check on `/api/health`, which stays 200 only while the game loop is advancing (503 after 5 s without a completed frame), so a wedged loop is restarted rather than left running. Open the page as well.
 7. Read your URL off the service page: `https://<service-name>.onrender.com`. Nothing else to configure: with no `?server=` override the client builds its socket URL from `window.location.host`, using `wss://` whenever the page is served over HTTPS.
 
 ### What `render.yaml` sets
@@ -74,7 +74,7 @@ This repo ships [`render.yaml`](render.yaml), so Render configures the whole ser
 | `branch` / `autoDeployTrigger` | `main` / `commit` (redeploy on every push) |
 | `buildCommand` | `npm ci --include=dev && npm run build` — `--include=dev` is required because Vite and esbuild are devDependencies and `NODE_ENV=production` |
 | `startCommand` | `npm start` (`node dist/server.cjs`; binds Render's injected `$PORT`) |
-| `healthCheckPath` | `/api/status` |
+| `healthCheckPath` | `/api/health` (503 when the game loop stops advancing) |
 | `envVars` | `NODE_ENV=production`, `SERVER_BOT_COUNT=10`, `ROUND_MINUTES=30`, `TRUST_PROXY=1` (each is described in the environment table above), plus `ADMIN_TOKEN` — see below |
 
 `TRUST_PROXY=1` is what lets the per-IP socket caps and IP bans see the real client address behind Render's proxy; leave it unset if the server is ever exposed directly, since the header is client-controlled.
@@ -130,7 +130,7 @@ For low-latency community servers (DigitalOcean, Hetzner, AWS):
 
 ```bash
 sudo apt update && sudo apt install -y curl git nginx
-curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash -
+curl -fsSL https://deb.nodesource.com/setup_26.x | sudo -E bash -
 sudo apt install -y nodejs && sudo npm install -g pm2
 
 cd /var/www && sudo git clone <your-repo-url> && cd <repo>

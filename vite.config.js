@@ -10,4 +10,20 @@ export default defineConfig({
     port: 3000,
     hmr: process.env.DISABLE_HMR === 'true' ? false : undefined,
   },
+  build: {
+    rollupOptions: {
+      output: {
+        // Vendor code changes far less often than game code, so give each big
+        // dependency its own hashed chunk: a game update then leaves the
+        // browser's copies of three, React and the icon set untouched. The
+        // entry keeps the `index-<hash>.js` name that scripts/verify-deploy.mjs
+        // reads as the freshness marker.
+        manualChunks: {
+          three: ["three"],
+          react: ["react", "react-dom"],
+          icons: ["lucide-react"],
+        },
+      },
+    },
+  },
 });

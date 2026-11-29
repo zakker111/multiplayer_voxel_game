@@ -14,10 +14,10 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Set up Node.js 20
+      - name: Set up Node.js 26
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 26
 
       - name: Install dependencies
         run: |
@@ -35,6 +35,90 @@ jobs:
 
       - name: Run voxel gameplay tests
         run: npm test
+
+  docker-image:
+    name: Docker image serve check
+    runs-on: ubuntu-latest
+    # Self-hosters run the Dockerfile, and it is the one path CI did not touch:
+    # a production-only install or a root-owned working directory can break the
+    # container without breaking `npm start`. Build the real image, start it
+    # unprivileged and require its own health endpoint to answer.
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build -t voxel-fps:ci .
+
+      - name: Start container
+        run: |
+          docker run -d --name voxel-fps-ci -p 3000:3000 \
+            -e SERVER_BOT_COUNT=0 voxel-fps:ci
+
+      - name: Assert the container is not root
+        run: |
+          user=$(docker inspect -f '{{.Config.User}}' voxel-fps-ci)
+          echo "container user: ${user:-<image default>}"
+          if [ -z "$user" ] || [ "$user" = "root" ] || [ "$user" = "0" ]; then
+            echo '::error::image runs as root; the Dockerfile must set USER node'
+            exit 1
+          fi
+
+      - name: Hit /api/health
+        run: |
+          for attempt in $(seq 1 60); do
+            if body=$(curl -fsS http://127.0.0.1:3000/api/health); then
+              echo "answered after ${attempt}s: $body"
+              case "$body" in
+                *'"status":"ok"'*) exit 0 ;;
+              esac
+              echo "::error::unexpected /api/health body: $body"
+              exit 1
+            fi
+            # A crashed container never answers, so fail with its log instead
+            # of polling for the full timeout.
+            if [ "$(docker inspect -f '{{.State.Running}}' voxel-fps-ci)" != "true" ]; then
+              echo '::error::container exited before answering /api/health'
+              docker logs voxel-fps-ci
+              exit 1
+            fi
+            sleep 1
+          done
+          echo '::error::no answer on /api/health within 60s'
+          docker logs voxel-fps-ci
+          exit 1
+
+      - name: Serve the built page
+        # /api/health answers from the server process alone, so an image that
+        # only copied dist/server.cjs and forgot dist/ would pass it. The shell
+        # and its entry chunk both come from dist: request the page, insist it
+        # names assets/index-<hash>.js, then fetch that chunk and require 200.
+        run: |
+          if ! body=$(curl -fsS http://127.0.0.1:3000/); then
+            echo '::error::GET / did not answer 200'
+            docker logs voxel-fps-ci
+            exit 1
+          fi
+          entry=$(printf '%s' "$body" | grep -oE 'assets/index-[A-Za-z0-9_-]+\.js' | head -n1)
+          if [ -z "$entry" ]; then
+            echo '::error::GET / did not name a bundled assets/index-<hash>.js'
+            printf '%s\n' "$body" | head -c 400
+            exit 1
+          fi
+          echo "page names $entry"
+          code=$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:3000/$entry")
+          if [ "$code" != "200" ]; then
+            echo "::error::$entry answered HTTP $code, not 200"
+            docker logs voxel-fps-ci
+            exit 1
+          fi
+          echo 'page and entry chunk served from the image'
+
+      - name: Container log and cleanup
+        if: always()
+        run: |
+          docker logs voxel-fps-ci || true
+          docker rm -f voxel-fps-ci || true
 
   beta-probe:
     name: Beta protocol probe (PHASE=${{ matrix.phase }})
@@ -68,10 +152,10 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Set up Node.js 20
+      - name: Set up Node.js 26
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 26
 
       - name: Install dependencies
         run: |

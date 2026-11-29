@@ -26,7 +26,9 @@ services:
     # is production here, so a plain `npm ci` would skip the build toolchain.
     buildCommand: npm ci --include=dev && npm run build
     startCommand: npm start
-    healthCheckPath: /api/status
+    # /api/health answers 200 only while the 20 Hz game loop is advancing, so a
+    # wedged or throwing loop restarts the service instead of staying Live.
+    healthCheckPath: /api/health
     envVars:
       - key: NODE_ENV
         value: production
