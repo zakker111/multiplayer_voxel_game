@@ -483,7 +483,7 @@ The single source of truth is `ClientMessage` in `src/shared/types.ts`.
 ```bash
 npm install
 npm run lint        # tsc --noEmit (client + server)
-npm test            # node --test tests/ — 378 regression tests (voxel rules, bots, rounds,
+npm test            # node --test tests/ — 377 regression tests (voxel rules, bots, rounds,
                     # workshop/jeep/logistics, spawn shield/regen, feedback, integrity)
                     # (pretest bundles src/server/serverWorld.ts, serverBot.ts, shared/types.ts into dist/tests/)
 npm run smoke       # live check against an already-running server (SMOKE_PORT, default 3110):
@@ -573,7 +573,7 @@ players leave) → close the listener and drop idle HTTP keepalives → exit 0,
 draining stdout/stderr first so a piped `docker logs` keeps the last lines. A
 1.5 s grace exit covers a half-open socket that never finishes closing. The order
 lives in `createShutdown()` so `tests/shutdown.test.mjs` asserts it without
-binding a port; a second signal only logs that a stop is already running.
+binding a port; a second signal is ignored, so it cannot repeat a step or exit twice.
 
 ---
 

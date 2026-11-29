@@ -596,11 +596,11 @@ async function startServer() {
 
   let detachConsole: () => void = () => {};
   /**
-   * One ordered exit for `stop`, SIGTERM/SIGINT and a listener that closed on
-   * its own. `docker stop`, a Render redeploy and systemd all send SIGTERM, and
-   * without a handler the process was killed mid-tick with live sockets and a
-   * half-written stdout pipe. The order and the run-once rule live in
-   * createShutdown() so tests/shutdown.test.mjs can pin them without a port.
+   * One ordered exit for the console's `stop` and SIGTERM/SIGINT. `docker stop`,
+   * a Render redeploy and systemd all send SIGTERM, and without a handler the
+   * process was killed mid-tick with live sockets and a half-written stdout
+   * pipe. The order and the run-once rule live in createShutdown() so
+   * tests/shutdown.test.mjs can pin them without a port.
    */
   const shutdown = createShutdown({
     stopIntake: () => {
@@ -632,34 +632,27 @@ async function startServer() {
       // idling on /api/status held the listener open until its own timeout.
       server.closeIdleConnections();
     },
-    exit: (code) => {
+    exit: () => {
       // process.exit() discards stdout still queued in a pipe, which is exactly
-      // how `docker logs` and Render's viewer read it: give both streams one
-      // turn to drain before the process goes.
+      // how `docker logs` and Render's viewer read it: let both streams flush
+      // before the process goes.
       let pending = 2;
       const drained = () => {
-        if (--pending === 0) process.exit(code);
+        if (--pending === 0) process.exit(0);
       };
-      try {
-        process.stdout.write('', drained);
-      } catch {
-        drained();
-      }
-      try {
-        process.stderr.write('', drained);
-      } catch {
-        drained();
-      }
+      process.stdout.write('', drained);
+      process.stderr.write('', drained);
     },
     onError: (step, error) =>
       log.error(`shutdown step failed: ${step}`, (error as Error)?.stack ?? String(error)),
   });
 
   // Exit code 0 on both: a requested stop is a clean stop, whatever signalled it.
+  // A repeat signal is ignored by the run-once plan rather than killing mid-drain.
   for (const signal of ['SIGTERM', 'SIGINT'] as const) {
     process.on(signal, () => {
       log.info(`received ${signal}`);
-      if (!shutdown(0)) log.warn(`${signal} while already stopping — waiting for the shutdown to finish`);
+      shutdown();
     });
   }
 
@@ -702,7 +695,7 @@ async function startServer() {
       banFile: game.bans.filePath,
       logFile: activeSettings.logFile,
     }),
-    stop: () => shutdown(0),
+    stop: shutdown,
   };
 
   server.listen(PORT, '0.0.0.0', () => {

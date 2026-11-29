@@ -1,13 +1,14 @@
 /**
- * Ordered shutdown shared by SIGTERM/SIGINT, the host console's `stop` and a
- * listener that closed on its own.
- *
- * The order is the contract: stop starting new work, tell live clients, stop
- * accepting connections, then exit. It runs once, so a signal that arrives while
- * `stop` is already draining cannot repeat a step or exit twice, and a step that
- * throws is reported instead of stranding the process half-stopped.
+ * One ordered, run-once shutdown for SIGTERM/SIGINT and the console's `stop`:
+ * stop new work, tell live clients, close the listener, then exit. A grace timer
+ * covers the connection that never finishes closing, so a wedged socket delays
+ * the exit instead of preventing it. The order lives here rather than in the
+ * signal handlers so tests/shutdown.test.mjs can pin it without a port.
  */
-import { setTimeout as delay } from 'node:timers';
+import { setTimeout } from 'node:timers';
+
+/** How long a half-open connection may hold the exit back. */
+const GRACE_MS = 1500;
 
 export interface ShutdownPlan {
   /** No more ticks, broadcasts or host console lines. */
@@ -16,42 +17,42 @@ export interface ShutdownPlan {
   closeClients: () => void;
   /** Stop accepting connections; call `done` once the listener has closed. */
   closeListener: (done: () => void) => void;
-  /** Called exactly once, after the listener reports closed or the grace expires. */
-  exit: (code: number) => void;
-  /** Exit anyway if the listener never reports closed (a half-open socket). */
+  /** Called exactly once, after the listener closed or the grace expired. */
+  exit: () => void;
+  /** Overrides GRACE_MS; tests use a short one. */
   graceMs?: number;
-  /** A failing step is reported; the remaining steps still run. */
+  /** A failing step is reported and the remaining steps still run. */
   onError?: (step: string, error: unknown) => void;
 }
 
-/** Returns `shutdown(code)`; it answers `false` when a shutdown is already running. */
-export function createShutdown(plan: ShutdownPlan): (code?: number) => boolean {
+export function createShutdown(plan: ShutdownPlan): () => void {
   let started = false;
   let exited = false;
 
-  // The close callback and the grace timer race to the same exit; only the
-  // first one wins, so neither can exit the process twice.
-  const finish = (code: number): void => {
+  // The listener's close callback and the grace timer race to this, so a stop
+  // exits once however many of them report.
+  const exit = (): void => {
     if (exited) return;
     exited = true;
-    plan.exit(code);
+    plan.exit();
   };
 
-  const step = (name: string, run: () => void): void => {
-    try {
-      run();
-    } catch (error) {
-      plan.onError?.(name, error);
-    }
-  };
+  const steps: Array<[string, () => void]> = [
+    ['stopIntake', plan.stopIntake],
+    ['closeClients', plan.closeClients],
+    ['closeListener', () => plan.closeListener(exit)],
+  ];
 
-  return (code = 0) => {
-    if (started) return false;
+  return () => {
+    if (started) return;
     started = true;
-    step('stopIntake', plan.stopIntake);
-    step('closeClients', plan.closeClients);
-    step('closeListener', () => plan.closeListener(() => finish(code)));
-    delay(() => finish(code), plan.graceMs ?? 1500).unref();
-    return true;
+    for (const [name, run] of steps) {
+      try {
+        run();
+      } catch (error) {
+        plan.onError?.(name, error);
+      }
+    }
+    setTimeout(exit, plan.graceMs ?? GRACE_MS).unref();
   };
 }

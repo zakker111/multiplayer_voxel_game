@@ -42,7 +42,8 @@ jobs:
     # Self-hosters run the Dockerfile, and it is the one path CI did not touch:
     # a production-only install or a root-owned working directory can break the
     # container without breaking `npm start`. Build the real image, start it
-    # unprivileged and require its own health endpoint to answer.
+    # unprivileged, require its own health endpoint to answer, then stop it with
+    # SIGTERM the way `docker stop` and a Render redeploy would.
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -113,6 +114,39 @@ jobs:
             exit 1
           fi
           echo 'page and entry chunk served from the image'
+
+      - name: Stop with SIGTERM and require a clean exit
+        # server.ts runs one ordered shutdown on SIGTERM and exits 0; without the
+        # handler the container dies with 143. `docker stop` reports its own
+        # success, so signal the container directly and read its own exit code.
+        run: |
+          docker kill --signal=SIGTERM voxel-fps-ci
+
+          # `docker wait` blocks until the container stops, so `timeout` is the
+          # hang guard: the in-process grace is 1.5s, and 5s means it never ran.
+          if ! code=$(timeout 5 docker wait voxel-fps-ci); then
+            echo '::error::container did not stop within 5s of SIGTERM'
+            exit 1
+          fi
+          echo "exited ${code}"
+          if [ "$code" != "0" ]; then
+            echo "::error::SIGTERM left exit code ${code}, not 0 (143 means no handler ran)"
+            exit 1
+          fi
+
+          # The log is the host's record of the stop: the tail must name the signal
+          # and the shutdown, with no error logged after them.
+          tail=$(docker logs voxel-fps-ci | tail -n 5)
+          printf '%s\n' "$tail"
+          case "$tail" in
+            *"received SIGTERM"*"stopping server"*) ;;
+            *) echo '::error::log tail lacks the SIGTERM/stop lines'; exit 1 ;;
+          esac
+          if printf '%s' "$tail" | grep -q '\[ERROR\]'; then
+            echo '::error::shutdown logged an error'
+            exit 1
+          fi
+          echo 'SIGTERM produced a clean shutdown'
 
       - name: Container log and cleanup
         if: always()
