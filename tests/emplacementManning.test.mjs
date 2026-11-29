@@ -277,3 +277,20 @@ test('death, disconnect and a new round all free the seat', () => {
   game.startNextRound();
   assert.equal(game.emplacements.size, 0, 'the nest is gone with the round');
 });
+
+test('switching to spectator frees the gun seat', () => {
+  const game = new ServerGame();
+  const frames = [];
+  const blue = join(game, 'blue', frames);
+  const [spot] = findSpots(game, 1);
+  const nest = nestAt(game, blue.id, blue.player, spot);
+  blue.player.position = { ...nest.position };
+  mount(game, blue.id, nest);
+  assert.equal(nest.gunnerId, blue.id);
+
+  game.handleMessage(blue.id, { type: 'toggleSpectator' });
+
+  assert.equal(game.players.get(blue.id).isSpectating, true, 'the player is spectating');
+  assert.equal(nest.gunnerId, null, 'a spectator cannot hold a gun seat');
+  assert.ok(frames.some((f) => f.type === 'emplacementExited'), 'the client is told to step out');
+});

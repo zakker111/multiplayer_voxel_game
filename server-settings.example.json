@@ -1,0 +1,14 @@
+{
+  "port": 3000,
+  "maxPlayers": 12,
+  "bots": {
+    "enabled": true,
+    "perTeam": 10,
+    "hp": 130
+  },
+  "roundMinutes": 30,
+  "private": false,
+  "password": "",
+  "logFile": "logs/server.log",
+  "logDeaths": false
+}

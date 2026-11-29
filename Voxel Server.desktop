@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Voxel FPS Server
+Comment=Start the headless Voxel FPS server (logs and console in this window)
+Exec=sh -c 'p="%k"; p="${p#file://}"; cd "$(dirname "$p")" && exec ./start-server.sh'
+Icon=applications-games
+Terminal=true
+Categories=Game;

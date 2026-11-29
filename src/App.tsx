@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Game, GameState } from './game/game';
-import { WORKSHOP_REACH, JEEP_COST, JEEP_MAX_HP, JEEP_TEAM_LIMIT, SUPPLY_CRATE_CAPACITY, SUPPLY_CRATE_DRAW, SHELL_PACK_COST, SHELL_PACK_LIMIT, EMPLACEMENT_DISMANTLE_SECONDS, emplacementSpec, type EmplacementKind } from './shared/types';
-import { Globe, Shield, ArrowLeft, Play, Check, Crosshair, Copy, Link2, Volume2, VolumeX, RadioTower, RefreshCw } from 'lucide-react';
+import { GAME_VERSION, WORKSHOP_REACH, JEEP_COST, JEEP_MAX_HP, JEEP_TEAM_LIMIT, SUPPLY_CRATE_CAPACITY, SUPPLY_CRATE_DRAW, SHELL_PACK_COST, SHELL_PACK_LIMIT, EMPLACEMENT_DISMANTLE_SECONDS, emplacementSpec, type EmplacementKind } from './shared/types';
+import { Globe, Shield, ArrowLeft, Play, Check, Crosshair, Copy, Link2, Volume2, VolumeX, RadioTower, RefreshCw, Lock } from 'lucide-react';
 
 /** HUD names for the bench blueprints; the shared table only carries numbers. */
 const EMPLACEMENT_LABELS: Record<EmplacementKind, string> = {
@@ -83,6 +83,9 @@ type ServerProbe = {
   name: string;
   state: 'checking' | 'online' | 'offline' | 'blocked';
   players?: number;
+  /** Private servers answer only with the right password. */
+  requiresPassword?: boolean;
+  maxPlayers?: number;
 };
 
 type StartMode = 'multiplayer' | 'singleplayer' | 'online' | 'beta';
@@ -92,11 +95,11 @@ type StartMode = 'multiplayer' | 'singleplayer' | 'online' | 'beta';
 const MODE_LOADING: Record<StartMode, { name: string; blurb: string; tips: string[] }> = {
   beta: {
     name: 'Beta Development',
-    blurb: 'Workshop and vehicle proving grounds',
+    blurb: 'Development build for unreleased changes',
     tips: [
-      'Press G at your team workshop to build a jeep.',
-      'Press F to board a jeep or man a blueprint gun.',
-      'Mine with the pickaxe and deposit blocks at the workshop.',
+      'Everything in the standard game, with a Beta badge for test runs.',
+      'Press F to man a gun or board a jeep; G builds a jeep at the workshop.',
+      'Mine blocks with the pickaxe and bank them at your workshop with E.',
     ],
   },
   online: {
@@ -112,9 +115,9 @@ const MODE_LOADING: Record<StartMode, { name: string; blurb: string; tips: strin
     name: 'Bot Match',
     blurb: 'Offline CTF against tactical bots',
     tips: [
+      'Mine blocks, bank them at your workshop (E), then craft at the bench (B).',
+      'Press G at your workshop to build a jeep; F mans guns and boards jeeps.',
       'Grab the enemy flag and carry it back to your own stand.',
-      'One headshot kills; body shots take three.',
-      'Right-click places a block instantly after harvesting.',
     ],
   },
   singleplayer: {
@@ -223,6 +226,8 @@ function App() {
   // Empty means this page's own server; the field is the only way to pick another.
   const [customServerUrl, setCustomServerUrl] = useState('');
   const [playerName, setPlayerName] = useState(() => 'Soldier_' + Math.floor(100 + Math.random() * 900));
+  /** Only sent to the server on join; never put in an invite link. */
+  const [serverPassword, setServerPassword] = useState('');
   const [modalTeam, setModalTeam] = useState<'blue' | 'red'>('blue');
   const [serverUrl, setServerUrl] = useState<string | undefined>(undefined);
   const [copiedInvite, setCopiedInvite] = useState(false);
@@ -233,6 +238,10 @@ function App() {
   // The server Connect & Deploy will use: this page's own origin unless an
   // address was typed. Drives which row in the list is highlighted.
   const chosenOrigin = customServerUrl.trim() ? httpOriginOf(customServerUrl) : pageOrigin;
+  // Ask for a password only when the selected server reports one is needed. An
+  // address that has not been probed might be private, so ask there too.
+  const chosenProbe = serverProbes.find((probe) => probe.origin === chosenOrigin);
+  const passwordNeeded = chosenProbe ? chosenProbe.requiresPassword === true : customServerUrl.trim().length > 0;
 
   // Auto-launch support for automated previewing and AI testing via URL query parameters (?mode=spectator, ?mode=bots, ?mode=online)
   useEffect(() => {
@@ -291,14 +300,15 @@ function App() {
     // What one /api/status says. The https check is separate from the fetch:
     // the browser blocks that request before it leaves, so such a server is
     // unreachable, not down, and the row says which.
-    const probe = async (origin: string): Promise<Pick<ServerProbe, 'state' | 'players'>> => {
+    const probe = async (origin: string): Promise<Pick<ServerProbe, 'state' | 'players' | 'requiresPassword' | 'maxPlayers'>> => {
       if (window.location.protocol === 'https:' && origin.startsWith('http:')) return { state: 'blocked' };
       try {
         const response = await fetch(`${origin}/api/status`, { cache: 'no-store', signal: AbortSignal.timeout(2000) });
         if (!response.ok) return { state: 'offline' };
         const status = await response.json();
         const players = typeof status?.connectedPlayers === 'number' ? status.connectedPlayers : undefined;
-        return { state: 'online', players };
+        const maxPlayers = typeof status?.maxPlayers === 'number' ? status.maxPlayers : undefined;
+        return { state: 'online', players, maxPlayers, requiresPassword: status?.requiresPassword === true };
       } catch {
         // No answer inside 2s or no JSON: down, or not a game server.
         return { state: 'offline' };
@@ -378,7 +388,7 @@ function App() {
         await nextPaint();
         if (cancelled) return;
 
-        const game = new Game(canvas, gameMode, selectedTeam, serverUrl, playerName);
+        const game = new Game(canvas, gameMode, selectedTeam, serverUrl, playerName, serverPassword);
         game.onStateChange = (state) => setGameState(state);
         gameRef.current = game;
         // start() renders the first frame synchronously, so readiness is tied
@@ -441,19 +451,20 @@ function App() {
         console.error('Failed to shut down the previous game', error);
       }
     };
-  }, [gameMode, selectedTeam, serverUrl, playerName, bootAttempt]);
+  }, [gameMode, selectedTeam, serverUrl, playerName, serverPassword, bootAttempt]);
 
-  const handleStart = (mode: StartMode, team: 'red' | 'blue' = 'blue', targetServer?: string, spectate = false) => {
+  const handleStart = (mode: StartMode, team: 'red' | 'blue' = 'blue', targetServer?: string, spectate = false, password = '') => {
     pendingSpectatorRef.current = spectate;
     setSelectedTeam(team);
     setServerUrl(targetServer);
+    setServerPassword(password);
     setGameMode(mode);
   };
 
   const handleDeployMultiplayer = () => {
     const target = customServerUrl.trim() || undefined;
     if (target) rememberServer(target);
-    handleStart('online', modalTeam, target);
+    handleStart('online', modalTeam, target, false, serverPassword.trim());
     setShowMultiplayerModal(false);
   };
 
@@ -524,6 +535,10 @@ function App() {
   const canBuyShellPack = gameMode === 'online'
     && gameState.shellPacks < SHELL_PACK_LIMIT
     && gameState.workshopStock >= SHELL_PACK_COST;
+  // The standard game's field systems (workshop, bench, jeeps, gun
+  // emplacements) run in every mode except Free Sandbox. Only the started HUD
+  // reads this, so it needs no separate "started" guard.
+  const fieldSystems = gameMode !== 'singleplayer';
 
   return (
     <div className="relative w-screen h-screen overflow-hidden bg-black">
@@ -533,7 +548,7 @@ function App() {
         <div className="absolute inset-0 flex items-center justify-center bg-black/80 z-50">
           <div className="text-center max-w-3xl px-4">
             <h1 className="text-5xl font-bold text-white mb-1">🎮 Voxel FPS</h1>
-            <div className="text-xs text-gray-500 font-mono mb-3">Version 1.4.0</div>
+            <div className="text-xs text-gray-500 font-mono mb-3">Version {GAME_VERSION}</div>
             <p className="text-lg text-gray-300 mb-1">Standard CTF — Red vs Blue</p>
             <p className="text-sm text-gray-400 mb-6">You are <span className="text-blue-400 font-bold">BLUE</span> team. Push to the <span className="text-red-400 font-bold">RED</span> flag!</p>
             <div className="flex flex-wrap gap-3 justify-center mb-6">
@@ -546,7 +561,7 @@ function App() {
               <button
                 onClick={() => handleStart('beta', 'blue')}
                 className="px-6 py-3.5 bg-amber-600 text-white font-bold text-lg rounded-xl hover:bg-amber-500 transition-colors shadow-lg cursor-pointer"
-                title="Development build for testing the workshop and vehicle roadmap"
+                title="Development build for testing changes before they land in the standard game"
               >
                 🧪 Beta Development Mode
               </button>
@@ -570,8 +585,8 @@ function App() {
               </button>
             </div>
             
-            <p className="text-xs text-purple-300/80 mb-2">
-              💡 <b>Standard CTF</b> remains the main game. Use <b>Beta Development Mode</b> to test workshop and vehicle roadmap changes separately.
+            <p className="text-xs text-emerald-300/80 mb-2">
+              💡 <b>Workshop, blueprints, jeeps and emplacements are the standard game now</b> — in bot matches and online alike. <b>Beta Development Mode</b> stays for testing what comes next.
             </p>
             <div className="mt-6 bg-gray-900/60 rounded-xl p-5 text-left max-w-xl mx-auto text-sm">
               <div className="grid grid-cols-2 gap-4">
@@ -594,14 +609,14 @@ function App() {
               <div className="mt-3 pt-3 border-t border-gray-700">
                 <p className="text-gray-300"><b>Left Click</b> — Shoot / Use tool</p>
                 <p className="text-gray-300"><b>Right Click</b> — Toggle iron sights / Place block (instant)</p>                  <p className="text-gray-300"><b>R</b> — Reload weapon</p>
-                  <p className="text-gray-300"><b>X</b> — Dismantle own build ({EMPLACEMENT_DISMANTLE_SECONDS}s) / scuttle own jeep (online &amp; Beta)</p>
+                  <p className="text-gray-300"><b>X</b> — Dismantle own build ({EMPLACEMENT_DISMANTLE_SECONDS}s) / scuttle own jeep</p>
                   <p className="text-gray-300"><b>M</b> — Mute / unmute audio</p>
                 <p className="text-gray-300"><b>Mouse Wheel</b> — Switch equipment</p>
                 <div className="mt-2 text-xs text-gray-400 space-y-1">
                   <p>🎯 1 headshot / 3 body shots to kill</p>
                   <p>🔫 Rifle: 10 rounds | SMG: 30 rounds (unlimited ammo)</p>
                   <p>🏃 Running + shooting = less accurate | 🧎 Crouching = more accurate</p>
-                  <p>🏗️ <b>How to build:</b> Harvest blocks with pickaxe (4), press E at your workshop to bank them, then press B at the blueprint bench and craft a build into slot 5, 6 or 7.</p>
+                  <p>🏗️ <b>How to build:</b> Harvest blocks with pickaxe (4), press E at your workshop to bank them, then press B at the blueprint bench and craft a build into slot 5, 6 or 7. G builds a jeep at the workshop.</p>
                   <p>💥 All terrain is destroyable by gunfire (3 shots per voxel)</p>
                   <p>🧪 Singleplayer mode: No bots, test building & combat freely</p>
                 </div>
@@ -692,246 +707,182 @@ function App() {
         </div>
       )}
 
-      {/* Multiplayer Server & Team Lobby Modal */}
+      {/* Multiplayer lobby: server, callsign and team in one clean card. */}
       {showMultiplayerModal && (
-        <div className="absolute inset-0 flex items-center justify-center bg-black/90 z-50 p-4">
-          <div className="bg-gray-900 border border-gray-700 rounded-2xl max-w-xl w-full p-6 text-left shadow-2xl text-white">
-            <div className="flex items-center justify-between pb-4 mb-4 border-b border-gray-800">
-              <div className="flex items-center gap-3">
-                <div className="p-2.5 bg-blue-600/20 text-blue-400 rounded-xl border border-blue-500/30">
-                  <Globe className="w-6 h-6" />
-                </div>
-                <div>
-                  <h2 className="text-2xl font-bold">Multiplayer Server Lobby</h2>
-                  <p className="text-xs text-gray-400">Select server, callsign, and team affiliation</p>
-                </div>
+        <div className="absolute inset-0 z-50 flex items-center justify-center bg-black/85 p-4">
+          <div className="w-full max-w-md rounded-2xl border border-gray-800 bg-gray-900 p-5 text-left text-white shadow-2xl">
+            <div className="mb-4 flex items-start justify-between">
+              <div>
+                <h2 className="text-xl font-bold">Play Online</h2>
+                <p className="mt-0.5 text-xs text-gray-500">Pick a server, callsign and team</p>
               </div>
               <button
+                type="button"
                 onClick={() => setShowMultiplayerModal(false)}
-                className="p-2 text-gray-400 hover:text-white rounded-lg hover:bg-gray-800 transition-colors cursor-pointer"
+                aria-label="Close"
+                className="rounded-lg p-1.5 text-gray-500 transition-colors hover:bg-gray-800 hover:text-white cursor-pointer"
               >
                 ✕
               </button>
             </div>
 
-            {/* 1. Server Choice */}
-            <div className="mb-5">
-              {isGitHubPages && (
-                <div className="mb-3 p-3 bg-amber-950/40 border border-amber-800/40 rounded-xl text-xs text-amber-300 flex items-start gap-2">
-                  <span className="text-base leading-none">ℹ️</span>
-                  <span>
-                    <strong>GitHub Pages Client:</strong> You are playing on static GitHub Pages. To play online multiplayer across the internet, enter your remote server URL (e.g., from Railway, Render, or VPS) below, or play <strong>Play vs Bots</strong> locally!
-                  </span>
-                </div>
-              )}
-              <label className="block text-xs font-semibold uppercase tracking-wider text-gray-400 mb-2">
-                1. Choose Server
-              </label>
+            {isGitHubPages && (
+              <p className="mb-3 rounded-lg border border-amber-900/40 bg-amber-950/30 px-3 py-2 text-[11px] leading-relaxed text-amber-300/90">
+                Static client: enter a server address to play online, or use Play vs Bots.
+              </p>
+            )}
 
-              {/* Live server list: the page origin, public/servers.json and
-                  remembered servers, each asked whether it is up. */}
-              <div className="mb-3 rounded-xl border border-gray-800 bg-gray-950/70 p-3">
-                <div className="flex items-center justify-between mb-2">
-                  <span className="text-[11px] font-semibold uppercase tracking-wider text-gray-400 flex items-center gap-1.5">
-                    <RadioTower className="w-3.5 h-3.5 text-emerald-400" /> Servers found
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setProbeRound((round) => round + 1)}
-                    className="text-[11px] text-gray-400 hover:text-white flex items-center gap-1 cursor-pointer transition-colors"
+            <div className="mb-1 flex items-center justify-between">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-gray-500">Servers</span>
+              <button
+                type="button"
+                onClick={() => setProbeRound((round) => round + 1)}
+                className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-gray-400 transition-colors hover:bg-gray-800 hover:text-white cursor-pointer"
+              >
+                <RefreshCw className="h-3 w-3" /> Refresh
+              </button>
+            </div>
+            <div className="mb-2 max-h-44 space-y-1 overflow-y-auto">
+              {serverProbes.map((probe) => {
+                const selected = probe.origin === chosenOrigin;
+                const blocked = probe.state === 'blocked';
+                return (
+                  <div
+                    key={probe.origin}
+                    className={`flex items-center gap-2 rounded-lg border px-2.5 py-2 text-xs transition-colors ${
+                      selected ? 'border-blue-500/70 bg-blue-500/10' : 'border-transparent bg-gray-950/60 hover:bg-gray-800/60'
+                    }`}
                   >
-                    <RefreshCw className="w-3 h-3" /> Check again
-                  </button>
-                </div>
-                <div className="space-y-1.5">
-                  {serverProbes.map((probe) => {
-                    const selected = probe.origin === chosenOrigin;
-                    const blocked = probe.state === 'blocked';
-                    return (
-                      <div
-                        key={probe.origin}
-                        className={`w-full rounded-lg border text-xs transition-colors ${
-                          blocked ? 'bg-gray-900/40 border-amber-900/50'
-                            : selected ? 'bg-blue-950/40 border-blue-500'
-                            : 'bg-gray-900/60 border-gray-800 hover:border-gray-600'
-                        }`}
+                    <button
+                      type="button"
+                      disabled={blocked}
+                      onClick={() => setCustomServerUrl(probe.origin === pageOrigin ? '' : wsAddressOf(probe.origin))}
+                      title={blocked ? `This https page cannot reach ${probe.origin}` : probe.origin}
+                      className={`flex min-w-0 flex-1 items-center gap-2 text-left ${blocked ? 'cursor-default opacity-60' : 'cursor-pointer'}`}
+                    >
+                      <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                        probe.state === 'online' ? 'bg-emerald-400'
+                          : probe.state === 'checking' ? 'bg-amber-400'
+                          : blocked ? 'bg-amber-600' : 'bg-gray-600'
+                      }`} />
+                      <span className="min-w-0 flex-1 truncate">
+                        <span className="font-medium text-gray-200">{probe.name}</span>
+                        <span className="ml-2 font-mono text-[10px] text-gray-500">{probe.origin.replace(/^https?:\/\//, '')}</span>
+                      </span>
+                      <span className={`shrink-0 font-mono text-[10px] ${
+                        probe.state === 'online' ? 'text-emerald-400'
+                          : blocked ? 'text-amber-500/80' : 'text-gray-500'
+                      }`}>
+                        {probe.state === 'online'
+                          ? probe.players !== undefined ? `${probe.players} on` : 'online'
+                          : probe.state === 'checking' ? '…' : blocked ? 'needs https' : 'offline'}
+                      </span>
+                    </button>
+                    {blocked && (
+                      <button
+                        type="button"
+                        onClick={() => copyServerAddress(probe.origin)}
+                        title={`Copy ${probe.origin}`}
+                        aria-label="Copy server address"
+                        className="shrink-0 rounded-md p-1 text-gray-400 transition-colors hover:bg-gray-700 hover:text-white cursor-pointer"
                       >
-                        <div className="flex items-center justify-between gap-2 px-2.5 py-2">
-                          <button
-                            type="button"
-                            disabled={blocked}
-                            title={blocked ? `The browser blocks ${probe.origin} from this https page. Copy the address, or use the server's https address.` : undefined}
-                            onClick={() => setCustomServerUrl(probe.origin === pageOrigin ? '' : wsAddressOf(probe.origin))}
-                            className={`flex flex-1 items-center gap-2 min-w-0 text-left ${blocked ? 'cursor-default opacity-60' : 'cursor-pointer'}`}
-                          >
-                            <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                              probe.state === 'online' ? 'bg-emerald-400'
-                                : probe.state === 'checking' ? 'bg-amber-400 animate-pulse'
-                                : blocked ? 'bg-amber-600' : 'bg-gray-600'
-                            }`} />
-                            <span className="truncate">
-                              <span className="font-semibold text-gray-200">{probe.name}</span>
-                              <span className="ml-1.5 font-mono text-[11px] text-gray-500">
-                                {probe.origin.replace(/^https?:\/\//, '')}
-                              </span>
-                            </span>
-                          </button>
-                          <span className="flex shrink-0 items-center gap-2">
-                            <span className={`text-[11px] font-mono ${
-                              probe.state === 'online' ? 'text-emerald-400'
-                                : probe.state === 'checking' ? 'text-amber-400'
-                                : blocked ? 'text-amber-300/80' : 'text-gray-500'
-                            }`}>
-                              {probe.state === 'online'
-                                ? (probe.players !== undefined ? `${probe.players} online` : 'online')
-                                : probe.state === 'checking' ? 'checking…'
-                                : blocked ? 'needs https' : 'offline'}
-                            </span>
-                            {blocked && (
-                              <button
-                                type="button"
-                                onClick={() => copyServerAddress(probe.origin)}
-                                title={`Copy ${probe.origin}`}
-                                className="inline-flex items-center gap-1 rounded-md border border-gray-700 bg-gray-800 px-2 py-1 text-[10px] font-semibold text-gray-200 transition-colors hover:bg-gray-700 cursor-pointer"
-                              >
-                                {copiedServer === probe.origin
-                                  ? <><Check className="w-3 h-3 text-emerald-400" /> Copied</>
-                                  : <><Copy className="w-3 h-3" /> Copy address</>}
-                              </button>
-                            )}
-                          </span>
-                        </div>
-                        {blocked && (
-                          <p className="px-2.5 pb-2 text-[10px] leading-relaxed text-amber-300/80">
-                            This page is https, so the browser refuses <span className="font-mono">{probe.origin}</span>. Open
-                            that address in its own tab to play there, or put the game behind https and use its https
-                            address in this list instead.
-                          </p>
-                        )}
-                      </div>
-                    );
-                  })}
-                  {serverProbes.length === 0 && (
-                    <p className="text-[11px] text-gray-500">Looking for servers…</p>
-                  )}
-                </div>
-                <p className="mt-2 text-[10px] text-gray-500">
-                  Lists this server, everything in <span className="font-mono">public/servers.json</span>, and servers you joined before.
-                </p>
-              </div>
+                        {copiedServer === probe.origin ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+              {serverProbes.length === 0 && <p className="px-1 py-2 text-[11px] text-gray-500">Looking for servers…</p>}
+            </div>
+            <input
+              type="text"
+              value={customServerUrl}
+              onChange={(event) => setCustomServerUrl(event.target.value)}
+              placeholder="Or enter an address — 192.168.1.24:3000"
+              className="mb-4 w-full rounded-lg border border-gray-800 bg-gray-950 px-3 py-2 font-mono text-xs text-white placeholder-gray-600 focus:border-blue-500 focus:outline-none"
+            />
 
-              {/* The list above is the chooser; this is only for a server it
-                  cannot know about. Typing selects it, clearing falls back to
-                  this page's own server. */}
+            <div className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-gray-500">Callsign</div>
+            <div className="relative mb-3">
+              <Crosshair className="absolute left-3 top-2.5 h-4 w-4 text-gray-500" />
               <input
                 type="text"
-                value={customServerUrl}
-                onChange={(event) => setCustomServerUrl(event.target.value)}
-                placeholder="Or type a server address: 192.168.1.24:3000"
-                className="w-full bg-gray-950 border border-gray-700 rounded-xl px-4 py-2.5 text-sm text-white placeholder-gray-500 focus:outline-none focus:border-blue-500 font-mono"
+                value={playerName}
+                onChange={(e) => setPlayerName(e.target.value)}
+                maxLength={18}
+                placeholder="Soldier"
+                className="w-full rounded-lg border border-gray-800 bg-gray-950 py-2 pl-9 pr-3 text-sm text-white placeholder-gray-600 focus:border-blue-500 focus:outline-none"
               />
             </div>
 
-            {/* 2. Player Callsign */}
-            <div className="mb-5">
-              <label className="block text-xs font-semibold uppercase tracking-wider text-gray-400 mb-2">
-                2. Callsign / Player Name
-              </label>
-              <div className="relative">
-                <Crosshair className="w-4 h-4 absolute left-3.5 top-3 text-gray-400" />
-                <input
-                  type="text"
-                  value={playerName}
-                  onChange={(e) => setPlayerName(e.target.value)}
-                  maxLength={18}
-                  placeholder="Enter soldier name..."
-                  className="w-full bg-gray-950 border border-gray-700 rounded-xl pl-10 pr-4 py-2 text-sm text-white placeholder-gray-500 focus:outline-none focus:border-blue-500"
-                />
-              </div>
-            </div>
-
-            {/* 3. Team Selection */}
-            <div className="mb-5">
-              <label className="block text-xs font-semibold uppercase tracking-wider text-gray-400 mb-2">
-                3. Choose Your Team
-              </label>
-              <div className="grid grid-cols-2 gap-3">
-                <button
-                  type="button"
-                  onClick={() => setModalTeam('blue')}
-                  className={`p-4 rounded-xl border text-left transition-all cursor-pointer ${
-                    modalTeam === 'blue'
-                      ? 'bg-blue-900/40 border-blue-500 ring-2 ring-blue-500/50'
-                      : 'bg-gray-800/40 border-gray-700 hover:border-gray-600'
-                  }`}
-                >
-                  <div className="flex items-center justify-between mb-1">
-                    <span className="font-bold text-base text-blue-400 flex items-center gap-2">
-                      <Shield className="w-5 h-5" /> BLUE TEAM
-                    </span>
-                    {modalTeam === 'blue' && <Check className="w-4 h-4 text-blue-400" />}
-                  </div>
-                  <p className="text-xs text-gray-300">Base at North (-140m). Capture South flag.</p>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setModalTeam('red')}
-                  className={`p-4 rounded-xl border text-left transition-all cursor-pointer ${
-                    modalTeam === 'red'
-                      ? 'bg-red-900/40 border-red-500 ring-2 ring-red-500/50'
-                      : 'bg-gray-800/40 border-gray-700 hover:border-gray-600'
-                  }`}
-                >
-                  <div className="flex items-center justify-between mb-1">
-                    <span className="font-bold text-base text-red-400 flex items-center gap-2">
-                      <Shield className="w-5 h-5" /> RED TEAM
-                    </span>
-                    {modalTeam === 'red' && <Check className="w-4 h-4 text-red-400" />}
-                  </div>
-                  <p className="text-xs text-gray-300">Base at South (+140m). Capture North flag.</p>
-                </button>
-              </div>
-            </div>
-
-            {/* 4. Play Over Internet Invite Link & Multi-Tab Test */}
-            <div className="mb-6 p-3 bg-gray-950/80 border border-gray-800 rounded-xl space-y-2.5">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2 text-xs text-gray-300 font-semibold">
-                  <Link2 className="w-4 h-4 text-indigo-400" />
-                  <span>Play over Internet with a friend</span>
+            {passwordNeeded && (
+              <>
+                <div className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-gray-500">Server password</div>
+                <div className="relative mb-3">
+                  <Lock className="absolute left-3 top-2.5 h-4 w-4 text-gray-500" />
+                  <input
+                    type="password"
+                    value={serverPassword}
+                    onChange={(e) => setServerPassword(e.target.value)}
+                    maxLength={64}
+                    placeholder="Required to join"
+                    className="w-full rounded-lg border border-gray-800 bg-gray-950 py-2 pl-9 pr-3 text-sm text-white placeholder-gray-600 focus:border-blue-500 focus:outline-none"
+                  />
                 </div>
-                <button
-                  type="button"
-                  onClick={() => copyInviteLink(modalTeam === 'blue' ? 'red' : 'blue')}
-                  className="px-3 py-1.5 bg-indigo-600/30 hover:bg-indigo-600/50 border border-indigo-500/40 text-indigo-200 text-xs font-semibold rounded-lg transition-colors flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Copy className="w-3.5 h-3.5" />
-                  <span>{copiedInvite ? 'Copied Link!' : `Copy Link (Join as ${modalTeam === 'blue' ? 'RED' : 'BLUE'})`}</span>
-                </button>
-              </div>
+              </>
+            )}
 
-              <p className="text-[11px] text-gray-400">
-                Supports real-time WebSocket, HTTP SSE fallback, and browser mesh sync. Share the invite link with a friend to play together.
-              </p>
+            <div className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-gray-500">Team</div>
+            <div className="mb-4 grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setModalTeam('blue')}
+                className={`flex items-center justify-between rounded-lg border px-3 py-2.5 text-sm font-bold transition-colors cursor-pointer ${
+                  modalTeam === 'blue' ? 'border-blue-500 bg-blue-500/15 text-blue-300' : 'border-gray-800 bg-gray-950/60 text-gray-400 hover:text-gray-200'
+                }`}
+              >
+                <span className="flex items-center gap-2"><Shield className="h-4 w-4" /> Blue</span>
+                {modalTeam === 'blue' && <Check className="h-4 w-4" />}
+              </button>
+              <button
+                type="button"
+                onClick={() => setModalTeam('red')}
+                className={`flex items-center justify-between rounded-lg border px-3 py-2.5 text-sm font-bold transition-colors cursor-pointer ${
+                  modalTeam === 'red' ? 'border-red-500 bg-red-500/15 text-red-300' : 'border-gray-800 bg-gray-950/60 text-gray-400 hover:text-gray-200'
+                }`}
+              >
+                <span className="flex items-center gap-2"><Shield className="h-4 w-4" /> Red</span>
+                {modalTeam === 'red' && <Check className="h-4 w-4" />}
+              </button>
             </div>
 
-            {/* Action Buttons */}
-            <div className="flex items-center justify-between pt-4 border-t border-gray-800">
+            <div className="mb-4 flex items-center justify-between rounded-lg border border-gray-800 bg-gray-950/60 px-3 py-2">
+              <span className="flex items-center gap-1.5 text-[11px] text-gray-400">
+                <Link2 className="h-3.5 w-3.5 text-indigo-400" /> Invite a friend
+              </span>
+              <button
+                type="button"
+                onClick={() => copyInviteLink(modalTeam === 'blue' ? 'red' : 'blue')}
+                className="flex items-center gap-1.5 rounded-md border border-gray-700 bg-gray-800 px-2 py-1 text-[11px] font-medium text-gray-200 transition-colors hover:bg-gray-700 cursor-pointer"
+              >
+                {copiedInvite ? <><Check className="h-3 w-3 text-emerald-400" /> Copied</> : <><Copy className="h-3 w-3" /> Copy link</>}
+              </button>
+            </div>
+
+            <div className="flex items-center justify-between border-t border-gray-800 pt-4">
               <button
                 type="button"
                 onClick={() => setShowMultiplayerModal(false)}
-                className="px-4 py-2.5 text-gray-400 hover:text-white text-sm font-medium rounded-xl hover:bg-gray-800 transition-colors flex items-center gap-2 cursor-pointer"
+                className="flex items-center gap-1.5 rounded-lg px-2 py-2 text-xs font-medium text-gray-400 transition-colors hover:text-white cursor-pointer"
               >
-                <ArrowLeft className="w-4 h-4" /> Cancel
+                <ArrowLeft className="h-3.5 w-3.5" /> Back
               </button>
-
               <button
                 type="button"
                 onClick={handleDeployMultiplayer}
-                className="px-6 py-2.5 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white font-bold text-base rounded-xl transition-all shadow-lg shadow-blue-600/30 flex items-center gap-2 cursor-pointer"
+                className="flex items-center gap-2 rounded-lg bg-blue-600 px-5 py-2 text-sm font-bold text-white transition-colors hover:bg-blue-500 cursor-pointer"
               >
-                <Play className="w-4 h-4 fill-white" /> Connect & Deploy
+                <Play className="h-4 w-4 fill-white" /> Deploy
               </button>
             </div>
           </div>
@@ -1095,7 +1046,7 @@ function App() {
             </div>
           )}
           {/* Scoreboard - only in multiplayer */}
-          {(gameMode === 'multiplayer' || gameMode === 'online' || gameMode === 'beta') && (
+          {fieldSystems && (
             <div className="absolute top-4 left-1/2 -translate-x-1/2 z-10">
               <div className="flex flex-col items-center gap-2">
                 {/* Round clock: server-driven only (offline modes have no rounds) */}
@@ -1130,7 +1081,7 @@ function App() {
                 )}
                 {gameMode === 'beta' && (
                   <div className="px-2 py-0.5 rounded bg-amber-500 text-black text-[10px] font-bold tracking-widest shadow">
-                    🧪 BETA DEV — workshop & vehicle testing
+                    🧪 BETA DEV — trying unreleased changes
                   </div>
                 )}
                 <div className="flex items-center bg-gray-900/90 rounded-xl overflow-hidden border-2 border-gray-700">
@@ -1310,7 +1261,7 @@ function App() {
                   claim bottom-8/left-8 independently, so the workshop panel
                   covered the health bar on narrow screens. */}
               <div className="absolute bottom-8 left-8 z-10 flex flex-col items-start gap-2">
-                {(gameMode === 'online' || gameMode === 'beta') && gameState.workshopDistance !== null && (
+                {fieldSystems && gameState.workshopDistance !== null && (
                   <div className="bg-gray-900/90 rounded-xl px-4 py-3 border border-amber-500/50 text-sm text-gray-200 max-w-xs">
                     <div className="font-bold text-amber-300">{selectedTeam.toUpperCase()} WORKSHOP</div>
                     <div>Team stock: {gameState.workshopStock} / {gameState.workshopCapacity}</div>
@@ -1401,7 +1352,7 @@ function App() {
               {/* Two steps above bottom-44: this clears the health/workshop
                   stack below even with the workshop jeep prompt and spawn
                   shield showing at once. */}
-              {(gameMode === 'online' || gameMode === 'beta') && (
+              {fieldSystems && (
                 <div className="absolute bottom-52 left-8 z-10 w-64 bg-gray-900/90 backdrop-blur-sm rounded-xl px-4 py-3 border border-sky-500/50 text-sm text-gray-200">
                   <div className="font-bold text-sky-300">BLUEPRINT BENCH</div>
                   <div className="mt-1 space-y-0.5">
@@ -1445,7 +1396,7 @@ function App() {
                 </div>
               )}
 
-              {(gameMode === 'online' || gameMode === 'beta') && gameState.manningEmplacement && (
+              {fieldSystems && gameState.manningEmplacement && (
                 <div className="absolute bottom-28 left-1/2 -translate-x-1/2 z-20 bg-gray-900/90 border border-sky-500/50 rounded-xl px-4 py-2 text-sm text-white text-center">
                   {(gameState.manningKind ? EMPLACEMENT_LABELS[gameState.manningKind] : 'GUN').toUpperCase()} · {gameState.manningAmmo ?? 0} rounds ·{' '}
                   {gameState.manningKind === 'mortar'
@@ -1464,14 +1415,14 @@ function App() {
                 </div>
               )}
 
-              {(gameMode === 'online' || gameMode === 'beta') && !gameState.manningEmplacement && gameState.emplacementNearby && (
+              {fieldSystems && !gameState.manningEmplacement && gameState.emplacementNearby && (
                 <div className="absolute bottom-28 left-1/2 -translate-x-1/2 z-20 bg-gray-900/90 border border-sky-500/50 rounded-xl px-4 py-2 text-sm text-white text-center">
                   Press F to man the gun
                   {gameState.shellGunNearby ? ` · R loads a shell pack (${SHELL_PACK_COST} blocks)` : ''}
                 </div>
               )}
 
-              {(gameMode === 'online' || gameMode === 'beta') && gameState.dismantleTarget && (
+              {fieldSystems && gameState.dismantleTarget && (
                 <div className="absolute bottom-52 left-1/2 -translate-x-1/2 z-20 bg-gray-900/90 border border-rose-500/50 rounded-xl px-4 py-2 text-sm text-white text-center">
                   {gameState.dismantleProgress != null ? (
                     <>
@@ -1489,13 +1440,13 @@ function App() {
                 </div>
               )}
 
-              {(gameMode === 'online' || gameMode === 'beta') && !gameState.manningEmplacement && gameState.crateNearby && (
+              {fieldSystems && !gameState.manningEmplacement && gameState.crateNearby && (
                 <div className="absolute bottom-40 left-1/2 -translate-x-1/2 z-20 bg-gray-900/90 border border-amber-500/50 rounded-xl px-4 py-2 text-sm text-white text-center">
                   SUPPLY CRATE · {gameState.crateStock ?? 0}/{SUPPLY_CRATE_CAPACITY} blocks · Press E to deposit mined blocks · G to take {SUPPLY_CRATE_DRAW}
                 </div>
               )}
 
-              {(gameMode === 'online' || gameMode === 'beta') && (gameState.jeepDriving || gameState.jeepRiding || gameState.jeepNearby) && (
+              {fieldSystems && (gameState.jeepDriving || gameState.jeepRiding || gameState.jeepNearby) && (
                 <div className="absolute bottom-28 left-1/2 -translate-x-1/2 z-20 bg-gray-900/90 border border-amber-500/50 rounded-xl px-4 py-2 text-sm text-white text-center">
                   {gameState.jeepDriving
                     ? `JEEP ${Math.ceil(gameState.jeepHp)}/${JEEP_MAX_HP} HP · ${Math.round(Math.abs(gameState.jeepSpeed))} m/s · WASD drive · Space brake · F exit`

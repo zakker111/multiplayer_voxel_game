@@ -10,7 +10,15 @@
  * operator can tail it or run CLI admin commands against a running server.
  */
 
+import fs from 'node:fs';
+import path from 'node:path';
+
 type LogLevel = 'debug' | 'info' | 'warn' | 'error';
+
+/** Rotate once at 5 MB and keep one previous file: a server left running for
+ *  weeks (or a 10v10 bot match) must not grow the log without limit. */
+const MAX_LOG_BYTES = 5 * 1024 * 1024;
+const ROTATE_CHECK_EVERY = 200;
 
 const LEVELS: Record<LogLevel, number> = { debug: 10, info: 20, warn: 30, error: 40 };
 const TAGS: Record<LogLevel, string> = {
@@ -23,6 +31,8 @@ const TAGS: Record<LogLevel, string> = {
 class Logger {
   private threshold: number;
   private filePath: string | null = null;
+  /** Lines written since the last size check (stat per line is wasteful). */
+  private linesSinceRotateCheck = 0;
 
   constructor() {
     const level = (process.env.LOG_LEVEL || 'info').toLowerCase() as LogLevel;
@@ -30,9 +40,24 @@ class Logger {
     if (process.env.LOG_FILE) {
       try {
         this.filePath = process.env.LOG_FILE;
+        const dir = path.dirname(this.filePath);
+        if (dir && dir !== '.') fs.mkdirSync(dir, { recursive: true });
       } catch {
         this.filePath = null;
       }
+    }
+  }
+
+  /** Keep the log bounded: at 5 MB, move it to `<file>.1` and start fresh. */
+  private rotateIfNeeded(): void {
+    if (!this.filePath) return;
+    if (++this.linesSinceRotateCheck < ROTATE_CHECK_EVERY) return;
+    this.linesSinceRotateCheck = 0;
+    try {
+      if (fs.statSync(this.filePath).size < MAX_LOG_BYTES) return;
+      fs.renameSync(this.filePath, `${this.filePath}.1`);
+    } catch {
+      // Missing file or a rename race: keep appending rather than losing lines.
     }
   }
 
@@ -55,11 +80,8 @@ class Logger {
     if (level === 'error') console.error(line);
     else console.log(line);
     if (this.filePath) {
+      this.rotateIfNeeded();
       try {
-        // Lazy require keeps this module usable in bundled/browser contexts
-        // where 'fs' is unavailable.
-        // eslint-disable-next-line @typescript-eslint/no-var-requires
-        const fs = require('fs');
         fs.appendFileSync(this.filePath, line + '\n');
       } catch {
         // File logging is best-effort; never crash the game loop over it.

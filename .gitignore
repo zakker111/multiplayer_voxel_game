@@ -6,3 +6,6 @@ dist/
 .DS_Store
 .vite/
 bans.json
+# Local host files: settings (copy the example) and server logs.
+server-settings.json
+logs/

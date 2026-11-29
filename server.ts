@@ -1,3 +1,7 @@
+// Resolves server-settings.json into process.env. First import on purpose: the
+// bot roster and round clock are read from the environment when their modules
+// load, so the file must be applied before anything else runs.
+import { activeSettings, settingsWarnings } from './src/server/settingsBoot';
 import express from 'express';
 import http from 'http';
 import path from 'path';
@@ -7,10 +11,21 @@ import { ServerGame, GameConnection } from './src/server/serverGame';
 import { normalizeIp } from './src/server/banStore';
 import { ConnectionLimiter, TokenBucket } from './src/server/limits';
 import { TickClock } from './src/server/tickClock';
-import type { ClientMessage } from './src/shared/types';
+import { GAME_VERSION, type ClientMessage } from './src/shared/types';
 import { createLogger } from './src/server/logger';
+import { openInBrowser, serverBanner } from './src/server/banner';
+import type { ConsoleContext } from './src/server/consoleCommands';
+import { attachConsole } from './src/server/consoleCommands';
 
 const log = createLogger('server');
+/** Host-facing record; joins/kicks/bans land in the same file as the game log. */
+const audit = createLogger('audit');
+
+/** `npm start -- --print-config`: the resolved settings, without binding a port. */
+if (process.argv.includes('--print-config')) {
+  console.log(JSON.stringify(activeSettings, null, 2));
+  process.exit(0);
+}
 
 interface AliveWebSocket extends WebSocket {
   isAlive: boolean;
@@ -31,9 +46,11 @@ function tokenOk(provided: string | undefined, required: string): boolean {
 
 async function startServer() {
   const app = express();
-  // Respect hosting platforms (Render, Railway, Fly.io) that inject PORT
-  const PORT = parseInt(process.env.PORT || '3000', 10);
+  // server-settings.json -> environment -> default, already resolved and
+  // validated. Hosted platforms (Render, Railway, Fly.io) still win via PORT.
+  const PORT = activeSettings.port;
   const startedAt = Date.now();
+  for (const warning of settingsWarnings) log.warn(warning);
 
   app.use(express.json());
 
@@ -70,10 +87,15 @@ async function startServer() {
       serverTime: Date.now(),
       connectedPlayers: wss.clients.size,
       tickRate: 20,
-      version: '1.6.0',
+      version: GAME_VERSION,
       // Live head-count (bots included): `connectedPlayers` is sockets only, so
       // an active bot match would otherwise look empty to monitoring.
       roster: game.getRosterCounts(),
+      // Host policy: the lobby asks for a password only when this says so, and
+      // the server row can show the seat cap.
+      maxPlayers: activeSettings.maxPlayers,
+      private: activeSettings.private,
+      requiresPassword: activeSettings.private && !!activeSettings.password,
       // Round clock: lets ops see which round is live without opening the game.
       round: game.getRoundSnapshot(),
     });
@@ -497,13 +519,91 @@ async function startServer() {
   } else {
     const distPath = path.join(process.cwd(), 'dist');
     app.use(express.static(distPath));
-    app.get('*all', (_req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
+    // Express 5 (path-to-regexp v8) has no bare `*` route, so the old
+    // `app.get('*all')` fallback never matched: any deep link (a shared
+    // /?mode=online URL with a path, a bookmark) answered 404 instead of the
+    // SPA shell. `/{*splat}` is the v8 spelling and also matches `/`.
+    app.get('/{*splat}', (req, res, next) => {
+      // Unknown API paths stay real 404s instead of returning HTML.
+      if (req.path.startsWith('/api/')) return next();
+      // Root-relative on purpose: res.sendFile() with an absolute path applies
+      // its dotfile rule to the whole path, so an install under a dotted folder
+      // (~/.local/app, this repo's .freebuff worktree) answered 404 for every
+      // deep link even though the file was there.
+      res.sendFile('index.html', { root: distPath }, (error) => {
+        if (error && !res.headersSent) next(error);
+      });
     });
   }
 
+  let detachConsole: () => void = () => {};
+  /** One exit path for `stop` in the console and a closed HTTP server. */
+  const shutdown = (code = 0) => {
+    log.info('stopping server');
+    detachConsole();
+    clearInterval(heartbeatInterval);
+    clearInterval(gameInterval);
+    for (const client of wss.clients) {
+      try {
+        client.close();
+      } catch {
+        /* already gone */
+      }
+    }
+    wss.close();
+    server.close(() => process.exit(code));
+    // A keepalive socket must not hold a stopped process open forever.
+    setTimeout(() => process.exit(code), 1500).unref();
+  };
+
+  // The same rules as the admin API, typed in the host's terminal.
+  const consoleContext: ConsoleContext = {
+    players: () => game.listPlayers(),
+    kick: (playerId, reason) => game.kickPlayer(playerId, reason, false),
+    ban: (kind, value, reason) => {
+      game.bans.add(kind, value, reason);
+      audit.warn(`ban kind=${kind} value="${value}" reason="${reason}" (console)`);
+      // A ban must also drop live sessions, or the banned player keeps playing
+      // until they happen to reconnect.
+      for (const player of game.listPlayers()) {
+        const hit = kind === 'ip'
+          ? player.ip === normalizeIp(value)
+          : player.name.toLowerCase() === value.toLowerCase();
+        if (hit) game.kickPlayer(player.id, `Banned: ${reason}`, false);
+      }
+      return game.bans.list().length;
+    },
+    unban: (kind, value) => {
+      const removed = game.bans.remove(kind, value);
+      if (removed) audit.info(`unban kind=${kind} value="${value}" (console)`);
+      return removed;
+    },
+    bans: () => game.bans.list().map((entry) => ({
+      kind: entry.kind,
+      value: entry.value,
+      reason: entry.reason,
+      expiresAt: entry.expiresAt,
+    })),
+    status: () => ({
+      port: PORT,
+      uptimeSec: Math.round((Date.now() - startedAt) / 1000),
+      ...game.getRosterCounts(),
+      maxPlayers: activeSettings.maxPlayers,
+      private: activeSettings.private,
+      round: game.getRoundSnapshot(),
+      bans: game.bans.list().length,
+      banFile: game.bans.filePath,
+      logFile: activeSettings.logFile,
+    }),
+    stop: () => shutdown(0),
+  };
+
   server.listen(PORT, '0.0.0.0', () => {
     log.info(`Voxel FPS server listening on 0.0.0.0:${PORT} (admin: ${ADMIN_TOKEN ? 'token-protected' : 'localhost-only'})`);
+    // The banner lives here because only the server knows the resolved port.
+    console.log(serverBanner({ settings: activeSettings }));
+    openInBrowser(`http://localhost:${PORT}`);
+    detachConsole = attachConsole(consoleContext);
   });
 }
 

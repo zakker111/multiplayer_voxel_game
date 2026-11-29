@@ -820,7 +820,10 @@ try {
       await sleep(150);
       A.messages.length = 0;
       await A.send({ type: 'dismantleEmplacement', emplacementId: nest.id });
-      const nestGone = await A.waitFor('emplacementsUpdated', 2500,
+      // Dismantling is a hands-on hold (EMPLACEMENT_DISMANTLE_SECONDS = 5 s), not
+      // an instant keypress: the removal only lands once the player has stood at
+      // the build that long, so wait past the hold instead of 2.5 s.
+      const nestGone = await A.waitFor('emplacementsUpdated', 8000,
         (m) => !(m.emplacements ?? []).some((e) => e.id === nest.id));
       check('a friendly nest can be dismantled over the wire', !!nestGone,
         nestGone ? '' : `saw ${A.types()}`);

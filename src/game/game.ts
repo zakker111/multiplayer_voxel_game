@@ -28,7 +28,7 @@ import {
   VOXEL_MAX_DURABILITY, VOXEL_SHOT_DAMAGE,
   emplacementSpec, emplacementDismantleRefund, EMPLACEMENTS, EMPLACEMENT_DISMANTLE_SECONDS, type EmplacementKind, type BlueprintSlots, type EmplacementSnapshot,
   MANNED_EMPLACEMENTS, EMPLACEMENT_MOUNT_REACH, EMPLACEMENT_SHELL_GRAVITY,
-  EMPLACEMENT_USE_REACH, EMPLACEMENT_MAX_PITCH, EMPLACEMENT_ROUND_DAMAGE, emplacedShotDirection,
+  EMPLACEMENT_USE_REACH, EMPLACEMENT_MAX_PITCH, emplacedShotDirection,
   CANNON_BLAST_RADIUS, MORTAR_BLAST_RADIUS, CANNON_BLAST_DAMAGE, MORTAR_BLAST_DAMAGE,
   SUPPLY_CRATE_CAPACITY, SUPPLY_CRATE_DRAW, SPOTTING_POST_RADIUS,
   type EmplacementSpec, type Footprint, type SpotContact,
@@ -43,9 +43,17 @@ import {
   shellStopsAt, type ShellObstacle,
 } from '../shared/ballistics';
 import { SHELL_STEP, stepOfflineShells } from './localShells';
+import {
+  botRoundRecipient, buildBlocksStep, mannedNestEngageTarget,
+  MANNED_NEST_ENGAGE_RANGE, nearestBuildTarget, rayCastBuilds, shooterDamage,
+} from './localCombat';
 
 /** A walking bot's footprint for vehicle avoidance: its 0.4m movement cylinder. */
 const BOT_VEHICLE_FOOTPRINT: Footprint = { halfWidth: 0.4, halfLength: 0.4, height: 1.9 };
+
+/** Step height reported for a build in the movement probe: taller than any wall a
+ *  bot climbs, so the existing 45-degree steering turns it around the build. */
+const BUILD_STEP_HEIGHT = 99;
 
 /**
  * Draw a seat's stand-in figure only for someone else's body, never your own
@@ -118,6 +126,12 @@ type BotTarget = {
 /** The server's bots engage a structure out to `EMPLACEMENT_SIGHT_RANGE`
  *  (serverBot.ts), well past the 140m they use for a body. */
 const BOT_BUILD_SIGHT_RANGE = 130;
+
+/** The server's bots acquire a candidate only through `canSee`, a terrain ray
+ *  from an eye 1.6m up with the same 0.1m tolerance. Range and FOV alone let an
+ *  offline bot track and shoot a body through a hill, which no online bot can. */
+const BOT_EYE_HEIGHT = 1.6;
+const BOT_LOS_TOLERANCE = 0.1;
 
 /** Offline Beta runs one bot jeep errand per team at a time, like the server. */
 const BOT_JEEP_MAX_DRIVERS_PER_TEAM = 1;
@@ -763,10 +777,12 @@ export class Game {
   captureZoneSize: number = 4;
 
   gameMode: GameMode = 'multiplayer';
-  /** True when launched from Beta Development Mode: rides the same
-   *  authoritative server simulation as online mode (workshops, jeeps,
-   *  logistics bots) but keeps a distinct label for the HUD. */
-  betaLabel: boolean = false;
+  /** Workshops, blueprints, emplacements, jeeps and shells are the standard
+   *  game: every mode except Free Sandbox runs them, online or offline, so this
+   *  follows the mode instead of any beta-only flag. */
+  get fieldSystems(): boolean {
+    return this.gameMode !== 'singleplayer';
+  }
 
   networkClient: NetworkClient | null = null;
   private onlineJoinConfirmed = false;
@@ -838,7 +854,10 @@ export class Game {
     },
   };
 
-  constructor(canvas: HTMLCanvasElement, mode: GameMode = 'multiplayer', team: Team = 'blue', serverUrl?: string, playerName?: string) {
+  /** Password for a private server; empty for an open one. */
+  private serverPassword = '';
+
+  constructor(canvas: HTMLCanvasElement, mode: GameMode = 'multiplayer', team: Team = 'blue', serverUrl?: string, playerName?: string, serverPassword?: string) {
     try {
     this.canvas = canvas;
     this.clock = new THREE.Clock();
@@ -846,7 +865,8 @@ export class Game {
     // Keep the HUD audio control in sync with the M-key shortcut.
     this.sounds.onSettingsChange(() => this.emitState());
     this.gameMode = mode;
-    this.betaLabel = mode === 'beta';
+    // Beta is only an entry point for unreleased changes: it runs the standard
+    // game, so it must never gate the workshop or vehicle systems.
     // Beta rides the server-authoritative path only when a server was named
     // explicitly (`&server=`); otherwise it plays its own bot match. There is
     // no always-on Beta server, so waiting for one just left the page looping.
@@ -856,6 +876,7 @@ export class Game {
     this.playerTeam = team;
     this.serverUrl = serverUrl;
     this.playerName = playerName;
+    this.serverPassword = serverPassword ?? '';
 
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0x87CEEB);
@@ -1717,6 +1738,9 @@ export class Game {
     emplacement.yaw = emplacement.baseYaw;
     this.player.position.set(emplacement.position.x, emplacement.position.y, emplacement.position.z);
     this.player.velocity.set(0, 0, 0);
+    // The seat owns the aim, exactly as the server snaps the gunner's view.
+    this.player.yaw = emplacement.yaw;
+    this.player.pitch = 0;
     this.player.updateCamera();
     this.mountedEmplacementId = emplacement.id;
     this.cancelBlueprint();
@@ -1724,6 +1748,28 @@ export class Game {
     this.applyEmplacements(this.localEmplacements);
     const label = emplacement.kind === 'mgNest' ? 'MG nest' : emplacement.kind;
     this.showMessage(`🔫 Manning the ${label} · hold click to fire · F to step out`);
+  }
+
+  /** Keep the gunner's crosshair inside the gun's traverse. The nest yaw is
+   *  clamped by the same arc on the server at fire time, so an off-arc look
+   *  used to leave the model and the rounds pointing somewhere the player was
+   *  not aiming at. Clamping the view makes the barrel honest. */
+  private clampMountedView(nest: EmplacementSnapshot): void {
+    const spec = emplacementSpec(nest.kind);
+    if (!spec) return;
+    const half = Math.max(0, spec.arc) / 2;
+    const offset = Math.atan2(
+      Math.sin(this.player.yaw - nest.baseYaw),
+      Math.cos(this.player.yaw - nest.baseYaw),
+    );
+    const yaw = offset > half ? nest.baseYaw + half
+      : offset < -half ? nest.baseYaw - half
+      : this.player.yaw;
+    const pitch = Math.max(-EMPLACEMENT_MAX_PITCH, Math.min(EMPLACEMENT_MAX_PITCH, this.player.pitch));
+    if (yaw !== this.player.yaw || pitch !== this.player.pitch) {
+      this.player.yaw = yaw;
+      this.player.pitch = pitch;
+    }
   }
 
   /** Step out of the nest; a forced exit falls back to the seat itself. */
@@ -2077,22 +2123,20 @@ export class Game {
     // oriented box, the same priority against a body behind it. Without this a
     // manned nest chewed the scenery and the jeeps offline and left every enemy
     // structure untouched.
-    const structureHit = this.hitLocalEmplacement(
-      new THREE.Vector3(origin.x, origin.y, origin.z), rayDir, maxDist, emplacement.team,
-    );
+    const structureHit = rayCastBuilds(origin, rayDir, maxDist, emplacement.team, this.localEmplacements);
     if (structureHit && (!best || structureHit.distance <= best.distance)
       && (!jeepHit || structureHit.distance <= jeepHit.distance)) {
       this.createMuzzleFlash(muzzle, rayDir);
       this.createBulletTracer(muzzle, rayDir, structureHit.distance, 300);
       this.createImpactSparks(muzzle.clone().add(rayDir.clone().multiplyScalar(structureHit.distance)));
-      this.damageLocalEmplacement(structureHit.emplacement.id, EMPLACEMENT_ROUND_DAMAGE);
+      this.damageLocalEmplacement(structureHit.build.id, shooterDamage('nestRound', null, structureHit.distance));
       return;
     }
 
     if (jeepHit && (!best || jeepHit.distance <= best.distance)) {
       this.createMuzzleFlash(muzzle, rayDir);
       this.createBulletTracer(muzzle, rayDir, jeepHit.distance, 300);
-      this.damageLocalJeep(jeepHit.jeep, EMPLACEMENT_ROUND_DAMAGE);
+      this.damageLocalJeep(jeepHit.jeep, shooterDamage('nestRound', null, jeepHit.distance));
       return;
     }
 
@@ -2109,7 +2153,7 @@ export class Game {
     if (!best) return;
     const impact = muzzle.clone().add(rayDir.clone().multiplyScalar(best.distance));
     this.createImpactSparks(impact);
-    const damage = EMPLACEMENT_ROUND_DAMAGE * (best.headshot ? 1.5 : 1);
+    const damage = shooterDamage('nestRound', null, best.distance, best.headshot);
     if (best.kind === 'bot') {
       this.damageLocalBot(best.bot, damage, best.headshot, { team: emplacement.team, announce: gunnerIsPlayer });
     } else {
@@ -2265,53 +2309,6 @@ export class Game {
     this.applyJeeps(this.localJeeps);
   }
 
-  /** Ray versus a build that is hostile to `shooterTeam`; the same oriented box
-   *  the server uses, so a shot that hits online hits in the Beta too. One ray
-   *  for every shooter (player, manned nest, bot) and one nearest-hit distance,
-   *  so the three paths cannot disagree about which build is in front of which
-   *  body. The team is required: defaulting it to the local player's is what
-   *  stopped an enemy nest from ever damaging the player's builds. */
-  private hitLocalEmplacement(
-    origin: THREE.Vector3, direction: THREE.Vector3, maxDist: number,
-    shooterTeam: Team,
-  ): { emplacement: EmplacementSnapshot; distance: number } | null {
-    let best: { emplacement: EmplacementSnapshot; distance: number } | null = null;
-    for (const emplacement of this.localEmplacements) {
-      if (emplacement.wreck || emplacement.team === shooterTeam) continue;
-      const spec = emplacementSpec(emplacement.kind);
-      if (!spec) continue;
-      let near = 0;
-      let far = maxDist;
-      const cos = Math.cos(emplacement.yaw);
-      const sin = Math.sin(emplacement.yaw);
-      const dx = origin.x - emplacement.position.x;
-      const dz = origin.z - emplacement.position.z;
-      const localX = cos * dx - sin * dz;
-      const localZ = sin * dx + cos * dz;
-      const localDirX = cos * direction.x - sin * direction.z;
-      const localDirZ = sin * direction.x + cos * direction.z;
-      const slabs: Array<[number, number, number, number]> = [
-        [localX, localDirX, -spec.halfWidth, spec.halfWidth],
-        [origin.y, direction.y, emplacement.position.y, emplacement.position.y + spec.height],
-        [localZ, localDirZ, -spec.halfLength, spec.halfLength],
-      ];
-      let missed = false;
-      for (const [o, d, low, high] of slabs) {
-        if (Math.abs(d) < 1e-8) {
-          if (o < low || o > high) { missed = true; break; }
-          continue;
-        }
-        const a = (low - o) / d;
-        const b = (high - o) / d;
-        near = Math.max(near, Math.min(a, b));
-        far = Math.min(far, Math.max(a, b));
-      }
-      if (missed || near > far || near > maxDist) continue;
-      if (!best || near < best.distance) best = { emplacement, distance: Math.max(0, near) };
-    }
-    return best;
-  }
-
   /** Damage a build offline; a wrecked one takes its gunner down with it. */
   private damageLocalEmplacement(id: string, damage: number): void {
     const emplacement = this.localEmplacements.find(e => e.id === id);
@@ -2443,7 +2440,8 @@ export class Game {
   /** Pick one bot per team to run a jeep errand. It is a demo of the vehicle
    *  roadmap, so the errands repeat on a cooldown rather than once. */
   private assignBotJeepMissions(): void {
-    if (!this.betaLabel || !this.workshops) return;
+    // Workshops only exist while the field systems run, so they are the gate.
+    if (!this.workshops) return;
     for (const team of ['blue', 'red'] as const) {
       const drivers = [...this.botJeepMissions.keys()].filter(name => this.bots.find(bot => bot.name === name)?.team === team).length;
       if (drivers >= BOT_JEEP_MAX_DRIVERS_PER_TEAM) continue;
@@ -3968,7 +3966,7 @@ export class Game {
     // The transport owns the join: it asserts this identity once per session,
     // from the only place that knows the token a (re)connect just issued. It
     // never carries the stale menu-time position — the server picks the spawn.
-    this.networkClient = new NetworkClient(this.serverUrl, this.playerTeam, this.playerName);
+    this.networkClient = new NetworkClient(this.serverUrl, this.playerTeam, this.playerName, this.serverPassword);
 
     this.networkClient.onConnect(() => {
       this.showMessage(`Connected to game server as ${this.playerTeam.toUpperCase()}!`);
@@ -4183,7 +4181,10 @@ export class Game {
 
     // Handle remote player shot (muzzle flash, tracer, 3D sound)
     this.networkClient.onMessage('playerShot', (msg: any) => {
-      if (msg.playerId === this.localPlayerId) return;
+      // Ordinary shots from this client are drawn locally when the trigger is
+      // pulled. A nest has no local shot of its own, so its event is drawn here
+      // even when the server names this player as the gunner.
+      if (msg.playerId === this.localPlayerId && msg.weapon !== 'mgNest') return;
       this.renderRemotePlayerShot(msg.playerId, msg.origin, msg.direction, msg.weapon);
     });
 
@@ -4248,6 +4249,13 @@ export class Game {
           if (this.serverCarriedFlagTeam === 'red') this.serverRedFlagCarrierId = null;
           this.serverCarriedFlagTeam = null;
           this.player.respawnTimer = 4;
+          // Dying releases the seat on the server, but it only sends
+          // emplacementExited to a gunner who is still alive. Clearing it here
+          // matters: a stale mount pins the camera to the nest and drops the
+          // player back into it on respawn, with no way to step out.
+          this.mountedEmplacementId = null;
+          this.isLeftDown = false;
+          this.weaponContainer.visible = !this.isSpectating;
           this.sounds.deathSound();
           this.showMessage('☠️ You were eliminated! Respawning in 4s...');
         }
@@ -4414,8 +4422,15 @@ export class Game {
       if (msg.position) {
         this.player.position.set(msg.position.x, msg.position.y, msg.position.z);
         this.player.velocity.set(0, 0, 0);
-        this.player.updateCamera();
       }
+      // The seat owns the aim: look straight down the gun (its base facing)
+      // instead of keeping whatever direction the walk-up ended on, which could
+      // be outside the nest's arc and made every round leave sideways.
+      if (Number.isFinite(msg.yaw)) {
+        this.player.yaw = msg.yaw;
+        this.player.pitch = 0;
+      }
+      this.player.updateCamera();
       const label = typeof msg.kind === 'string' ? (msg.kind === 'mgNest' ? 'MG nest' : msg.kind) : 'gun';
       this.showMessage(`🔫 Manning the ${label} · hold click to fire · F to step out`);
     });
@@ -4661,15 +4676,14 @@ export class Game {
   private startLocalMatch(): void {
     this.gameMode = 'multiplayer';
     this.player.serverAuthoritativeRespawn = false;
-    // Beta is the workshop/vehicle test bed, so an offline match owns both: the
-    // client builds the sites the server would describe and drives its own jeeps.
+    // A bot match owns the standard field systems offline too: the client builds
+    // the sites the server would describe and drives its own jeeps. Free Sandbox
+    // never reaches this method, so no mode check is needed here.
     this.localPlayerId = this.localPlayerId ?? 'local-player';
-    if (this.betaLabel) this.startLocalWorkshops();
+    this.startLocalWorkshops();
     this.spawnTeamBots('blue', 6);
     this.spawnTeamBots('red', 7);
-    if (this.betaLabel) {
-      this.showMessage('🧪 Beta offline — bot match. Build a jeep at your workshop with G, board with F.');
-    }
+    this.showMessage('🏭 Mine blocks, bank them at your workshop (E), craft at the bench (B). G builds a jeep, F mans a gun.');
   }
 
   private addRemotePlayer(id: string, state: PlayerState): void {
@@ -4864,7 +4878,7 @@ export class Game {
   // from the server's own placement rules, and a click just sends the intent.
 
   private toggleBlueprint(index: number): void {
-    if (!this.benchEnabled || this.isSpectating || this.player.isDead || this.drivingJeepId) return;
+    if (!this.fieldSystems || this.isSpectating || this.player.isDead || this.drivingJeepId) return;
     const kind = this.craftedSlots[index];
     if (!kind) {
       this.clearGhost();
@@ -4982,12 +4996,6 @@ export class Game {
     this.craftFromBench(kind, slot);
   }
 
-  /** The bench is Beta's (or an online server's) to show; offline Beta runs it
-   *  here, and a plain local match leaves builds to the server-backed modes. */
-  private get benchEnabled(): boolean {
-    return this.betaLabel || this.gameMode === 'online';
-  }
-
   private cancelBlueprint(): void {
     if (this.blueprintIndex === null) return;
     this.blueprintIndex = null;
@@ -5087,7 +5095,7 @@ export class Game {
 
   /** A mannable nest of your team within reach, or null. */
   private nearbyMannableEmplacement(): EmplacementSnapshot | null {
-    if (!this.benchEnabled) return null;
+    if (!this.fieldSystems) return null;
     const reachSq = EMPLACEMENT_MOUNT_REACH * EMPLACEMENT_MOUNT_REACH;
     let best: EmplacementSnapshot | null = null;
     let bestDistanceSq = Infinity;
@@ -5110,7 +5118,7 @@ export class Game {
    *  to take whichever was closest, so a jeep parked beside a nest swallowed
    *  the press meant for the nest and the squad lost its gun instead. */
   private dismantleCandidate(): { type: 'build' | 'jeep'; id: string } | null {
-    if (!this.benchEnabled || this.player.isDead || this.mountedEmplacementId || this.drivingJeepId || this.ridingJeepId) return null;
+    if (!this.fieldSystems || this.player.isDead || this.mountedEmplacementId || this.drivingJeepId || this.ridingJeepId) return null;
     const reachSq = EMPLACEMENT_USE_REACH * EMPLACEMENT_USE_REACH;
     let bestBuild: string | null = null;
     let bestBuildDistanceSq = reachSq;
@@ -5132,7 +5140,7 @@ export class Game {
 
   /** An own-team supply crate within reach, or null. */
   private nearbySupplyCrate(): EmplacementSnapshot | null {
-    if (!this.benchEnabled) return null;
+    if (!this.fieldSystems) return null;
     const reachSq = EMPLACEMENT_USE_REACH * EMPLACEMENT_USE_REACH;
     let best: EmplacementSnapshot | null = null;
     let bestDistanceSq = Infinity;
@@ -5795,7 +5803,7 @@ export class Game {
       this.ghostYaw += Math.PI / 2;
       this.ghostRequestedAt = 0; // re-ask the server for this rotation
     }
-    if (e.code === 'KeyB' && !e.repeat && this.benchEnabled) { this.toggleBenchMenu(); return; }
+    if (e.code === 'KeyB' && !e.repeat && this.fieldSystems) { this.toggleBenchMenu(); return; }
     if (e.code === 'KeyR') {
       // Beside or manning a cannon/mortar, R loads a shell pack instead of
       // reloading the rifle in hand.
@@ -5887,6 +5895,10 @@ export class Game {
       this.spectatorAngle = Math.atan2(lookDir.x, lookDir.z);
       this.spectatorPitch = Math.asin(Math.max(-0.99, Math.min(0.99, lookDir.y)));
 
+      // Switching to spectator leaves any gun seat: its body is not moving
+      // anymore, and the server frees the nest in the same message.
+      this.mountedEmplacementId = null;
+      this.isLeftDown = false;
       // Hide first-person weapon and highlight meshes
       if (this.weaponContainer) this.weaponContainer.visible = false;
       if (this.highlightMesh) this.highlightMesh.visible = false;
@@ -6120,12 +6132,12 @@ export class Game {
     // A placed structure stops the round like the server's own ray does: same
     // oriented box, same priority against a body behind it. Jeeps died offline
     // but builds did not, because this test was missing.
-    const structureHit = this.hitLocalEmplacement(cameraPos, dir, closestTargetDist, this.playerTeam);
+    const structureHit = rayCastBuilds(cameraPos, dir, closestTargetDist, this.playerTeam, this.localEmplacements);
     if (structureHit) {
       closestTargetDist = structureHit.distance;
       actualImpactPoint = cameraPos.clone().add(dir.clone().multiplyScalar(structureHit.distance));
       hitBot = null; // the sandbags stopped the round before any body behind them
-      this.damageLocalEmplacement(structureHit.emplacement.id, weaponDamage(weapon, false, structureHit.distance));
+      this.damageLocalEmplacement(structureHit.build.id, shooterDamage('playerBullet', weapon, structureHit.distance));
       this.hitMarkerTimer = 0.25;
       this.sounds.hitMarker();
       this.createImpactSparks(actualImpactPoint);
@@ -6155,7 +6167,7 @@ export class Game {
       hitBot = null; // the bodywork stopped the round before any body behind it
     }
     if (hitLocalJeep) {
-      this.damageLocalJeep(hitLocalJeep, weaponDamage(weapon, false, closestTargetDist));
+      this.damageLocalJeep(hitLocalJeep, shooterDamage('playerBullet', weapon, closestTargetDist));
       this.hitMarkerTimer = 0.25;
       this.sounds.hitMarker();
       this.createImpactSparks(actualImpactPoint);
@@ -6397,6 +6409,16 @@ export class Game {
       if (Math.abs(state.position.y - y) >= spec.height) continue;
       if (vehicleRectsOverlap(x, z, 0, BOT_VEHICLE_FOOTPRINT,
         state.position.x, state.position.z, state.yaw, spec)) return true;
+    }
+    // A placed build is solid to a walking bot too: the server's blockedBy keeps
+    // every footprint clear, so an offline bot routes around a structure instead
+    // of walking into it — into a manned nest's pad above all. A bot a build was
+    // dropped around may still walk out of it rather than freeze in place.
+    const mover = botName ? this.bots.find(candidate => candidate.name === botName) : undefined;
+    for (const emplacement of this.localEmplacements) {
+      if (!buildBlocksStep(x, z, emplacement)) continue;
+      if (mover && buildBlocksStep(mover.position.x, mover.position.z, emplacement)) continue;
+      return true;
     }
     return false;
   }
@@ -6847,11 +6869,14 @@ export class Game {
       const state = seatedPassenger.state;
       this.player.position.set(state.position.x, state.position.y, state.position.z);
       this.player.velocity.set(0, 0, 0);
-    } else if (this.mountedEmplacementId) {
+    } else if (this.mountedEmplacementId && !this.player.isDead && !this.isSpectating) {
       // The server pins the gunner to the nest; mirror that locally so the
       // camera does not slide away from the gun while walking keys are held.
       const nest = this.emplacedSnapshots.get(this.mountedEmplacementId);
-      if (nest) this.player.position.set(nest.position.x, nest.position.y, nest.position.z);
+      if (nest) {
+        this.player.position.set(nest.position.x, nest.position.y, nest.position.z);
+        this.clampMountedView(nest);
+      }
       this.player.velocity.set(0, 0, 0);
     } else this.player.update(dt);
     // Offline matches drive their own jeeps; a connected server stays the owner.
@@ -7411,6 +7436,18 @@ export class Game {
     this.renderer.render(this.scene, this.player.camera);
   };
 
+  /** Terrain line of sight from a bot's eyes to a target point: the ray the
+   *  server applies to every perception candidate before a bot may acquire it. */
+  private botCanSee(bot: Bot, target: THREE.Vector3): boolean {
+    const eye = bot.position.clone().add(new THREE.Vector3(0, BOT_EYE_HEIGHT, 0));
+    const to = target.clone().sub(eye);
+    const dist = to.length();
+    if (dist < 0.5) return true;
+    to.multiplyScalar(1 / dist);
+    const hit = this.world.raycast(eye, to, dist);
+    return !hit || hit.distance >= dist - BOT_LOS_TOLERANCE;
+  }
+
   private findNearestEnemy(bot: Bot): BotTarget | null {
     let nearest: BotTarget | null = null;
     let nearestDist = Infinity;
@@ -7426,7 +7463,7 @@ export class Game {
         if (dist < 160) {
           const toEnemy = this.player.position.clone().sub(bot.position).normalize();
           const dotProduct = botForward.dot(toEnemy);
-          if (dist < 28 || wasRecentlyHit || dotProduct > -0.25) {
+          if ((dist < 28 || wasRecentlyHit || dotProduct > -0.25) && this.botCanSee(bot, this.player.position)) {
             return { pos: this.player.position.clone(), isPlayer: true };
           }
         }
@@ -7435,7 +7472,8 @@ export class Game {
         if (dist < 160) {
           const toEnemy = friendlyFlag.carrier.bot.position.clone().sub(bot.position).normalize();
           const dotProduct = botForward.dot(toEnemy);
-          if (dist < 28 || wasRecentlyHit || dotProduct > -0.25) {
+          if ((dist < 28 || wasRecentlyHit || dotProduct > -0.25)
+            && this.botCanSee(bot, friendlyFlag.carrier.bot.position)) {
             return { pos: friendlyFlag.carrier.bot.position.clone(), isPlayer: false, bot: friendlyFlag.carrier.bot };
           }
         }
@@ -7449,7 +7487,7 @@ export class Game {
         const toPlayer = this.player.position.clone().sub(bot.position).normalize();
         const dotProduct = botForward.dot(toPlayer);
         // Detect if close (hearing footsteps/spades), if recently took damage, or if in wide FOV
-        if (dist < 24 || wasRecentlyHit || dotProduct > -0.25) {
+        if ((dist < 24 || wasRecentlyHit || dotProduct > -0.25) && this.botCanSee(bot, this.player.position)) {
           nearestDist = dist;
           nearest = { pos: this.player.position.clone(), isPlayer: true };
         }
@@ -7463,7 +7501,7 @@ export class Game {
       if (dist < nearestDist && dist < 140) {
         const toEnemy = otherBot.position.clone().sub(bot.position).normalize();
         const dotProduct = botForward.dot(toEnemy);
-        if (dist < 24 || wasRecentlyHit || dotProduct > -0.25) {
+        if ((dist < 24 || wasRecentlyHit || dotProduct > -0.25) && this.botCanSee(bot, otherBot.position)) {
           nearestDist = dist;
           nearest = { pos: otherBot.position.clone(), isPlayer: false, bot: otherBot };
         }
@@ -7472,17 +7510,35 @@ export class Game {
 
     // Enemy builds are targets in their own right, as they are on the server: a
     // manned nest outguns a rifle, and any enemy structure is a thing to shoot
-    // down. Same sight range and the same nearest-wins scoring the server uses,
-    // so a build competes with a body instead of only catching stray rounds.
-    for (const emplacement of this.localEmplacements) {
-      if (emplacement.wreck || emplacement.team === bot.team) continue;
-      const pos = new THREE.Vector3(emplacement.position.x, emplacement.position.y, emplacement.position.z);
-      const dist = bot.position.distanceTo(pos);
-      if (dist >= nearestDist || dist >= BOT_BUILD_SIGHT_RANGE) continue;
-      const toBuild = pos.clone().sub(bot.position).normalize();
-      if (dist < 24 || wasRecentlyHit || botForward.dot(toBuild) > -0.25) {
-        nearestDist = dist;
-        nearest = { pos, isPlayer: false, emplacement };
+    // down. The server's candidate loop has no facing or hearing test, so a build
+    // with line of sight competes for the slot even when it is behind the bot;
+    // the nearest-wins range the bodies above already set keeps it a competition.
+    const build = nearestBuildTarget(
+      bot.position, bot.team, this.localEmplacements,
+      Math.min(BOT_BUILD_SIGHT_RANGE, nearestDist),
+      (point) => this.botCanSee(bot, new THREE.Vector3(point.x, point.y, point.z)),
+    );
+    if (build) {
+      const pos = new THREE.Vector3(build.position.x, build.position.y, build.position.z);
+      nearestDist = bot.position.distanceTo(pos);
+      nearest = { pos, isPlayer: false, emplacement: build };
+    }
+
+    // A bot with nothing else in sight still has a reason to fight: the server
+    // leaves its wander for a manned enemy gun inside 40m, facing or not, while
+    // the scan above applies the hearing/FOV gate. A gun behind the bot would
+    // otherwise be walked past into its kill zone.
+    if (!nearest) {
+      const nest = mannedNestEngageTarget(
+        bot.position, bot.team, this.localEmplacements,
+        (point) => this.botCanSee(bot, new THREE.Vector3(point.x, point.y, point.z)),
+      );
+      if (nest) {
+        return {
+          pos: new THREE.Vector3(nest.position.x, nest.position.y, nest.position.z),
+          isPlayer: false,
+          emplacement: nest,
+        };
       }
     }
 
@@ -7755,8 +7811,19 @@ export class Game {
         const maxEngageDist = bot.weapon === 'rifle' ? 120 : 65;
         if (enemyTarget && distToEnemy < maxEngageDist) {
           // Combat in progress!
+          // A manned enemy gun inside 40m is a concrete threat, not scenery: the
+          // server leaves its run for one (botUpdate spawns ENGAGE for a visible
+          // manned nest and for one this close), so this bot leaves the run too
+          // instead of only adding the gun to the nearest-target pile.
+          const engagingGun = !!enemyTarget.emplacement?.gunnerId
+            && distToEnemy <= MANNED_NEST_ENGAGE_RANGE;
+          if (engagingGun) {
+            bot.targetPos.set(enemyTarget.pos.x, 0, enemyTarget.pos.z);
+            bot.tacticalState = 'shooting';
+          }
           // Attackers and flag carriers only build cover if critically wounded (< 30 HP)
-          const isFlagPusher = bot.role === 'attacker' || bot.carryingFlag || bot.tacticalState === 'capturing';
+          const isFlagPusher = !engagingGun
+            && (bot.role === 'attacker' || bot.carryingFlag || bot.tacticalState === 'capturing');
           const needsCover = (isFlagPusher ? (bot.hp < 30 && wasRecentlyHit) : (wasRecentlyHit || bot.isReloading || bot.hp < 55));
 
           if (needsCover && bot.inventoryBlocks > 0 && bot.buildCooldown <= 0 && !bot.isBuilding && !bot.isDigging && !bot.carryingFlag) {
@@ -8118,7 +8185,12 @@ export class Game {
         const probeX = bot.position.x + moveDir.x * 0.85;
         const probeZ = bot.position.z + moveDir.z * 0.85;
         const probeGround = this.world.getGroundHeightBelow(probeX, bot.position.y, probeZ);
-        const stepHeight = probeGround - bot.position.y;
+        // A placed build is a wall to the steering below, not steppable ground: with
+        // a build in the probe the bot turns and walks around it, the way the
+        // server's heading probes refuse a blocked step instead of pressing in.
+        const stepHeight = this.localEmplacements.some((emplacement) => buildBlocksStep(probeX, probeZ, emplacement))
+          ? BUILD_STEP_HEIGHT
+          : probeGround - bot.position.y;
 
         // Proactive running jump over 1-block obstacles while sprinting
         if (bot.grounded && bot.jumpCooldown <= 0 && stepHeight >= 0.4 && stepHeight <= 1.25 && speed > 3.0) {
@@ -8536,8 +8608,8 @@ export class Game {
     // distance-falloff weapon damage the server's botShoot() applies to a
     // structure. A bot's rifle used to chew terrain and bodies while every
     // enemy build it fired through stood untouched.
-    const structureHit = this.hitLocalEmplacement(
-      muzzlePos, actualDir, terrainHit ? terrainHit.distance : 300, bot.team,
+    const structureHit = rayCastBuilds(
+      muzzlePos, actualDir, terrainHit ? terrainHit.distance : 300, bot.team, this.localEmplacements,
     );
 
     // Target cylinder intersection test:
@@ -8552,8 +8624,9 @@ export class Game {
 
     if (target.emplacement) {
       // A build is the oriented box the shared ray already resolves, not a 0.52m
-      // body cylinder: the round hits when that ray lands on this build.
-      if (structureHit && structureHit.emplacement.id === target.emplacement.id) {
+      // body cylinder: the round hits when that ray lands on this build, and a
+      // nearer enemy build has already taken it otherwise.
+      if (structureHit && structureHit.build.id === target.emplacement.id) {
         isHit = true;
         hitPoint = muzzlePos.clone().add(actualDir.clone().multiplyScalar(structureHit.distance));
       }
@@ -8592,18 +8665,27 @@ export class Game {
       // IMPACT HIT! Spark flash at impact coordinate
       this.createImpactSparks(hitPoint);
 
-      const headshotMult = isHeadshot ? 1.65 : 1.0;
-      if (target.emplacement) {
-        // Bots fight structures on purpose, with the same distance-falloff
-        // weapon damage the server's botShoot() applies to one.
-        this.damageLocalEmplacement(
-          target.emplacement.id,
-          weaponDamage(WEAPONS[bot.weapon], false, hitPoint.distanceTo(muzzlePos)),
-        );
+      // One damage number for every offline bot hit, from the same shared stats
+      // and range falloff the server's botShoot() uses. The old ad-hoc dice
+      // rolls gave a rifle 28-44 against a player and 40-58 against a bot at
+      // ranges where WEAPONS says 65, so an offline bot hit for a number no
+      // online bot could ever deal.
+      const hitDistance = hitPoint.distanceTo(muzzlePos);
+      const weaponStats = WEAPONS[bot.weapon];
+      const shotDamage = shooterDamage('botRound', weaponStats, hitDistance, isHeadshot);
+      // Where the hit lands is a pure decision: a build takes it, a seated
+      // player's round belongs to the jeep (serverBot's jeepOf), everyone else
+      // takes it themselves.
+      const seat = this.localSeat();
+      const recipient = botRoundRecipient(
+        target.emplacement ? 'build' : target.isPlayer ? 'player' : 'bot', !!seat,
+      );
+      if (recipient === 'build' && target.emplacement) {
+        this.damageLocalEmplacement(target.emplacement.id, shooterDamage('botRound', weaponStats, hitDistance));
+      } else if (recipient === 'jeep' && seat) {
+        this.damageLocalJeep(seat.jeep, shooterDamage('botRound', weaponStats, hitDistance));
       } else if (target.isPlayer) {
-        const baseDmg = bot.weapon === 'rifle' ? 28 + Math.random() * 16 : 14 + Math.random() * 8;
-        const dmg = Math.round(baseDmg * headshotMult);
-        this.player.takeDamage(dmg);
+        this.player.takeDamage(shotDamage);
         this.player.addCameraShake(isHeadshot ? 0.32 : 0.18);
         this.sounds.hurt();
 
@@ -8631,8 +8713,9 @@ export class Game {
           this.showMessage(`☠️ You were eliminated by ${bot.name}!`);
         }
       } else if (target.bot) {
-        const baseDmg = bot.weapon === 'rifle' ? 40 + Math.random() * 18 : 20 + Math.random() * 10;
-        const dmg = this.absorbJeepDamage(target.bot, Math.round(baseDmg * headshotMult));
+        // absorbJeepDamage keeps its half-rate bodywork rule for bot errands, but
+        // the number it soaks is now the shared weapon damage above.
+        const dmg = this.absorbJeepDamage(target.bot, shotDamage);
         target.bot.hp -= dmg;
         target.bot.lastDamageTime = Date.now();
 
@@ -8667,8 +8750,8 @@ export class Game {
       const structurePoint = muzzlePos.clone().add(actualDir.clone().multiplyScalar(structureHit.distance));
       this.createImpactSparks(structurePoint);
       this.damageLocalEmplacement(
-        structureHit.emplacement.id,
-        weaponDamage(WEAPONS[bot.weapon], false, structureHit.distance),
+        structureHit.build.id,
+        shooterDamage('botRound', WEAPONS[bot.weapon], structureHit.distance),
       );
     } else {
       // MISSED SHOT / TERRAIN IMPACT!

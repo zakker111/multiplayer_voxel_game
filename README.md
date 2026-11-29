@@ -2,10 +2,10 @@
 
 A high-performance, full-stack 3D voxel first-person shooter with Red vs Blue Capture the Flag gameplay, a fully destructible/buildable voxel world, vicious tactical AI bots (server-side), and real-time authoritative multiplayer. Built with React 18, Three.js, TypeScript, Vite, Express, and `ws`.
 
-![Version](https://img.shields.io/badge/version-1.6.0-blue.svg)
+![Version](https://img.shields.io/badge/version-2.0.1-blue.svg)
 ![License](https://img.shields.io/badge/license-MIT-green.svg)
 ![TypeScript](https://img.shields.io/badge/typescript-5.7+-blue.svg)
-![Tests](https://img.shields.io/badge/tests-306%2F306%20passing-brightgreen.svg)
+![Tests](https://img.shields.io/badge/tests-364%2F364%20passing-brightgreen.svg)
 
 ---
 
@@ -18,13 +18,13 @@ A high-performance, full-stack 3D voxel first-person shooter with Red vs Blue Ca
 - **🌐 Real-Time Multiplayer**: A single Node.js process serves both the web client and an authoritative WebSocket game server at 20Hz. Join via the in-game lobby (official or custom `wss://` server URL, custom callsign, team pick) or share invite links (`?mode=online&team=red`). The lobby's probed list tells a server the browser *blocks* (an http address on an https page) apart from one that is down: the row explains that the page is https, offers the address on a **Copy address** button, and suggests opening it in its own tab or serving it behind https.
 - **⚖️ Always 10v10**: The server runs a full 10-vs-10 bot battle by default. When a human joins, one bot is retired from *that human's team*; when a human leaves/disconnects/is kicked, a replacement bot respawns on the same team. Matches never go short-sided.
 - **🤖 Vicious FSM Bots**: 20 server-side AI bots (130 HP each, tunable via env) driven by a finite-state machine: `ENGAGE`, `FLANK`, `CAMP`, `ADVANCE`, `GRABFLAG`, `RETURN`, `ESCORT`, `DEFEND`, `BUILD`, `TRENCH`, `RETREAT`. They revenge-target killers, prioritize enemy flag carriers, escort their own runner, hold defensive posts, shoot with line-of-sight checks, aim error, distance falloff and a short target-acquisition reaction delay, harvest blocks, kite and drop panic cover, and build trenches, L-trenches, bunkers or firing-port bunkers. Each team starts with two dedicated firebase engineers: assault engineers dig one forward firebase 40–95m short of the stand, while support engineers build a main position plus a 10m side annex; non-engineers keep fighting.
-- **🧱 Destructible & Buildable Voxel World**: Procedural terrain; gunfire blasts voxels (3 hits), spade digs trenches, pickaxe harvests blocks into inventory. Building supports stacking, bridging, and tower play — placement validated by a unified client/server `canBuild()` flood-fill (structural support + adjacency), so what you see is what the server accepts.
+- **🧱 Destructible & Buildable Voxel World**: Procedural terrain; gunfire blasts voxels (3 hits), spade digs trenches, pickaxe harvests blocks into inventory. Building supports stacking, bridging, and tower play — placement is decided by the server's `canBuild()` flood-fill (structural support + adjacency), which the client mirrors for its preview so the server always has the last word.
 - **🎯 Crew-Served Guns**: Blueprint builds include MG nests, cannons, mortars, supply crates and spotting posts. Press **F** to man one: your hand weapon disappears so the seat reads clearly, a cannon or mortar gets a right-click gunner zoom, and the mortar HUD prints its landing point (**X / Z / range**) while every round scatters inside the blast ring instead of cratering the same tile.
-- **🛠️ Dismantle Your Own Builds (online)**: Press **X** next to a friendly emplacement to tear it down; its blueprint cost — and anything a supply crate held — goes back to the workshop stock, so a misplaced nest is no longer permanent. A crewed build comes down too: its gunner (bot or player) steps out through the same safe exit a wrecked build uses. The same key scuttles a friendly jeep in reach: its cost returns to the stock and its crew steps out, so a vehicle wedged in a doorway is not 40 blocks of dead weight for the round. Built voxel blocks already come back when the pickaxe breaks them.
-- **🏭 Team Workshops (online)**: Each team has a protected garage east of its base and a shared stockpile (starts at 80, capacity 200). Mine natural terrain with the pickaxe and press **E** near your workshop to deposit. Mined blocks can also be used for building; free respawn blocks and recovered built blocks cannot be deposited. Carried mined blocks are lost on respawn, and stockpiles reset each round. Jeeps are available for 40 team blocks.
-- **🚙 Blocky Jeeps (online)**: Press G near your team workshop to build a two-seat jeep for 40 team blocks (maximum two active per team). Press F to board an empty jeep as driver or a driven one as passenger; WASD drives and Space brakes. Vehicles are server-controlled, absorb enemy shots and leave a temporary wreck when destroyed. Flag carriers cannot ride, and drivers cannot pick up flags or fire. Leaving the driver's seat or losing the jeep also puts the passenger safely on the ground. Assault bots can build and drive jeeps toward objectives using the vehicle's real rectangular footprint; one bot per team drives while engineers and defenders stay on foot, and line bots hop into a free passenger seat when a driven team jeep comes within reach. A crewed jeep draws team-coloured driver and passenger figures in its seats, so it reads as occupied from outside.
-- **🧪 Beta Development Mode**: A menu option (`?mode=beta`) that runs the **full authoritative online code path** — workshops, jeeps and workshop logistics bots included — while online CTF stays the main game. Use it to playtest new server-side features before they land for everyone; the HUD shows a Beta badge.
-- **⏳ Mode-Aware Loading Screen**: Every start mode opens on a deployment screen with that mode's title and three field tips (workshop and jeep for Beta, crew-served guns for Online, flag runs for Bot Match, tools for Sandbox). The bar is indeterminate and sweeps until the first rendered frame — no simulated percentages or fixed waits, so a slow device never appears frozen at a fake "82%". If the arena fails to build, the screen keeps the tips and offers **Try again** / **Back to menu** instead of hanging. A slow server is not a failed one: at 8 s the overlay adds a "still trying" line (and Back to menu) while the client keeps re-dialling, and only a full minute of silence reaches the dead-server card — so a cold Render instance or a tunnel that is re-establishing still lands in the game.
+- **🛠️ Dismantle Your Own Builds**: Press and hold **X** next to a friendly emplacement for 5 seconds to tear it down; its blueprint cost — and anything a supply crate held — goes back to the workshop stock, so a misplaced nest is no longer permanent. A crewed build comes down too: its gunner (bot or player) steps out through the same safe exit a wrecked build uses. The same key scuttles a friendly jeep in reach: its cost returns to the stock and its crew steps out, so a vehicle wedged in a doorway is not 40 blocks of dead weight for the round. Built voxel blocks already come back when the pickaxe breaks them.
+- **🏭 Team Workshops**: Each team has a protected garage east of its base and a shared stockpile (starts at 80, capacity 200). Mine natural terrain with the pickaxe and press **E** near your workshop to deposit. Mined blocks can also be used for building; free respawn blocks and recovered built blocks cannot be deposited. Carried mined blocks are lost on respawn, and stockpiles reset each round. Jeeps are available for 40 team blocks.
+- **🚙 Blocky Jeeps**: Press G near your team workshop to build a two-seat jeep for 40 team blocks (maximum two active per team). Press F to board an empty jeep as driver or a driven one as passenger; WASD drives and Space brakes. Vehicles are server-controlled, absorb enemy shots and leave a temporary wreck when destroyed. Flag carriers cannot ride, and drivers cannot pick up flags or fire. Leaving the driver's seat or losing the jeep also puts the passenger safely on the ground. Assault bots can build and drive jeeps toward objectives using the vehicle's real rectangular footprint; one bot per team drives while engineers and defenders stay on foot, and line bots hop into a free passenger seat when a driven team jeep comes within reach. A crewed jeep draws team-coloured driver and passenger figures in its seats, so it reads as occupied from outside.
+- **🧪 Beta Development Mode**: A menu option (`?mode=beta`) that runs the same standard game (workshops, jeeps and workshop logistics included) with a Beta badge in the HUD. The beta feature set is the default game now — bot matches and online play both run it — so Beta is only the place to test the next unreleased change.
+- **⏳ Mode-Aware Loading Screen**: Every start mode opens on a deployment screen with that mode's title and three field tips (workshop and jeep for Online and Bot Match, crew-served guns for Beta, tools for Sandbox). The bar is indeterminate and sweeps until the first rendered frame — no simulated percentages or fixed waits, so a slow device never appears frozen at a fake "82%". If the arena fails to build, the screen keeps the tips and offers **Try again** / **Back to menu** instead of hanging. A slow server is not a failed one: at 8 s the overlay adds a "still trying" line (and Back to menu) while the client keeps re-dialling, and only a full minute of silence reaches the dead-server card — so a cold Render instance or a tunnel that is re-establishing still lands in the game.
 - **🏗️ One Click, One Block**: Right-click places exactly one block per click (no hold-spam). With rifle/SMG equipped, right-click toggles iron sights instead.
 - **🔫 WW2 Arsenal**: M1 Garand rifle (semi-auto — one shot per click, true single-fire), Thompson SMG (hold to auto-fire), Trench Spade, Pickaxe. Iron sights, recoil, muzzle flash, hit markers.
 - **👁️ Spectator Mode & Accessibility**: Press `P` for the cinematic orbiting spectator camera (follows firefights and flag carriers). Drag-to-look and arrow-key steering work without pointer lock (iframe/AI-harness friendly). Spectators are hard-blocked server-side from shooting, building, capturing, and pickups.
@@ -45,10 +45,10 @@ A high-performance, full-stack 3D voxel first-person shooter with Red vs Blue Ca
 | **Build** | `Right Click` | Places exactly ONE block per click (tool equipped); toggles iron sights with rifle/SMG. Never shoots or mines. |
 | **Weapons / Tools** | `1`, `2`, `3`, `4` | 1: Rifle, 2: SMG, 3: Spade, 4: Pickaxe (or Mouse Wheel) |
 | **Reload** | `R` | Reloads magazine with animation |
-| **Workshop deposit** | `E` | In online & Beta play, deposit mined blocks while near your team's garage |
-| **Build jeep** | `G` | At your online/Beta workshop; costs 40 team blocks |
-| **Dismantle / scuttle** | `X` | Online & Beta: tears down a friendly emplacement (crewing it is no obstacle — the gunner steps out) or scuttles a friendly jeep in reach (the crew steps out); the cost (plus any crate contents) returns to the workshop |
-| **Enter / exit jeep** | `F` | Team jeep only, either seat (online & Beta); exit requires clear space |
+| **Workshop deposit** | `E` | Deposit mined blocks while near your team's garage |
+| **Build jeep** | `G` | At your workshop; costs 40 team blocks |
+| **Dismantle / scuttle** | `X` (hold 5 s for a build) | Tears down a friendly emplacement (crewing it is no obstacle — the gunner steps out) or scuttles a friendly jeep in reach (the crew steps out); the cost (plus any crate contents) returns to the workshop |
+| **Enter / exit jeep** | `F` | Team jeep only, either seat; exit requires clear space |
 | **Drive / brake** | `WASD` / `Space` | Accelerate, reverse, steer / brake while driving |
 | **Gunner zoom** | `Right Click` | While manning a cannon or mortar: toggles a tighter zoom on the target |
 | **Jump** | `Space` | Jump over obstacles and climb terrain |
@@ -68,11 +68,13 @@ A high-performance, full-stack 3D voxel first-person shooter with Red vs Blue Ca
 | System | How to start the server |
 | :--- | :--- |
 | **Windows** | Double-click **`start-server.bat`** |
-| **Linux / macOS** | `./start-server.sh` in the game folder |
+| **Linux / macOS** | Double-click **`Voxel Server.desktop`**, or `./start-server.sh` in the game folder |
 
 Both run the same launcher (`scripts/start-local.mjs`, also `npm run serve`). The
 first run installs dependencies and builds the client + server; later runs skip
-straight to starting. It prints the addresses to share, then runs the game:
+straight to starting. What you get is the server alone: a headless process whose
+banner, live logs and host console fill the window that opened. That window *is*
+the server — nothing else starts on this computer.
 
 ```
 ──────────────────────────────────────────────────────────
@@ -87,20 +89,80 @@ straight to starting. It prints the addresses to share, then runs the game:
 ──────────────────────────────────────────────────────────
 ```
 
+The server itself is a separate, headless file — `scripts/run-server.mjs` — which
+only runs the built server (`dist/server.cjs`). It never installs, builds or opens
+a UI, so you can also start exactly the server from a terminal:
+
+```bash
+node scripts/run-server.mjs            # headless server on the resolved settings
+node scripts/run-server.mjs --open     # same, and open the game page here too
+```
+
 Options (either the `.bat`/`.sh` or `npm run serve --`):
 
 ```bash
 start-server.bat 4000        # Windows: use port 4000 instead of 3000
 ./start-server.sh 4000       # Linux/macOS
+./start-server.sh --port 4000  # same thing spelled out
+start-server.bat --open      # also open the game in a browser (headless without it)
 start-server.bat --rebuild   # force a client + server rebuild, then start
 ```
 
-Open the printed URL, pick **Multiplayer**, and the full 10v10 bot battle is
-already running — you drop into it with the team you choose.
+Players open the printed **This computer** / **Same network** address, pick
+**Multiplayer**, and the full 10v10 bot battle is already running — they drop in
+with the team they choose. Pass `--open` if you want this computer to open that
+page for you.
+
+### Server settings (`server-settings.json`)
+
+Copy `server-settings.example.json` to `server-settings.json` next to
+`start-server.sh` and edit it; it is read on every start and is gitignored.
+Precedence is **environment variable > file > default**, so hosted deploys keep
+working untouched. `SERVER_SETTINGS` points at a different file. The file is read
+once by `src/server/serverSettings.ts` (`settingsBoot.ts` applies it before the
+game imports), so the table's environment names are the only other place a value
+can come from.
+
+| Key | Default | Meaning |
+| :--- | :--- | :--- |
+| `port` | `3000` | HTTP + WebSocket port (`PORT`) |
+| `maxPlayers` | `12` | Human seats. Bots never count against it; a join past it is refused with "Server full" |
+| `bots.enabled` | `true` | `false` runs a humans-only server |
+| `bots.perTeam` | `10` | Bots per team at startup (`SERVER_BOT_COUNT`) |
+| `bots.hp` | `130` | Bot max health (`SERVER_BOT_HP`) |
+| `roundMinutes` | `30` | Round length (`ROUND_MINUTES`) |
+| `private` | `false` | Requires the password to join (`SERVER_PRIVATE=1`) |
+| `password` | `""` | Join password; required when `private` is on (`SERVER_PASSWORD`) |
+| `logFile` | `logs/server.log` | Log destination, `null` = terminal only (`LOG_FILE`). Rotates at 5 MB to `.1` |
+| `logDeaths` | `false` | Also log one line per death (`LOG_DEATHS=1`) |
+
+A malformed value stops the server with the field named rather than silently
+falling back. `node scripts/start-local.mjs --print-config` prints the resolved
+settings as JSON without starting anything.
+
+### Host console
+
+The terminal running the server accepts commands (also see
+the admin CLI in the logs section below):
+
+```
+help                         this list (alias: ?)
+players                      who is connected (name, team, ip, hp)
+status                       roster, round and settings summary
+kick <name|id> [reason]      disconnect one player
+ban <ip|name> [reason]       block an address or name and drop live sessions
+unban <ip|name>              remove a ban
+bans                         list active bans
+stop                         shut the server down cleanly (aliases: quit, exit)
+```
+
+The audit lines in the log (`[audit]`) record each join with the player's
+**name and IP**, each leave with the session duration, round start/end, flag
+captures, kicks and bans — the file a host needs to see who played from where.
 
 ### Playing with other people
 
-1. **Same Wi-Fi / LAN** — everyone opens the *Same network* address the launcher
+1. **Same Wi-Fi / LAN** — everyone opens the *Same network* address the server
    printed (`http://<your-lan-ip>:<port>`). On Windows, allow Node.js through the
    firewall when it asks, or add a TCP rule for the port. Nothing else to set up.
 2. **Over the internet** — the server needs a public address. Pick one:
@@ -135,7 +197,8 @@ the address field underneath. **Check again** re-probes. An http server listed
 on an https page shows as **needs https** and cannot be clicked — the browser
 blocks that request, so open the server's own URL instead.
 The probe is a `GET /api/status`, which also returns `{ status, connectedPlayers,
-roster, round }` for scripts; `GET /api/health` is the minimal liveness check.
+roster, maxPlayers, private, requiresPassword, round, version }` for scripts;
+`GET /api/health` is the minimal liveness check.
 
 ### Manual setup (development)
 
@@ -149,10 +212,10 @@ npm run dev
 
 # Full verification pipeline (used by CI)
 npm run lint      # tsc --noEmit
-npm test          # node --test tests/  (306 regression tests)
+npm test          # node --test tests/  (364 regression tests)
 npm run smoke     # live WS/HTTP/SSE check against a running server
 npm run build     # vite bundle + dist/server.cjs + dist/admin.cjs
-npm start         # production server (reads process.env.PORT)
+npm start         # production server (port from env > server-settings.json > default)
 
 # Commit pending changes and push the current branch (uses the git bundled
 # with Freebuff when none is installed; explains the token prompt)
@@ -174,7 +237,11 @@ This project is configured for **Render** auto-deploy from GitHub:
 3. `server.ts` reads `process.env.PORT` automatically — no port config needed beyond Render's default env var.
 4. Deploys take ~2–4 minutes. Players must **hard-refresh** (Ctrl/Cmd+Shift+R) to get new client bundles.
 
-Environment variables (see `.env.example`):
+Environment variables (see `.env.example`). Every one of these overrides the
+same key in `server-settings.json` (see the settings section above); nothing
+else in the server reads a host setting from a second place. Set them in the
+host's environment (Render/dashboard, `docker compose`, or `export`); a local
+`.env` file is not auto-loaded by the server.
 
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
@@ -183,9 +250,25 @@ Environment variables (see `.env.example`):
 | `SERVER_BOT_COUNT` | `10` | Bots per team at startup (total = 2×) |
 | `SERVER_BOT_HP` | `130` | Bot max health |
 | `ROUND_MINUTES` | `30` | Round length in minutes (clock + reset between rounds) |
-| `SPAWN_PROTECTION_SECONDS` | `2.5` | Spawn immunity (shared constant in `src/shared/types.ts`) |
-| `REGEN_DELAY_SECONDS` / `REGEN_RATE` | `6` / `6` | Out-of-combat wait before healing, then HP per second |
+| `TRUST_PROXY` | `0` | Set `1` only behind a reverse proxy, so per-IP caps/bans see the real client address |
+| `WS_MAX_CLIENTS` / `WS_MAX_PER_IP` | `64` / `32` | Global / per-IP WebSocket caps |
+| `WS_MSG_RATE` / `WS_MSG_BURST` | `60` / `120` | Per-socket message budget (sustained / burst) |
+| `SSE_MAX_SESSIONS` / `SSE_MAX_PER_IP` | `32` / `16` | HTTP/SSE fallback stream caps |
+| `BAN_FILE` | `bans.json` | Where persistent bans are written |
+| `LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error` |
 | `ADMIN_TOKEN` | *(empty)* | Required for remote kick/ban CLI access; empty = localhost-only admin API |
+| `MAX_PLAYERS` | `12` | Human seats (bots excluded) |
+| `SERVER_PRIVATE` / `SERVER_PASSWORD` | `0` / *(empty)* | Require a join password |
+| `LOG_FILE` | `logs/server.log` | Log file (rotates at 5 MB); empty = terminal only |
+| `LOG_DEATHS` | `0` | Log one audit line per death |
+| `SERVER_SETTINGS` | `server-settings.json` | Path to the settings file the server reads |
+
+`.env.example` documents the variables; the server reads the **process environment**,
+so export them in the shell (or your host's env panel) or put the value in
+`server-settings.json`. A local `.env` file is not loaded automatically (Docker
+Compose does read one for `${…}` substitution). Spawn protection (2.5 s) and
+regeneration (6 HP/s after 6 s) are gameplay constants in `src/shared/types.ts`,
+not host settings.
 
 Alternative deploy targets (Docker, Cloudflare Tunnel, VPS+Nginx+PM2, GitHub Pages static client + external server) are covered in **[DEPLOYMENT.md](DEPLOYMENT.md)**.
 
@@ -217,7 +300,7 @@ Banned IPs/names are rejected at the WebSocket upgrade stage with a clear messag
 
 ## 🧪 Testing & Playtesting
 
-- **Automated**: `npm test` runs 307 regression tests against the real server classes — voxel build/mine rules (ground place, stack, bridge, reject mid-air/height/occupied, mine-to-destruction, collapse check), bot TRENCH construction and stuck-state handling, engineer assignment and forward-base/annex construction, workshop deposits/jeep economics, bot jeep driving and workshop logistics bots, rally staging, structure telemetry, every emplacement kind's place/damage/dismantle path, CTF flag drop rules, spawn bounds, weapon balance, the round lifecycle, and the spawn-shield/regen/killfeed/latency layer. GitHub Actions CI (`ci.yml`) runs lint → build → test on every push/PR.
+- **Automated**: `npm test` runs 364 regression tests against the real server classes — voxel build/mine rules (ground place, stack, bridge, reject mid-air/height/occupied, mine-to-destruction, collapse check), bot TRENCH construction and stuck-state handling, engineer assignment and forward-base/annex construction, workshop deposits/jeep economics, bot jeep driving and workshop logistics bots, rally staging, structure telemetry, every emplacement kind's place/damage/dismantle path, CTF flag drop rules, spawn bounds, weapon balance, the round lifecycle, and the spawn-shield/regen/killfeed/latency layer. GitHub Actions CI (`ci.yml`) runs lint → build → test on every push/PR.
 - **Bot simulation**: `npm run measure:bots -- 30` runs a headless 30-minute bot-only round against the real server. It reports pickups, captures, deaths, structure starts and completions, blocks placed and stuck recoveries. On the old 448m layout (±160 stands with the spawn band only 32m behind them) runs produced 0–12 captures and 12–63 pickups; on the current 512m layout (±140 stands, ±210–240 spawns) two 30-minute runs produced 17 and 33 captures with 38 and 88 pickups, 381–411 deaths, 1428–3284 blocks and completed structures of every kind. Two samples per layout, so read the direction as measured and the exact numbers as noisy.
 - **Beta battle simulation**: `node scripts/beta-simulate.mjs 30 30 3 10 12345` runs three full 30-minute 10v10 matches on the real server tick loop (rounds, blueprints, jeeps, workshops and bots), reporting round-scoped captures, pickups, returns, flag droughts, hardware by kind, jeeps and stalls. The last argument is a seed, so the same command reproduces the report exactly (run *i* uses `seed + i - 1`); every run prints its seed and the banner prints the rerun command. The harness checks its own counters and throws instead of reporting an impossible number.
 - **Live match report**: `npm run report:match -- --record 600 --port 3216` records six minutes of a running server's event stream (the same `/api/game/events` stream a browser client reads) and prints what the bots did with the hardware: structures built and wrecked, hits/HP/wrecks on builds, and one line per gun — how many hands crewed it, each dwell time, why the crews left (dry belt, destroyed, or the idle rule), when the belt ran out, how long it sat empty, and whether a team-mate stood inside the 16m recruit range while it did. The raw stream is saved as JSONL (`--out`, default `/tmp/voxel-match-<time>.jsonl`), so `--file <path>` re-runs the analysis later without a server and `--json` prints the same summary as data. `--check-constants` re-reads `GUN_RECRUIT_RANGE` / `GUN_IDLE_SECONDS` / `GUN_LEAVE_HP` from `src/server/serverBot.ts` and fails if the report's copies drift. Analysis uses only what is broadcast (positions, hp, ammo, `gunnerId`, damage events), never bot AI internals, so it cannot say which gate kept a gun empty — only that it was empty and who was close enough to take it.
@@ -265,13 +348,21 @@ Banned IPs/names are rejected at the WebSocket upgrade stage with a clear messag
 │   │   ├── serverWorld.ts     # Server voxel storage, delta sync, unified canBuild()
 │   │   ├── logger.ts          # Structured timestamped logging
 │   │   ├── banStore.ts        # Persistent bans.json store (IP/name)
+│   │   ├── serverSettings.ts  # server-settings.json: defaults, validation, env > file > default
+│   │   ├── settingsBoot.ts    # Imported first: resolves settings into process.env
+│   │   ├── consoleCommands.ts # Host console (players/status/kick/ban/unban/bans/stop)
+│   │   ├── banner.ts          # Startup banner (port, LAN addresses) + optional browser open
 │   │   └── README.md          # Server-component reference
-│   ├── shared/types.ts        # Network protocol & shared game types
+│   ├── shared/types.ts        # Network protocol, shared game types, GAME_VERSION
 │   ├── App.tsx                # React HUD, menus, scoreboard, lobby
 │   └── main.tsx               # React entry
-├── server.ts                  # Single production entry: Express static + WS + admin API
+├── server.ts                  # Production entry: applies server-settings.json (env > file > default),
+│                              #   then Express static + WS + admin API
 ├── start-server.bat / .sh     # one-click local server (port arg, installs+builds on first run)
+├── server-settings.example.json  # settings template; copy to server-settings.json (gitignored)
 ├── scripts/start-local.mjs    # the launcher both wrappers call (also `npm run serve`)
+├── scripts/launcher.mjs       # its argument, build-skip and port decisions (tested in tests/launcher.test.mjs)
+├── scripts/run-server.mjs     # the headless server itself: just runs dist/server.cjs (no build, no UI)
 ├── public/servers.json        # servers the lobby probes and lists
 ├── Dockerfile / docker-compose.yml
 ├── index.html, vite.config.js, tsconfig.json, package.json
@@ -282,7 +373,8 @@ Banned IPs/names are rejected at the WebSocket upgrade stage with a clear messag
 - Server is authoritative for damage, deaths, respawns, inventory, voxel edits, and all CTF events. Clients render, never decide.
 - Dead/spectating players' `playerInput` is rejected server-side (no ghost meshes).
 - Respawn always restores 20 blocks (players) / 36-block budget (bots).
-- `canBuild()` uses identical logic client & server: seed the flood-fill from the temporarily-filled target cell, require grounded structural support.
+- `serverWorld.canBuild()` is authoritative for placement (flood-fill seeded from the temporarily-filled target cell, grounded structural support required); the client mirrors those rules so its preview never offers a cell the server refuses.
+- One version: `GAME_VERSION` in `src/shared/types.ts` feeds the HUD and `/api/status`; `package.json` mirrors it and a test fails if they drift.
 - Team size is kept at `SERVER_BOT_COUNT` per side at all times via retire-on-join / backfill-on-leave.
 - HP is authoritative in both directions: damage takes it down, out-of-combat regen brings it back (6 HP/s after 6s). Spawn shields (2.5s) block both damage paths and are cancelled by your own shot.
 - Map bounds, spawns, flags and every weapon/round/feedback constant live in `src/shared/types.ts`; neither side may re-declare them.

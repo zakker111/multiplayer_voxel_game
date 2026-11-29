@@ -1,0 +1,141 @@
+// The settings file is the host's only configuration, so every way it can be
+// wrong must be loud: a silently ignored "maxPlayers" typo looks like the
+// server ignoring the host.
+import { test, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+const require = createRequire(import.meta.url);
+const { DEFAULT_SETTINGS, loadServerSettings, applyServerSettings, describeSettings } = require('../dist/tests/serverSettings.cjs');
+
+const dir = mkdtempSync(path.join(tmpdir(), 'voxel-settings-'));
+after(() => rmSync(dir, { recursive: true, force: true }));
+
+const fileIn = (name, data) => {
+  const file = path.join(dir, name);
+  writeFileSync(file, typeof data === 'string' ? data : JSON.stringify(data));
+  return file;
+};
+
+test('a server with no settings file runs on the defaults', () => {
+  const result = loadServerSettings({ cwd: dir, env: {} });
+  assert.equal(result.source, null);
+  assert.deepEqual(result.settings, DEFAULT_SETTINGS);
+  assert.equal(result.settings.logFile, 'logs/server.log');
+});
+
+test('server-settings.json in the working directory is picked up', () => {
+  const cwd = mkdtempSync(path.join(dir, 'cwd-'));
+  writeFileSync(path.join(cwd, 'server-settings.json'), JSON.stringify({ port: 3100, maxPlayers: 4 }));
+  const { settings, source } = loadServerSettings({ cwd, env: {} });
+  assert.equal(path.basename(source), 'server-settings.json');
+  assert.equal(settings.port, 3100);
+  assert.equal(settings.maxPlayers, 4);
+  // Untouched keys keep their defaults.
+  assert.equal(settings.bots.perTeam, DEFAULT_SETTINGS.bots.perTeam);
+  assert.equal(settings.roundMinutes, DEFAULT_SETTINGS.roundMinutes);
+});
+
+test('a partial file leaves every other key at its default', () => {
+  const file = fileIn('partial.json', { private: true, password: 'letmein', bots: { enabled: false } });
+  const { settings } = loadServerSettings({ file, env: {} });
+  assert.equal(settings.private, true);
+  assert.equal(settings.bots.enabled, false);
+  assert.equal(settings.bots.hp, DEFAULT_SETTINGS.bots.hp);
+});
+
+test('unknown keys warn instead of failing', () => {
+  const file = fileIn('typo.json', { maxPlayer: 4, bots: { perTeam: 2, hp: 120, difficulty: 'hard' } });
+  const { settings, warnings } = loadServerSettings({ file, env: {} });
+  assert.equal(settings.maxPlayers, DEFAULT_SETTINGS.maxPlayers);
+  assert.equal(settings.bots.perTeam, 2);
+  assert.ok(warnings.some((w) => w.includes('"maxPlayer"')));
+  assert.ok(warnings.some((w) => w.includes('"bots.difficulty"')));
+});
+
+test('an out-of-range value names the field', () => {
+  assert.throws(() => loadServerSettings({ file: fileIn('port.json', { port: 70000 }), env: {} }), /"port" must be a whole number/);
+  assert.throws(() => loadServerSettings({ file: fileIn('seats.json', { maxPlayers: 0 }), env: {} }), /"maxPlayers"/);
+  assert.throws(() => loadServerSettings({ file: fileIn('hp.json', { bots: { hp: 5 } }), env: {} }), /"bots\.hp"/);
+  assert.throws(() => loadServerSettings({ file: fileIn('team.json', { bots: 12 }), env: {} }), /"bots" must be an object/);
+  assert.throws(() => loadServerSettings({ file: fileIn('flag.json', { logDeaths: 'yes' }), env: {} }), /"logDeaths" must be true or false/);
+});
+
+test('private without a password is refused up front', () => {
+  const file = fileIn('private.json', { private: true });
+  assert.throws(() => loadServerSettings({ file, env: {} }), /private.*password/i);
+});
+
+test('an unreadable file names itself', () => {
+  assert.throws(() => loadServerSettings({ file: fileIn('broken.json', '{ nope'), env: {} }), /broken\.json/);
+});
+
+test('environment variables beat the file', () => {
+  const file = fileIn('env.json', {
+    port: 3000,
+    maxPlayers: 8,
+    bots: { enabled: true, perTeam: 6, hp: 100 },
+    private: false,
+    password: 'file',
+    logDeaths: false,
+  });
+  const { settings } = loadServerSettings({
+    file,
+    env: {
+      PORT: '4100',
+      MAX_PLAYERS: '2',
+      SERVER_BOT_COUNT: '0',
+      SERVER_BOT_HP: '250',
+      SERVER_PRIVATE: '1',
+      SERVER_PASSWORD: 'env',
+      LOG_DEATHS: '1',
+    },
+  });
+  assert.equal(settings.port, 4100);
+  assert.equal(settings.maxPlayers, 2);
+  assert.equal(settings.bots.enabled, false, 'SERVER_BOT_COUNT=0 turns bots off');
+  assert.equal(settings.bots.hp, 250);
+  assert.equal(settings.private, true);
+  assert.equal(settings.password, 'env');
+  assert.equal(settings.logDeaths, true);
+});
+
+test('a bad environment value is named', () => {
+  assert.throws(() => loadServerSettings({ cwd: dir, env: { MAX_PLAYERS: 'many' } }), /MAX_PLAYERS/);
+  assert.throws(() => loadServerSettings({ cwd: dir, env: { SERVER_PRIVATE: 'maybe' } }), /SERVER_PRIVATE/);
+});
+
+test('applyServerSettings maps the resolved values onto the environment', () => {
+  const env = {};
+  applyServerSettings(
+    {
+      ...DEFAULT_SETTINGS,
+      port: 3100,
+      maxPlayers: 3,
+      bots: { enabled: false, perTeam: 5, hp: 90 },
+      roundMinutes: 12,
+      private: true,
+      password: 'pw',
+      logFile: null,
+      logDeaths: true,
+    },
+    env,
+  );
+  assert.equal(env.PORT, '3100');
+  assert.equal(env.MAX_PLAYERS, '3');
+  assert.equal(env.SERVER_BOT_COUNT, '0');
+  assert.equal(env.SERVER_BOT_HP, '90');
+  assert.equal(env.ROUND_MINUTES, '12');
+  assert.equal(env.SERVER_PRIVATE, '1');
+  assert.equal(env.SERVER_PASSWORD, 'pw');
+  assert.equal(env.LOG_DEATHS, '1');
+  assert.equal(env.LOG_FILE, undefined, 'null logFile keeps the terminal only');
+});
+
+test('describeSettings reads like the banner', () => {
+  const lines = describeSettings({ ...DEFAULT_SETTINGS, private: true, password: 'x', bots: { enabled: false, perTeam: 10, hp: 130 } });
+  assert.ok(lines.some((line) => line.includes('bots') && line.includes('off')));
+  assert.ok(lines.some((line) => line.includes('private') && line.includes('password')));
+});

@@ -207,7 +207,7 @@ export class ServerPlayer {
     return !this.isDead && !this.isSpectating;
   }
 
-  update(_dt: number, world: ServerWorld): void {
+  update(_dt: number, _world: ServerWorld): void {
     if (this.isDead) return;
 
     // Skip physics and movement for spectators
@@ -222,35 +222,12 @@ export class ServerPlayer {
     // "grounded" from the player's Y level instead of running full physics here.
     this.isGrounded = Math.abs(this.position.y - GROUND_LEVEL) < 0.6;
 
-    // Check for footstep generation (throttled via lastFootstepTime + serverTime)
-    if (this.shouldPlayFootstep(world)) {
-      this.lastFootstepTime = world.serverTime;
-      // Footstep will be sent via serverGame broadcast
-    }
+    // Footsteps are emitted by getFootstepData(), which owns the throttle. It
+    // used to be throttled here as well, and because the game loop calls this
+    // update() immediately before getFootstepData(), every step was counted
+    // here and then rejected there: human footsteps never reached other clients.
   }
-  
-  private shouldPlayFootstep(world: ServerWorld): boolean {
-    // Only play footsteps when moving and grounded
-    const moveSpeed = Math.sqrt(this.input.moveX * this.input.moveX + this.input.moveZ * this.input.moveZ);
-    if (moveSpeed < 0.1 || !this.isGrounded) return false;
-    
-    // Calculate interval based on sprinting and crouching
-    let interval = this.footstepInterval;
-    if (this.isSprinting) {
-      interval *= 0.6; // Faster footsteps when sprinting
-    } else if (this.isCrouching) {
-      interval *= 1.5; // Slower footsteps when crouching
-    }
-    
-    // Check if enough time has passed since last footstep
-    const timeSinceLastStep = world.serverTime - this.lastFootstepTime;
-    if (timeSinceLastStep >= interval) {
-      return true;
-    }
-    
-    return false;
-  }
-  
+
   getFootstepData(world: ServerWorld): { volume: number; pitch: number } | null {
     if (!this.isGrounded) return null;
     

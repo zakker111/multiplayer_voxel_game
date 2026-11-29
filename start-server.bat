@@ -1,8 +1,12 @@
 @echo off
-rem One-click local server for Windows: double-click, then open the printed URL.
+rem One-click local server for Windows: double-click to run the headless server.
+rem Its banner, live logs and host console show in this window; players open the
+rem printed address in a browser. Pass --open to open the game here as well.
 rem   start-server.bat            -> port 3000
 rem   start-server.bat 4000       -> port 4000
 rem   start-server.bat --rebuild  -> rebuild the client + server first
+rem   start-server.bat --open     -> also open the game in a browser
+rem Settings live in server-settings.json (see server-settings.example.json).
 setlocal
 cd /d "%~dp0"
 

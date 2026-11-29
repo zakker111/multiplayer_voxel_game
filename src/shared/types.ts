@@ -1,5 +1,11 @@
 // Shared types for client-server communication
 
+/**
+ * The build version shown in the HUD and `/api/status`. One home on purpose:
+ * `package.json` mirrors it and `tests/integrity.test.mjs` fails when they drift.
+ */
+export const GAME_VERSION = '2.0.1';
+
 export interface Position {
   x: number;
   y: number;
@@ -79,7 +85,7 @@ export type ClientMessage =
   // while manning) a friendly cannon or mortar.
   | { type: 'craftShellPack' }
   | { type: 'loadShellPack'; emplacementId: string }
-  | { type: 'join'; team: 'red' | 'blue'; position?: Position; name?: string }
+  | { type: 'join'; team: 'red' | 'blue'; position?: Position; name?: string; password?: string }
   | { type: 'playerInput'; input: PlayerInput }
   | { type: 'shoot'; origin: Position; direction: Position; targetId?: string; isHeadshot?: boolean }
   | { type: 'useTool'; tool: 'pickaxe' | 'spade'; target: Position }
@@ -587,12 +593,7 @@ export function relativeBearingDegrees(
 
 export const PLAYER_SPEED = 5;
 export const SPRINT_MULTIPLIER = 1.6;
-export const CROUCH_MULTIPLIER = 0.5;
 export const JUMP_FORCE = 8;
-export const GRAVITY = 20;
-export const PLAYER_HEIGHT = 1.7;
-export const CROUCH_HEIGHT = 1.2;
-export const PLAYER_RADIUS = 0.3;
 
 /**
  * Hard ceiling on how far a client-reported position may travel per second.

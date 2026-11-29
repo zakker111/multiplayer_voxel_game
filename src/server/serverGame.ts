@@ -1,9 +1,13 @@
+import { timingSafeEqual } from 'node:crypto';
 import { WebSocket } from 'ws';
 import { ServerPlayer } from './serverPlayer';
 import { ServerWorld } from './serverWorld';
 import { ServerBot, BotContext, BotTargetInfo, BotGunContext, BotGunSeat } from './serverBot';
 import { createLogger } from './logger';
 const log = createLogger('game');
+/** Host-facing record: who joined from where, round changes, admin actions.
+ *  Kept under its own scope so a host can grep `[audit]` in the log file. */
+const audit = createLogger('audit');
 
 /** Shape check for client-supplied positions/vectors.
  *
@@ -21,6 +25,16 @@ function isVec3(value: unknown): value is Position {
  *  spawn logic, scoring or spawn-protection lookups. */
 function isTeam(value: unknown): value is 'red' | 'blue' {
   return value === 'red' || value === 'blue';
+}
+
+/** Check the private-server password without leaking its length.
+ *  The join gate treats a missing/wrong value as a plain refusal. */
+function passwordMatches(provided: unknown, expected: string): boolean {
+  if (typeof provided !== 'string' || provided.length === 0) return false;
+  const a = Buffer.from(provided, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
 }
 import { BanStore, normalizeIp } from './banStore';
 import {
@@ -753,8 +767,11 @@ export class ServerGame {
       z: emplacement.position.z + direction.z * 0.9,
     };
 
-    // Tracers and muzzle sound reuse the existing player-shot event.
-    this.broadcastExcept(playerId, { type: 'playerShot', playerId, origin, direction, weapon: 'mgNest' });
+    // Tracers and muzzle sound reuse the existing player-shot event. The
+    // gunner gets it too: the client suppresses its own rifle shots (it draws
+    // them locally) but has nothing local for a nest, so excluding the shooter
+    // made the nest fire invisibly and silently.
+    this.broadcast({ type: 'playerShot', playerId, origin, direction, weapon: 'mgNest' });
 
     const terrainHit = this.world.raycast(origin, direction, spec.maxRange);
     const maxDist = terrainHit ? terrainHit.distance : spec.maxRange;
@@ -1633,6 +1650,11 @@ export class ServerGame {
   /** Persistent IP ban list shared with the admin CLI via BAN_FILE. */
   readonly bans: BanStore = BanStore.default();
 
+  /** Session start time per player, for the audit leave line's duration. */
+  private joinedAt = new Map<string, number>();
+  /** One audit line per death, only when the host opted in (LOG_DEATHS=1). */
+  private readonly logDeaths: boolean = process.env.LOG_DEATHS === '1';
+
   constructor() {
     this.world = new ServerWorld();
     this.bans.loadFromDisk();
@@ -2024,6 +2046,7 @@ export class ServerGame {
     this.broadcast({ type: 'playerUpdated', playerId: targetId, state: target.getState() });
 
     if (target.isDead) {
+      this.auditDeath(target, attackerId, attacker?.equipment, isHeadshot);
       this.handlePlayerDeath(targetId);
       if (attacker) {
         if (attacker.team === 'red') this.addTeamScore('red');
@@ -2181,8 +2204,8 @@ export class ServerGame {
       wins: { ...this.roundWins },
     });
     this.broadcastRound();
-    log.info(
-      `ROUND ${this.roundNumber} ENDED — winner=${winner} ` +
+    audit.info(
+      `round ${this.roundNumber} ended — winner=${winner} ` +
       `(caps blue:${blue} red:${red}, touches blue:${this.flagTouches.blue} red:${this.flagTouches.red}, ` +
       `returns blue:${this.flagReturns.blue} red:${this.flagReturns.red}) ` +
       `rounds blue:${this.roundWins.blue} red:${this.roundWins.red}`,
@@ -2223,7 +2246,7 @@ export class ServerGame {
     this.broadcastWorkshops();
     this.resetPlayersForRound();
     this.broadcastRound();
-    log.info(`ROUND ${this.roundNumber} STARTED — ${Math.round(this.roundSeconds / 60)} minute round`);
+    audit.info(`round ${this.roundNumber} started — ${Math.round(this.roundSeconds / 60)} minute round`);
   }
 
   /** Flags back on their stands: nothing carried, nothing lying on the ground.
@@ -2792,6 +2815,12 @@ export class ServerGame {
     this.inventories.delete(playerId);
     this.depositableBlocks.delete(playerId);
     this.joinedPlayers.delete(playerId);
+    const joinedAt = this.joinedAt.get(playerId);
+    this.joinedAt.delete(playerId);
+    if (joinedAt) {
+      const minutes = Math.round((Date.now() - joinedAt) / 6000) / 10;
+      audit.info(`leave id=${playerId} name=${player?.name ?? 'unnamed'} ip=${player?.ip ?? 'unknown'} played=${minutes}min`);
+    }
     this.lastShootTime.delete(playerId);
     // Scoreboard tallies and session tokens must not outlive the player: bots
     // churn on every join/leave, so keeping them leaked memory (and bandwidth —
@@ -2840,9 +2869,9 @@ export class ServerGame {
 
     if (ban && player.ip) {
       this.bans.add('ip', player.ip, reason);
-      log.warn(`BANNED ${player.ip} (${playerId}) reason="${reason}" file=${this.bans.filePath}`);
+      audit.warn(`ban ip=${player.ip} player=${player.name ?? 'unnamed'} (${playerId}) reason="${reason}" file=${this.bans.filePath}`);
     } else {
-      log.warn(`KICKED ${playerId} ip=${player.ip ?? '?'} name=${player.name ?? 'unnamed'} reason="${reason}"`);
+      audit.warn(`kick id=${playerId} ip=${player.ip ?? '?'} name=${player.name ?? 'unnamed'} reason="${reason}"`);
     }
 
     // Tell the client why it was disconnected before closing the socket.
@@ -2858,7 +2887,7 @@ export class ServerGame {
 
   banIp(ip: string, reason = 'banned by admin'): void {
     this.bans.add('ip', normalizeIp(ip), reason);
-    log.warn(`BAN added ip=${normalizeIp(ip)} reason="${reason}"`);
+    audit.warn(`ban ip=${normalizeIp(ip)} reason="${reason}"`);
     // Also kick anyone currently connected with that IP.
     for (const [id, p] of [...this.players]) {
       if (!(p instanceof ServerBot) && p.ip === normalizeIp(ip)) {
@@ -2869,7 +2898,7 @@ export class ServerGame {
 
   unbanIp(ip: string): boolean {
     const removed = this.bans.remove('ip', normalizeIp(ip));
-    if (removed) log.info(`UNBAN ip=${normalizeIp(ip)}`);
+    if (removed) audit.info(`unban ip=${normalizeIp(ip)}`);
     return removed;
   }
 
@@ -2894,6 +2923,30 @@ export class ServerGame {
       else humans++;
     }
     return { red, blue, total: red + blue, humans, bots };
+  }
+
+  /** Human seats in use and the host's cap (0 = no cap). Bots never count. */
+  private humanSeats(): { taken: number; maxPlayers: number } {
+    const configured = Number(process.env.MAX_PLAYERS ?? 0);
+    const maxPlayers = Number.isInteger(configured) && configured > 0 ? configured : 0;
+    let taken = 0;
+    for (const id of this.joinedPlayers) {
+      const player = this.players.get(id);
+      if (player && !(player instanceof ServerBot)) taken++;
+    }
+    return { taken, maxPlayers };
+  }
+
+  /** Optional death trail (`logDeaths` in the settings file). Bots would churn
+   *  the log, so this stays off unless the host asked for it. */
+  private auditDeath(victim: ServerPlayer, killerId?: string, weapon?: string, headshot = false): void {
+    if (!this.logDeaths) return;
+    const killer = killerId ? this.players.get(killerId) : undefined;
+    audit.info(
+      `death victim=${victim.name ?? 'unnamed'}(${victim.id}) team=${victim.team} ` +
+      `killer=${killer ? `${killer.name ?? 'unnamed'}(${killer.id})` : 'world'}` +
+      `${weapon ? ` weapon=${weapon}` : ''}${headshot ? ' headshot' : ''}`,
+    );
   }
 
   /** Snapshot of connected (non-bot) players for logs / status endpoint / CLI. */
@@ -2944,7 +2997,25 @@ export class ServerGame {
     switch (message.type) {
       case 'join':
         if (this.joinedPlayers.has(playerId)) break;
+        // Host policy from server-settings.json. Seats count humans only: a
+        // refused client is told why, and never takes a slot or retires a bot.
+        {
+          const seats = this.humanSeats();
+          if (seats.maxPlayers > 0 && seats.taken >= seats.maxPlayers) {
+            this.kickPlayer(playerId, `Server full (${seats.taken}/${seats.maxPlayers})`, false);
+            return;
+          }
+          const password = process.env.SERVER_PASSWORD ?? '';
+          if (process.env.SERVER_PRIVATE === '1' && password) {
+            if (!passwordMatches(message.password, password)) {
+              log.warn(`join refused: wrong password id=${playerId} ip=${player.ip ?? 'unknown'}`);
+              this.kickPlayer(playerId, 'This server is private — wrong password', false);
+              return;
+            }
+          }
+        }
         this.joinedPlayers.add(playerId);
+        this.joinedAt.set(playerId, Date.now());
         // Team selection and the display name come from the client, so both are
         // validated here: an unknown team breaks every comparison downstream,
         // and an unbounded name ends up in logs and on every scoreboard.
@@ -2971,6 +3042,12 @@ export class ServerGame {
           // and other server-side proximity checks.
           player.position = this.getSpawnPosition(team);
         }
+        // The connect line has no name yet; this is the first record that ties
+        // a display name to an address, which is what a host needs after a match.
+        audit.info(
+          `join id=${playerId} name=${player.name ?? 'unnamed'} ip=${player.ip ?? 'unknown'} team=${player.team} ` +
+          `humans=${this.humanSeats().taken}/${this.humanSeats().maxPlayers || 'unlimited'}`,
+        );
         // Rejoining connections must never start life dead/eliminated: clear any
         // stale death/spectate state and pending respawn timers from a previous
         // session before the join is acknowledged ("spawn already dead" bug).
@@ -3128,7 +3205,13 @@ export class ServerGame {
       case 'toggleSpectator':
         // A spectator is frozen out of play, so a flag they were carrying would
         // be stranded on a non-moving player forever — drop it first.
-        if (!player.isSpectating) { this.dropCarriedFlag(playerId); this.exitJeep(playerId, true); }
+        if (!player.isSpectating) {
+          this.dropCarriedFlag(playerId);
+          this.exitJeep(playerId, true);
+          // A spectator's body no longer moves, so a seat it held would stay
+          // occupied (and unmannable by teammates) for the rest of the round.
+          this.dismountEmplacement(playerId, true);
+        }
         player.isSpectating = !player.isSpectating;
         this.broadcast({
           type: 'spectatorToggled',
@@ -3446,6 +3529,7 @@ export class ServerGame {
       });
 
       if (target.isDead) {
+        this.auditDeath(target, playerId, player.equipment, confirmedTarget.isHeadshot);
         // Handle flag drop
         this.handlePlayerDeath(targetId);
 
@@ -3799,7 +3883,7 @@ export class ServerGame {
     player.carryingFlag = false;
     this.getStats(playerId).captures++;
     this.broadcastStats();
-    log.info(`FLAG CAPTURED by ${playerId} (${player.team}) — score blue:${this.captures.blue} red:${this.captures.red}`);
+    audit.info(`flag captured by ${playerId} (${player.team}) — score blue:${this.captures.blue} red:${this.captures.red}`);
 
     this.broadcast({
       type: 'flagCaptured',

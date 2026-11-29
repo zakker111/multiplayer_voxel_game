@@ -10,7 +10,7 @@ Welcome to the **Voxel FPS** codebase. This guide provides artificial intelligen
 
 - **Frontend Tech Stack**: React 18, Three.js (`^0.186.0`), Tailwind CSS v4, Lucide React icons, Vite.
 - **Backend Tech Stack**: Node.js, Express (`^5.2.1`), `ws` (`^8.21.3`), `esbuild`, `tsx`.
-- **Target Runtime**: Node.js 18+ binding host `0.0.0.0` and `process.env.PORT` (default `3000`; Render injects its own).
+- **Target Runtime**: Node.js 18+ binding host `0.0.0.0`, port from **environment > `server-settings.json` > default** (`3000`; Render injects its own `PORT`).
 - **Game Balance**: Server maintains a full `SERVER_BOT_COUNT` (default 10) roster per team at all times — humans retiring bots on join, bot backfills spawning on leave/kick/disconnect.
 - **Authority Model**: The server is authoritative for damage, deaths, respawns, inventories, voxel edits, and all CTF events. Clients render state; they never decide it.
 
@@ -23,7 +23,7 @@ Welcome to the **Voxel FPS** codebase. This guide provides artificial intelligen
 │   └── workflows/
 │       ├── ci.yml            # GitHub Actions: lint -> build -> test on every push/PR
 │       └── deploy-pages.yml  # Optional static GitHub Pages client deployment
-├── .env.example              # Example env config (PORT, NODE_ENV, ADMIN_TOKEN, bot + round tuning)
+├── .env.example              # Documented env vars (not auto-loaded); each overrides server-settings.json
 ├── .gitignore                # Production git ignore configuration (node_modules, dist, etc.)
 ├── AGENTS.md                 # This AI agent & architectural reference documentation
 ├── DEPLOYMENT.md             # Deployment guide (Render primary; Docker, Cloudflare Tunnel, VPS+Nginx+PM2, GitHub Pages)
@@ -33,11 +33,17 @@ Welcome to the **Voxel FPS** codebase. This guide provides artificial intelligen
 ├── README.md                 # Public GitHub repository documentation and quick start
 ├── index.html                # Application HTML5 entry point with responsive styling
 ├── package.json              # NPM scripts, dependencies, and project metadata
+├── server-settings.example.json  # Settings template; copy to server-settings.json (gitignored)
 ├── public/.nojekyll          # Keeps GitHub Pages from running Jekyll on the client build
 ├── scripts/admin.ts          # Admin CLI: status/players/kick/ban/unban against the admin API
+├── scripts/start-local.mjs   # One-click launcher: install → build only if dist/ is missing → hand off
+├── scripts/launcher.mjs      # The launcher's argument/build-skip/port decisions (tests/launcher.test.mjs)
+├── scripts/run-server.mjs    # The headless server: just runs dist/server.cjs (no install/build/UI)
 ├── tests/                    # node:test regression suites: voxel rules, bots, flag drops,
-│                             #   spawn bounds, weapon balance, rounds, spawn shield/regen/feedback
-├── server.ts                 # Single production entry: Express static + WS server + admin API (reads process.env.PORT)
+│                             #   spawn bounds, weapon balance, rounds, spawn shield/regen/feedback,
+│                             #   server settings, host console, banner, launcher
+├── server.ts                 # Single production entry: applies settingsBoot first (env > file > default),
+│                             #   then Express static + WS server + admin API
 ├── tsconfig.json             # TypeScript compiler options
 ├── vite.config.js            # Vite bundler configuration with Tailwind CSS plugin
 └── src/
@@ -60,9 +66,13 @@ Welcome to the **Voxel FPS** codebase. This guide provides artificial intelligen
     │   ├── serverWorld.ts    # Server voxel storage, delta sync, unified canBuild() flood-fill
     │   ├── logger.ts         # Structured timestamped [INFO]/[WARN] logging with subsystem tags
     │   ├── banStore.ts       # Persistent bans.json store (IP/name), checked at WS upgrade
+    │   ├── serverSettings.ts # server-settings.json: defaults + validation; env > file > default (pure)
+    │   ├── settingsBoot.ts   # Imported first by server.ts: resolves settings, writes them to process.env
+    │   ├── consoleCommands.ts # Host console (players/status/kick/ban/unban/bans/stop); pure + TTY-attached
+    │   ├── banner.ts         # Startup banner (port, LAN addresses) + optional browser open
     │   └── README.md         # Server-component reference (files, env vars, simulation model)
     └── shared/
-        └── types.ts          # Shared network payloads, game state interfaces, and protocols
+                └── types.ts              # Shared network payloads, game state interfaces, protocols, GAME_VERSION
 ```
 
 ---
@@ -81,12 +91,13 @@ Welcome to the **Voxel FPS** codebase. This guide provides artificial intelligen
    - Legacy client-side bots are DISABLED in online mode (server owns all bots) to prevent duplicates.
 2. **🤖 Bot Match (`'multiplayer'` client mode)**:
    - Offline local simulation with client-side tactical AI bots on Red and Blue teams across the 512m arena (only used when NOT connected to a server).
+   - Runs the standard game's field systems locally: workshops, blueprint bench, emplacements, jeeps and shells (`Game.fieldSystems`).
    - Player can play as either team or enter Spectator mode (`P`).
 3. **🧪 Free Sandbox (`'singleplayer'` client mode)**:
    - No bots or enemies; used for free building, terrain destruction testing, and weapon mechanics.
 4. **🧪 Beta Development Mode (`'beta'` client mode)**:
    - A separate menu entry and `?mode=beta` URL; the HUD shows a Beta badge.
-   - Internally it runs the same authoritative `'online'` code path (server-side bots, workshops, jeeps and logistics included) while keeping the Beta label — it is a **development-only** slice that must never replace standard CTF as the main game.
+   - The beta feature set is the standard game now: bot matches and online play both run workshops, blueprints, emplacements, jeeps and shells. Beta remains an entry point for testing the next unreleased change; `Game.fieldSystems` (mode, not a beta flag) decides whether the workshop/vehicle systems run.
 
 ### Audio controls
 `sounds.ts` routes every procedural effect through one master `GainNode`.
@@ -109,7 +120,7 @@ The application supports direct URL launch parameters:
 - `?mode=spectator`: Starts a bot match with spectator intent and enters the cinematic AI tracking spectator camera as soon as the first frame renders.
 - `?mode=bots`: Automatically starts a local bot match on the Blue team.
 - `?mode=online`: Automatically connects to the local WebSocket multiplayer server.
-- `?mode=beta`: Connects to the same authoritative server with the Beta (development) HUD badge.
+- `?mode=beta`: Standard game (online server or offline bot match) with the Beta (development) HUD badge.
 - `?mode=sandbox`: Starts free sandbox mode.
 - `&team=red` or `&team=blue`: Preselects team side (default: `blue`).
 - `&server=<ws_url>`: Specifies custom WebSocket endpoint.
@@ -469,7 +480,7 @@ The single source of truth is `ClientMessage` in `src/shared/types.ts`.
 ```bash
 npm install
 npm run lint        # tsc --noEmit (client + server)
-npm test            # node --test tests/ — 306 regression tests (voxel rules, bots, rounds,
+npm test            # node --test tests/ — 364 regression tests (voxel rules, bots, rounds,
                     # workshop/jeep/logistics, spawn shield/regen, feedback, integrity)
                     # (pretest bundles src/server/serverWorld.ts, serverBot.ts, shared/types.ts into dist/tests/)
 npm run smoke       # live check against an already-running server (SMOKE_PORT, default 3110):
@@ -481,18 +492,81 @@ node scripts/beta-simulate.mjs 30 30 3 10 12345   # full Beta battle sims (minut
                     #   droughts. Same seed + same args reproduce a report exactly (run i uses
                     #   seed + i - 1); it throws if its own counters disagree, so a silent
                     #   miscount cannot ship
-npm run dev         # tsx server.ts with Vite middleware (PORT, default 3000)
+npm run dev         # tsx server.ts with Vite middleware (resolved settings, default port 3000)
+npm run serve       # the one-click launcher (scripts/start-local.mjs) on the resolved settings
 npm run build       # vite bundle + dist/server.cjs + dist/admin.cjs (esbuild)
-npm start           # production server (reads process.env.PORT)
+npm start           # production server (port from env > server-settings.json > default)
 npm run admin -- status|players|kick|ban|unban|bans [--url ... --token ...]
 ```
+
+The one-click entry points (`start-server.bat` / `start-server.sh`, also
+`npm run serve`) wrap `node scripts/start-local.mjs`; the decisions behind them
+live in `scripts/launcher.mjs` and are covered by `tests/launcher.test.mjs`.
+
+### One-click launcher (`scripts/start-local.mjs`) and the headless server
+
+```bash
+./start-server.sh [port | --port N] [--open] [--rebuild] [--print-config]
+```
+
+- Installs dependencies only when `node_modules/` is missing.
+- Builds only when `dist/server.cjs` or `dist/index.html` is missing, or when
+  `--rebuild` is passed; otherwise it goes straight to the server.
+- Then hands off to `scripts/run-server.mjs`, the file that *is* the server: it
+  just runs `dist/server.cjs` (no install, no build, no UI). That is the only
+  place the server process is spawned, and the only place `OPEN_BROWSER` is set.
+- The server is **headless by default**: the console you clicked into gets the
+  banner, the live logs and the host console, and no browser opens. `--open`
+  asks for the game page too; `NO_OPEN=1` still vetoes it. `start-server.bat`
+  opens a console when double-clicked and `Voxel Server.desktop` uses
+  `Terminal=true`, so both stay attached to a TTY (the console prompt needs one).
+- A bad port or unknown flag stops with the usage line instead of serving a
+  stale build. `run-server.mjs` refuses `--rebuild` (only the launcher rebuilds)
+  and says how to build if `dist/server.cjs` is missing.
+- `--print-config` runs the server with the same environment and arguments, so it
+  prints exactly the settings that launch would use, without binding a port.
+
+### Configuration: `server-settings.json`
+
+Precedence is **environment variable > `server-settings.json` > default**, with a
+single reader: `src/server/serverSettings.ts`.
+
+- `loadServerSettings()` resolves the file (working directory, or a
+  `SERVER_SETTINGS` path) and the environment. A missing file means defaults
+  (hosted deploys have none), a malformed or out-of-range value stops startup
+  naming the field, unknown keys warn, and `private` without `password` is
+  refused up front.
+- `applyServerSettings()` writes the result into `process.env`, because the game
+  already reads settings there. `settingsBoot.ts` does this at import time and
+  `server.ts` imports it **first**, so module-level constants in `serverBot.ts`
+  never capture defaults before the file is read.
+- Keys: `port`, `maxPlayers`, `bots.{enabled,perTeam,hp}`, `roundMinutes`,
+  `private`, `password`, `logFile` (`null` = terminal only), `logDeaths`.
+  Environment equivalents: `PORT`, `MAX_PLAYERS`, `SERVER_BOT_COUNT` (`0` turns
+  bots off), `SERVER_BOT_HP`, `ROUND_MINUTES`, `SERVER_PRIVATE`,
+  `SERVER_PASSWORD`, `LOG_FILE`, `LOG_DEATHS`.
+- `--print-config` prints the resolved settings as JSON (the banner prints its own
+  summary); `describeSettings()` is the plain-text summary the settings tests
+  cover. `tests/serverSettings.test.mjs` covers the file, the environment and
+  their precedence.
+
+### Host console (`src/server/consoleCommands.ts`)
+
+The terminal that runs the server accepts `players`, `status`,
+`kick <name|id> [reason]`, `ban <ip|name> [reason]` (drops matching live
+sessions), `unban <ip|name>`, `bans`, `stop` (also `quit` / `exit`) and `help`
+(also `?`). `runConsoleCommand()` is pure over a supplied `ConsoleContext`, so
+every command is unit-testable; `attachConsole()` binds stdin only when it is a
+TTY (Docker/systemd get no prompt and no closed-stdin spin), and Ctrl+C stops the
+server. The `[audit]` log lines record joins (name + IP), leaves, round
+start/end, captures, kicks and bans; `logDeaths` adds one line per death.
 
 ---
 
 ## 9. Rules for Future AI Contributors
 
 1. **Preserve Anti-Clipping Invariants**: Any new block placement or building mechanics MUST pass through `canPlaceBlock` and include de-penetration resolution. Never bypass entity intersection checks.
-2. **Port From Environment**: Bind host `0.0.0.0` and `process.env.PORT ?? 3000`. Never hardcode ports (Render compatibility).
+2. **Port From Environment**: Bind host `0.0.0.0` and take the port from the resolved settings (`process.env.PORT` after `settingsBoot`): **environment > `server-settings.json` > default `3000`**. Never hardcode a port (Render compatibility), and never read the settings file outside `serverSettings.ts`.
 3. **No External Audio Assets**: Maintain procedural Web Audio API synthesis in `src/game/sounds.ts` to ensure zero external asset loading dependencies.
 4. **Icons**: Exclusively use `lucide-react` for UI icons.
 5. **Pointer-Lock Accessibility**: Always keep mouse-drag look and keyboard arrow steering functional alongside Pointer Lock.
@@ -506,3 +580,5 @@ npm run admin -- status|players|kick|ban|unban|bans [--url ... --token ...]
    message field. `captureFlag` is only a hint: `awardCapture()` is the single scoring path.
 10. **Weapon Stats Have One Home**: Damage, fire rate, spread, magazine, reload and range falloff live ONLY in `WEAPONS` (`src/shared/types.ts`). Both the client (`src/game/game.ts`, via `makeWeapon`) and the server (`serverGame` / `serverPlayer` / `serverBot`) must read it, and every hit must go through `weaponDamage()` so range falloff matches. Re-declaring a stat is what made the client's SMG hit for 34/100 while the server dealt 20/34. `tests/weaponBalance.test.mjs` fails if a gun literal reappears in the client.
 11. **Intentional Disconnects Are Not Failures**: `NetworkClient.disconnect()` sets `closedByUser`, detaches the socket handlers and clears the reconnect timer. Socket `close`/`error` handlers must return early when it is set, otherwise leaving online play or being kicked shows "Disconnected…" and starts a reconnect loop for a session the player ended.
+12. **Host-Facing Config Has One Reader**: every new host setting goes through `serverSettings.ts` (`ServerSettings`, validation, env override in `applyServerSettings`, a `describeSettings` line) plus `.env.example` and the docs. Do not read a fresh `process.env.X` for host configuration elsewhere, and do not add a second config file or format: **environment > `server-settings.json` > default** is the rule, guarded by `tests/serverSettings.test.mjs` and `tests/launcher.test.mjs`.
+13. **Version Has One Home**: the build version is `GAME_VERSION` in `src/shared/types.ts` (the HUD and `/api/status` both read it). `package.json` mirrors it and `tests/integrity.test.mjs` fails on drift — bump both together, plus the README badge, in one change.

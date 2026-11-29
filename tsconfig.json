@@ -12,5 +12,7 @@
     "noEmit": true,
     "allowImportingTsExtensions": true
   },
-  "include": ["src"]
+  // server.ts is bundled by esbuild into dist/server.cjs; without it here the
+  // entry point the host actually runs was the one file tsc never checked.
+  "include": ["src", "server.ts"]
 }

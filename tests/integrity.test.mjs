@@ -9,7 +9,7 @@ import assert from 'node:assert';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
-const { BLUE_FLAG_POS, RED_FLAG_POS } = require('../dist/tests/sharedTypes.cjs');
+const { BLUE_FLAG_POS, RED_FLAG_POS, GAME_VERSION } = require('../dist/tests/sharedTypes.cjs');
 
 /** Connection stub that records every frame the server sends to it. */
 function recordingConn(frames = []) {
@@ -32,6 +32,11 @@ function playerOnEnemyStand() {
   return { game, id, player };
 }
 
+test('the run-time version matches package.json', () => {
+  const pkg = require('../package.json');
+  assert.equal(GAME_VERSION, pkg.version, 'GAME_VERSION in src/shared/types.ts must match package.json');
+});
+
 test('join ignores an unknown team instead of corrupting team state', () => {
   const game = new ServerGame();
   const id = game.addPlayer(conn(), '127.0.0.1');
@@ -53,6 +58,18 @@ test('join trims and bounds the display name', () => {
 
   assert.strictEqual(player.name.length, 24);
   assert.strictEqual(player.name, player.name.trim());
+});
+
+test('a non-string join password never reaches the gate', () => {
+  // The password is only checked on a private server; on an open one a garbage
+  // value must still join cleanly instead of throwing at the protocol boundary.
+  const game = new ServerGame();
+  const id = game.addPlayer(conn(), '127.0.0.1');
+  const player = game.players.get(id);
+
+  game.handleMessage(id, { type: 'join', team: 'blue', name: 'Kex', password: { evil: true } });
+
+  assert.strictEqual(player.name, 'Kex');
 });
 
 test('an unknown equipment id never reaches game state', () => {

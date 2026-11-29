@@ -29,15 +29,18 @@ export class NetworkClient {
   /** Identity asserted on every session — see adoptSession(). */
   private team: 'red' | 'blue';
   private name: string;
+  /** Sent only when the host made the server private; never logged. */
+  private password: string;
   private lastKnownPos: Position = { x: 0, y: 10, z: 0 };
   private connectedPeers: Set<string> = new Set();
   private wsConnected = false;
   private sseConnected = false;
 
-  constructor(serverUrl?: string, team: 'red' | 'blue' = 'blue', name = 'Soldier') {
+  constructor(serverUrl?: string, team: 'red' | 'blue' = 'blue', name = 'Soldier', password = '') {
     this.localPeerId = `peer_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
     this.team = team;
     this.name = name;
+    this.password = password;
 
     if (serverUrl && serverUrl.trim()) {
       let url = serverUrl.trim();
@@ -427,7 +430,12 @@ export class NetworkClient {
     if (typeof init.playerId === 'string') this.assignedPlayerId = init.playerId;
     this.sessionToken = typeof init.sessionToken === 'string' ? init.sessionToken : null;
     this.flushQueuedMessages();
-    this.send({ type: 'join', team: this.team, name: this.name });
+    this.send({
+      type: 'join',
+      team: this.team,
+      name: this.name,
+      ...(this.password ? { password: this.password } : {}),
+    });
   }
 
   send(message: ClientMessage): void {

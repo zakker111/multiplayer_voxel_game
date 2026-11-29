@@ -1,5 +1,9 @@
 #!/usr/bin/env sh
-# One-click local server for Linux/macOS:  ./start-server.sh [port] [--rebuild]
+# One-click local server for Linux/macOS. This starts the headless server: its
+# banner, logs and host console appear in this terminal. Players open the printed
+# address in a browser; --open opens it here too.
+#   ./start-server.sh [port] [--open] [--rebuild] [--print-config]
+# Settings live in server-settings.json (see server-settings.example.json).
 set -e
 cd "$(dirname "$0")"
 

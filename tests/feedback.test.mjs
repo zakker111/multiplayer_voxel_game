@@ -12,6 +12,7 @@ const {
   SPAWN_PROTECTION_SECONDS,
   REGEN_DELAY_SECONDS,
   REGEN_RATE,
+  GROUND_LEVEL,
   relativeBearingDegrees,
 } = require('../dist/tests/sharedTypes.cjs');
 
@@ -219,4 +220,22 @@ test('damage bearing follows the view direction as the player turns', () => {
   assert.strictEqual(relativeBearingDegrees(origin, { x: 1, z: 0 }, target), -90);
   // Directly behind reports +/-180 depending on the sign of zero.
   assert.strictEqual(Math.abs(relativeBearingDegrees(origin, { x: 0, z: 1 }, target)), 180);
+});
+
+// ---------------- Footsteps ----------------
+
+test('a walking grounded player is heard by the other team', () => {
+  const { game, aId, a, inbox } = gameWithPlayers();
+  // The server derives "grounded" from the body's height, so stand on the floor.
+  a.position = { x: 0, y: GROUND_LEVEL, z: 0 };
+  game.handleMessage(aId, {
+    type: 'playerInput',
+    input: { moveX: 1, moveZ: 0, jump: false, crouch: false, sprint: false, yaw: 0, pitch: 0 },
+  });
+
+  advance(game, 0.6);
+
+  const step = inbox.b.find((m) => m.type === 'footstep' && m.playerId === aId);
+  assert.ok(step, 'a moving player must emit footsteps (update() must not consume the throttle)');
+  assert.ok(step.volume > 0 && step.volume <= 1, 'volume stays in range');
 });

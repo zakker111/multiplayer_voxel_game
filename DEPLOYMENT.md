@@ -25,8 +25,23 @@ How to get the game live for developers and playtesters. **Render is the primary
 | `SERVER_BOT_HP` | `130` | Bot max health |
 | `SERVER_BOT_BLOCKS` | `36` | Bot build budget per life |
 | `ROUND_MINUTES` | `30` | Round length in minutes (clock + reset between rounds) |
+| `MAX_PLAYERS` | `12` | Human seats; bots never count against it |
 | `ADMIN_TOKEN` | *(empty)* | Enables remote admin API access; empty = localhost-only |
-| `LOG_LEVEL` / `LOG_FILE` | `info` / *(none)* | Log verbosity, optional log file |
+| `SERVER_PRIVATE` / `SERVER_PASSWORD` | `0` / *(empty)* | Require a join password |
+| `TRUST_PROXY` | `0` | `1` only behind a reverse proxy (per-IP caps + IP bans use `X-Forwarded-For`) |
+| `LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error` |
+| `LOG_FILE` | `logs/server.log` | Append logs here; empty = terminal only (rotates at 5 MB) |
+| `LOG_DEATHS` | `0` | One audit line per death |
+| `BAN_FILE` | `bans.json` | Persistent ban store path |
+| `WS_MAX_CLIENTS` / `WS_MAX_PER_IP` | `64` / `32` | Socket caps (global / per IP) |
+| `WS_MSG_RATE` / `WS_MSG_BURST` | `60` / `120` | Per-socket message budget |
+| `SSE_MAX_SESSIONS` / `SSE_MAX_PER_IP` | `32` / `16` | HTTP/SSE fallback caps |
+
+Set these in the platform's environment (Render dashboard, Docker/Compose, or
+your shell). The Node server reads the process environment and does **not** load
+a `.env` file by itself; `docker compose` only uses one for `${…}` substitution.
+Port, bot count, round length, privacy and logging can also live in
+`server-settings.json` — environment wins over it, and it wins over defaults.
 
 ---
 
@@ -195,8 +210,11 @@ curl https://<your-url>.onrender.com/api/status
   "serverTime": 1795174981254,
   "connectedPlayers": 0,
   "tickRate": 20,
-  "version": "1.0.0",
+  "version": "2.0.1",
   "roster": { "red": 10, "blue": 10, "total": 20, "humans": 0, "bots": 20 },
+  "maxPlayers": 12,
+  "private": false,
+  "requiresPassword": false,
   "round": {
     "round": 1,
     "phase": "live",

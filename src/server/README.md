@@ -19,6 +19,10 @@ and [AGENTS.md](../../AGENTS.md). This file only covers the server internals.
 | `serverWorld.ts` | Voxel storage (packed type array + live records for edited cells), raycasts, `canBuild()` |
 | `logger.ts` | Structured timestamped logging (`[INFO]` / `[WARN]` / `[ERROR]` + subsystem tag) |
 | `banStore.ts` | Persistent `bans.json` store for IP/name bans |
+| `serverSettings.ts` | `server-settings.json`: defaults, validation, and the env > file > default precedence |
+| `settingsBoot.ts` | Imported first by `server.ts`; resolves the settings and writes them to `process.env` |
+| `consoleCommands.ts` | Host console (`players`/`status`/`kick`/`ban`/`unban`/`bans`/`stop`), pure and TTY-attached |
+| `banner.ts` | Startup banner (port, LAN addresses) and the optional browser open |
 
 ## Running
 
@@ -32,11 +36,23 @@ npm run build    # vite build + dist/server.cjs + dist/admin.cjs
 npm start        # node dist/server.cjs (production)
 ```
 
+`dist/server.cjs --print-config` prints the resolved settings as JSON and exits
+without binding a port (the startup banner prints its own summary).
+
 `dist/server.cjs` therefore needs `dist/` (the client bundle) next to it.
 There is no `npm run server` script and no `TICK_RATE` variable: the tick rate
-is fixed at 20 Hz (`server.ts`), and the port comes from `PORT` (default `3000`).
+is fixed at 20 Hz (`server.ts`), and the port comes from the resolved settings
+(`PORT` > `server-settings.json` > `3000`). `scripts/start-local.mjs` is the
+one-click launcher around this (install → build only if `dist/` is missing → run).
 
 ### Environment variables
+
+`serverSettings.ts` reads `server-settings.json` once at boot and
+`settingsBoot.ts` applies the result to `process.env`; every variable below
+overrides the matching key in that file (**environment > file > default**). The
+transport/limit variables are runtime knobs read directly by `server.ts`, not
+settings keys. The build version shown in the HUD and `/api/status` is
+`GAME_VERSION` in `src/shared/types.ts` (mirrored by `package.json`).
 
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
@@ -47,9 +63,18 @@ is fixed at 20 Hz (`server.ts`), and the port comes from `PORT` (default `3000`)
 | `SERVER_BOT_HP` | `130` | Bot max HP |
 | `SERVER_BOT_BLOCKS` | `36` | Bot build budget per life |
 | `ROUND_MINUTES` | `30` | Round length in minutes |
+| `MAX_PLAYERS` | `12` | Human seats; bots never count against it |
+| `SERVER_PRIVATE` / `SERVER_PASSWORD` | `0` / *(empty)* | Require a join password |
+| `SERVER_SETTINGS` | `server-settings.json` | Settings file to read (working directory by default) |
 | `BAN_FILE` | `bans.json` | Where persistent bans are stored |
 | `LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error` |
-| `LOG_FILE` | *(none)* | Also append logs to this file |
+| `LOG_FILE` | `logs/server.log` | Also append logs to this file; empty = terminal only |
+| `LOG_DEATHS` | `0` | One audit line per death |
+| `TRUST_PROXY` | `0` | `1` only behind a reverse proxy; honours `X-Forwarded-For` for caps and IP bans |
+| `MOVE_VALIDATION` | `on` | `off` disables anti-teleport/speed validation (only for scripted harnesses) |
+| `WS_MAX_CLIENTS` / `WS_MAX_PER_IP` | `64` / `32` | WebSocket socket caps |
+| `WS_MSG_RATE` / `WS_MSG_BURST` | `60` / `120` | Per-socket message budget |
+| `SSE_MAX_SESSIONS` / `SSE_MAX_PER_IP` | `32` / `16` | HTTP/SSE fallback caps |
 
 ## Simulation model
 
@@ -136,7 +161,7 @@ Client → server: `join`, `playerInput`, `shoot`, `useTool`, `build`, `reload`,
 
 ## Tests
 
-From the repository root: `npm test` (306 `node:test` cases). The suites load the
+From the repository root: `npm test` (364 `node:test` cases). The suites load the
 real `serverGame` / `serverWorld` / `serverBot` bundles from `dist/tests/`, so
 they exercise real behaviour: voxel build/mine rules, bot trench building and
 stuck-state handling, engineer assignment and forward-base/annex construction,
