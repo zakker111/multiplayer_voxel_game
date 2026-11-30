@@ -94,11 +94,13 @@ prints the shutdown summary.
 4. **Moderation from outside.** Set `ADMIN_TOKEN=<secret>` on the server; without
    it the admin API and CLI are localhost-only. Then
    `npm run admin -- status --url http://<public-ip>:3333 --token <secret>`.
-   **Who is playing:** `npm run who` prints the live round, the round clock, the
-   score and the per-team head count, plus a row per connected human — no log
-   reading (`npm run who -- 84.249.14.158:3333` for another server, `--token`
-   when `ADMIN_TOKEN` is set; without it names come from the localhost-only admin
-   endpoint and the command still prints counts when that is refused).
+   **Who is playing:** `npm run who` prints how long the server has been up (a
+   restart resets it), the live round, the time left and the local clock time the
+   round ends or the next one starts, the score and the per-team head count, plus
+   a row per connected human — no log reading (`npm run who --
+   84.249.14.158:3333` for another server, `--token` when `ADMIN_TOKEN` is set;
+   without it uptime and names come from the localhost-only admin endpoint and
+   the command still prints counts when that is refused).
 5. **No router access?** Skip forwarding and use a tunnel instead (Option 3) — a
    `https://…trycloudflare.com` link works from anywhere and needs no firewall
    change.

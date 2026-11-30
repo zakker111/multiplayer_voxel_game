@@ -2,11 +2,11 @@
 /**
  * Who is playing right now, in one command.
  *
- * Reads /api/status for the round clock and the roster (humans vs bots, per
- * team) and, when the admin endpoint answers, /api/admin/players for the names
- * and health of the human players. The admin endpoint is localhost-only unless
- * ADMIN_TOKEN is set, so names simply fall back to counts when that call is
- * refused — the command never fails over it.
+ * Reads /api/status for the round clock, the roster (humans vs bots, per team)
+ * and the upcoming phase flip, and — when the admin endpoint answers — the
+ * server uptime and the names/health of the human players. The admin API is
+ * localhost-only unless ADMIN_TOKEN is set, so uptime and names simply fall back
+ * to a short note when those calls are refused — the command never fails over it.
  *
  * Usage: node scripts/who.mjs [url] [--token <ADMIN_TOKEN>]
  *   url  http://127.0.0.1:3333 or 84.249.14.158:3333 or just 3333
@@ -27,6 +27,7 @@ function resolveUrl(input) {
 }
 
 const base = resolveUrl(positional[0]);
+const authHeaders = token ? { authorization: `Bearer ${token}` } : {};
 
 async function getJson(path, headers = {}) {
   const res = await fetch(`${base}${path}`, {
@@ -41,10 +42,26 @@ async function getJson(path, headers = {}) {
   return res.json();
 }
 
-const mmss = (ms) => {
-  const total = Math.max(0, Math.round(ms / 1000));
+// RoundSnapshot.timeLeft / .intermission are fractional SECONDS, not ms.
+const mmss = (seconds) => {
+  const total = Math.max(0, Math.round(seconds));
   return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`;
 };
+
+const humanUp = (seconds) => {
+  const total = Math.max(0, Math.round(seconds));
+  const days = Math.floor(total / 86400);
+  const hours = Math.floor((total % 86400) / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  if (days) return `${days}d ${hours}h ${minutes}m`;
+  if (hours) return `${hours}h ${String(minutes).padStart(2, '0')}m`;
+  if (minutes) return `${minutes}m ${String(total % 60).padStart(2, '0')}s`;
+  return `${total}s`;
+};
+
+/** Local wall-clock time, matching the machine's own clock and timezone. */
+const clockAt = (ms) =>
+  new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
 
 const isBot = (p) => String(p.id || '').startsWith('bot_') || String(p.name || '').startsWith('🤖');
 
@@ -52,17 +69,36 @@ try {
   const status = await getJson('/api/status');
   const round = status.round || {};
   const roster = status.roster || {};
+  const serverNow = Number(status.serverTime) || Date.now();
 
+  // Uptime lives only on the admin surface; a refused read just drops the
+  // number rather than failing the whole command.
+  let uptimeSec = null;
+  try {
+    const admin = await getJson('/api/admin/status', authHeaders);
+    if (typeof admin.uptimeSec === 'number') uptimeSec = admin.uptimeSec;
+  } catch (err) {
+    if (err.status !== 401 && err.status !== 403) throw err;
+  }
+
+  const intermission = round.phase === 'intermission';
+  const left = Math.max(0, Number(intermission ? round.intermission : round.timeLeft) || 0);
+  const flipAt = serverNow + left * 1000;
   const clock =
-    round.phase === 'intermission'
-      ? `intermission — next round in ${mmss(round.intermission ?? round.timeLeft ?? 0)}`
-      : (round.timeLeft ?? 0) <= 0
-        ? `${round.phase ?? '?'} — clock expired, reset pending`
-        : `${round.phase ?? '?'} — ${mmss(round.timeLeft)} left`;
+    left <= 0
+      ? `${round.phase ?? '?'} — clock expired, reset pending`
+      : intermission
+        ? `intermission — next round in ${mmss(left)} · starts ${clockAt(flipAt)} local`
+        : `${round.phase ?? '?'} — ${mmss(left)} left · ends ${clockAt(flipAt)} local`;
   const wins = round.wins || {};
   const caps = round.captures || {};
 
-  console.log(`Voxel FPS · ${base} · server time ${new Date(status.serverTime).toISOString().slice(11, 19)}Z`);
+  console.log(`Voxel FPS · ${base} · server time ${new Date(serverNow).toISOString().slice(11, 19)}Z`);
+  console.log(
+    uptimeSec === null
+      ? 'Uptime: unknown — /api/admin/status refused this client (localhost-only without ADMIN_TOKEN)'
+      : `Uptime: ${humanUp(uptimeSec)} — up since ${clockAt(serverNow - uptimeSec * 1000)} local`,
+  );
   console.log(`Round ${round.round ?? '?'} · ${clock}`);
   console.log(
     `Rounds won: blue ${wins.blue ?? 0} — ${wins.red ?? 0} red   ·   ` +
@@ -77,7 +113,7 @@ try {
 
   let players = null;
   try {
-    const listed = await getJson('/api/admin/players', token ? { authorization: `Bearer ${token}` } : {});
+    const listed = await getJson('/api/admin/players', authHeaders);
     players = (listed.players || []).filter((p) => !isBot(p));
   } catch (err) {
     if (err.status !== 401 && err.status !== 403) throw err;
