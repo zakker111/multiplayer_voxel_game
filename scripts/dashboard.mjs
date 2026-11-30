@@ -289,7 +289,10 @@ function renderLogs(d) {
   if (atBottom) $('log').scrollTop = $('log').scrollHeight;
 }
 
+let busy = false;
 async function refresh() {
+  if (busy) return; // a slow game server must not stack refreshes
+  busy = true;
   try {
     const [s, l] = await Promise.all([
       fetch('/api/summary', { cache: 'no-store' }).then((r) => r.json()),
@@ -300,8 +303,16 @@ async function refresh() {
   } catch (err) {
     $('conn').textContent = 'dashboard error'; $('conn').className = 'pill off';
   }
+  busy = false;
   tick = REFRESH_MS / 1000;
+  $('next').textContent = paused ? 'paused' : 'refresh in ' + tick + 's';
 }
+
+// Browsers throttle timers in a background tab, so a page left hidden can show
+// an old count; refresh the moment it becomes visible again.
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && !paused) refresh();
+});
 
 $('pause').addEventListener('click', () => {
   paused = !paused;
