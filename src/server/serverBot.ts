@@ -240,11 +240,15 @@ export class ServerBot extends ServerPlayer {
   private trenchPaceTick: number = 0;
   private trenchCenter: Position | null = null;
   private trenchDoneAt: number | null = null; // when the plan drained (hold deadline)
-  private lastTrenchAt: number = -100;
+  /** Starts at zero: nobody digs in during the opening seconds of a round. */
+  private lastTrenchAt: number = 0;
   private pinnedDownUntil: number = -100; // recently shot at -> dig/roof cover
   private retreatCooldownUntil: number = -100; // don't withdraw again immediately
   // Engineer blueprint: ordered list of remaining build cells (bastion/ramp)
   private buildPlan: TrenchCell[] | null = null;
+  /** Cells to excavate before the parapet goes up (a dug-in position, not a
+   *  wall standing in the open). Soil dug out pays for the wall. */
+  private digPlan: TrenchCell[] | null = null;
   // Assault/support split, fixed for the bot's lifetime. Deterministic from the
   // id so it costs no RNG draw and stays stable across respawns.
   private readonly role: 'assault' | 'support';
@@ -394,6 +398,12 @@ export class ServerBot extends ServerPlayer {
   /** Move toward a point using normal infantry obstacle avoidance. */
   approachJeep(target: Position, ctx: BotContext, dt: number): void {
     this.moveTo(target, dt, ctx, true);
+  }
+
+  /** One block back for soil dug out of a fighting position (the server dig
+   *  path calls this), capped at the spawn allowance so it is never a farm. */
+  creditDugBlock(): void {
+    this.botBlocks = Math.min(this.botBlockBudget, this.botBlocks + 1);
   }
 
   /** Vehicle travel is not an infantry stuck sample or a continuation of a job. */
@@ -696,6 +706,7 @@ export class ServerBot extends ServerPlayer {
         return;
       }
       this.trenchPlan = null; // abandoning the dig to flee/return the flag
+      this.digPlan = null;
       this.trenchCenter = null;
       this.trenchDoneAt = null;
       this.buildPlan = null;
@@ -806,6 +817,22 @@ export class ServerBot extends ServerPlayer {
       );
       if (!homeThreatened && this.hp > this.maxHp * 0.55 && !this.carryingFlag && t - this.lastSortieAt > 22) {
         this.lastSortieAt = t;
+        // A sortie that can see someone flanking them rather than walking
+        // straight at them: defenders were the one group that never flanked.
+        const prey = ctx.targets.find((p) =>
+          !p.isDead &&
+          p.team !== this.team &&
+          Math.hypot(p.position.x - this.position.x, p.position.z - this.position.z) < 70 &&
+          ctx.canSee(this.eyePos(), p.position),
+        );
+        if (prey) {
+          const ex = prey.position.x - this.position.x;
+          const ez = prey.position.z - this.position.z;
+          this.flankSide = ez >= 0 ? 1 : -1;
+          this.flankChain = 1;
+          this.transition('FLANK', t, 6);
+          return;
+        }
         this.transition('ADVANCE', t, 9);
         return;
       }
@@ -824,6 +851,21 @@ export class ServerBot extends ServerPlayer {
         this.remainingBlocks >= 12 &&
         t - this.lastTrenchAt > 22 &&
         Math.random() < this.buildBias * 0.5
+      ) {
+        this.startStructure(ctx);
+        return;
+      }
+      // Everyone digs in, not just engineers: a runner with a full budget and
+      // nobody within 30m cuts a foxhole before the open stretch instead of
+      // jogging across it. This used to sit below the assault early-return, so
+      // no assault bot ever reached the trench code.
+      if (
+        this.fortifyStage === 0 &&
+        this.remainingBlocks >= 14 &&
+        distToEnemyFlag > 60 &&
+        t - this.lastTrenchAt > 16 &&
+        this.remainingBlocks >= this.botBlockBudget * 0.6 &&
+        !this.hasNearbyEnemy(ctx, 30)
       ) {
         this.startStructure(ctx);
         return;
@@ -1257,11 +1299,13 @@ export class ServerBot extends ServerPlayer {
       // A gun for the post, whenever the workshop can pay for one.
       this.tryGunBuild(ctx, { x: Math.round(post.x), z: Math.round(post.z) }, t);
       if (
-        this.engineer &&
         this.fortifyStage === 0 &&
         this.remainingBlocks >= 14 &&
-        t - this.lastTrenchAt > 20 &&
-        (quietPost || underFire)
+        t - this.lastTrenchAt > 16 &&
+        (quietPost || underFire) &&
+        // Engineers build the full catalogue; line bots dig in too, once per
+        // life, when they have the blocks to spare.
+        (this.engineer || this.remainingBlocks >= 20)
       ) {
         this.startStructure(ctx);
         return;
@@ -1489,6 +1533,7 @@ export class ServerBot extends ServerPlayer {
     this.structuresStarted[plan.kind]++;
     this.structureBlocksPlaced = 0;
     this.trenchPlan = plan.cells;
+    this.digPlan = plan.dig.length > 0 ? [...plan.dig] : null;
     this.lastTrenchCell = 0;
     this.trenchPaceTick = 0;
     this.trenchDoneAt = null;
@@ -1583,19 +1628,40 @@ export class ServerBot extends ServerPlayer {
     center: { x: number; z: number },
     towardEnemy: number,
     forced?: StructureKind,
-  ): { kind: StructureKind; cells: TrenchCell[] } | null {
+  ): { kind: StructureKind; cells: TrenchCell[]; dig: TrenchCell[] } | null {
     const budget = this.remainingBlocks;
     const kinds = forced ? [forced] : ServerBot.STRUCTURE_KINDS;
-    const options: Array<{ kind: StructureKind; cells: TrenchCell[] }> = [];
+    const options: Array<{ kind: StructureKind; cells: TrenchCell[]; dig: TrenchCell[] }> = [];
     for (const kind of kinds) {
       const cells = this.planStructure(ctx, kind, center, towardEnemy);
       if (cells.length === 0) continue;
       if (cells.length > budget) continue; // resource limit
       if (!this.structureIsViable(ctx, kind, cells)) continue;
-      options.push({ kind, cells });
+      // The trench kinds are dug in behind their parapet; bunkers are built
+      // above ground and get no pit.
+      const dig = kind === 'trench' || kind === 'l-trench' ? this.planFoxhole(ctx, center) : [];
+      options.push({ kind, cells, dig });
     }
     if (options.length === 0) return null;
     return options[Math.floor(Math.random() * options.length)];
+  }
+
+  /**
+   * The foxhole behind the parapet: one surface block out of each column of the
+   * bot's own row, so the position is a pit rather than a wall in the open.
+   * Ground that is already low, or an existing hole, is skipped.
+   */
+  private planFoxhole(ctx: BotContext, center: { x: number; z: number }): TrenchCell[] {
+    const cells: TrenchCell[] = [];
+    for (let dx = -1; dx <= 1; dx++) {
+      const x = center.x + dx;
+      const z = center.z;
+      const top = ctx.world.getGroundHeight(x, z) - 1;
+      if (top < GROUND_LEVEL - 2) continue; // already a hole or a cliff
+      if (!ctx.world.isSolid(x, top, z)) continue;
+      cells.push({ x, y: top, z });
+    }
+    return cells;
   }
 
   private planStructure(
@@ -1895,6 +1961,28 @@ export class ServerBot extends ServerPlayer {
       this.finishTrench(ctx, t);
       return;
     }
+    // Dig before building: the position is a foxhole, and the soil pays for the
+    // parapet (the server credits a dug block back to the bot's budget).
+    if (this.digPlan && this.digPlan.length > 0 && ctx.digBlock) {
+      this.trenchPaceTick++;
+      if (this.trenchPaceTick >= TRENCH_BUILD_INTERVAL) {
+        this.trenchPaceTick = 0;
+        const cell = this.digPlan.shift()!;
+        if (ctx.world.isSolid(cell.x, cell.y, cell.z)) {
+          ctx.digBlock(this, { x: cell.x, y: cell.y, z: cell.z });
+        }
+      }
+      const digCenter = this.trenchCenter ?? { x: this.position.x, y: GROUND_LEVEL, z: this.position.z };
+      if (Math.hypot(digCenter.x - this.position.x, digCenter.z - this.position.z) > 1.5) {
+        this.moveTo(digCenter, step, ctx, false);
+      } else {
+        this.velocity.x = 0;
+        this.velocity.z = 0;
+        this.snapToGround(ctx);
+      }
+      this.isCrouching = true;
+      return;
+    }
     // Pace construction: one placed block every TRENCH_BUILD_INTERVAL ticks,
     // skipping cells we can't legally build on (occupied / unsupported / OOB).
     this.trenchPaceTick++;
@@ -1953,6 +2041,7 @@ export class ServerBot extends ServerPlayer {
   /** Cleanly exit the dig: clear the plan and transition onward. */
   private finishTrench(ctx: BotContext, t: number): void {
     this.trenchPlan = null;
+    this.digPlan = null;
     this.trenchCenter = null;
     const enemyFlag = this.team === 'blue' ? RED_FLAG_POS : BLUE_FLAG_POS;
 

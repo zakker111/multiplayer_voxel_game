@@ -2684,6 +2684,10 @@ export class ServerGame {
     if (!this.world.isSolid(x, y, z) || isWorkshopProtectedCell(x, z)) return;
     if (Math.hypot(x - bot.position.x, z - bot.position.z) > 3.5) return;
     this.world.setVoxel(x, y, z, VOXEL_AIR);
+    // Soil dug out of a foxhole is usable material, like a mined block: the
+    // bot's budget goes up, capped at its spawn allowance so digging is never
+    // a free block farm.
+    bot.creditDugBlock();
     this.broadcast({
       type: 'voxelChanged',
       change: { x, y, z, type: VOXEL_AIR, durability: 0 },
