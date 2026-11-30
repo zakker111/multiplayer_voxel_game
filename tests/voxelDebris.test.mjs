@@ -14,42 +14,48 @@ const { VoxelDebrisSystem } = require('../dist/tests/voxelDebris.cjs');
 /** The system only calls scene.add(); a stub keeps three out of the test. */
 const scene = { add() {} };
 const view = { x: 0, y: 9, z: 0 };
-const player = { x: 0, y: 8, z: 0 };
 const DT = 1 / 60;
 
-const run = (system, seconds) => {
-  for (let t = 0; t < seconds; t += DT) system.update(DT, view, player);
+/** The ground the chips land on: flat, one block under the spawn height. */
+const groundAt = () => 8;
+
+const runOn = (system, seconds) => {
+  for (let t = 0; t < seconds; t += DT) system.update(DT, view, groundAt);
 };
 
-test('a destroyed block falls, rests for a couple of seconds, then disappears', () => {
+test('a destroyed block is thrown, lands, rests a couple of seconds, then disappears', () => {
   const system = new VoxelDebrisSystem(scene);
-  system.spawn(0, 8, 0, 1, 8);
+  system.spawn(0, 8, 0, 1, 8, { x: 0, z: 0 });
   const debris = system.items[0];
 
-  // It starts above its rest height and is airborne.
+  // It starts above its rest height, airborne, moving away from the blast.
   assert.equal(debris.landed, false);
   assert.ok(debris.y > debris.restY);
+  assert.ok(debris.vy > 0, 'thrown upwards');
 
-  // One or two frames in it is still airborne; the pop-up velocity is random,
-  // so it settles within a few tenths of a second.
-  run(system, 0.02);
-  assert.equal(debris.landed, false, 'still falling right after the pop');
-  assert.notEqual(debris.y, 8.5, 'it was popped loose, not frozen at the spawn point');
-  assert.ok(debris.vy !== 0 || debris.vx !== 0, 'it has velocity');
+  runOn(system, 0.02);
+  assert.equal(debris.landed, false, 'still in the air right after the throw');
+  assert.notEqual(debris.y, 8.5, 'it was thrown, not frozen at the spawn point');
 
-  run(system, 1.1);
-  assert.equal(debris.landed, true, 'it reaches the ground');
+  // A throw of up to 9 m/s comes back down and bounces twice inside ~1.4 s.
+  runOn(system, 1.8);
+  assert.equal(debris.landed, true, 'it comes down');
 
-  // It lingers on the ground (~1.25 s in), then fades out just over 2 s later.
-  run(system, 1.0);
-  assert.equal(debris.active, true, 'still visible on the ground');
-  run(system, 0.8);
-  assert.equal(debris.active, false, 'gone after the rest window plus the fade');
+  // From the moment it lands it stays visible for the rest window (+ fade).
+  const restedFor = debris.restAge;
+  let waited = 0;
+  while (debris.active && waited < 5) {
+    system.update(DT, view, groundAt);
+    waited += DT;
+  }
+  assert.equal(debris.active, false, 'it disappears after resting');
+  const restWindow = restedFor + waited;
+  assert.ok(restWindow > 2 && restWindow < 2.8, `rested about two seconds (${restWindow.toFixed(2)}s)`);
 });
 
 test('the debris pool is bounded and reuses its oldest slot', () => {
   const system = new VoxelDebrisSystem(scene);
-  for (let i = 0; i < 400; i++) system.spawn(i % 20, 8, Math.floor(i / 20), 2, 8);
+  for (let i = 0; i < 400; i++) system.spawn(i % 20, 8, Math.floor(i / 20), 2, 8, { x: 0, z: 0 });
   const active = system.items.filter((item) => item.active).length;
   assert.equal(active, system.items.length, 'every slot is live');
   assert.equal(system.items.length, 160, 'a fixed pool, not one mesh per block');

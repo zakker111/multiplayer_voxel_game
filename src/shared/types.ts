@@ -4,7 +4,7 @@
  * The build version shown in the HUD and `/api/status`. One home on purpose:
  * `package.json` mirrors it and `tests/integrity.test.mjs` fails when they drift.
  */
-export const GAME_VERSION = '2.0.1';
+export const GAME_VERSION = '2.1.0';
 
 export interface Position {
   x: number;
@@ -195,7 +195,7 @@ export interface JeepSnapshot {
 export type BlueprintCounts = Partial<Record<EmplacementKind, number>>;
 
 export type ServerMessage =
-  | { type: 'init'; playerId: string; sessionToken?: string; state: PlayerState; players: Array<{ id: string; state: PlayerState }>; scores: { red: number; blue: number }; captures: { red: number; blue: number }; stats?: Record<string, PlayerStats>; inventory?: number; depositable?: number; workshops?: Workshops;   jeeps?: JeepSnapshot[]; emplacements?: EmplacementSnapshot[]; voxelChanges?: VoxelChange[]; flags?: { blue: FlagSnapshot; red: FlagSnapshot }; round?: RoundSnapshot; blueprints?: BlueprintSlots; teamBlueprints?: BlueprintCounts; workshopIncomePerSecond?: number }
+  | { type: 'init'; playerId: string; sessionToken?: string; state: PlayerState; players: Array<{ id: string; state: PlayerState }>; scores: { red: number; blue: number }; captures: { red: number; blue: number }; stats?: Record<string, PlayerStats>; inventory?: number; depositable?: number; workshops?: Workshops;   jeeps?: JeepSnapshot[]; emplacements?: EmplacementSnapshot[]; voxelChanges?: VoxelChange[]; flags?: { blue: FlagSnapshot; red: FlagSnapshot }; round?: RoundSnapshot; blueprints?: BlueprintSlots; teamBlueprints?: BlueprintCounts; workshopIncomePerSecond?: number; /** The server runs the beta ruleset (cap 4, ammo cache): the client mirrors it. */ betaRules?: boolean }
   | { type: 'roundUpdate'; round: RoundSnapshot }
   | { type: 'roundEnded'; round: number; winner: RoundWinner; captures: { red: number; blue: number }; touches?: { red: number; blue: number }; returns?: { red: number; blue: number }; wins: { red: number; blue: number } }
   | { type: 'gameState'; state: GameState }
@@ -205,6 +205,8 @@ export type ServerMessage =
   | { type: 'playerUpdated'; playerId: string; state: PlayerState }
   | { type: 'playerShot'; playerId: string; origin: Position; direction: Position; weapon: string }
   | { type: 'voxelChanged'; change: VoxelChange }
+  /** A round ended and the server regenerated the map: rebuild the terrain. */
+  | { type: 'worldReset' }
   | { type: 'chunkUpdated'; chunk: ChunkData }
   | { type: 'playerDamaged'; playerId: string; damage: number; attackerId?: string }
   | { type: 'playerDied'; playerId: string; killerId?: string; weapon?: string; isHeadshot?: boolean }

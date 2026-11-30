@@ -142,6 +142,9 @@ const BOT_LOS_TOLERANCE = 0.1;
 const BOT_JEEP_MAX_DRIVERS_PER_TEAM = 1;
 /** Wheel radius used for both the jeep model and its rolling speed. */
 const JEEP_WHEEL_RADIUS = 0.45;
+/** Chunks farther than this from the camera are fully fogged, so they are not
+ *  drawn at all. Matches `THREE.Fog(0x87CEEB, 120, 400)` in the constructor. */
+const WORLD_RENDER_RADIUS = 400;
 const BOT_JEEP_COOLDOWN_SECONDS = 30;
 /** A jeep errand ends once it is this close to the enemy flag stand. */
 const BOT_JEEP_ARRIVE_RADIUS = 75;
@@ -616,7 +619,7 @@ export class Game {
 
   /** The bench offers the beta-only ammo cache on top of the standard builds. */
   private get blueprintCatalogue(): EmplacementKind[] {
-    return this.betaDev ? [...this.benchKinds, 'ammoCache'] : this.benchKinds;
+    return this.betaRules ? [...this.benchKinds, 'ammoCache'] : this.benchKinds;
   }
   /** Server-owned crafted blueprints. A slot must be filled at the bench before
    *  its ghost can go green; placing consumes it. */
@@ -764,16 +767,16 @@ export class Game {
   /** Ground height under a point, shared by the cosmetic systems (debris that
    *  is thrown sideways, ragdolls that land where they fell). */
   private readonly groundAt: (x: number, z: number) => number;
-  /** How removals being applied right now are drawn: combat damage falls to
-   *  the ground, the player's own digging is sucked into them, and other
-   *  players'/bots' digging stays silent. Set around the removal and put back
-   *  to 'fall' immediately after. */
-  private debrisMode: 'fall' | 'suck' | 'none' = 'fall';
-  /** Cells the local player just swung a tool at, and when that stops counting.
-   *  Their removal is the player's own dig even when the server does not name
-   *  the miner, so the chips always fly into the body instead of the floor. */
-  private swingCells: string[] = [];
-  private swingUntil = 0;
+  /** How removals being applied right now are drawn: combat damage and blasts
+   *  fall, tools draw nothing at all. Set around the removal and put back to
+   *  'fall' immediately after. */
+  private debrisMode: 'fall' | 'none' = 'fall';
+  /** The HUD is a React tree; rebuilding and reconciling it every frame cost
+   *  more than the render did. Ten updates a second still reads as live. */
+  private stateEmitTimer = 0;
+  /** Where the shell being applied landed: a blast throws its chunks out from
+   *  the crater, not from the shooter's camera. Null when nothing exploded. */
+  private debrisOrigin: THREE.Vector3 | null = null;
   private readonly impactFlashGeometry = new THREE.SphereGeometry(0.26, 6, 4);
   private readonly impactChipGeometry = new THREE.BoxGeometry(0.18, 0.18, 0.18);
   private readonly impactRingGeometry = new THREE.RingGeometry(0.22, 0.5, 14);
@@ -920,6 +923,17 @@ export class Game {
   /** True when the page started in `?mode=beta`. `gameMode` folds Beta into the
    *  online/multiplayer paths, so an unreleased behaviour needs this flag. */
   private readonly betaDev: boolean;
+  /** The server's ruleset, from `init`: a host started with beta rules gives the
+   *  ammo cache and the four-per-team caps to every client, whatever mode the
+   *  page opened in. Without this a standard-mode client hid builds the server
+   *  would happily accept. */
+  private serverBetaRules = false;
+
+  /** Beta rules for this match: the page asked for Beta, or the server runs
+   *  them. Every UI limit reads this so client and server always agree. */
+  private get betaRules(): boolean {
+    return this.betaDev || this.serverBetaRules;
+  }
 
   constructor(canvas: HTMLCanvasElement, mode: GameMode = 'multiplayer', team: Team = 'blue', serverUrl?: string, playerName?: string, serverPassword?: string) {
     try {
@@ -1153,18 +1167,18 @@ export class Game {
         box(1.8, 0.4, 0.7, 0, 1.45, 1, color);
         box(1.65, 0.65, 0.12, 0, 1.8, -0.35, 0xaad8ee);
         // Wheels are their own pivots so the animate loop can roll them at the
-        // jeep's real speed. A cylinder alone looks frozen turning on its own
-        // axis, so each wheel carries a hub bar that makes the spin readable.
+        // jeep's real speed. The tire is a chunky box, matching the blocky voxel
+        // world rather than a smooth cylinder; the lighter hub sticking out of
+        // both faces is what makes the spin readable.
         const wheel = (x: number, z: number) => {
           const pivot = new THREE.Group();
           pivot.position.set(x, 0.5, z);
           const tire = new THREE.Mesh(
-            new THREE.CylinderGeometry(JEEP_WHEEL_RADIUS, JEEP_WHEEL_RADIUS, 0.62, 10),
+            new THREE.BoxGeometry(0.62, JEEP_WHEEL_RADIUS * 2, JEEP_WHEEL_RADIUS * 2),
             new THREE.MeshStandardMaterial({ color: 0x252930, roughness: 0.95, flatShading: true }),
           );
-          tire.rotation.z = Math.PI / 2; // axle along X, the jeep's width
           const hub = new THREE.Mesh(
-            new THREE.BoxGeometry(0.67, 0.15, 0.4),
+            new THREE.BoxGeometry(0.7, 0.22, 0.5),
             new THREE.MeshStandardMaterial({ color: 0x8a9099, roughness: 0.7 }),
           );
           pivot.add(tire, hub);
@@ -1835,7 +1849,7 @@ export class Game {
     }
 
     const built = this.localEmplacements.filter(e => !e.wreck && e.team === team && e.kind === kind).length;
-    if (built >= emplacementTeamLimit(spec.kind, this.betaDev)) return { ok: false, reason: 'Team limit for that build reached' };
+    if (built >= emplacementTeamLimit(spec.kind, this.betaRules)) return { ok: false, reason: 'Team limit for that build reached' };
     return { ok: true, spec, spot, rotation };
   }
 
@@ -1869,7 +1883,7 @@ export class Game {
     if (this.player.isDead || this.drivingJeepId) { this.showBenchMessage('Cannot craft right now'); return; }
     const spec = emplacementSpec(kind);
     if (!spec) { this.showBenchMessage('That is not a real blueprint'); return; }
-    if (spec.kind === 'ammoCache' && !this.betaDev) { this.showBenchMessage('That is not a real blueprint'); return; }
+    if (spec.kind === 'ammoCache' && !this.betaRules) { this.showBenchMessage('That is not a real blueprint'); return; }
     const bench = this.workshops ? benchPosition(this.workshops[this.playerTeam].position) : null;
     if (!bench || this.player.position.distanceTo(new THREE.Vector3(bench.x, bench.y, bench.z)) > BENCH_REACH) {
       this.showBenchMessage('Stand at your blueprint bench to craft');
@@ -2154,7 +2168,7 @@ export class Game {
       > Math.hypot(bot.position.x - ownFlag.x, bot.position.z - ownFlag.z) - 40) return false;
     // Beta lets a squad field four nests, so bots space them closer and set up
     // more often along a lane instead of one nest per 60 m.
-    const nestSpacing = this.betaDev ? 30 : 60;
+    const nestSpacing = this.betaRules ? 30 : 60;
     if (this.localEmplacements.some(e => !e.wreck && e.kind === 'mgNest' && e.team === bot.team
       && Math.hypot(e.position.x - bot.position.x, e.position.z - bot.position.z) < nestSpacing)) return false;
     const spec = emplacementSpec('mgNest');
@@ -2186,34 +2200,20 @@ export class Game {
     return true;
   }
 
-  /** Note the cells this swing removes (the spade digs two), so the echo from
-   *  the server is recognised as the player's own dig. */
-  private rememberSwing(...cells: Array<{ x: number; y: number; z: number }>): void {
-    this.swingCells = cells.map((cell) => `${cell.x},${cell.y},${cell.z}`);
-    this.swingUntil = performance.now() + 1500;
-  }
-
-  private isOwnSwing(x: number, y: number, z: number): boolean {
-    return performance.now() < this.swingUntil && this.swingCells.includes(`${x},${y},${z}`);
-  }
-
   /** Pop visual debris for a removed block. Visual only: debris lives outside
-   *  the voxel world, so bullets, players and bots all pass straight through
-   *  it. Nearby blocks only, which keeps the pool and the loop cheap. */
+   *  the voxel world, so bullets, players and bots pass straight through it.
+   *  Nearby blocks only, which keeps the pool and the loop cheap. Tools never
+   *  reach here — a dig leaves nothing behind — so every chip comes from a
+   *  blast, thrown out of `debrisOrigin` (a shell's crater, else the camera). */
   private spawnVoxelDebris(x: number, y: number, z: number, type: number): void {
     if (this.debrisMode === 'none') return;
     const dx = x + 0.5 - this.player.position.x;
     const dz = z + 0.5 - this.player.position.z;
     if (dx * dx + dz * dz > 45 * 45) return;
-    // Dev mode only (`?mode=beta`): a chunk broken by fire is thrown out of the
-    // wall — up, and on along the line the shot came in on — so a hit reads as
-    // a blast instead of a block dropping. Standard play keeps the plain fall.
-    const blast = this.betaDev && this.debrisMode === 'fall';
     this.voxelDebris.spawn(
       x, y, z, type,
       this.world.getGroundHeight(x + 0.5, z + 0.5),
-      this.debrisMode === 'suck' ? 'suck' : blast ? 'blast' : 'fall',
-      blast ? this.player.camera.position : undefined,
+      this.debrisOrigin ?? this.player.camera.position,
     );
   }
 
@@ -2470,9 +2470,12 @@ export class Game {
     // digs the hole the online one would and future explosives only have to
     // call the shared helper.
     const power = shell.kind === 'mortar' ? MORTAR_BLAST_DAMAGE : CANNON_BLAST_DAMAGE;
+    // Chunks this crater breaks are thrown out from the impact point.
+    this.debrisOrigin = new THREE.Vector3(impact.x, impact.y, impact.z);
     for (const { x, y, z, damage } of blastVoxelHits(impact, radius, power, (vx, vy, vz) => this.world.isSolid(vx, vy, vz), shell.velocity)) {
       this.world.damageVoxel(x, y, z, damage);
     }
+    this.debrisOrigin = null;
   }
 
   /** Start a wreck's three-minute clock at the moment it is destroyed, not when
@@ -4196,6 +4199,7 @@ export class Game {
     // Handle full init message
     this.networkClient.onMessage('init', (msg: any) => {
       this.localPlayerId = msg.playerId;
+      this.serverBetaRules = msg.betaRules === true;
       // Fresh session: drop any feedback left over from a previous server.
       this.killfeed = [];
       this.damageSources = [];
@@ -4540,15 +4544,27 @@ export class Game {
       }
     });
 
+    // A round is over: the server regenerated the map, and every client rebuilds
+    // it from the same procedural pass. Both sides run the same terrain function,
+    // so a finished match leaves no craters, holes or player builds behind and
+    // nothing has to be shipped over the socket.
+    this.networkClient.onMessage('worldReset', () => {
+      // Immediate: only the cells that were touched are rewritten (a few
+      // thousand, not the whole 640x640 map), and their chunks rebuild through
+      // the normal per-frame budget. `update(true)` here would re-mesh every
+      // chunk at once and stall the frame for seconds.
+      this.world.resetTerrain();
+      this.voxelDebris.clear();
+    });
+
     // Handle voxel changes from server
     this.networkClient.onMessage('voxelChanged', (msg: any) => {
       const { x, y, z, type, durability } = msg.change;
       const prevVoxel = this.world.getVoxel(x, y, z);
-      // `by` names the player or bot whose tool removed the block: your own dig
-      // is pulled into your body as chips, anyone else's leaves no debris.
+      // `by` names the player or bot whose tool removed the block: digging
+      // draws no debris at all, so any tagged removal is silent.
       const by = msg.change.by as string | undefined;
-      const mine = by === this.localPlayerId || this.isOwnSwing(x, y, z);
-      this.debrisMode = mine ? 'suck' : by === undefined ? 'fall' : 'none';
+      this.debrisMode = by === undefined ? 'fall' : 'none';
       this.world.setVoxel(x, y, z, type, durability);
       this.debrisMode = 'fall';
       
@@ -5206,7 +5222,7 @@ export class Game {
   private releaseUnplaceableLocalBlueprints(): void {
     const held = this.craftedSlots.filter((entry): entry is EmplacementKind => entry !== null);
     for (const kind of new Set(held)) {
-      const limit = emplacementTeamLimit(kind, this.betaDev);
+      const limit = emplacementTeamLimit(kind, this.betaRules);
       const built = this.localEmplacements
         .filter(entry => !entry.wreck && entry.team === this.playerTeam && entry.kind === kind).length;
       let excess = built + this.craftedSlots.filter(entry => entry === kind).length - limit;
@@ -6619,11 +6635,15 @@ export class Game {
     
     if (hit) {
       if (this.gameMode === 'online') {
-        this.rememberSwing(hit.voxelPos);
         this.networkClient?.sendUseTool('pickaxe', { x: hit.voxelPos.x, y: hit.voxelPos.y, z: hit.voxelPos.z });
       } else {
-        this.debrisMode = 'suck';
-        const result = this.world.damageVoxel(hit.voxelPos.x, hit.voxelPos.y, hit.voxelPos.z, 3);
+        // Tools never draw debris and never collapse: a dig takes the block it
+        // struck and leaves no chip and no falling neighbour. This is every
+        // mode's rule now, not a Beta experiment, so a tunnel keeps its walls.
+        this.debrisMode = 'none';
+        const result = this.world.damageVoxel(
+          hit.voxelPos.x, hit.voxelPos.y, hit.voxelPos.z, 3, false,
+        );
         this.debrisMode = 'fall';
         if (result.destroyed) {
           this.inventory++;
@@ -6648,21 +6668,21 @@ export class Game {
       const vz = hit.voxelPos.z;
       
       if (this.gameMode === 'online') {
-        this.rememberSwing({ x: vx, y: vy, z: vz }, { x: vx, y: vy - 1, z: vz });
         this.networkClient?.sendUseTool('spade', { x: vx, y: vy, z: vz });
         return;
       }
 
-      // Dig the target voxel (and the one below for the trench): the chips are
-      // sucked into the player, unlike combat damage which drops them.
-      this.debrisMode = 'suck';
-      const result1 = this.world.damageVoxel(vx, vy, vz, 3);
+      // Dig the target voxel (and the one below for the trench). Tools draw no
+      // debris, and neither dig collapses neighbours in any mode — the trench is
+      // exactly the two cells dug.
+      this.debrisMode = 'none';
+      const result1 = this.world.damageVoxel(vx, vy, vz, 3, false);
       if (result1.destroyed) {
         this.inventory++;
       }
       
       // Destroy voxel below for trench effect
-      const result2 = this.world.damageVoxel(vx, vy - 1, vz, 3);
+      const result2 = this.world.damageVoxel(vx, vy - 1, vz, 3, false);
       this.debrisMode = 'fall';
       if (result2.destroyed) {
         this.inventory++;
@@ -7254,7 +7274,7 @@ export class Game {
     // The underground is generated on demand, so keep the columns around the
     // player loaded: a shaft always has stone walls and a floor under it.
     this.world.prepareDeepAt(this.player.position.x, this.player.position.z);
-    this.voxelDebris.update(dt, this.player.camera.position, this.player.position, this.groundAt);
+    this.voxelDebris.update(dt, this.player.camera.position, this.groundAt);
     this.ragdolls.update(dt, this.groundAt);
     // Offline matches drive their own jeeps; a connected server stays the owner.
     if (this.gameMode !== 'online') {
@@ -7264,7 +7284,7 @@ export class Game {
     this.updateDismantle();
     // Beta: the hull you ride inside must not fill your own view. The driver has
     // a chase camera outside it; the passenger sits in the cockpit.
-    const rideHull = this.betaDev && seatedPassenger ? seatedPassenger.mesh : null;
+    const rideHull = seatedPassenger ? seatedPassenger.mesh : null;
     for (const { state, mesh, wheels } of this.jeeps.values()) {
       mesh.position.lerp(new THREE.Vector3(state.position.x, state.position.y, state.position.z), Math.min(dt * 14, 1));
       const delta = Math.atan2(Math.sin(state.yaw - mesh.rotation.y), Math.cos(state.yaw - mesh.rotation.y));
@@ -7275,7 +7295,7 @@ export class Game {
       // the other way.
       const roll = (state.speed / JEEP_WHEEL_RADIUS) * dt;
       for (const wheel of wheels) wheel.rotation.x -= roll;
-      if (this.betaDev) mesh.visible = mesh !== rideHull;
+      mesh.visible = mesh !== rideHull;
     }
 
     if (this.benchMenuOpen && (!this.benchOpen || this.isSpectating || this.player.isDead || this.drivingJeepId)) {
@@ -7294,6 +7314,8 @@ export class Game {
     // arc and landing ring stay in view.
     for (const [id, mesh] of this.emplacementMeshes) mesh.visible = id !== this.mountedEmplacementId;
     this.world.update();
+    // Fog ends at 400: anything past it is drawn entirely in fog colour.
+    this.world.cull(this.player.camera.position.x, this.player.camera.position.z, WORLD_RENDER_RADIUS);
     for (const smoke of this.wreckSmoke.values()) smoke.update(dt);
 
     // Continuous fire for SMG and tools while holding the LEFT mouse button.
@@ -7832,7 +7854,11 @@ export class Game {
       this.pingMs = 0;
     }
 
-    this.emitState();
+    this.stateEmitTimer -= dt;
+    if (this.stateEmitTimer <= 0) {
+      this.stateEmitTimer = 0.1;
+      this.emitState();
+    }
     this.updateEmplacementFlashes(performance.now());
     this.renderer.render(this.scene, this.player.camera);
   };
@@ -9420,7 +9446,7 @@ export class Game {
         teamBlueprints,
         blueprintCatalogue: this.blueprintCatalogue,
         benchMenuOpen: this.benchMenuOpen,
-        betaDev: this.betaDev,
+        betaDev: this.betaRules,
         teamBuildCounts,
         benchFeedback: this.benchMenuOpen ? this.benchFeedback : '',
         manningEmplacement: Boolean(this.mountedEmplacementId),

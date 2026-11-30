@@ -47,15 +47,33 @@ export class ServerWorld {
   public serverTime: number = 0;
 
   constructor() {
+    this.buildTerrain();
+    console.log('Server world initialized');
+  }
+
+  /** The pristine map: procedural terrain plus the levelled workshop pads.
+   *  Boot and the between-rounds reset both go through here. */
+  private buildTerrain(): void {
     this.isGeneratingTerrain = true;
     this.generateTerrain();
     this.levelWorkshopSites();
     this.isGeneratingTerrain = false;
-    console.log('Server world initialized');
   }
 
   updateTime(dt: number): void {
     this.serverTime += dt;
+  }
+
+  /** Rebuild the map from the pristine procedural pass. Called when a round
+   *  ends: every account's builds, every crater and every chipped block lives in
+   *  `types`/`voxelObjects`, so clearing both and re-running generation gives
+   *  the next round the same map the server booted with — while the process,
+   *  its sockets and every connected session stay up. */
+  resetTerrain(): void {
+    this.types.fill(VOXEL_AIR);
+    this.voxelObjects.clear();
+    this.modifiedVoxels.clear();
+    this.buildTerrain();
   }
 
   /** Flat index into `types`, or -1 for a cell outside the stored window. */

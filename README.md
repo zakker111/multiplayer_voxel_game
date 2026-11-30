@@ -61,9 +61,9 @@ A high-performance, full-stack 3D voxel first-person shooter with Red vs Blue Ca
 
 ## 🚀 Run it on your own computer
 
-**Prerequisite:** [Node.js 26+](https://nodejs.org) — the version in `package.json`'s
-`engines` field and the one CI and the Dockerfile pin. Nothing else: the launcher
-installs the rest.
+**Prerequisite:** [Node.js 24+](https://nodejs.org) — the floor in `package.json`'s
+`engines` field. CI and the Dockerfile pin 26, the version the project is tested
+on. Nothing else: the launcher installs the rest.
 
 ### One click
 

@@ -23,6 +23,11 @@ export const VOXEL_SIZE = 1;
 export interface VoxelData {
   type: number;
   durability: number;
+  /** Cell coordinates, stored with the voxel so a chunk rebuild never has to
+   *  re-parse the map key (that was thousands of string splits per edit). */
+  x: number;
+  y: number;
+  z: number;
 }
 
 interface Chunk {
@@ -33,7 +38,10 @@ interface Chunk {
   maxX: number;
   minZ: number;
   maxZ: number;
-  voxelIndices: Map<string, number>; // Fast lookup: voxel key -> instance index
+  /** Voxel key -> the face instances drawn for it (one per exposed side). */
+  voxelIndices: Map<string, number[]>;
+  /** Instance slots allocated on the mesh, so an edit can rewrite it in place. */
+  capacity?: number;
 }
 
 export class VoxelWorld {
@@ -44,14 +52,33 @@ export class VoxelWorld {
    *  simulation depends on it. */
   onVoxelDestroyed: ((x: number, y: number, z: number, type: number) => void) | null = null;
   
-  private static sharedGeometry: THREE.BoxGeometry | null = null;
+  private static sharedGeometry: THREE.BufferGeometry | null = null;
   private static sharedMaterial: THREE.MeshLambertMaterial | null = null;
+  /** One rotation per face, mapping the plane's +Z normal to +X, -X, +Y, -Y,
+   *  +Z, -Z (in that order, matching FACE_OFFSETS). */
+  private static faceQuats: THREE.Quaternion[] | null = null;
 
   constructor() {
     this.mesh = new THREE.Group();
     
     if (!VoxelWorld.sharedGeometry) {
-      VoxelWorld.sharedGeometry = new THREE.BoxGeometry(VOXEL_SIZE, VOXEL_SIZE, VOXEL_SIZE);
+      // A single face, not a cube: chunk meshing instances one quad per exposed
+      // side, so a block buried on five sides costs 2 triangles instead of 12.
+      VoxelWorld.sharedGeometry = new THREE.PlaneGeometry(VOXEL_SIZE, VOXEL_SIZE);
+    }
+    if (!VoxelWorld.faceQuats) {
+      const axisAngle = (axis: THREE.Vector3, angle: number) =>
+        new THREE.Quaternion().setFromAxisAngle(axis, angle);
+      const ax = new THREE.Vector3(1, 0, 0);
+      const ay = new THREE.Vector3(0, 1, 0);
+      VoxelWorld.faceQuats = [
+        axisAngle(ay, Math.PI / 2), // +X
+        axisAngle(ay, -Math.PI / 2), // -X
+        axisAngle(ax, -Math.PI / 2), // +Y
+        axisAngle(ax, Math.PI / 2), // -Y
+        new THREE.Quaternion(), // +Z
+        axisAngle(ay, Math.PI), // -Z
+      ];
     }
     if (!VoxelWorld.sharedMaterial) {
       // Use white material color so instance colors show through correctly
@@ -124,6 +151,9 @@ export class VoxelWorld {
    *  lazy generation never puts a block back into a hole somebody opened. */
   private readonly editedCells = new Set<string>();
   private generatingColumn = false;
+  /** True while a round reset rewrites cells: restoring terrain must not spawn
+   *  debris for the blocks it puts back or takes away. */
+  private resetting = false;
 
   /** Fill one column down to the bedrock floor. The client only needs the
    *  blocks somebody can actually reach, so load-time generation stops three
@@ -158,6 +188,42 @@ export class VoxelWorld {
     }
   }
 
+  /** Put the map back the way generation made it when a round ends.
+   *
+   *  The server resets its own terrain and sends `worldReset`; both sides run the
+   *  same procedural pass, so nothing has to be shipped. Regenerating the whole
+   *  640x640 map here cost ~2.4 s of main thread — a freeze at every round change
+   *  — while the untouched terrain is by definition still correct. Only the cells
+   *  somebody wrote (`editedCells`: digs, builds, chip damage, server echoes) are
+   *  restored, which is O(edits) and typically a few thousand cells. Dirty chunks
+   *  then rebuild through the normal per-frame budget instead of all at once. */
+  resetTerrain(): void {
+    if (this.editedCells.size === 0) return;
+    this.resetting = true;
+    for (const key of this.editedCells) {
+      const parts = key.split(',');
+      const x = +parts[0];
+      const y = +parts[1];
+      const z = +parts[2];
+      const height = GROUND_LEVEL + Math.floor(Math.sin(x * 0.1) * Math.cos(z * 0.1) * 2);
+      const type = y > height
+        ? VOXEL_AIR
+        : y === height
+          ? VOXEL_GRASS
+          : y >= height - 2
+            ? VOXEL_DIRT
+            : VOXEL_STONE;
+      const existing = this.getVoxel(x, y, z);
+      if ((existing?.type ?? VOXEL_AIR) === type) continue;
+      this.setVoxel(x, y, z, type, VOXEL_MAX_DURABILITY);
+    }
+    this.resetting = false;
+    this.editedCells.clear();
+    // Columns that were only ever partly generated may be refilled now that
+    // their cells are pristine again.
+    this.fullColumns.clear();
+  }
+
   getVoxel(x: number, y: number, z: number): VoxelData | null {
     const chunk = this.chunks.get(this.getChunkKey(x, z));
     if (!chunk) return null;
@@ -172,11 +238,11 @@ export class VoxelWorld {
     if (type === VOXEL_AIR) {
       const previous = chunk.voxels.get(key);
       chunk.voxels.delete(key);
-      if (previous && previous.type !== VOXEL_AIR && !this.generatingColumn) {
+      if (previous && previous.type !== VOXEL_AIR && !this.generatingColumn && !this.resetting) {
         this.onVoxelDestroyed?.(x, y, z, previous.type);
       }
     } else {
-      chunk.voxels.set(key, { type, durability });
+      chunk.voxels.set(key, { type, durability, x, y, z });
     }
     
     chunk.dirty = true;
@@ -286,7 +352,7 @@ export class VoxelWorld {
     if (y > GROUND_LEVEL) {
       const chunk = this.getOrCreateChunk(x, z);
       const key = this.key(x, y, z);
-      chunk.voxels.set(key, { type: VOXEL_BUILT, durability: VOXEL_MAX_DURABILITY });
+      chunk.voxels.set(key, { type: VOXEL_BUILT, durability: VOXEL_MAX_DURABILITY, x, y, z });
       const supported = this.hasSupport(x, y, z, 12);
       chunk.voxels.delete(key);
       if (!supported) {
@@ -297,7 +363,13 @@ export class VoxelWorld {
     return true;
   }
 
-  damageVoxel(x: number, y: number, z: number, damage: number): { destroyed: boolean; collapsed: number; collapsedVoxels: Array<{ x: number; y: number; z: number; type: number }> } {
+  /** Damage a cell, removing it once the damage finishes it. `collapse` decides
+   *  whether unsupported neighbours come down with it: gunfire and shells leave
+   *  it on, while a tool passes false so a dig removes only the cell it struck
+   *  and nothing above or beside it falls. */
+  damageVoxel(
+    x: number, y: number, z: number, damage: number, collapse = true,
+  ): { destroyed: boolean; collapsed: number; collapsedVoxels: Array<{ x: number; y: number; z: number; type: number }> } {
     const v = this.getVoxel(x, y, z);
     if (!v) return { destroyed: false, collapsed: 0, collapsedVoxels: [] };
     
@@ -305,6 +377,7 @@ export class VoxelWorld {
     
     if (v.durability <= VOXEL_DURABILITY_EPSILON) {
       this.setVoxel(x, y, z, VOXEL_AIR);
+      if (!collapse) return { destroyed: true, collapsed: 0, collapsedVoxels: [] };
       // Pass coordinates for localized collapse detection
       const collapseResult = this.collapseDisconnected(x, y, z);
       return { destroyed: true, collapsed: collapseResult.count, collapsedVoxels: collapseResult.voxels };
@@ -481,11 +554,11 @@ export class VoxelWorld {
     if (!chunk || !chunk.mesh) return;
 
     const key = this.key(x, y, z);
-    const index = chunk.voxelIndices.get(key);
-    if (index === undefined) return;
+    const indices = chunk.voxelIndices.get(key);
+    if (!indices) return;
 
     const color = this.getColorWithDurability(type, durability);
-    chunk.mesh.setColorAt(index, color);
+    for (const index of indices) chunk.mesh.setColorAt(index, color);
     if (chunk.mesh.instanceColor) {
       chunk.mesh.instanceColor.needsUpdate = true;
     }
@@ -495,78 +568,135 @@ export class VoxelWorld {
     const chunk = this.chunks.get(key);
     if (!chunk) return;
 
-    // Remove old mesh
-    if (chunk.mesh) {
-      this.mesh.remove(chunk.mesh);
-      chunk.mesh.dispose();
-      chunk.mesh = null;
-    }
     chunk.voxelIndices.clear();
 
-    // Collect exposed voxels - ONLY from this chunk's local storage
-    const positions: { x: number; y: number; z: number; type: number; durability: number; key: string }[] = [];
+    // Only faces that touch air are drawn. A surface block used to submit all
+    // six sides of a cube even with five of them buried in the ground, and that
+    // is where the frame's triangles went: on an integrated GPU, halving the
+    // distant terrain cost was the difference between ~45 and 60 fps. Each
+    // exposed side is one instanced quad.
+    //
+    // The exposure test is why a rebuild used to cost ~11 ms: every voxel and
+    // each of its neighbours built an `"x,y,z"` string for the world map. Pack
+    // the chunk's own cells into integer keys once, so an interior voxel is six
+    // Set lookups; only cells on the chunk border fall back to the world.
+    const width = chunk.maxX - chunk.minX + 1;
+    const depth = chunk.maxZ - chunk.minZ + 1;
+    const packed = new Set<number>();
+    for (const v of chunk.voxels.values()) {
+      packed.add(((v.x - chunk.minX) * depth + (v.z - chunk.minZ)) * 512 + (v.y + 128));
+    }
+    const solidAt = (x: number, y: number, z: number): boolean => {
+      const lx = x - chunk.minX;
+      const lz = z - chunk.minZ;
+      const ly = y + 128;
+      if (lx >= 0 && lx < width && lz >= 0 && lz < depth && ly >= 0 && ly < 512) {
+        return packed.has((lx * depth + lz) * 512 + ly);
+      }
+      return this.isSolid(x, y, z);
+    };
+
+    const faces: Array<{ x: number; y: number; z: number; face: number; type: number; durability: number; key: string }> = [];
 
     for (const [voxelKey, v] of chunk.voxels) {
-      const parts = voxelKey.split(',');
-      const x = parseInt(parts[0]);
-      const y = parseInt(parts[1]);
-      const z = parseInt(parts[2]);
+      const x = v.x, y = v.y, z = v.z;
 
-      // Check if exposed (has at least one air neighbor)
-      const exposed = !this.isSolid(x + 1, y, z) || !this.isSolid(x - 1, y, z) ||
-        !this.isSolid(x, y + 1, z) || !this.isSolid(x, y - 1, z) ||
-        !this.isSolid(x, y, z + 1) || !this.isSolid(x, y, z - 1);
+      // Six lookups, reused for both the buried test and which faces to emit.
+      const solidPX = solidAt(x + 1, y, z);
+      const solidNX = solidAt(x - 1, y, z);
+      const solidPY = solidAt(x, y + 1, z);
+      const solidNY = solidAt(x, y - 1, z);
+      const solidPZ = solidAt(x, y, z + 1);
+      const solidNZ = solidAt(x, y, z - 1);
+      if (solidPX && solidNX && solidPY && solidNY && solidPZ && solidNZ) continue;
 
-      if (!exposed) continue;
-
-      positions.push({ x, y, z, type: v.type, durability: v.durability, key: voxelKey });
+      const type = v.type;
+      const durability = v.durability;
+      if (!solidPX) faces.push({ x, y, z, face: 0, type, durability, key: voxelKey });
+      if (!solidNX) faces.push({ x, y, z, face: 1, type, durability, key: voxelKey });
+      if (!solidPY) faces.push({ x, y, z, face: 2, type, durability, key: voxelKey });
+      if (!solidNY) faces.push({ x, y, z, face: 3, type, durability, key: voxelKey });
+      if (!solidPZ) faces.push({ x, y, z, face: 4, type, durability, key: voxelKey });
+      if (!solidNZ) faces.push({ x, y, z, face: 5, type, durability, key: voxelKey });
     }
 
-    if (positions.length === 0) return;
+    if (faces.length === 0) {
+      if (chunk.mesh) {
+        this.mesh.remove(chunk.mesh);
+        chunk.mesh.dispose();
+        chunk.mesh = null;
+        chunk.capacity = 0;
+      }
+      return;
+    }
 
-    // Create InstancedMesh for this chunk
-    const mesh = new THREE.InstancedMesh(
-      VoxelWorld.sharedGeometry!,
-      VoxelWorld.sharedMaterial!,
-      positions.length
-    );
+    // Reuse this chunk's instance buffers across edits. Re-creating an
+    // InstancedMesh for every broken block allocated and uploaded fresh
+    // buffers, which read as a hitch on each dig; the mesh is only replaced
+    // when it has to grow, and even then with some slack.
+    let mesh = chunk.mesh;
+    if (mesh && (chunk.capacity ?? 0) < faces.length) {
+      this.mesh.remove(mesh);
+      mesh.dispose();
+      mesh = null;
+      chunk.mesh = null;
+    }
+    if (!mesh) {
+      const capacity = faces.length + 64;
+      mesh = new THREE.InstancedMesh(
+        VoxelWorld.sharedGeometry!,
+        VoxelWorld.sharedMaterial!,
+        capacity,
+      );
+      mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      mesh.castShadow = false;
+      mesh.receiveShadow = true;
+      // A chunk never moves: skip the per-frame world-matrix rebuild for it.
+      mesh.matrixAutoUpdate = false;
+      chunk.capacity = capacity;
+      chunk.mesh = mesh;
+      this.mesh.add(mesh);
+    }
+    mesh.count = faces.length;
 
+    const quats = VoxelWorld.faceQuats!;
     const matrix = new THREE.Matrix4();
+    const position = new THREE.Vector3();
+    const unit = new THREE.Vector3(1, 1, 1);
     const color = new THREE.Color();
 
-    for (let i = 0; i < positions.length; i++) {
-      const p = positions[i];
-      matrix.setPosition(p.x, p.y, p.z);
+    for (let i = 0; i < faces.length; i++) {
+      const f = faces[i];
+      // Half a block out along the face normal: the quad sits in the gap
+      // between this cell and the air cell beside it.
+      position.set(
+        f.x + (f.face === 0 ? 0.5 : f.face === 1 ? -0.5 : 0),
+        f.y + (f.face === 2 ? 0.5 : f.face === 3 ? -0.5 : 0),
+        f.z + (f.face === 4 ? 0.5 : f.face === 5 ? -0.5 : 0),
+      );
+      matrix.compose(position, quats[f.face], unit);
       mesh.setMatrixAt(i, matrix);
 
-      color.copy(this.getColorWithDurability(p.type, p.durability));
+      // Durability darkens the block; computed inline to keep a rebuild free of
+      // one Color allocation per voxel.
+      const base = this.getBaseColor(f.type);
+      const factor = f.durability / VOXEL_MAX_DURABILITY;
+      color.setRGB(
+        ((base >> 16) & 0xFF) / 255 * factor,
+        ((base >> 8) & 0xFF) / 255 * factor,
+        (base & 0xFF) / 255 * factor,
+      );
       mesh.setColorAt(i, color);
 
-      // Store index for fast color updates
-      chunk.voxelIndices.set(p.key, i);
+      const list = chunk.voxelIndices.get(f.key);
+      if (list) list.push(i);
+      else chunk.voxelIndices.set(f.key, [i]);
     }
 
     mesh.instanceMatrix.needsUpdate = true;
-    // Force instance color buffer to be created and updated
-    if (mesh.instanceColor) {
-      mesh.instanceColor.needsUpdate = true;
-    } else {
-      // If instanceColor doesn't exist yet, we need to initialize it
-      const colors = new Float32Array(positions.length * 3);
-      for (let i = 0; i < positions.length; i++) {
-        const p = positions[i];
-        const c = this.getColorWithDurability(p.type, p.durability);
-        colors[i * 3] = c.r;
-        colors[i * 3 + 1] = c.g;
-        colors[i * 3 + 2] = c.b;
-      }
-      mesh.instanceColor = new THREE.InstancedBufferAttribute(colors, 3);
-    }
-    mesh.castShadow = false;
-    mesh.receiveShadow = true;
-
-    chunk.mesh = mesh;
-    this.mesh.add(mesh);
+    if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+    // Frustum culling uses the instance extents, so they must follow the edit.
+    mesh.computeBoundingSphere();
   }
 
   private rebuildAllChunks(): void {
@@ -576,11 +706,29 @@ export class VoxelWorld {
     }
   }
 
+  /** Draw only the chunks inside the fog: past its far plane a chunk is drawn
+   *  entirely in fog colour, so the draw is pure waste. Hundreds of chunk meshes
+   *  and millions of triangles used to be submitted every frame from one end of
+   *  the map to the other. One distance test per chunk, centre to camera. */
+  cull(x: number, z: number, radius: number): void {
+    const r2 = radius * radius;
+    for (const chunk of this.chunks.values()) {
+      const mesh = chunk.mesh;
+      if (!mesh) continue;
+      const dx = (chunk.minX + chunk.maxX) / 2 - x;
+      const dz = (chunk.minZ + chunk.maxZ) / 2 - z;
+      mesh.visible = dx * dx + dz * dz <= r2;
+    }
+  }
+
   // Call once per frame to handle deferred rebuilds
   update(forceAll: boolean = false): void {
-    // Rebuild dirty chunks (up to 8 per frame, or all if forceAll is true)
+    // Rebuild dirty chunks (up to 4 per frame, or all if forceAll is true).
+    // Each rebuild re-meshes a whole chunk, so a bigger burst is a visible
+    // hitch on the frame that runs it; four keeps the spike short and still
+    // catches up within a couple of frames after a big crater.
     let rebuilt = 0;
-    const maxRebuild = forceAll ? 9999 : 8;
+    const maxRebuild = forceAll ? 9999 : 4;
     for (const [key, chunk] of this.chunks) {
       if (chunk.dirty && (forceAll || rebuilt < maxRebuild)) {
         this.rebuildChunk(key);

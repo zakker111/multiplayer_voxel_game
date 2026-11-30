@@ -2585,6 +2585,12 @@ export class ServerGame {
     this.broadcastJeeps();
     this.workshopStock = { red: WORKSHOP_START_STOCK, blue: WORKSHOP_START_STOCK };
     this.broadcastWorkshops();
+    // The map is part of the round: every hole, crater and player build from the
+    // finished match is wiped so the next one starts on virgin terrain. The
+    // server, its sockets and every session stay up; clients rebuild the same
+    // procedural terrain locally when they get `worldReset`.
+    this.world.resetTerrain();
+    this.broadcast({ type: 'worldReset' });
     this.resetPlayersForRound();
     this.broadcastRound();
     audit.info(`round ${this.roundNumber} started — ${Math.round(this.roundSeconds / 60)} minute round`);
@@ -3120,6 +3126,10 @@ export class ServerGame {
       // The HUD's income line reads this rather than the compiled-in default, so
       // a host that tunes WORKSHOP_INCOME_PER_SECOND sees the truth.
       workshopIncomePerSecond: this.workshopIncomeRate,
+      // The ruleset lives on the server: a host running beta rules gives the
+      // ammo cache and the four-per-team caps to every client, whatever mode the
+      // page opened in.
+      betaRules: this.betaDev,
       voxelChanges: this.world.getModifiedVoxels(),
       // Full authoritative flag snapshot so late joiners see flags that were
       // picked up / dropped / captured BEFORE they connected (events alone
@@ -4003,8 +4013,8 @@ export class ServerGame {
       }
       
       const voxel = this.world.getVoxel(x, y, z);
-      // `by` names the miner: their own client sucks the chips in, everyone
-      // else draws nothing for digging.
+      // `by` names the miner: their own client drops a chip for the block,
+      // everyone else draws nothing for digging.
       this.broadcast({
         type: 'voxelChanged',
         change: {
@@ -4017,14 +4027,9 @@ export class ServerGame {
         },
       });
       
-      // Check for collapse
-      const collapsed = this.world.collapseDisconnected(x, y, z);
-      for (const change of collapsed) {
-        this.broadcast({
-          type: 'voxelChanged',
-          change: { ...change, by: playerId },
-        });
-      }
+      // A tool takes exactly the cell it struck and never drops the wall above
+      // it: no collapse for a pickaxe or spade, in any mode, so a tunnel keeps
+      // its shape. Gunfire and shells still collapse.
     } else {
       const voxel = this.world.getVoxel(x, y, z);
       if (voxel) {
@@ -4038,6 +4043,27 @@ export class ServerGame {
             durability: voxel.durability,
             by: playerId,
           },
+        });
+      }
+    }
+
+    // The spade is the trenching tool: the cell under the one dug goes with it,
+    // exactly as the offline path digs it. The pickaxe is the gathering tool and
+    // takes only the cell it hit — the trench never applies to it.
+    if (tool === 'spade' && !isWorkshopProtectedCell(x, z)) {
+      const belowY = y - 1;
+      const broke = this.world.damageVoxel(x, belowY, z, toolData.damage);
+      const below = this.world.getVoxel(x, belowY, z);
+      if (below && below.type !== VOXEL_AIR) {
+        // Cracked but not through: the same partial-durability echo as above.
+        this.broadcast({
+          type: 'voxelChanged',
+          change: { x, y: belowY, z, type: below.type, durability: below.durability, by: playerId },
+        });
+      } else if (broke) {
+        this.broadcast({
+          type: 'voxelChanged',
+          change: { x, y: belowY, z, type: VOXEL_AIR, durability: 0, by: playerId },
         });
       }
     }
