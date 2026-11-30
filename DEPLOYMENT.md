@@ -118,6 +118,17 @@ prints the shutdown summary.
    25 MB of history). A systemd **user** timer runs the same script every 10
    minutes, so it needs no root:
    `systemctl --user enable --now voxel-logrotate.timer`.
+8. **One link that survives an IP change.** A home line's public address changes
+   on reconnect, so `http://<ip>:3333` stops working as a shared link. Create a
+   free [DuckDNS](https://www.duckdns.org) subdomain, then keep it current with
+   `npm run ddns`: it detects the current public IPv4 and refreshes the A record
+   with one HTTPS GET, printing a line only when the address actually changes.
+   `voxel-ddns.timer` runs it every five minutes as your user (no root) and reads
+   the token from `~/.config/voxel-fps/ddns.env` (`DUCKDNS_DOMAIN`,
+   `DUCKDNS_TOKEN`, `chmod 600`), so the secret never enters the repo. Players
+   then join at `http://<subname>.duckdns.org:3333`, and
+   `npm run port-check -- <subname>.duckdns.org:3333` proves the name resolves
+   and the forward still works.
 
 For a server that must survive logouts and reboots, use Option 4 (VPS +
 PM2/Nginx); the PM2 boot hook needs root, which is why this option stops at a

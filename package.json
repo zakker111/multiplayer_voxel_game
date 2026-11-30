@@ -29,7 +29,8 @@
     "verify:live": "node scripts/verify-deploy.mjs",
     "port-check": "node scripts/port-check.mjs",
     "rotate:logs": "node scripts/rotate-logs.mjs",
-    "who": "node scripts/who.mjs"
+    "who": "node scripts/who.mjs",
+    "ddns": "node scripts/ddns.mjs"
   },
   "dependencies": {
     "express": "^5.2.1",
