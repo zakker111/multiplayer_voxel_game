@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { VoxelWorld, VOXEL_BUILT, VOXEL_SIZE, WORLD_SIZE, CHUNK_SIZE } from './world';
 import { VoxelDebrisSystem } from './voxelDebris';
+import { RagdollSystem } from './ragdoll';
 import { Player } from './player';
 import { vehicleClear, vehicleExitSpot, vehicleGround, vehicleRectsOverlap, type ClearanceBodies } from '../shared/vehiclePhysics';
 import { SoundManager } from './sounds';
@@ -757,6 +758,22 @@ export class Game {
   private impactBursts: ImpactBurst[] = [];
   /** Visual-only falling blocks: see voxelDebris.ts. */
   private readonly voxelDebris: VoxelDebrisSystem;
+  /** Visual-only death bodies: see ragdoll.ts. A dying body is cloned, thrown,
+   *  tipped over and left lying for a few seconds. */
+  private readonly ragdolls: RagdollSystem;
+  /** Ground height under a point, shared by the cosmetic systems (debris that
+   *  is thrown sideways, ragdolls that land where they fell). */
+  private readonly groundAt: (x: number, z: number) => number;
+  /** How removals being applied right now are drawn: combat damage falls to
+   *  the ground, the player's own digging is sucked into them, and other
+   *  players'/bots' digging stays silent. Set around the removal and put back
+   *  to 'fall' immediately after. */
+  private debrisMode: 'fall' | 'suck' | 'none' = 'fall';
+  /** Cells the local player just swung a tool at, and when that stops counting.
+   *  Their removal is the player's own dig even when the server does not name
+   *  the miner, so the chips always fly into the body instead of the floor. */
+  private swingCells: string[] = [];
+  private swingUntil = 0;
   private readonly impactFlashGeometry = new THREE.SphereGeometry(0.26, 6, 4);
   private readonly impactChipGeometry = new THREE.BoxGeometry(0.18, 0.18, 0.18);
   private readonly impactRingGeometry = new THREE.RingGeometry(0.22, 0.5, 14);
@@ -953,7 +970,9 @@ export class Game {
 
     this.world = new VoxelWorld();
     this.scene.add(this.world.mesh);
+    this.groundAt = (x, z) => this.world.getGroundHeight(x, z);
     this.voxelDebris = new VoxelDebrisSystem(this.scene);
+    this.ragdolls = new RagdollSystem(this.scene);
     // Cosmetic only: a block that leaves the world drops a chunk of itself for
     // a moment. Nothing in the simulation reads debris, so it blocks nothing.
     this.world.onVoxelDestroyed = (x, y, z, type) => this.spawnVoxelDebris(x, y, z, type);
@@ -2167,14 +2186,35 @@ export class Game {
     return true;
   }
 
+  /** Note the cells this swing removes (the spade digs two), so the echo from
+   *  the server is recognised as the player's own dig. */
+  private rememberSwing(...cells: Array<{ x: number; y: number; z: number }>): void {
+    this.swingCells = cells.map((cell) => `${cell.x},${cell.y},${cell.z}`);
+    this.swingUntil = performance.now() + 1500;
+  }
+
+  private isOwnSwing(x: number, y: number, z: number): boolean {
+    return performance.now() < this.swingUntil && this.swingCells.includes(`${x},${y},${z}`);
+  }
+
   /** Pop visual debris for a removed block. Visual only: debris lives outside
    *  the voxel world, so bullets, players and bots all pass straight through
    *  it. Nearby blocks only, which keeps the pool and the loop cheap. */
   private spawnVoxelDebris(x: number, y: number, z: number, type: number): void {
+    if (this.debrisMode === 'none') return;
     const dx = x + 0.5 - this.player.position.x;
     const dz = z + 0.5 - this.player.position.z;
     if (dx * dx + dz * dz > 45 * 45) return;
-    this.voxelDebris.spawn(x, y, z, type, this.world.getGroundHeight(x + 0.5, z + 0.5));
+    // Dev mode only (`?mode=beta`): a chunk broken by fire is thrown out of the
+    // wall — up, and on along the line the shot came in on — so a hit reads as
+    // a blast instead of a block dropping. Standard play keeps the plain fall.
+    const blast = this.betaDev && this.debrisMode === 'fall';
+    this.voxelDebris.spawn(
+      x, y, z, type,
+      this.world.getGroundHeight(x + 0.5, z + 0.5),
+      this.debrisMode === 'suck' ? 'suck' : blast ? 'blast' : 'fall',
+      blast ? this.player.camera.position : undefined,
+    );
   }
 
   /** One round from the manned build. The nest aims itself: yaw comes from the
@@ -2530,6 +2570,7 @@ export class Game {
     }
     bot.isDead = true;
     if (bot.nestId) this.releaseBotNest(bot, false);
+    this.ragdolls.spawn(bot.mesh, bot.position, bot.mesh.rotation.y);
     bot.mesh.visible = false;
     bot.respawnTimer = 4;
     if (bot.carryingFlag) {
@@ -4442,6 +4483,7 @@ export class Game {
       } else {
         const remote = this.remotePlayers.get(msg.playerId);
         if (remote) {
+          this.ragdolls.spawn(remote.mesh, remote.mesh.position, remote.mesh.rotation.y);
           remote.mesh.visible = false;
           remote.state.isDead = true;
           remote.state.hp = 0;
@@ -4502,7 +4544,13 @@ export class Game {
     this.networkClient.onMessage('voxelChanged', (msg: any) => {
       const { x, y, z, type, durability } = msg.change;
       const prevVoxel = this.world.getVoxel(x, y, z);
+      // `by` names the player or bot whose tool removed the block: your own dig
+      // is pulled into your body as chips, anyone else's leaves no debris.
+      const by = msg.change.by as string | undefined;
+      const mine = by === this.localPlayerId || this.isOwnSwing(x, y, z);
+      this.debrisMode = mine ? 'suck' : by === undefined ? 'fall' : 'none';
       this.world.setVoxel(x, y, z, type, durability);
+      this.debrisMode = 'fall';
       
       // If solid voxel with partial durability, update color immediately
       if (type !== 0 && durability < VOXEL_MAX_DURABILITY) {
@@ -5179,6 +5227,14 @@ export class Game {
   buyAmmo(): void {
     if (!this.benchOpen) { this.showBenchMessage('Stand at your blueprint bench to buy ammo'); return; }
     this.networkClient?.send({ type: 'craftAmmo' });
+  }
+
+  /** Distance from the player to their team's bench, or null before the
+   *  workshop state arrives. The bench is the only place a pouch is refilled. */
+  private benchMeters(): number | null {
+    if (!this.workshops) return null;
+    const bench = benchPosition(this.workshops[this.playerTeam].position);
+    return this.player.position.distanceTo(new THREE.Vector3(bench.x, bench.y, bench.z));
   }
 
   /** Buy one carried shell pack at the bench; R loads it beside a gun. */
@@ -6485,6 +6541,7 @@ export class Game {
 
       if (hitBot.hp <= 0) {
         hitBot.isDead = true;
+        this.ragdolls.spawn(hitBot.mesh, hitBot.position, hitBot.mesh.rotation.y);
         hitBot.mesh.visible = false;
         hitBot.respawnTimer = 4;
 
@@ -6562,9 +6619,12 @@ export class Game {
     
     if (hit) {
       if (this.gameMode === 'online') {
+        this.rememberSwing(hit.voxelPos);
         this.networkClient?.sendUseTool('pickaxe', { x: hit.voxelPos.x, y: hit.voxelPos.y, z: hit.voxelPos.z });
       } else {
+        this.debrisMode = 'suck';
         const result = this.world.damageVoxel(hit.voxelPos.x, hit.voxelPos.y, hit.voxelPos.z, 3);
+        this.debrisMode = 'fall';
         if (result.destroyed) {
           this.inventory++;
           this.sounds.pickaxeHit();
@@ -6588,11 +6648,14 @@ export class Game {
       const vz = hit.voxelPos.z;
       
       if (this.gameMode === 'online') {
+        this.rememberSwing({ x: vx, y: vy, z: vz }, { x: vx, y: vy - 1, z: vz });
         this.networkClient?.sendUseTool('spade', { x: vx, y: vy, z: vz });
         return;
       }
 
-      // Destroy target voxel
+      // Dig the target voxel (and the one below for the trench): the chips are
+      // sucked into the player, unlike combat damage which drops them.
+      this.debrisMode = 'suck';
       const result1 = this.world.damageVoxel(vx, vy, vz, 3);
       if (result1.destroyed) {
         this.inventory++;
@@ -6600,6 +6663,7 @@ export class Game {
       
       // Destroy voxel below for trench effect
       const result2 = this.world.damageVoxel(vx, vy - 1, vz, 3);
+      this.debrisMode = 'fall';
       if (result2.destroyed) {
         this.inventory++;
       }
@@ -6909,7 +6973,10 @@ export class Game {
     // The pouch is empty: no reload is possible until magazines are bought at
     // the bench. Offline practice keeps unlimited ammo.
     if (this.gameMode === 'online' && this.ammoReserve <= 0) {
-      this.showMessage('Out of ammo — buy magazines at your bench (B)');
+      const meters = this.benchMeters();
+      this.showMessage(
+        `Out of ammo — resupply at your bench${meters === null ? '' : ` (${Math.round(meters)} m away)`} · press B there`,
+      );
       return;
     }
     weapon.isReloading = true;
@@ -7187,7 +7254,8 @@ export class Game {
     // The underground is generated on demand, so keep the columns around the
     // player loaded: a shaft always has stone walls and a floor under it.
     this.world.prepareDeepAt(this.player.position.x, this.player.position.z);
-    this.voxelDebris.update(dt, this.player.camera.position);
+    this.voxelDebris.update(dt, this.player.camera.position, this.player.position, this.groundAt);
+    this.ragdolls.update(dt, this.groundAt);
     // Offline matches drive their own jeeps; a connected server stays the owner.
     if (this.gameMode !== 'online') {
       this.updateLocalVehicles(dt);
@@ -9054,6 +9122,7 @@ export class Game {
 
         if (target.bot.hp <= 0) {
           target.bot.isDead = true;
+          this.ragdolls.spawn(target.bot.mesh, target.bot.position, target.bot.mesh.rotation.y);
           target.bot.mesh.visible = false;
           target.bot.respawnTimer = 4;
 

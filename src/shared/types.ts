@@ -59,6 +59,10 @@ export interface VoxelChange {
   z: number;
   type: number;
   durability: number;
+  /** Player or bot id whose tool removed this block. Clients pull their own
+   *  tool removals into their body as chips and draw nothing for anyone else's;
+   *  absent for combat damage, which drops the block to the ground. */
+  by?: string;
 }
 
 export interface ChunkData {

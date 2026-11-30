@@ -558,8 +558,13 @@ function App() {
   // The bench's ammo row is the only place ammo is bought, so its two
   // conditions live here instead of being repeated through the markup.
   const ammoCost = gameState.ammoCost;
-  const canBuyAmmo = gameMode === 'online' && ammoCost !== null && gameState.workshopStock >= ammoCost;
-  const canBuyShellPack = gameMode === 'online'
+  // Gate on the session (`isOnline`, set by the game from the mode it actually
+  // runs) rather than the entry mode: Beta with a server URL folds into online
+  // play, and `gameMode === 'online'` hid the whole ammo row in that session —
+  // there was no way to buy a magazine at all.
+  const sessionOnline = !!gameState.isOnline;
+  const canBuyAmmo = sessionOnline && ammoCost !== null && gameState.workshopStock >= ammoCost;
+  const canBuyShellPack = sessionOnline
     && gameState.shellPacks < SHELL_PACK_LIMIT
     && gameState.workshopStock >= SHELL_PACK_COST;
   // The standard game's field systems (workshop, bench, jeeps, gun
@@ -1365,9 +1370,17 @@ function App() {
                       </span>
                       <span className="text-gray-500 text-sm">/ {gameState.magazineSize ?? 0}</span>
                     </div>
-                    {gameMode === 'online' && gameState.ammoCost !== null && (
+                    {sessionOnline && gameState.ammoCost !== null && (
                       <div className={`text-xs mt-0.5 ${gameState.ammoReserve <= 0 ? 'text-red-400' : 'text-gray-400'}`}>
                         Pouch <span className="font-mono text-gray-200">{gameState.ammoReserve}</span> rounds
+                      </div>
+                    )}
+                    {/* Dry: say where the resupply actually is. The bench sits
+                        beside the team workshop, which can be a long walk from
+                        the spawn, and nothing else refills a pouch. */}
+                    {sessionOnline && (gameState.currentAmmo ?? 0) === 0 && gameState.ammoReserve <= 0 && (
+                      <div className="text-xs mt-1 text-red-400">
+                        Out of ammo · bench {gameState.benchDistance != null ? `${Math.round(gameState.benchDistance)} m` : '…'} · press B there to buy
                       </div>
                     )}
                     {gameState.isReloading && (
@@ -1567,7 +1580,7 @@ function App() {
 
                       {/* Both buys spend the same bench stock the builds use;
                           shell packs are carried and loaded with R beside a gun. */}
-                      {gameMode === 'online' && (
+                      {sessionOnline && (
                         <>
                           <BenchBuyRow
                             label="Shell pack"

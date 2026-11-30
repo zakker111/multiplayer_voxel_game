@@ -14,10 +14,11 @@ const { VoxelDebrisSystem } = require('../dist/tests/voxelDebris.cjs');
 /** The system only calls scene.add(); a stub keeps three out of the test. */
 const scene = { add() {} };
 const view = { x: 0, y: 9, z: 0 };
+const player = { x: 0, y: 8, z: 0 };
 const DT = 1 / 60;
 
 const run = (system, seconds) => {
-  for (let t = 0; t < seconds; t += DT) system.update(DT, view);
+  for (let t = 0; t < seconds; t += DT) system.update(DT, view, player);
 };
 
 test('a destroyed block falls, rests for a couple of seconds, then disappears', () => {

@@ -2690,7 +2690,7 @@ export class ServerGame {
     bot.creditDugBlock();
     this.broadcast({
       type: 'voxelChanged',
-      change: { x, y, z, type: VOXEL_AIR, durability: 0 },
+      change: { x, y, z, type: VOXEL_AIR, durability: 0, by: botId },
     });
   }
 
@@ -3004,7 +3004,7 @@ export class ServerGame {
         task.nextMineAt = this.world.serverTime + TOOLS.pickaxe.cooldown;
         if (destroyed) {
           this.depositableBlocks.set(bot.id, carried + 1);
-          this.broadcast({ type: 'voxelChanged', change: { x: target.x, y: target.y, z: target.z, type: VOXEL_AIR, durability: 0 } });
+          this.broadcast({ type: 'voxelChanged', change: { x: target.x, y: target.y, z: target.z, type: VOXEL_AIR, durability: 0, by: bot.id } });
           task.target = carried + 1 >= BOT_LOGISTICS_CAPACITY ? { ...workshop } : null;
         }
       } else task.target = null;
@@ -4003,6 +4003,8 @@ export class ServerGame {
       }
       
       const voxel = this.world.getVoxel(x, y, z);
+      // `by` names the miner: their own client sucks the chips in, everyone
+      // else draws nothing for digging.
       this.broadcast({
         type: 'voxelChanged',
         change: {
@@ -4011,6 +4013,7 @@ export class ServerGame {
           z,
           type: voxel ? voxel.type : VOXEL_AIR,
           durability: voxel ? voxel.durability : 0,
+          by: playerId,
         },
       });
       
@@ -4019,7 +4022,7 @@ export class ServerGame {
       for (const change of collapsed) {
         this.broadcast({
           type: 'voxelChanged',
-          change,
+          change: { ...change, by: playerId },
         });
       }
     } else {
@@ -4033,6 +4036,7 @@ export class ServerGame {
             z,
             type: voxel.type,
             durability: voxel.durability,
+            by: playerId,
           },
         });
       }
