@@ -31,7 +31,8 @@
     "rotate:logs": "node scripts/rotate-logs.mjs",
     "who": "node scripts/who.mjs",
     "ddns": "node scripts/ddns.mjs",
-    "dashboard": "node scripts/dashboard.mjs"
+    "dashboard": "node scripts/dashboard.mjs",
+    "deploy": "node scripts/deploy.mjs"
   },
   "dependencies": {
     "express": "^5.2.1",

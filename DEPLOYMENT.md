@@ -135,6 +135,16 @@ prints the shutdown summary.
    `voxel-dashboard.service` keeps it running. It binds to loopback on purpose:
    the admin player list and the log are not for the internet, so set
    `HOST=0.0.0.0` only when the LAN genuinely needs it.
+10. **Deploy by pushing.** `voxel-deploy.timer` checks `origin/main` every minute
+    from a dedicated checkout (`~/voxel-fps-src`) and, when it has moved past the
+    last deployed commit, builds, runs `tsc --noEmit` and the test suite, swaps
+    the new `dist/` + scripts into `~/voxel-fps`, restarts the service and waits
+    for `/api/health`. A commit that fails the gate never reaches the running
+    game, and a build that does not come up is rolled back to the previous
+    `dist/` automatically; the last good commit and failures live in
+    `~/voxel-fps/logs/deploy-state.json`. Run it by hand with `npm run deploy`
+    (`--force` re-deploys the current commit), and watch it with
+    `journalctl --user -u voxel-deploy -f`.
 
 For a server that must survive logouts and reboots, use Option 4 (VPS +
 PM2/Nginx); the PM2 boot hook needs root, which is why this option stops at a
