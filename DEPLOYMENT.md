@@ -107,15 +107,16 @@ prints the shutdown summary.
 6. **Behind NAT with no port forward, or the page loads but players cannot
    join:** the client and the WebSocket share the port, so a proxy in front only
    has to pass `/ws` upgrades through — see the Nginx block in Option 4.
-7. **Keep the log from filling the disk.** `logs/server.log` (the app's own file)
-   already rotates at 5 MB and keeps one previous copy. The service's
-   stdout/stderr file `logs/systemd.log` has no such limit of its own, so
-   `npm run rotate:logs` rotates it: it copies the live file to
-   `logs/systemd.log.1` and then truncates it in place, which keeps the running
-   service writing through its already-open file descriptor — no restart, no
-   dropped players (`--max-bytes`, `--keep`, `--dry-run`, `--force` are
-   optional; defaults are 5 MB and 5 copies). A systemd **user** timer runs the
-   same script every 10 minutes, so it needs no root:
+7. **Keep the log from filling the disk.** The unit already sends stdout and
+   stderr to `logs/systemd.log`, which is where the app writes every line, and
+   it sets `LOG_FILE=` so the app does not also keep its own `logs/server.log`
+   copy — one file, counted once. `npm run rotate:logs` rotates it: it copies
+   the live file to `logs/systemd.log.1` and then truncates it in place, which
+   keeps the running service writing through its already-open file descriptor —
+   no restart, no dropped players (`--max-bytes`, `--keep`, `--dry-run`,
+   `--force` are optional; defaults are 5 MB per file and 5 copies, so at most
+   25 MB of history). A systemd **user** timer runs the same script every 10
+   minutes, so it needs no root:
    `systemctl --user enable --now voxel-logrotate.timer`.
 
 For a server that must survive logouts and reboots, use Option 4 (VPS +
