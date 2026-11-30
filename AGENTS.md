@@ -505,7 +505,7 @@ The single source of truth is `ClientMessage` in `src/shared/types.ts`.
 ```bash
 npm install
 npm run lint        # tsc --noEmit (client + server)
-npm test            # node --test tests/ — 413 regression tests (voxel rules, bots, rounds,
+npm test            # node --test tests/ — 414 regression tests (voxel rules, bots, rounds,
                     # workshop/jeep/logistics, spawn shield/regen, feedback, integrity,
                     # CTF telemetry, and a two-client WebSocket smoke test)
                     # (pretest bundles src/server/* and server.ts into dist/tests/ — the smoke

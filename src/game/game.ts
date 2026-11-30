@@ -659,7 +659,15 @@ export class Game {
   private ghostPosition: { x: number; y: number; z: number } | null = null;
   private ghostYaw = 0;
   private ghostValid = false;
+  /** Why the server refused the last ghost check, in its own words. Kept so a
+   *  click on a red ghost can say the reason instead of doing nothing. */
+  private ghostReason: string | null = null;
+  /** The reason already announced while aiming, so sweeping the ground does not
+   *  repeat the same line every preview tick. */
+  private ghostHintReason: string | null = null;
   private ghostRequestedAt = 0;
+  /** Last time a refused block placement was explained, in ms of performance.now. */
+  private buildHintAt = 0;
   private lastDriveInput = 0;
   private jeepBrake = false;
   lastActionTime: number = 0;
@@ -4555,6 +4563,7 @@ export class Game {
         this.ghostPosition = { x: msg.position.x, y: msg.position.y, z: msg.position.z };
         this.ghost.position.set(msg.position.x, msg.position.y, msg.position.z);
       }
+      this.setGhostReason(this.ghostValid ? null : (typeof msg.reason === 'string' ? msg.reason : null));
       this.tintGhost(this.ghostValid);
     });
     this.networkClient.onMessage('emplacementsUpdated', (msg: any) => {
@@ -5073,6 +5082,8 @@ export class Game {
       ? Math.atan2(-(enemyFlag.x - this.player.position.x), -(enemyFlag.z - this.player.position.z))
       : 0;
     this.ghostValid = false;
+    this.ghostReason = null;
+    this.ghostHintReason = null;
     this.ghostRequestedAt = 0;
     this.ghostMaterial = new THREE.MeshStandardMaterial({ color: 0xe04949, transparent: true, opacity: 0.45, depthWrite: false });
     this.ghost = this.createEmplacementMesh(kind, this.ghostMaterial);
@@ -5226,6 +5237,29 @@ export class Game {
     this.ghostMaterial = null;
     this.ghostPosition = null;
     this.ghostValid = false;
+    this.ghostReason = null;
+    this.ghostHintReason = null;
+  }
+
+  /** Hold the server's refusal reason and announce it once per new reason, so a
+   *  player aiming over illegal ground learns why before they click. */
+  private setGhostReason(reason: string | null): void {
+    this.ghostReason = reason;
+    if (!reason) {
+      this.ghostHintReason = null;
+      return;
+    }
+    if (reason === this.ghostHintReason) return;
+    this.ghostHintReason = reason;
+    this.showMessage(`Can't place: ${reason}`);
+  }
+
+  /** Explain a refused block placement, at most once a second. */
+  private buildHint(message: string): void {
+    const now = performance.now();
+    if (now - this.buildHintAt < 1000) return;
+    this.buildHintAt = now;
+    this.showMessage(message);
   }
 
   /** Blocky models for every build. Each armed one carries its gun on a pivot
@@ -5731,7 +5765,14 @@ export class Game {
     const kind = this.craftedSlots[this.blueprintIndex];
     if (!kind) return;
     const hit = this.world.raycast(this.player.camera.position.clone(), this.player.getAimDirection(), 8);
-    if (!hit) { this.ghost.visible = false; this.ghostValid = false; return; }
+    if (!hit) {
+      this.ghost.visible = false;
+      this.ghostValid = false;
+      // No spot under the crosshair: a click must not reuse the last position.
+      this.ghostPosition = null;
+      this.ghostReason = null;
+      return;
+    }
     const spot = { x: Math.round(hit.voxelPos.x), y: Math.round(hit.voxelPos.y) + 1, z: Math.round(hit.voxelPos.z) };
     this.ghostPosition = spot;
     this.ghost.position.set(spot.x, spot.y, spot.z);
@@ -5751,15 +5792,24 @@ export class Game {
           this.ghostPosition = verdict.spot;
           this.ghost.position.set(verdict.spot.x, verdict.spot.y, verdict.spot.z);
         }
+        this.setGhostReason(verdict.ok ? null : verdict.reason);
         this.tintGhost(verdict.ok);
       }
     }
   }
 
   private placeBlueprint(): void {
-    if (this.blueprintIndex === null || !this.ghostPosition || !this.ghostValid) return;
+    if (this.blueprintIndex === null) return;
     const kind = this.craftedSlots[this.blueprintIndex];
     if (!kind) return;
+    // A red ghost used to swallow the click. Say why, then ask the server again
+    // so the next click judges the spot under the crosshair, not an old one.
+    if (!this.ghostPosition) { this.showBenchMessage('Aim at the ground to place the blueprint'); return; }
+    if (!this.ghostValid) {
+      this.showBenchMessage(this.ghostReason ? `Can't place here: ${this.ghostReason}` : 'Checking that spot…');
+      this.ghostRequestedAt = 0;
+      return;
+    }
     if (this.gameMode === 'online') {
       this.networkClient?.send({
         type: 'placeEmplacement',
@@ -6730,31 +6780,44 @@ export class Game {
   }
 
   private tryBuild(): void {
-    if (this.inventory + (this.gameMode === 'online' ? this.depositable : 0) <= 0) return;
-    
+    if (this.inventory + (this.gameMode === 'online' ? this.depositable : 0) <= 0) {
+      this.buildHint('You have no blocks — mine some first (4)');
+      return;
+    }
+
     const dir = this.player.getAimDirection();
     const origin = this.player.camera.position.clone();
     const hit = this.world.raycast(origin, dir, 6);
-    
-    if (hit) {
-      const px = hit.voxelPos.x + Math.round(hit.normal.x);
-      const py = hit.voxelPos.y + Math.round(hit.normal.y);
-      const pz = hit.voxelPos.z + Math.round(hit.normal.z);
-      
-      if (this.gameMode === 'online') {
-        if (!isWorkshopProtectedCell(px, pz) && !this.world.isSolid(px, py, pz) && this.canPlaceBlock(px, py, pz)) {
-          this.networkClient?.sendBuild({ x: px, y: py, z: pz });
-        }
-        return;
+
+    if (!hit) {
+      this.buildHint('Aim at a block or the ground to build against');
+      return;
+    }
+    const px = hit.voxelPos.x + Math.round(hit.normal.x);
+    const py = hit.voxelPos.y + Math.round(hit.normal.y);
+    const pz = hit.voxelPos.z + Math.round(hit.normal.z);
+
+    if (this.gameMode === 'online') {
+      if (isWorkshopProtectedCell(px, pz)) {
+        this.buildHint('That is the workshop pad');
+      } else if (this.world.isSolid(px, py, pz)) {
+        this.buildHint('That spot is already filled');
+      } else if (!this.canPlaceBlock(px, py, pz)) {
+        this.buildHint('It must touch a block or the ground, with room for a body');
+      } else {
+        this.networkClient?.sendBuild({ x: px, y: py, z: pz });
       }
-      if (!this.world.isSolid(px, py, pz) && this.canPlaceBlock(px, py, pz)) {
-        this.world.setVoxel(px, py, pz, VOXEL_BUILT, VOXEL_MAX_DURABILITY);
-        this.inventory--;
-        this.sounds.buildPlace();
-        
-        // Add instant visual feedback - flash the placed block
-        this.createBlockPlacementEffect(px, py, pz);
-      }
+      return;
+    }
+    if (!this.world.isSolid(px, py, pz) && this.canPlaceBlock(px, py, pz)) {
+      this.world.setVoxel(px, py, pz, VOXEL_BUILT, VOXEL_MAX_DURABILITY);
+      this.inventory--;
+      this.sounds.buildPlace();
+
+      // Add instant visual feedback - flash the placed block
+      this.createBlockPlacementEffect(px, py, pz);
+    } else {
+      this.buildHint('It must touch a block or the ground, with room for a body');
     }
   }
 

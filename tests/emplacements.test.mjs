@@ -762,3 +762,54 @@ test('dismantling a nest a friendly bot mans evicts the bot instead of refusing'
   assert.equal(message(frames, 'Dismantled MG nest (+70 blocks)').length, 1, 'the cost still comes back');
   assert.equal(game.workshopStock.blue, 170);
 });
+
+test('a refused block placement names the rule that stopped it', () => {
+  const { game, id, player, frames, workshop } = setup('blue');
+  const build = (position) => game.handleMessage(id, { type: 'build', position });
+  // The refusal line is throttled to one a second, so each case waits it out.
+  const nextTick = () => game.update(1.1);
+  const said = (text) => message(frames, text).length;
+  game.inventories.set(id, 0);
+  game.depositableBlocks.set(id, 0);
+
+  // Standing on open ground, clear of the workshop pad.
+  const groundY = groundTop(game, 0, 40);
+  const topY = Math.round(groundY - 0.5); // the topmost solid cell
+  player.position = { x: 0, y: groundY, z: 40 };
+
+  build({ x: 1, y: Math.round(groundY), z: 40 });
+  assert.equal(said('You have no blocks — mine some first'), 1, 'empty hands say so');
+
+  nextTick();
+  game.inventories.set(id, 20);
+  build({ x: 20, y: Math.round(groundY), z: 40 });
+  assert.equal(said('Too far away — walk closer'), 1, 'out of reach says so');
+
+  nextTick();
+  build({ x: 0, y: topY + 5, z: 40 });
+  assert.equal(said('It must touch a block or the ground'), 1, 'floating blocks say so');
+
+  nextTick();
+  build({ x: 0, y: topY, z: 40 });
+  assert.equal(said('That spot is already filled'), 1, 'a filled cell says so');
+
+  nextTick();
+  const padY = groundTop(game, workshop.x, workshop.z);
+  // Just outside the pad footprint (x-5), close enough that reach is not the rule.
+  player.position = { x: workshop.x - 5.5, y: padY, z: workshop.z };
+  build({ x: Math.round(workshop.x), y: Math.round(padY - 0.5), z: Math.round(workshop.z) });
+  assert.equal(said('That is the workshop pad'), 1, 'the pad says so');
+
+  // A legal cell still places in silence: the hints must not fire on success.
+  nextTick();
+  frames.length = 0;
+  // Ground top differs per column, so the support block is placed on its own column
+  // and the legal target is the cell directly above it.
+  const columnTop = Math.round(groundTop(game, 1, 40) - 0.5);
+  const supportY = columnTop + 1;
+  const legal = { x: 1, y: supportY + 1, z: 40 };
+  player.position = { x: 0, y: groundY, z: 40 };
+  game.world.setVoxel(1, supportY, 40, 4, 3); // a block on the ground to stack onto
+  build(legal);
+  assert.equal(frames.filter((f) => f.type === 'emplacementMessage').length, 0, 'no refusal on a legal build');
+});

@@ -114,6 +114,7 @@ import {
   CAPTURE_BLOCK_REWARD,
   WORKSHOP_REACH,
   GROUND_LEVEL,
+  MAX_BUILD_UP,
   gunStats,
   isOutOfWorld,
   WORLD_FLOOR_Y,
@@ -307,6 +308,9 @@ export class ServerGame {
   private emplacementWreckUntil = new Map<string, number>();
   private emplacementSequence = 0;
   private emplacementPreviewAt = new Map<string, number>();
+  /** Server clock of the last refused block placement, per player, so a held
+   *  button on a bad spot cannot flood the HUD with the same sentence. */
+  private buildRefusalAt = new Map<string, number>();
   /** Last round fired per emplacement, on the server clock. */
   private emplacementFireAt = new Map<string, number>();
   /** Dismantles in progress, one per player: which build, and when it drops. */
@@ -4024,15 +4028,27 @@ export class ServerGame {
     }
   }
 
-  private canBuildAt(x: number, y: number, z: number): boolean {
-    if (!this.world.canBuild(x, y, z)) return false;
-    if ([...this.jeeps.values()].some(jeep => {
+  /** The same rules as before, but each refusal is named: a player who clicks a
+   *  spot and watches nothing happen gets told which rule stopped it instead of
+   *  having to guess. Bots still use the boolean wrapper below. */
+  private buildVerdict(x: number, y: number, z: number): { ok: true } | { ok: false; reason: string } {
+    if (isWorkshopProtectedCell(x, z)) return { ok: false, reason: 'That is the workshop pad' };
+    if (this.world.isSolid(x, y, z)) return { ok: false, reason: 'That spot is already filled' };
+    if (!this.world.canBuild(x, y, z)) {
+      return {
+        ok: false,
+        reason: y > GROUND_LEVEL + MAX_BUILD_UP
+          ? 'Too high to build here'
+          : 'It must touch a block or the ground',
+      };
+    }
+    for (const jeep of this.jeeps.values()) {
       const spec = vehicleSpec(jeep.kind);
-      return Math.abs(y - jeep.position.y) < spec.height + 0.5 &&
-        Math.hypot(x - jeep.position.x, z - jeep.position.z) < Math.hypot(spec.halfWidth, spec.halfLength) + 0.71;
-    })) return false;
-    
-    // Check if block intersects any connected player
+      if (Math.abs(y - jeep.position.y) < spec.height + 0.5 &&
+        Math.hypot(x - jeep.position.x, z - jeep.position.z) < Math.hypot(spec.halfWidth, spec.halfLength) + 0.71) {
+        return { ok: false, reason: 'A vehicle is in the way' };
+      }
+    }
     for (const player of this.players.values()) {
       if (player.isDead) continue;
       const pr = 0.45;
@@ -4042,10 +4058,22 @@ export class ServerGame {
         player.position.y + ph > y && player.position.y < y + 1 &&
         player.position.z + pr > z && player.position.z - pr < z + 1
       ) {
-        return false;
+        return { ok: false, reason: 'Someone is standing there' };
       }
     }
-    return true;
+    return { ok: true };
+  }
+
+  private canBuildAt(x: number, y: number, z: number): boolean {
+    return this.buildVerdict(x, y, z).ok;
+  }
+
+  /** Tell a player why a block placement was refused, at most once a second. */
+  private buildRefusal(playerId: string, reason: string): void {
+    const now = this.world.serverTime;
+    if (now - (this.buildRefusalAt.get(playerId) ?? -10) < 1) return;
+    this.buildRefusalAt.set(playerId, now);
+    this.emplacementMessage(playerId, reason);
   }
 
   private handleBuild(playerId: string, position: Position): void {
@@ -4054,7 +4082,7 @@ export class ServerGame {
 
     const inventory = this.inventories.get(playerId) ?? 0;
     const depositable = this.depositableBlocks.get(playerId) ?? 0;
-    if (inventory + depositable <= 0) return;
+    if (inventory + depositable <= 0) return this.buildRefusal(playerId, 'You have no blocks — mine some first');
 
     const { x, y, z } = position;
 
@@ -4066,29 +4094,30 @@ export class ServerGame {
       y + 0.5 - (player.position.y + 1.0),
       z + 0.5 - player.position.z,
     );
-    if (reach > this.BUILD_REACH) return;
+    if (reach > this.BUILD_REACH) return this.buildRefusal(playerId, 'Too far away — walk closer');
 
-    if (this.canBuildAt(x, y, z)) {
-      this.world.setVoxel(x, y, z, VOXEL_BUILT, VOXEL_MAX_DURABILITY);
-      if (inventory > 0) {
-        this.inventories.set(playerId, inventory - 1);
-        this.sendToPlayer(playerId, { type: 'inventoryUpdated', inventory: inventory - 1 });
-      } else {
-        this.depositableBlocks.set(playerId, depositable - 1);
-        this.sendToPlayer(playerId, { type: 'resourcesUpdated', depositable: depositable - 1 });
-      }
-      
-      this.broadcast({
-        type: 'voxelChanged',
-        change: {
-          x,
-          y,
-          z,
-          type: VOXEL_BUILT,
-          durability: VOXEL_MAX_DURABILITY,
-        },
-      });
+    const verdict = this.buildVerdict(x, y, z);
+    if (!verdict.ok) return this.buildRefusal(playerId, verdict.reason);
+
+    this.world.setVoxel(x, y, z, VOXEL_BUILT, VOXEL_MAX_DURABILITY);
+    if (inventory > 0) {
+      this.inventories.set(playerId, inventory - 1);
+      this.sendToPlayer(playerId, { type: 'inventoryUpdated', inventory: inventory - 1 });
+    } else {
+      this.depositableBlocks.set(playerId, depositable - 1);
+      this.sendToPlayer(playerId, { type: 'resourcesUpdated', depositable: depositable - 1 });
     }
+
+    this.broadcast({
+      type: 'voxelChanged',
+      change: {
+        x,
+        y,
+        z,
+        type: VOXEL_BUILT,
+        durability: VOXEL_MAX_DURABILITY,
+      },
+    });
   }
 
   private handleFlagPickup(playerId: string): void {
