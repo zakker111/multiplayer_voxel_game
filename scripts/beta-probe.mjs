@@ -856,8 +856,15 @@ try {
     if (placedCrates.length === 3) {
       await A.place(bench);
       await sleep(120);
+      // The bench will not sell a spare that no team slot is left for: with
+      // three crates down the limit is already met, so the craft itself is
+      // refused (and nothing is charged) instead of a blueprint that could
+      // never be placed. The ghost below is refused for the same reason.
       const fourth = await craft('supplyCrate');
-      check('a fourth crate can still be crafted', !!fourth);
+      const benchRefusal = A.last('emplacementMessage');
+      check('the bench refuses a fourth crate the team cannot field',
+        !fourth && /dismantle one first/i.test(benchRefusal?.message ?? ''),
+        `crafted=${!!fourth} reason=${benchRefusal?.message}`);
       // The limit refuses the ghost too, so scan for a pad whose only complaint
       // is the limit (findPads throws if there is none).
       const [pad] = await findPads('supplyCrate', pads, 1, /team limit/i);
