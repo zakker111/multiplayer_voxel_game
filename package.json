@@ -28,7 +28,8 @@
     "sim:ctf": "node scripts/ctf-sim.mjs",
     "verify:live": "node scripts/verify-deploy.mjs",
     "port-check": "node scripts/port-check.mjs",
-    "rotate:logs": "node scripts/rotate-logs.mjs"
+    "rotate:logs": "node scripts/rotate-logs.mjs",
+    "who": "node scripts/who.mjs"
   },
   "dependencies": {
     "express": "^5.2.1",
