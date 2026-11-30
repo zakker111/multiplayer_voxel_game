@@ -82,6 +82,15 @@ prints the shutdown summary.
    `http://<public-ip>:3333` (`curl ifconfig.me` prints the public IP). Two
    things make this stick: reserve the LAN IP in the router's DHCP table, and
    remember that most home connections get a new public IP on reconnect.
+
+   **Check the forward after every change:** `npm run port-check`
+   (`npm run port-check -- <host:port>` for another address, `NODES=6 …` for more
+   vantage points). It opens a TCP connection to `<public-ip>:<port>` from several
+   countries and exits 0 only when an outside client can connect — a local
+   `curl localhost` cannot prove a forward, and many routers do not loop back to
+   their own public IP. On CLOSED, the rule is missing or bound to the wrong WAN
+   interface or LAN IP; some firmware only lets you set the interface while
+   *adding* a rule, so delete and re-add it rather than editing.
 4. **Moderation from outside.** Set `ADMIN_TOKEN=<secret>` on the server; without
    it the admin API and CLI are localhost-only. Then
    `npm run admin -- status --url http://<public-ip>:3333 --token <secret>`.
