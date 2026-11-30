@@ -169,7 +169,9 @@ captures, kicks and bans — the file a host needs to see who played from where.
    firewall when it asks, or add a TCP rule for the port. Nothing else to set up.
 2. **Over the internet** — the server needs a public address. Pick one:
    - **Port forward** TCP 3000 (or the port you chose) on your router to this
-     computer, then share `http://<your-public-ip>:3000`.
+     computer, then share `http://<your-public-ip>:3000` — the Ubuntu steps
+     (LAN address, `ufw`, router, public IP, moderation token) are spelled out in
+     [DEPLOYMENT.md](DEPLOYMENT.md) → Option 0.
    - **Tunnel**: `cloudflared tunnel --url http://localhost:3000` (or `ssh -R`,
      Tailscale) and share the generated URL — good for a quick game with a friend.
    - **Hosted**: run the same launcher or `npm start` on a VPS, or use the

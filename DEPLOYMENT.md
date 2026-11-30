@@ -45,6 +45,58 @@ Port, bot count, round length, privacy and logging can also live in
 
 ---
 
+## 🏠 Option 0: Your own Ubuntu machine (LAN now, internet with port forwarding)
+
+**Time:** ~2 min · **Cost:** free · **Difficulty:** ⭐ Easy (router access needed for the internet part)
+
+One process serves the web client and the authoritative WebSocket server on a
+single port, so one forwarded TCP port is the whole public setup.
+
+```bash
+cd voxel
+npm install
+npm run build                                  # client bundle + dist/server.cjs
+PORT=3333 SERVER_BOT_COUNT=10 npm start        # npm run serve -- --port 3333 also works
+```
+
+The banner prints the addresses:
+
+```
+Local      http://127.0.0.1:3333
+Same network  http://192.168.0.101:3333
+```
+
+Keep that terminal open; `stop` (or Ctrl+C) shuts the server down cleanly and
+prints the shutdown summary.
+
+1. **Same Wi-Fi (no router changes).** Share the *Same network* address, e.g.
+   `http://192.168.0.101:3333`. Find it yourself with
+   `ip -4 -o addr show scope global` (the interface is usually `wlp…` on Wi-Fi or
+   `enp…` on Ethernet).
+2. **Open the Ubuntu firewall** for the port, unless `ufw` is inactive
+   (`sudo ufw status`): `sudo ufw allow 3333/tcp`. On a cloud VM also allow the
+   port in the provider's security group.
+3. **Over the internet.** Forward **TCP 3333** in the router's
+   NAT / port-forwarding page to this machine's LAN IP, then share
+   `http://<public-ip>:3333` (`curl ifconfig.me` prints the public IP). Two
+   things make this stick: reserve the LAN IP in the router's DHCP table, and
+   remember that most home connections get a new public IP on reconnect.
+4. **Moderation from outside.** Set `ADMIN_TOKEN=<secret>` on the server; without
+   it the admin API and CLI are localhost-only. Then
+   `npm run admin -- status --url http://<public-ip>:3333 --token <secret>`.
+5. **No router access?** Skip forwarding and use a tunnel instead (Option 3) — a
+   `https://…trycloudflare.com` link works from anywhere and needs no firewall
+   change.
+6. **Behind NAT with no port forward, or the page loads but players cannot
+   join:** the client and the WebSocket share the port, so a proxy in front only
+   has to pass `/ws` upgrades through — see the Nginx block in Option 4.
+
+For a server that must survive logouts and reboots, use Option 4 (VPS +
+PM2/Nginx); the PM2 boot hook needs root, which is why this option stops at a
+terminal that stays open.
+
+---
+
 ## ⭐ Option 1: Render Blueprint (Primary — auto-deploy from GitHub)
 
 **Time:** first setup ~5 min, updates ~2–4 min · **Cost:** ~$7/mo (Starter, 0.5 CPU) · **Difficulty:** ⭐ Very Easy
@@ -288,6 +340,7 @@ Checklist:
 
 ## 🎯 Recommended Setups
 
+- **Playing from your own Ubuntu box (LAN or port-forwarded):** free, no account; one forwarded TCP port, and the same link works on the LAN immediately — Option 0.
 - **Playtesting with friends:** Render Starter (`0.5c-512mb`, $7/mo) + invite links. Zero maintenance, no spin-down.
 - **Community server:** VPS ($5/mo) + PM2 + Nginx + domain SSL, `ADMIN_TOKEN` set for moderation.
 - **CI/demo client without server cost:** GitHub Pages + one shared Render/VPS server, joined from the address field under the server list (or a `?server=` link).
