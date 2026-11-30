@@ -310,10 +310,17 @@ export const WORKSHOP_CAPACITY = 200;
 export const WORKSHOP_REACH = 8;
 
 /** HQ trickle: blocks each workshop earns per second of a live round without
- *  anyone mining. Bots never mine, so a bot-heavy team otherwise stalls at its
- *  opening stock and the bench, jeeps and nests all stop mattering. Mining still
- *  pays far more per minute; this is the floor, not the income. */
+ *  anyone mining, so a bot-heavy team does not stall at its opening stock and
+ *  the bench, jeeps and nests all stop mattering. */
 export const WORKSHOP_TRICKLE_PER_SECOND = 0.4;
+
+/** Where the trickle stops paying. It is a maintenance floor, not an income:
+ *  the HQ keeps the shop topped up to the opening stock so a wiped team can
+ *  always buy its next nest, and everything above that has to be mined or
+ *  captured. A flat trickle to capacity was measured filling the shop to 200
+ *  for a whole round, with both miners idle at the bench and every deposited
+ *  block discarded. */
+export const WORKSHOP_TRICKLE_FLOOR = WORKSHOP_START_STOCK;
 
 /** Blocks a capture is worth to the scoring team, on top of the point. It makes
  *  playing the objective pay for the next build. */

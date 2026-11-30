@@ -16,7 +16,7 @@
 //   RETREAT  -> fall back when low HP, out of ammo, or surrounded
 //
 // Difficulty knobs (env):
-//   SERVER_BOT_COUNT  bots per team (default 10)
+//   SERVER_BOT_COUNT  bots per team (default 12)
 //   SERVER_BOT_BLOCKS building budget per bot life (default 36)
 //   SERVER_BOT_HP     max HP for bots (default 130 — beefier than players)
 import { ServerPlayer } from './serverPlayer';
@@ -332,8 +332,8 @@ export class ServerBot extends ServerPlayer {
     this.botBlockBudget = spawnBlocks();
     this.botBlocks = this.botBlockBudget;
     // Smarter default personalities (higher aggression/building than before)
-    this.aggroBias = 0.35 + Math.random() * 0.4;
-    this.campBias = 0.15 + Math.random() * 0.25;
+    this.aggroBias = 0.45 + Math.random() * 0.35;
+    this.campBias = 0.1 + Math.random() * 0.2;
     this.buildBias = 0.3 + Math.random() * 0.35;
     let hash = 0;
     for (const ch of id) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
@@ -695,7 +695,11 @@ export class ServerBot extends ServerPlayer {
     }
 
     const roll = Math.random();
-    if (roll < this.aggroBias) {
+    // Mid-range contacts are flanked far more often than duelled head-on: a
+    // wide arc past the enemy buys a shot from its side or back, while a
+    // straight trade at 20-70m is a coin flip on who saw whom first.
+    const flankChance = Math.min(0.9, this.aggroBias + (dist > 22 ? 0.2 : 0));
+    if (roll < flankChance) {
       // Flank: swing wide around the enemy's position
       this.flankSide = Math.random() < 0.5 ? -1 : 1;
       this.transition('FLANK', t, 5 + Math.random() * 3);
@@ -920,17 +924,21 @@ export class ServerBot extends ServerPlayer {
     const len = Math.hypot(dx, dz) || 1;
     const px = -dz / len;
     const pz = dx / len;
-    const width = Math.max(6, Math.min(22, len * 0.8));
-    const shrink = Math.max(0, Math.min(1, (this.stateUntil - t) / 6));
+    // Aim past the enemy, not at it: the arc ends behind its shoulder, which is
+    // where a flank shot comes from. The lateral offset stays wide until the
+    // last second so the bot does not cut the corner back into the front.
+    const width = Math.max(8, Math.min(30, len * 0.9));
+    const shrink = Math.max(0, Math.min(1, (this.stateUntil - t) / 4));
+    const overshoot = Math.min(18, 6 + len * 0.35);
     const target: Position = {
-      x: this.position.x + dx * 0.6 + px * width * this.flankSide * shrink,
+      x: this.position.x + dx * 1.1 + px * width * this.flankSide * shrink + (dx / len) * overshoot * 0.2,
       y: GROUND_LEVEL,
-      z: this.position.z + dz * 0.6 + pz * width * this.flankSide * shrink,
+      z: this.position.z + dz * 1.1 + pz * width * this.flankSide * shrink + (dz / len) * overshoot * 0.2,
     };
     this.moveTo(target, dtOf(ctx), ctx, true);
     // Opportunistic shots while circling
     if (enemy) this.aimAndShoot(enemy, ctx, t, /* allowTurnPenalty */ true);
-    if (dist < 10 || t >= this.stateUntil) this.transition('ENGAGE', t, 3);
+    if (dist < 12 || t >= this.stateUntil) this.transition('ENGAGE', t, 3);
   }
 
   private doCamp(enemy: BotTargetInfo | null, dist: number, ctx: BotContext, t: number): void {
@@ -959,11 +967,14 @@ export class ServerBot extends ServerPlayer {
 
   private doAdvance(ctx: BotContext, enemyFlag: { x: number; z: number }): void {
     if (!this.waypoint || ctx.serverTime >= this.wanderUntil) {
-      // Head somewhere between midfield and the enemy flag with jitter
+      // Head somewhere between midfield and the enemy flag with jitter, and on
+      // this bot's own lane: a squad that walks one straight line gets mown
+      // down together, while spread lanes arrive from several angles.
       const jitterX = (Math.random() - 0.5) * 40;
       const progress = 0.45 + Math.random() * 0.35;
+      const lane = this.laneSeed * 60;
       const z = this.position.z + (enemyFlag.z - this.position.z) * progress;
-      this.waypoint = { x: enemyFlag.x + jitterX, y: GROUND_LEVEL, z };
+      this.waypoint = { x: enemyFlag.x + jitterX + lane, y: GROUND_LEVEL, z };
       this.wanderUntil = ctx.serverTime + 4 + Math.random() * 4;
     }
     this.moveTo(this.waypoint, dtOf(ctx), ctx, true);
@@ -1007,7 +1018,26 @@ export class ServerBot extends ServerPlayer {
     // Wide lanes (±90m) keep runners out of the midfield meat grinder and
     // converge only near the stand.
     const lane = this.role === 'assault' ? this.laneSeed * 90 * Math.min(1, Math.max(0, (startDist - 25) / 120)) : 0;
-    const wp: Position = { x: enemyFlag.x + lane, y: GROUND_LEVEL, z: enemyFlag.z };
+    // Flank the defender watching the approach: swing to the side it is NOT
+    // covering instead of running down its sight line. A defender 20m off the
+    // lane used to get a free burst on every runner that walked past it.
+    let flankShift = 0;
+    if (enemy && dist < 70) {
+      const ex = enemy.position.x - this.position.x;
+      const ez = enemy.position.z - this.position.z;
+      const fx = enemyFlag.x - this.position.x;
+      const fz = enemyFlag.z - this.position.z;
+      const cross = ex * fz - ez * fx; // >0: the threat is to our left
+      flankShift = (cross > 0 ? -1 : 1) * Math.min(34, 14 + dist * 0.35);
+    }
+    const approachLen = Math.hypot(enemyFlag.x - this.position.x, enemyFlag.z - this.position.z) || 1;
+    const perpX = -(enemyFlag.z - this.position.z) / approachLen;
+    const perpZ = (enemyFlag.x - this.position.x) / approachLen;
+    const wp: Position = {
+      x: enemyFlag.x + lane + perpX * flankShift,
+      y: GROUND_LEVEL,
+      z: enemyFlag.z + perpZ * flankShift,
+    };
     this.moveTo(wp, dtOf(ctx), ctx, true);
     // Fire on the move: a committed runner must not be a free kill.
     if (enemy && dist < 45) this.aimAndShoot(enemy, ctx, t);

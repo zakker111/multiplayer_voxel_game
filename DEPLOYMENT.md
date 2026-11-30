@@ -7,11 +7,11 @@ How to get the game live for developers and playtesters. **Render is the primary
 ## ✅ Current Game Behavior (what you're deploying)
 
 - **Single process**: `server.ts` serves the built client (`dist/`) AND the authoritative WebSocket game server on `process.env.PORT`. No separate frontend hosting needed.
-- **Always 10v10**: Server boots with `SERVER_BOT_COUNT` bots per team (default 10 → 20 total). A human joining retires one bot from *their* team; a human leaving/disconnecting/kicked triggers an instant backfill bot on that team.
+- **Always 12v12**: Server boots with `SERVER_BOT_COUNT` bots per team (default 12 → 24 total). A human joining retires one bot from *their* team; a human leaving/disconnecting/kicked triggers an instant backfill bot on that team.
 - **Server-authoritative gameplay**: damage/death/respawn/inventory, voxel edits (`canBuild()` flood-fill identical to client), and all CTF events (pickup/drop/return/capture at unified 7.0m radius) are validated server-side. Dead/spectating players' inputs are rejected (no ghost meshes). Respawn restores 20 blocks.
 - **Bots**: FSM AI (ENGAGE / FLANK / CAMP / ADVANCE / GRABFLAG / RETURN / ESCORT / DEFEND / BUILD / TRENCH / RETREAT), 130 HP, 36-block budget, revenge targeting, flag-carrier priority, LOS-checked fire with aim error and a human reaction delay, kiting/panic cover, and a four-plan defensive structure pool (trench, L-trench, bunker, firing-port bunker).
 - **Rounds & survivability**: 30-minute rounds (`ROUND_MINUTES`) with a 20s intermission that resets captures, flags, workshops and spawns; 2.5s spawn shields (cancelled by your own shot) and out-of-combat regeneration (6 HP/s after 6s). All server-authoritative.
-- **Workshops & jeeps (online & Beta)**: Each team has a protected workshop; mine blocks with the pickaxe and deposit with `E` (40 blocks buys a jeep with `G`, max 2 per team). One logistics bot per team mines and keeps its workshop stocked. Press `F` to enter/exit and WASD to drive. Flag carriers cannot ride.
+- **Workshops & jeeps (online & Beta)**: Each team has a protected workshop; mine blocks with the pickaxe and deposit with `E` (40 blocks buys a jeep with `G`, max 2 per team). Two logistics bots per team mine and keep their workshop stocked (one on rosters under six bots). The HQ trickle is a floor, not an income: it tops the shop up to the 80-block opening stock and stops there, so every block above that has to be mined or won. Press `F` to enter/exit and WASD to drive. Flag carriers cannot ride.
 - **Audio controls**: `M` or the HUD speaker button mutes all procedural sound; the HUD slider sets master volume. Settings persist in `localStorage`.
 - **Admin API + CLI**: structured logs, live kick/ban/unban, persistent bans enforced at WS connect.
 
@@ -21,7 +21,7 @@ How to get the game live for developers and playtesters. **Render is the primary
 | :--- | :--- | :--- |
 | `PORT` | `3000` | Bind port (Render injects its own automatically) |
 | `NODE_ENV` | `development` | Set `production` when hosted |
-| `SERVER_BOT_COUNT` | `10` | Bots per team at startup & rebalance target |
+| `SERVER_BOT_COUNT` | `12` | Bots per team at startup & rebalance target |
 | `SERVER_BOT_HP` | `130` | Bot max health |
 | `SERVER_BOT_BLOCKS` | `36` | Bot build budget per life |
 | `ROUND_MINUTES` | `30` | Round length in minutes (clock + reset between rounds) |
@@ -57,7 +57,7 @@ cd voxel
 npm install
 npm run build                                  # development build (unminified + sourcemaps);
                                                # use `npm run build:prod` for a release bundle
-PORT=3333 SERVER_BOT_COUNT=10 npm start        # npm run serve -- --port 3333 also works
+PORT=3333 SERVER_BOT_COUNT=12 npm start        # npm run serve -- --port 3333 also works
 ```
 
 The banner prints the addresses:
@@ -128,7 +128,7 @@ This repo ships [`render.yaml`](render.yaml), so Render configures the whole ser
 | `buildCommand` | `npm ci --include=dev && npm run build:prod` — `--include=dev` is required because Vite and esbuild are devDependencies and `NODE_ENV=production` |
 | `startCommand` | `npm start` (`node dist/server.cjs`; binds Render's injected `$PORT`) |
 | `healthCheckPath` | `/api/health` (503 when the game loop stops advancing) |
-| `envVars` | `NODE_ENV=production`, `SERVER_BOT_COUNT=10`, `ROUND_MINUTES=30`, `TRUST_PROXY=1` (each is described in the environment table above), plus `ADMIN_TOKEN` — see below |
+| `envVars` | `NODE_ENV=production`, `SERVER_BOT_COUNT=12`, `ROUND_MINUTES=30`, `TRUST_PROXY=1` (each is described in the environment table above), plus `ADMIN_TOKEN` — see below |
 
 `TRUST_PROXY=1` is what lets the per-IP socket caps and IP bans see the real client address behind Render's proxy; leave it unset if the server is ever exposed directly, since the header is client-controlled.
 
@@ -145,7 +145,7 @@ Render only prompts on the *first* creation. To set or rotate it later: service 
 
 **Updates:** every push to `main` triggers a rebuild+redeploy (~2–4 min). If a build fails, Render keeps serving the previous version — check the deploy logs.
 
-**Plan behaviour** ([Render compute plans](https://render.com/docs/compute-plans)): Starter never spins down, so a match stays live and the first visitor never waits on a cold start. A 20-bot server measures ~115 MB RSS and ~2.1 ms per 20 Hz tick (~0.04 core of simulation, more with humans and shells), so 512 MB and 0.5 CPU both have room to spare at `SERVER_BOT_COUNT=10`. The free plan (0.1 CPU) is the one with no headroom, and it spins down when idle. The filesystem is ephemeral on every Render plan, so `bans.json` is lost on redeploy and restart.
+**Plan behaviour** ([Render compute plans](https://render.com/docs/compute-plans)): Starter never spins down, so a match stays live and the first visitor never waits on a cold start. A 24-bot server measures ~135 MB RSS and ~2.5 ms per 20 Hz tick (~0.05 core of simulation, more with humans and shells), so 512 MB and 0.5 CPU both have room to spare at `SERVER_BOT_COUNT=12`. The free plan (0.1 CPU) is the one with no headroom, and it spins down when idle. The filesystem is ephemeral on every Render plan, so `bans.json` is lost on redeploy and restart.
 
 **Playtesters must hard-refresh** (Ctrl/Cmd+Shift+R) after each deploy to load the new client bundle.
 
@@ -247,7 +247,7 @@ npm run admin -- players --url https://your-app.onrender.com --token $ADMIN_TOKE
 npm run admin -- ban 203.0.113.42 "cheating" --url https://your-app.onrender.com --token $ADMIN_TOKEN
 ```
 
-Bans persist to `bans.json` (gitignored; path overridable with `BAN_FILE`) and are checked at the WebSocket upgrade stage, so banned players cannot reconnect. They survive restarts on a host with a persistent disk (local, Docker volume, VPS); on Render the filesystem is ephemeral, so a redeploy or restart clears them. Kicking a player also triggers the same-team bot backfill, keeping the match 10v10.
+Bans persist to `bans.json` (gitignored; path overridable with `BAN_FILE`) and are checked at the WebSocket upgrade stage, so banned players cannot reconnect. They survive restarts on a host with a persistent disk (local, Docker volume, VPS); on Render the filesystem is ephemeral, so a redeploy or restart clears them. Kicking a player also triggers the same-team bot backfill, keeping the match 12v12.
 
 ---
 
@@ -264,7 +264,7 @@ curl https://<your-url>.onrender.com/api/status
   "connectedPlayers": 0,
   "tickRate": 20,
   "version": "2.0.1",
-  "roster": { "red": 10, "blue": 10, "total": 20, "humans": 0, "bots": 20 },
+  "roster": { "red": 12, "blue": 12, "total": 24, "humans": 0, "bots": 24 },
   "maxPlayers": 12,
   "private": false,
   "requiresPassword": false,
@@ -284,9 +284,9 @@ curl https://<your-url>.onrender.com/api/status
 
 The `round` block is the authoritative round state: `captures` is the score, and `touches` / `returns` / `wins` are the tiebreak counters (enemy-flag pickups, own-flag returns, rounds won) used when captures are level at 0:0. `duration` is the configured round length, so with `ROUND_MINUTES=30` it must read `1800`; `timeLeft` is fractional seconds counting down from there, and `serverTime`/`timeLeft` above are one sample a few seconds into a round.
 
-`roster` is the live head-count from the server's player map, bots included — the number the in-game scoreboard shows. `red`/`blue` are per-team counts, `total` is both teams, and `humans`/`bots` split that total by who is driving. With the `SERVER_BOT_COUNT=10` from `render.yaml` a healthy idle server reads `{ "red": 10, "blue": 10, "total": 20, "humans": 0, "bots": 20 }`; a human joining retires one same-team bot, so the per-team counts and `total` stay at 10/10/20 while `humans`/`bots` shift to `1`/`19`. If `total` sits below `SERVER_BOT_COUNT × 2`, the bot backfill is failing — check the `[game]` retire/backfill lines.
+`roster` is the live head-count from the server's player map, bots included — the number the in-game scoreboard shows. `red`/`blue` are per-team counts, `total` is both teams, and `humans`/`bots` split that total by who is driving. With the `SERVER_BOT_COUNT=12` from `render.yaml` a healthy idle server reads `{ "red": 12, "blue": 12, "total": 24, "humans": 0, "bots": 24 }`; a human joining retires one same-team bot, so the per-team counts and `total` stay at 12/12/24 while `humans`/`bots` shift to `1`/`23`. If `total` sits below `SERVER_BOT_COUNT × 2`, the bot backfill is failing — check the `[game]` retire/backfill lines.
 
-`connectedPlayers` is a different number: it counts open WebSocket sockets, so a freshly deployed server reports `0` even though the 20 bots are already playing, and it counts `1` per connected browser (a sleeping-tab reconnect or a spectator adds another). Use `roster` for "is the match alive?" and `connectedPlayers` for "did my client actually connect?".
+`connectedPlayers` is a different number: it counts open WebSocket sockets, so a freshly deployed server reports `0` even though the 24 bots are already playing, and it counts `1` per connected browser (a sleeping-tab reconnect or a spectator adds another). Use `roster` for "is the match alive?" and `connectedPlayers` for "did my client actually connect?".
 
 Before opening the game, confirm `/api/status` answers 200 with `"status":"online"`, `"tickRate":20`, a `roster` whose `total` matches your configured `SERVER_BOT_COUNT × 2`, and all four counter pairs under `round`.
 
@@ -313,8 +313,8 @@ A cold instance (free plan, or the first request after a deploy) can take ~1 min
 
 Checklist:
 1. Open the URL → main menu loads, terrain renders.
-2. Join Multiplayer → HUD shows ~19 other entities (10v10 minus your retired bot); server log shows `human joined <team> — retiring bot`.
-3. Close the tab → log shows backfill bot spawn; roster returns to 20.
+2. Join Multiplayer → HUD shows ~23 other entities (12v12 minus your retired bot); server log shows `human joined <team> — retiring bot`.
+3. Close the tab → log shows backfill bot spawn; roster returns to 24.
 4. Right-click ground → exactly one block; stacking/bridging accepted; mid-air rejected.
 5. Rifle fires once per click; respawn grants 20 blocks; captures score only via the server.
 6. HUD shows a killfeed row on a kill, a damage-direction arc when you are hit, a ping in ms, and a spawn-shield badge for ~2.5s after spawning (gone as soon as you fire).

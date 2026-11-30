@@ -16,8 +16,8 @@ A high-performance, full-stack 3D voxel first-person shooter with Red vs Blue Ca
 - **📣 Combat Feedback**: A killfeed naming killer, weapon and victim (headshots flagged), a damage-direction arc that tracks the shooter as you turn, and a live ping readout so you can tell a bad aim day from a bad connection.
 - **⏱️ Timed Rounds**: Every match is split into rounds (30 minutes by default, `ROUND_MINUTES` to override). The clock is authoritative and mirrored to the HUD; when it hits zero the team with more captures takes the round, flags return to their stands, scoring freezes for a 20s intermission, and everyone respawns for a clean next round. Rounds won are tracked per team for the session.
 - **🌐 Real-Time Multiplayer**: A single Node.js process serves both the web client and an authoritative WebSocket game server at 20Hz. Join via the in-game lobby (official or custom `wss://` server URL, custom callsign, team pick) or share invite links (`?mode=online&team=red`). The lobby's probed list tells a server the browser *blocks* (an http address on an https page) apart from one that is down: the row explains that the page is https, offers the address on a **Copy address** button, and suggests opening it in its own tab or serving it behind https.
-- **⚖️ Always 10v10**: The server runs a full 10-vs-10 bot battle by default. When a human joins, one bot is retired from *that human's team*; when a human leaves/disconnects/is kicked, a replacement bot respawns on the same team. Matches never go short-sided.
-- **🤖 Vicious FSM Bots**: 20 server-side AI bots (130 HP each, tunable via env) driven by a finite-state machine: `ENGAGE`, `FLANK`, `CAMP`, `ADVANCE`, `GRABFLAG`, `RETURN`, `ESCORT`, `DEFEND`, `BUILD`, `TRENCH`, `RETREAT`. They revenge-target killers, prioritize enemy flag carriers, escort their own runner, hold defensive posts, shoot with line-of-sight checks, aim error, distance falloff and a short target-acquisition reaction delay, harvest blocks, kite and drop panic cover, and build trenches, L-trenches, bunkers or firing-port bunkers. Each team starts with two dedicated firebase engineers: assault engineers dig one forward firebase 40–95m short of the stand, while support engineers build a main position plus a 10m side annex; non-engineers keep fighting.
+- **⚖️ Always 12v12**: The server runs a full 12-vs-12 bot battle by default. When a human joins, one bot is retired from *that human's team*; when a human leaves/disconnects/is kicked, a replacement bot respawns on the same team. Matches never go short-sided.
+- **🤖 Vicious FSM Bots**: 24 server-side AI bots (130 HP each, tunable via env) driven by a finite-state machine: `ENGAGE`, `FLANK`, `CAMP`, `ADVANCE`, `GRABFLAG`, `RETURN`, `ESCORT`, `DEFEND`, `BUILD`, `TRENCH`, `RETREAT`. They revenge-target killers, prioritize enemy flag carriers, escort their own runner, hold defensive posts, shoot with line-of-sight checks, aim error, distance falloff and a short target-acquisition reaction delay, harvest blocks, kite and drop panic cover, and build trenches, L-trenches, bunkers or firing-port bunkers. Each team starts with two dedicated firebase engineers and two workshop miners: assault engineers dig one forward firebase 40–95m short of the stand, while support engineers build a main position plus a 10m side annex; non-engineers keep fighting.
 - **🧱 Destructible & Buildable Voxel World**: Procedural terrain; gunfire blasts voxels (3 hits), spade digs trenches, pickaxe harvests blocks into inventory. Building supports stacking, bridging, and tower play — placement is decided by the server's `canBuild()` flood-fill (structural support + adjacency), which the client mirrors for its preview so the server always has the last word.
 - **🎯 Crew-Served Guns**: Blueprint builds include MG nests, cannons, mortars, supply crates and spotting posts. Press **F** to man one: your hand weapon disappears so the seat reads clearly, a cannon or mortar gets a right-click gunner zoom, the cannon fires flat and direct while the mortar lobs from further out (140 m band vs the cannon's 120 m), and the mortar HUD prints its landing point (**X / Z / range**) while every round scatters inside the blast ring instead of cratering the same tile.
 - **🛠️ Dismantle Your Own Builds**: Press and hold **X** next to a friendly emplacement for 5 seconds to tear it down — let go before the bar fills and the work is lost, so you have to press **X** again from the start; its blueprint cost — and anything a supply crate held — goes back to the workshop stock, so a misplaced nest is no longer permanent. A crewed build comes down too: its gunner (bot or player) steps out through the same safe exit a wrecked build uses. The same key scuttles a friendly jeep in reach: its cost returns to the stock and its crew steps out, so a vehicle wedged in a doorway is not 40 blocks of dead weight for the round. Built voxel blocks already come back when the pickaxe breaks them.
@@ -111,7 +111,7 @@ start-server.bat --rebuild   # force a client + server rebuild, then start
 ```
 
 Players open the printed **This computer** / **Same network** address, pick
-**Multiplayer**, and the full 10v10 bot battle is already running — they drop in
+**Multiplayer**, and the full 12v12 bot battle is already running — they drop in
 with the team they choose. Pass `--open` if you want this computer to open that
 page for you.
 
@@ -130,7 +130,7 @@ can come from.
 | `port` | `3000` | HTTP + WebSocket port (`PORT`) |
 | `maxPlayers` | `12` | Human seats. Bots never count against it; a join past it is refused with "Server full" |
 | `bots.enabled` | `true` | `false` runs a humans-only server |
-| `bots.perTeam` | `10` | Bots per team at startup (`SERVER_BOT_COUNT`) |
+| `bots.perTeam` | `12` | Bots per team at startup (`SERVER_BOT_COUNT`) |
 | `bots.hp` | `130` | Bot max health (`SERVER_BOT_HP`) |
 | `roundMinutes` | `30` | Round length (`ROUND_MINUTES`) |
 | `private` | `false` | Requires the password to join (`SERVER_PRIVATE=1`) |
@@ -272,7 +272,7 @@ host's environment (Render/dashboard, `docker compose`, or `export`); a local
 | :--- | :--- | :--- |
 | `PORT` | `3000` | HTTP/WebSocket bind port (Render injects its own) |
 | `NODE_ENV` | `development` | Set `production` on hosted deploys |
-| `SERVER_BOT_COUNT` | `10` | Bots per team at startup (total = 2×) |
+| `SERVER_BOT_COUNT` | `12` | Bots per team at startup (total = 2×) |
 | `SERVER_BOT_HP` | `130` | Bot max health |
 | `ROUND_MINUTES` | `30` | Round length in minutes (clock + reset between rounds) |
 | `TRUST_PROXY` | `0` | Set `1` only behind a reverse proxy, so per-IP caps/bans see the real client address |
@@ -339,7 +339,7 @@ Banned IPs/names are rejected at the WebSocket upgrade stage with a clear messag
   4. Right-click on ground → exactly one block; click again → second block; stack and bridge sideways works; mid-air placement is rejected.
   5. Left-click with rifle → single shot per click. Hold with SMG → continuous fire.
   6. Run onto the enemy flag within 7m → server grants pickup; carry home → capture counts. Kill a carrier → flag drops at their body.
-  7. Leave the match (close tab) → log shows backfill bot spawned, roster returns to 10v10.
+  7. Leave the match (close tab) → log shows backfill bot spawned, roster returns to 12v12.
   8. Press `P` → spectator cam; try to shoot/build as spectator → blocked. Starting a mode shows its loading screen (title + tips + sweeping bar) and clears it only once the arena's first frame renders.
   9. Kill/be killed → killfeed row appears with the weapon used; getting shot shows a red direction arc; the status strip shows a ping in ms.
  10. Get hit, then break contact for ~6s → HP regenerates; spawn → 2.5s shield badge, and firing cancels it.

@@ -12,7 +12,7 @@ const require = createRequire(import.meta.url);
 process.env.SERVER_BOT_COUNT = '0';
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
 const {
-  WORKSHOP_CAPACITY, WORKSHOP_TRICKLE_PER_SECOND, CAPTURE_BLOCK_REWARD,
+  WORKSHOP_CAPACITY, WORKSHOP_TRICKLE_PER_SECOND, WORKSHOP_TRICKLE_FLOOR, CAPTURE_BLOCK_REWARD,
   emplacementSpec, benchPosition, BLUE_FLAG_POS,
 } = require('../dist/tests/sharedTypes.cjs');
 
@@ -37,16 +37,25 @@ test('a workshop earns a trickle with nobody mining', () => {
   const { game } = setup(0);
   advance(game, 10, 1); // whole-second steps keep the fractions exact
 
-  assert.equal(game.workshopStock.blue, 4, `0.4 blocks/s for 10s is 4 blocks (rate ${WORKSHOP_TRICKLE_PER_SECOND})`);
+  const expected = Math.round(WORKSHOP_TRICKLE_PER_SECOND * 10);
+  assert.equal(
+    game.workshopStock.blue,
+    expected,
+    `${WORKSHOP_TRICKLE_PER_SECOND} blocks/s for 10s is ${expected} blocks`,
+  );
 });
 
-test('the trickle stops at the workshop capacity', () => {
-  const { game } = setup(WORKSHOP_CAPACITY - 1);
+test('the trickle stops at its floor, well short of capacity', () => {
+  const { game } = setup(WORKSHOP_TRICKLE_FLOOR - 1);
   advance(game, 30);
 
-  assert.equal(game.workshopStock.blue, WORKSHOP_CAPACITY, 'income fills the workshop and no further');
+  assert.equal(game.workshopStock.blue, WORKSHOP_TRICKLE_FLOOR, 'income tops the shop up to the floor and stops');
   advance(game, 10);
-  assert.equal(game.workshopStock.blue, WORKSHOP_CAPACITY, 'and it cannot overflow');
+  assert.equal(game.workshopStock.blue, WORKSHOP_TRICKLE_FLOOR, 'and it never buys past it');
+  assert.ok(
+    game.workshopStock.blue < WORKSHOP_CAPACITY,
+    'the floor is a maintenance guarantee, not an income: everything above it must be mined or captured',
+  );
 });
 
 test('no trickle during the intermission', () => {

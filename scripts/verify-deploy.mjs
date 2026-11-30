@@ -48,9 +48,9 @@ const CHECK_ALL = cli.includes('--all');
 const positional = cli.filter((arg) => !arg.startsWith('-'));
 
 const WARMUP_MS = Number(process.env.WARMUP_MS) || 120000; // free tier can take ~1 min to wake
-// render.yaml sets SERVER_BOT_COUNT=10, and a human replaces a bot on their own
-// team, so a healthy roster stays 10v10 = 20 whatever the human count is.
-const BOTS_PER_TEAM = Number(process.env.EXPECTED_BOTS_PER_TEAM) || 10;
+// render.yaml sets SERVER_BOT_COUNT=12, and a human replaces a bot on their own
+// team, so a healthy roster stays 12v12 = 24 whatever the human count is.
+const BOTS_PER_TEAM = Number(process.env.EXPECTED_BOTS_PER_TEAM) || 12;
 const EXPECTED_ROSTER = BOTS_PER_TEAM * 2;
 // Team this checker joins as; must match the team `init` reports so the roster
 // assertion below is unambiguous.
@@ -268,8 +268,8 @@ async function checkBackend(target) {
         if (roster.humans + roster.bots === roster.total) pass('roster human/bot split adds up', `${roster.humans} + ${roster.bots} = ${roster.total}`);
         else fail('roster human/bot split adds up', `humans ${roster.humans} + bots ${roster.bots} != total ${roster.total}`);
 
-        if (roster.total === EXPECTED_ROSTER) pass('bot roster is 10v10', `${roster.total} combatants (expected ${EXPECTED_ROSTER})`);
-        else fail('bot roster is 10v10', `total ${roster.total} (expected ${EXPECTED_ROSTER}; SERVER_BOT_COUNT not applied?)`);
+        if (roster.total === EXPECTED_ROSTER) pass(`bot roster is ${BOTS_PER_TEAM}v${BOTS_PER_TEAM}`, `${roster.total} combatants (expected ${EXPECTED_ROSTER})`);
+        else fail(`bot roster is ${BOTS_PER_TEAM}v${BOTS_PER_TEAM}`, `total ${roster.total} (expected ${EXPECTED_ROSTER}; SERVER_BOT_COUNT not applied?)`);
 
         if (roster.red === BOTS_PER_TEAM && roster.blue === BOTS_PER_TEAM) pass('roster balanced per team', `red ${roster.red} / blue ${roster.blue}`);
         else fail('roster balanced per team', `red ${roster.red} / blue ${roster.blue} (expected ${BOTS_PER_TEAM} each)`);
@@ -329,7 +329,7 @@ async function checkBackend(target) {
       else fail('join acknowledged', JSON.stringify(joined).slice(0, 120));
 
       const roster = Array.isArray(init.players) ? init.players.length : -1;
-      if (roster >= 10) pass('bot roster present', `${roster} other combatants (10v10 minus you, plus bots)`);
+      if (roster >= BOTS_PER_TEAM) pass('bot roster present', `${roster} other combatants (${BOTS_PER_TEAM}v${BOTS_PER_TEAM} minus you, plus bots)`);
       else fail('bot roster present', `init.players length ${roster} (SERVER_BOT_COUNT not applied?)`);
 
       if (init.round && isPair(init.round.touches) && isPair(init.round.returns)) {

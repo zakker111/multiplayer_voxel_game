@@ -111,6 +111,7 @@ import {
   WORKSHOP_START_STOCK,
   WORKSHOP_CAPACITY,
   WORKSHOP_TRICKLE_PER_SECOND,
+  WORKSHOP_TRICKLE_FLOOR,
   CAPTURE_BLOCK_REWARD,
   WORKSHOP_REACH,
   GROUND_LEVEL,
@@ -173,13 +174,13 @@ const BOT_JEEP_LANE_WIDTH = 85;
 const BOT_JEEP_STAGE_DISTANCE = 115;
 const BOT_JEEP_STAGE_REACH = 24;
 const BOT_JEEP_FINAL_LANE = 20;
-const BOT_LOGISTICS_PER_TEAM = 1;
+const BOT_LOGISTICS_PER_TEAM = 2;
 const BOT_LOGISTICS_CAPACITY = 12;
 // Watermark the logistics bots keep the workshop stocked to. It has to cover
 // the most expensive thing a bot buys on its own initiative: an emplacement
 // (cannon, cost 90). Lower values starve emplacements; higher values waste
 // mining trips on stock the bots cannot spend on their own.
-const BOT_LOGISTICS_MIN_STOCK = 90;
+const BOT_LOGISTICS_MIN_STOCK = 110;
 /** A walking bot's footprint for vehicle avoidance: its 0.45m capsule. */
 const BOT_VEHICLE_FOOTPRINT: Footprint = { halfWidth: 0.45, halfLength: 0.45, height: 1.9 };
 const BOT_LOGISTICS_MINE_RADIUS = 8;
@@ -1946,8 +1947,8 @@ export class ServerGame {
   // ---------------- AI Bots ----------------
 
   /** Spawn a balanced set of AI bots (flank / camp / build / trench behaviors).
-   *  Default fills the match to 10v10; humans replacing bots via makeRoomForHuman(). */
-  spawnDefaultBots(countPerTeam: number = Number(process.env.SERVER_BOT_COUNT ?? 10)): void {
+   *  Default fills the match to 12v12; humans replacing bots via makeRoomForHuman(). */
+  spawnDefaultBots(countPerTeam: number = Number(process.env.SERVER_BOT_COUNT ?? 12)): void {
     const names = [
       'Rook', 'Vex', 'Milo', 'Dana', 'Cinder', 'Flint', 'Echo', 'Wren',
       'Bishop', 'Kite', 'Onyx', 'Pike', 'Quill', 'Riven', 'Sable', 'Talon',
@@ -1963,7 +1964,7 @@ export class ServerGame {
   }
 
   /** Kick one bot off the human's newly chosen team so teams stay balanced
-   *  and total roster size stays constant (e.g. 10 per side in a 10v10). */
+   *  and total roster size stays constant (e.g. 12 per side in a 12v12). */
   private makeRoomForHuman(team: 'red' | 'blue'): void {
     if (!team) return;
     const bots = [...this.players.values()].filter(
@@ -1984,6 +1985,9 @@ export class ServerGame {
     );
     const engineerCount = teamBots.filter((p) => p.isEngineer).length;
     const logisticsCount = teamBots.filter((p) => p.isLogistics).length;
+    // Two miners per team: a single one could not keep 12 shooters supplied
+    // (measured: the workshop sat near empty under a 12v12 roster). Small
+    // rosters keep one, so a four-bot team still has a line bot to ride a jeep.
     // Keep logistics assignment separate from the two firebase engineers.
     // Roles are otherwise hashed per bot (~60% assault), which could give a team
     // two assault engineers: tryGunBuild only runs from a defend post, so such a
@@ -1992,7 +1996,7 @@ export class ServerGame {
     const bot = new ServerBot(
       botId, spawnPos, team, name,
       engineerCount < 2,
-      engineerCount >= 2 && logisticsCount < 1,
+      engineerCount >= 2 && logisticsCount < (teamBots.length >= 6 ? 2 : 1),
       engineerCount === 0 ? 'support' : undefined,
     );
     this.players.set(botId, bot);
@@ -2470,13 +2474,16 @@ export class ServerGame {
     }
   }
 
-  /** HQ trickle: a small income that needs no miner, so a team of bots can
-   *  still field builds after the opening stock is spent. Fractions accumulate
-   *  per team, so 0.4 blocks/s pays one block every 2.5s instead of flooring to
-   *  nothing on every tick. */
+  /** HQ trickle: a maintenance floor that needs no miner, so a team that loses
+   *  everything can still field its next build. It stops at WORKSHOP_TRICKLE_FLOOR
+   *  (the opening stock) rather than at capacity: a trickle that ran to 200 kept
+   *  the shop full for a whole round, so the miners never left the bench and
+   *  mined blocks had nowhere to go (measured in a 12v12 round). Fractions
+   *  accumulate per team, so 0.4 blocks/s pays one block every 2.5s instead of
+   *  flooring to nothing on every tick. */
   private updateWorkshopIncome(dt: number): void {
     for (const team of ['red', 'blue'] as const) {
-      if (this.workshopStock[team] >= WORKSHOP_CAPACITY) {
+      if (this.workshopStock[team] >= WORKSHOP_TRICKLE_FLOOR) {
         this.workshopTrickle[team] = 0;
         continue;
       }
@@ -3185,13 +3192,13 @@ export class ServerGame {
     
     log.info(`player left id=${playerId} ip=${player?.ip ?? '?'} name=${player?.name ?? 'unnamed'} total=${this.players.size}`);
 
-    // Maintain the 10v10 roster: when a human vacates a slot, backfill it
+    // Maintain the 12v12 roster: when a human vacates a slot, backfill it
     // with a fresh bot on the SAME team so teams never fall short.
     const team = player?.team;
     const wasHuman = !!player && !(player instanceof ServerBot);
     if (wasHuman && team) {
       const countOnTeam = [...this.players.values()].filter((p) => p.team === team).length;
-      const target = Number(process.env.SERVER_BOT_COUNT ?? 10);
+      const target = Number(process.env.SERVER_BOT_COUNT ?? 12);
       if (countOnTeam < target) {
         const names = ['Rook', 'Vex', 'Milo', 'Dana', 'Cinder', 'Flint', 'Echo', 'Wren',
           'Bishop', 'Kite', 'Onyx', 'Pike', 'Quill', 'Riven', 'Sable', 'Talon'];
@@ -3366,7 +3373,7 @@ export class ServerGame {
           const team = isTeam(message.team) ? message.team : player.team;
           player.team = team;
           // Keep teams balanced: retire one bot from this team so the human
-          // takes their slot (e.g. stays 10v10 with bots filling the roster).
+          // takes their slot (e.g. stays 12v12 with bots filling the roster).
           this.makeRoomForHuman(team);
           if (typeof message.name === 'string' && message.name.trim()) {
             const name = message.name.trim().slice(0, 24);

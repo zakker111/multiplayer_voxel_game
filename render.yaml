@@ -32,9 +32,9 @@ services:
     envVars:
       - key: NODE_ENV
         value: production
-      # Keep the match 10v10 with server-owned bots, as in DEPLOYMENT.md.
+      # Keep the match 12v12 with server-owned bots, as in DEPLOYMENT.md.
       - key: SERVER_BOT_COUNT
-        value: "10"
+        value: "12"
       - key: ROUND_MINUTES
         value: "30"
       # The server sits behind Render's proxy, so client identity must come from

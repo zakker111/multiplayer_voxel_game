@@ -41,7 +41,7 @@ export interface ServerSettings {
 export const DEFAULT_SETTINGS: ServerSettings = {
   port: 3000,
   maxPlayers: 12,
-  bots: { enabled: true, perTeam: 10, hp: 130 },
+      bots: { enabled: true, perTeam: 12, hp: 130 },
   roundMinutes: 30,
   private: false,
   password: '',

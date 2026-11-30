@@ -8,7 +8,7 @@
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 
-process.env.SERVER_BOT_COUNT = process.env.SERVER_BOT_COUNT || '10';
+process.env.SERVER_BOT_COUNT = process.env.SERVER_BOT_COUNT || '12';
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
 
 const minutes = Number(process.argv[2] || 10);

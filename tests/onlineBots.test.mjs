@@ -31,7 +31,7 @@ test('a joining client is handed every bot in the match', () => {
   assert.ok(Array.isArray(init.players), 'init must carry the roster');
 
   const bots = init.players.filter(isBot);
-  assert.strictEqual(bots.length, 20, 'a full 10v10 bot match must be in the roster');
+  assert.strictEqual(bots.length, 24, 'a full 12v12 bot match must be in the roster');
 
   const teams = [...new Set(bots.map((b) => b.state.team))].sort();
   assert.deepStrictEqual(teams, ['blue', 'red'], 'both teams must be represented');
@@ -46,9 +46,9 @@ test('a human takes a bot slot, so their team stays full of bots', () => {
   const { game } = joinMatch('blue');
   const blue = [...game.players.values()].filter((p) => p.team === 'blue');
 
-  assert.strictEqual(blue.length, 10, 'the human must not make blue 11 strong');
-  assert.strictEqual(blue.filter((p) => p.id.startsWith('bot_')).length, 9,
-    'one bot retires for the human, nine keep playing');
+  assert.strictEqual(blue.length, 12, 'the human must not make blue 13 strong');
+  assert.strictEqual(blue.filter((p) => p.id.startsWith('bot_')).length, 11,
+    'one bot retires for the human, eleven keep playing');
 });
 
 test('bot positions keep streaming, which is what keeps them on screen', () => {
@@ -74,6 +74,6 @@ test('bots reach both teams even when the human joins red', () => {
   const redBots = init.players.filter((p) => isBot(p) && p.state.team === 'red');
   const blueBots = init.players.filter((p) => isBot(p) && p.state.team === 'blue');
 
-  assert.ok(redBots.length >= 9 && blueBots.length === 10, 'each team keeps a bot presence');
-  assert.strictEqual([...game.players.values()].filter((p) => p.team === 'red').length, 10);
+  assert.ok(redBots.length >= 11 && blueBots.length === 12, 'each team keeps a bot presence');
+  assert.strictEqual([...game.players.values()].filter((p) => p.team === 'red').length, 12);
 });

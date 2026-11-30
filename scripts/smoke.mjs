@@ -48,7 +48,7 @@ async function main() {
   check('init has playerId', typeof init?.playerId === 'string' && init.playerId.length > 0);
   check('init has sessionToken', typeof init?.sessionToken === 'string' && init.sessionToken.length > 10);
   check('init has round snapshot', !!init?.round && typeof init.round.timeLeft === 'number');
-  check('init has 20 bots online', (init?.players?.length ?? 0) >= 20, `${init?.players?.length}`);
+  check('init has 24 bots online', (init?.players?.length ?? 0) >= 24, `${init?.players?.length}`);
 
   a.ws.send(JSON.stringify({ type: 'join', team: 'blue', name: 'SmokeWS' }));
   b.ws.send(JSON.stringify({ type: 'join', team: 'red', name: 'SmokeObserver' }));
