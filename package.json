@@ -30,7 +30,8 @@
     "port-check": "node scripts/port-check.mjs",
     "rotate:logs": "node scripts/rotate-logs.mjs",
     "who": "node scripts/who.mjs",
-    "ddns": "node scripts/ddns.mjs"
+    "ddns": "node scripts/ddns.mjs",
+    "dashboard": "node scripts/dashboard.mjs"
   },
   "dependencies": {
     "express": "^5.2.1",

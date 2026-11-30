@@ -129,6 +129,12 @@ prints the shutdown summary.
    then join at `http://<subname>.duckdns.org:3333`, and
    `npm run port-check -- <subname>.duckdns.org:3333` proves the name resolves
    and the forward still works.
+9. **Watch it from a browser.** `npm run dashboard` serves a self-refreshing page
+   at `http://127.0.0.1:3334` — round clock and end time, uptime, human players
+   by team, and a live tail of `logs/systemd.log` with level colours.
+   `voxel-dashboard.service` keeps it running. It binds to loopback on purpose:
+   the admin player list and the log are not for the internet, so set
+   `HOST=0.0.0.0` only when the LAN genuinely needs it.
 
 For a server that must survive logouts and reboots, use Option 4 (VPS +
 PM2/Nginx); the PM2 boot hook needs root, which is why this option stops at a
