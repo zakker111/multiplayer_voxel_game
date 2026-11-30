@@ -27,7 +27,8 @@
     "report:match": "node scripts/match-report.mjs",
     "sim:ctf": "node scripts/ctf-sim.mjs",
     "verify:live": "node scripts/verify-deploy.mjs",
-    "port-check": "node scripts/port-check.mjs"
+    "port-check": "node scripts/port-check.mjs",
+    "rotate:logs": "node scripts/rotate-logs.mjs"
   },
   "dependencies": {
     "express": "^5.2.1",
