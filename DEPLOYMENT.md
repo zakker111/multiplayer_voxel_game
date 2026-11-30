@@ -55,7 +55,8 @@ single port, so one forwarded TCP port is the whole public setup.
 ```bash
 cd voxel
 npm install
-npm run build                                  # client bundle + dist/server.cjs
+npm run build                                  # development build (unminified + sourcemaps);
+                                               # use `npm run build:prod` for a release bundle
 PORT=3333 SERVER_BOT_COUNT=10 npm start        # npm run serve -- --port 3333 also works
 ```
 
@@ -124,7 +125,7 @@ This repo ships [`render.yaml`](render.yaml), so Render configures the whole ser
 | :--- | :--- |
 | `runtime` / `plan` / `region` | `node` / `0.5c-512mb` (Starter, 0.5 CPU / 512 MB, $7/mo) / `oregon` |
 | `branch` / `autoDeployTrigger` | `main` / `commit` (redeploy on every push) |
-| `buildCommand` | `npm ci --include=dev && npm run build` — `--include=dev` is required because Vite and esbuild are devDependencies and `NODE_ENV=production` |
+| `buildCommand` | `npm ci --include=dev && npm run build:prod` — `--include=dev` is required because Vite and esbuild are devDependencies and `NODE_ENV=production` |
 | `startCommand` | `npm start` (`node dist/server.cjs`; binds Render's injected `$PORT`) |
 | `healthCheckPath` | `/api/health` (503 when the game loop stops advancing) |
 | `envVars` | `NODE_ENV=production`, `SERVER_BOT_COUNT=10`, `ROUND_MINUTES=30`, `TRUST_PROXY=1` (each is described in the environment table above), plus `ADMIN_TOKEN` — see below |
@@ -331,7 +332,7 @@ Checklist:
 | Blueprint rejected `render.yaml` | Validate the field names against [the Blueprint spec](https://render.com/docs/blueprint-spec); errors name the offending key |
 | No audio | Browsers only start audio after your first interaction — click the canvas once, then press `M` or use the HUD speaker/slider to check mute and volume |
 | Old behavior after redeploy | Hard-refresh (Ctrl/Cmd+Shift+R); old bundles cache in tabs left open |
-| Build failed on Render | Read deploy logs; run `npm run lint && npm run build` locally — CI enforces the same pipeline |
+| Build failed on Render | Read deploy logs; run `npm run lint && npm run build:prod` locally — CI enforces the same pipeline |
 | WebSocket closes immediately | Reverse proxy missing `Upgrade`/`Connection` headers (see Nginx config above) |
 | Teams not balancing | Confirm `SERVER_BOT_COUNT` is set consistently; check `[game]` logs for retire/backfill lines |
 | Admin CLI 401/403 | Set `ADMIN_TOKEN` on the server (**Environment** tab) and pass `--token`, or run the CLI on the server host itself. On Render, leaving the Blueprint prompt blank means remote admin stays disabled by design |

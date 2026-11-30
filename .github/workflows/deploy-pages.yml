@@ -35,7 +35,7 @@ jobs:
           fi
 
       - name: Build
-        run: npm run build
+        run: npm run build:prod
 
       # Publish ONLY the client bundle. `dist/` also holds the server bundle,
       # its source map and the admin CLI, none of which belong on a public

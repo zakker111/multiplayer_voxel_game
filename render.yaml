@@ -24,7 +24,7 @@ services:
     autoDeployTrigger: commit
     # --include=dev is required: Vite/esbuild are devDependencies, and NODE_ENV
     # is production here, so a plain `npm ci` would skip the build toolchain.
-    buildCommand: npm ci --include=dev && npm run build
+    buildCommand: npm ci --include=dev && npm run build:prod
     startCommand: npm start
     # /api/health answers 200 only while the 20 Hz game loop is advancing, so a
     # wedged or throwing loop restarts the service instead of staying Live.

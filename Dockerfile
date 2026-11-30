@@ -14,7 +14,7 @@ RUN npm ci
 COPY . .
 
 # Build Vite client and esbuild server into dist/
-RUN npm run build
+RUN npm run build:prod
 
 # Production runner stage
 FROM node:26-alpine AS runner

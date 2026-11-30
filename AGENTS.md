@@ -521,8 +521,10 @@ node scripts/beta-simulate.mjs 30 30 3 10 12345   # full Beta battle sims (minut
                     #   miscount cannot ship
 npm run dev         # tsx server.ts with Vite middleware (resolved settings, default port 3000)
 npm run serve       # the one-click launcher (scripts/start-local.mjs) on the resolved settings
-npm run build       # vite bundle + dist/server.cjs + dist/admin.cjs (esbuild)
-npm start           # production server (port from env > server-settings.json > default)
+npm run build       # DEFAULT build = development: unminified client + sourcemaps,
+                    # dist/server.cjs + dist/admin.cjs (esbuild). Local/LAN runs use this.
+npm run build:prod  # minified release build; Dockerfile, Render, CI and Pages use this one
+npm start           # runs whatever dist/ holds (port from env > server-settings.json > default)
 npm run admin -- status|players|kick|ban|unban|bans [--url ... --token ...]
 ```
 

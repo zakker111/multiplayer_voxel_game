@@ -174,6 +174,21 @@ captures, kicks and bans — the file a host needs to see who played from where.
      [DEPLOYMENT.md](DEPLOYMENT.md) → Option 0.
    - **Tunnel**: `cloudflared tunnel --url http://localhost:3000` (or `ssh -R`,
      Tailscale) and share the generated URL — good for a quick game with a friend.
+
+**Ports to open — one TCP port, nothing else.** The game page, every `/api` call
+and the game WebSocket all live on the server's single `port` (default 3000; this
+machine runs 3333). There is no separate UDP, HTTP or admin port:
+
+| Purpose | Port | Protocol | Open it where |
+| :--- | :--- | :--- | :--- |
+| Game page + WebSocket + admin API | `PORT` (e.g. 3333) | **TCP** (`http://` upgrades to `ws://`) | host firewall **and** the router, forwarded to this computer's LAN IP |
+
+- **Host firewall**: `sudo ufw allow 3333/tcp` (Ubuntu; skip if `sudo ufw status`
+  says inactive). Windows: allow Node.js when prompted, or add an inbound TCP rule.
+- **Router**: forward that TCP port to the machine's LAN IP (`192.168.0.101`
+  here); no outbound rules are needed.
+- **Do not open** the dev-only ports (`npm run dev` uses 3000 with Vite HMR on the
+  same port) unless you are developing; the built server never needs them.
    - **Hosted**: run the same launcher or `npm start` on a VPS, or use the
      Render/Docker setups in [DEPLOYMENT.md](DEPLOYMENT.md).
 3. **Joining** — open the server's URL, choose **Multiplayer**, and pick the
@@ -221,17 +236,20 @@ npm run dev
 npm run lint      # tsc --noEmit
 npm test          # node --test tests/  (413 regression tests)
 npm run smoke     # live WS/HTTP/SSE check against a running server
-npm run build     # vite bundle + dist/server.cjs + dist/admin.cjs
-npm start         # production server (port from env > server-settings.json > default)
+npm run build     # development build (unminified + sourcemaps) by default
+npm run build:prod  # minified release build (what Docker/Render/CI publish)
+npm start         # runs whatever `dist/` holds (port from env > server-settings.json > default)
 
 # Commit pending changes and push the current branch (uses the git bundled
 # with Freebuff when none is installed; explains the token prompt)
 bash scripts/push-github.sh
 ```
 
-With `npm run dev` the client is rebuilt live (hot reload); use the one-click
-launcher or `npm run build && npm start` when you want the production bundle that
-players should use.
+With `npm run dev` the client is rebuilt live (hot reload). `npm run build` is a
+**development build** (unminified, with sourcemaps) and is what the launcher
+produces, so a local or LAN server always runs the dev build while you iterate.
+Use `npm run build:prod` when you want the minified release bundle (Docker,
+Render, CI, a public deployment).
 
 ---
 

@@ -31,7 +31,7 @@ jobs:
         run: npm run lint
 
       - name: Compile and build production bundle
-        run: npm run build
+        run: npm run build:prod
 
       - name: Run voxel gameplay tests
         run: npm test
@@ -200,7 +200,7 @@ jobs:
           fi
 
       - name: Build production bundle
-        run: npm run build
+        run: npm run build:prod
 
       - name: Start a fresh server
         run: |
