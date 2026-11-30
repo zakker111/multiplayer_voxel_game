@@ -37,16 +37,23 @@ function run(bot, ctx, ticks) {
   }
 }
 
-test('an assault runner ignores a distant contact instead of duelling', () => {
+test('an assault runner flanks a contact on its lane instead of duelling', () => {
   const world = new ServerWorld();
   const bot = new ServerBot('assault-test', { x: 0, y: GROUND_Y, z: -40 }, 'blue', 'Runner');
   bot.role = 'assault';
   const enemy = { id: 'e1', position: { x: 0, y: GROUND_Y, z: -5 }, team: 'red', isDead: false, carryingFlag: false };
   const ctx = ctxFor(world, [enemy]);
 
-  run(bot, ctx, 2);
+  const states = [];
+  for (let i = 0; i < 400; i++) { // 20s at the server step
+    bot.botUpdate(0.05, ctx);
+    ctx.serverTime += 0.05;
+    states.push(bot.stateName);
+  }
 
-  assert.strictEqual(bot.stateName, 'GRABFLAG', 'a contact 35m away must not stop the flag run');
+  assert.ok(states.includes('FLANK'), 'a contact on the lane is swung around, not walked past');
+  assert.ok(states.includes('GRABFLAG'), 'the flank is a detour: the flag run resumes');
+  assert.ok(bot.position.z > -30, `the runner keeps closing on the stand (z ${bot.position.z.toFixed(1)})`);
 });
 
 test('a runner waiting at the rally point is not mistaken for a stuck bot', () => {

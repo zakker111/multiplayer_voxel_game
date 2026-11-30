@@ -254,6 +254,18 @@ export class ServerBot extends ServerPlayer {
   private returnWaypoint: Position | null = null;
   private nextJinkAt: number = 0;
   private lastCoverBuildAt: number = -100;
+  /** Last time an assault runner broke off to flank a defender on its lane. */
+  private lastFlankAt: number = -100;
+  /** Distance to the stand when that flank started: a runner only flanks again
+   *  once it has actually got closer, so a stationary defender cannot keep it
+   *  dancing in midfield forever. */
+  private lastFlankFlagDist: number = Infinity;
+  /** Consecutive flanks without getting into fighting range. Two arcs are a
+   *  flank; a third is a bot orbiting a defender that will not come out. */
+  private flankChain: number = 0;
+  /** Last time a defender with nothing to defend sortied into the midfield.
+   *  Starts at zero so the opening seconds of a round are spent on the post. */
+  private lastSortieAt: number = 0;
   /** Latest position of our own flag carrier, refreshed each tick for ESCORT. */
   private escortCarrierPos: Position | null = null;
   /** Where this support bot holds the line (in front of our own flag). */
@@ -550,7 +562,41 @@ export class ServerBot extends ServerPlayer {
         !nearest.carryingFlag &&
         !fightingAnEmplacement &&
         nearestDist > ASSAULT_IGNORE_RANGE;
-      if (distToEnemyFlag < OBJECTIVE_PUSH_RANGE || assaultPush) {
+      // A flank already under way owns the bot until it lands or the stand is
+      // close enough that the flag matters more. Without this the objective
+      // override below re-issued GRABFLAG every tick, so an assault bot that
+      // did pick FLANK was pulled back onto its lane immediately (measured: 0%
+      // FLANK for assault bots across a full round).
+      const flankInProgress =
+        this.botState === 'FLANK' &&
+        nearestDist < 55 &&
+        !nearest.carryingFlag &&
+        distToEnemyFlag > OBJECTIVE_PUSH_RANGE;
+      // Checked before the objective push, because assaultPush above is true
+      // for every visible contact and would otherwise swallow the flank: a
+      // defender between this runner and the stand gets swung around instead of
+      // walked past. Four seconds of arc, then the run resumes (FLANK ends in
+      // ENGAGE at 12 m, and ENGAGE expires into chooseObjective).
+      if (
+        this.role === 'assault' &&
+        this.botState !== 'FLANK' &&
+        this.botState !== 'ENGAGE' &&
+        nearestDist >= 12 && nearestDist <= 65 &&
+        distToEnemyFlag > 30 &&
+        distToEnemyFlag < this.lastFlankFlagDist - 15 &&
+        this.flankChain < 2 &&
+        t - this.lastFlankAt > 3.5
+      ) {
+        this.lastFlankAt = t;
+        this.lastFlankFlagDist = distToEnemyFlag;
+        this.flankChain += 1;
+        const ex = nearest.position.x - this.position.x;
+        const ez = nearest.position.z - this.position.z;
+        const fx = enemyFlag.x - this.position.x;
+        const fz = enemyFlag.z - this.position.z;
+        this.flankSide = ex * fz - ez * fx > 0 ? -1 : 1;
+        this.transition('FLANK', t, 4 + (this.laneSeed + 1) * 1.5);
+      } else if ((distToEnemyFlag < OBJECTIVE_PUSH_RANGE || assaultPush) && !flankInProgress) {
         // In the enemy base: take the stand. Without this a bot that saw any
         // defender within ~75m picked a duel instead and the flag was never
         // touched (measured: zero pickups in a bot-only match).
@@ -699,9 +745,11 @@ export class ServerBot extends ServerPlayer {
     // wide arc past the enemy buys a shot from its side or back, while a
     // straight trade at 20-70m is a coin flip on who saw whom first.
     const flankChance = Math.min(0.9, this.aggroBias + (dist > 22 ? 0.2 : 0));
-    if (roll < flankChance) {
+    if (roll < flankChance && this.flankChain < 2) {
       // Flank: swing wide around the enemy's position
       this.flankSide = Math.random() < 0.5 ? -1 : 1;
+      this.flankChain += 1;
+      this.lastFlankAt = t;
       this.transition('FLANK', t, 5 + Math.random() * 3);
     } else if (roll < this.aggroBias + this.campBias && dist > 25 && this.botState !== 'CAMP') {
       // Camp: settle into nearby cover and pre-aim
@@ -746,6 +794,21 @@ export class ServerBot extends ServerPlayer {
     const distToEnemyFlag = Math.hypot(enemyFlag.x - this.position.x, enemyFlag.z - this.position.z);
 
     if (supportDefend) {
+      // A defender with nothing to defend goes hunting: with no enemy inside
+      // 110m of the home stand and enough HP, it sorties into the midfield and
+      // comes back the moment the base is threatened. Standing on the post for
+      // a whole round was 53% of a support bot's life.
+      const home = this.team === 'blue' ? BLUE_FLAG_POS : RED_FLAG_POS;
+      const homeThreatened = ctx.targets.some((p) =>
+        !p.isDead &&
+        p.team !== this.team &&
+        Math.hypot(p.position.x - home.x, p.position.z - home.z) < 110,
+      );
+      if (!homeThreatened && this.hp > this.maxHp * 0.55 && !this.carryingFlag && t - this.lastSortieAt > 22) {
+        this.lastSortieAt = t;
+        this.transition('ADVANCE', t, 9);
+        return;
+      }
       this.transition('DEFEND', t, 10);
       return;
     }
@@ -901,6 +964,8 @@ export class ServerBot extends ServerPlayer {
     } else {
       // Strafe while shooting — never walk straight into the barrel
       this.strafeAround(enemy.position, step, ctx, dist);
+      // In a real fight now: the next flank may start a fresh pair of arcs.
+      if (dist < 25) this.flankChain = 0;
     }
     this.aimAndShoot(enemy, ctx, t);
 
