@@ -104,12 +104,22 @@ class Client {
     this.url = url;
     this.label = label;
     this.messages = [];
+    /** Pending waitFor calls, settled by the frame that matches them. */
+    this.waiters = new Set();
   }
 
   async open() {
     this.ws = new WebSocket(this.url);
     this.ws.on('message', (data) => {
-      try { this.messages.push(JSON.parse(String(data))); } catch { /* ignore */ }
+      let message;
+      try { message = JSON.parse(String(data)); } catch { return; }
+      this.messages.push(message);
+      for (const waiter of [...this.waiters]) {
+        const hit = this.messages.slice(waiter.from).find(waiter.pred);
+        if (!hit) continue;
+        this.waiters.delete(waiter);
+        waiter.settle(hit);
+      }
     });
     await once(this.ws, 'open');
     const init = await this.waitFor((m) => m.type === 'init', 10_000);
@@ -122,14 +132,28 @@ class Client {
   mark() { return this.messages.length; }
   since(mark) { return this.messages.slice(mark); }
 
-  async waitFor(pred, ms = 4000, from = 0) {
-    const deadline = Date.now() + ms;
-    while (Date.now() < deadline) {
-      const hit = this.messages.slice(from).find(pred);
-      if (hit) return hit;
-      await sleep(20);
-    }
-    return null;
+  /** The first frame at or after `from` that matches, or null on timeout. The
+   *  promise settles on the next matching frame, so a wait adds no latency and
+   *  no polling interval to tune. */
+  waitFor(pred, ms = 4000, from = 0) {
+    const hit = this.messages.slice(from).find(pred);
+    if (hit) return Promise.resolve(hit);
+    return new Promise((resolve) => {
+      const waiter = { pred, from, settle: resolve };
+      this.waiters.add(waiter);
+      setTimeout(() => {
+        if (this.waiters.delete(waiter)) resolve(null);
+      }, ms).unref?.();
+    });
+  }
+
+  /** Round-trip barrier: the pong proves every frame the server sent this client
+   *  before now is already queued before it, so a mark taken after the barrier
+   *  cannot pick up a teammate's frame from an earlier request. */
+  async barrier(ms = 2000) {
+    const mark = this.mark();
+    this.send({ type: 'ping', t: Date.now() });
+    assert.ok(await this.waitFor((m) => m.type === 'pong', ms, mark), `${this.label}: no pong`);
   }
 
   close() { try { this.ws.close(); } catch { /* already gone */ } }
@@ -148,12 +172,13 @@ const isToast = (m) => m.type === 'emplacementMessage';
 
 /** Send one message and wait for the frame that answers it. */
 async function request(client, message, answers, ms = 4000) {
+  await client.barrier();
   const mark = client.mark();
   client.send(message);
   const hit = await client.waitFor(answers, ms, mark);
   const frames = client.since(mark);
   assert.ok(hit, `${client.label}: no reply to ${message.type} — got ${said(frames).join(' | ') || 'nothing'}`);
-  return { mark, frames, hit };
+  return { frames, hit };
 }
 
 /** A refusal must say why and must not have changed stock, slots or builds.
@@ -210,8 +235,8 @@ function walk(client, to, steps = 16) {
 
 /** Craft one blueprint and return the frames the server answered it with. */
 async function craft(client, kind, slot) {
-  const { mark, frames } = await request(client, { type: 'craftBlueprint', kind, slot }, isCraftReply);
-  return { mark, frames, slots: slotsOf(frames), stock: stockOf(frames) };
+  const { frames } = await request(client, { type: 'craftBlueprint', kind, slot }, isCraftReply);
+  return { frames, slots: slotsOf(frames), stock: stockOf(frames) };
 }
 
 test('two players drive the bench, every limit refusal, placement and dismantle over WS', { timeout: 120_000 }, async (t) => {

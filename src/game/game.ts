@@ -246,6 +246,9 @@ export interface GameState {
   depositable: number;
   workshopStock: number;
   workshopCapacity: number;
+  /** Blocks per second this workshop earns: the server's rate online, the
+   *  compiled-in default offline. The HUD quotes it as blocks/minute. */
+  workshopIncomePerSecond: number;
   workshopDistance: number | null;
   /** Distance to this team's blueprint bench; null before the workshop state
    *  arrives or outside online play. */
@@ -620,6 +623,8 @@ export class Game {
   /** The team's blueprints by kind, online from the server. Offline this is
    *  computed from `craftedSlots`, which are the only slots in the match. */
   private teamBlueprints: BlueprintCounts = {};
+  /** Income rate the server reported at join; null offline or before init. */
+  private serverWorkshopIncome: number | null = null;
   private benchOpen = false;
   private benchMenuOpen = false;
   /** Last craft success/refusal, mirrored into the menu overlay. */
@@ -4155,6 +4160,9 @@ export class Game {
       this.teamBlueprints = msg.teamBlueprints && typeof msg.teamBlueprints === 'object'
         ? (msg.teamBlueprints as BlueprintCounts)
         : {};
+      this.serverWorkshopIncome = typeof msg.workshopIncomePerSecond === 'number'
+        ? msg.workshopIncomePerSecond
+        : null;
       // Scoreboard: adopt the server's authoritative K/D/capture tallies.
       // Clear stale singleplayer tallies first so they don't linger in online play.
       this.statsById.clear();
@@ -9263,6 +9271,7 @@ export class Game {
         depositable: this.depositable,
         workshopStock: this.workshops?.[this.playerTeam].stock ?? 0,
         workshopCapacity: this.workshops?.[this.playerTeam].capacity ?? 0,
+        workshopIncomePerSecond: this.serverWorkshopIncome ?? WORKSHOP_TRICKLE_PER_SECOND,
         jeepNearby: !!this.nearestJeep(),
         jeepDriving: !!this.drivingJeepId,
         jeepRiding: !!this.ridingJeepId,

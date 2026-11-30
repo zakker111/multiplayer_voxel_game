@@ -204,7 +204,8 @@ function App() {
   const pendingSpectatorRef = useRef(false);
   const [gameState, setGameState] = useState<GameState>({
     hp: 100, maxHp: 100, equipment: 'rifle', inventory: 0,
-    depositable: 0, workshopStock: 0, workshopCapacity: 0, workshopDistance: null,
+    depositable: 0, workshopStock: 0, workshopCapacity: 0,
+    workshopIncomePerSecond: WORKSHOP_TRICKLE_PER_SECOND, workshopDistance: null,
     benchDistance: null, benchOpen: false,
     blueprints: [null, null, null],
     blueprintCatalogue: ['mgNest', 'supplyCrate', 'spottingPost'],
@@ -1293,7 +1294,7 @@ function App() {
                     <div>Team stock: {gameState.workshopStock} / {gameState.workshopCapacity}</div>
                     <div>Carried mined blocks: {gameState.depositable}</div>
                     <div className="text-xs text-gray-400">
-                      HQ trickle +{Math.round(WORKSHOP_TRICKLE_PER_SECOND * 60)} blocks/min · no miner needed
+                      HQ trickle +{Math.round(gameState.workshopIncomePerSecond * 60)} blocks/min · no miner needed
                     </div>
                     <div className="text-xs text-gray-400 mt-1">
                       {gameState.workshopDistance <= WORKSHOP_REACH
