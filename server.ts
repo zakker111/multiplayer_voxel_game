@@ -21,6 +21,7 @@ import type { ConsoleContext } from './src/server/consoleCommands';
 import { attachConsole } from './src/server/consoleCommands';
 import { createShutdown } from './src/server/shutdown';
 import { LoopHealth } from './src/server/loopHealth';
+import { cacheControlFor } from './src/server/staticCache';
 
 const log = createLogger('server');
 /** Host-facing record; joins/kicks/bans land in the same file as the game log. */
@@ -54,6 +55,10 @@ async function startServer() {
   // server-settings.json -> environment -> default, already resolved and
   // validated. Hosted platforms (Render, Railway, Fly.io) still win via PORT.
   const PORT = activeSettings.port;
+  // Bind address: loopback keeps a local or test server off the network (and
+  // avoids a firewall prompt on Windows). Hosted platforms still reach the
+  // container through their own proxy, so the default stays public.
+  const HOST = process.env.HOST || '0.0.0.0';
   const startedAt = Date.now();
   // Answers /api/health; boot counts as its first beat (see loopHealth.ts).
   const loopHealth = new LoopHealth();
@@ -561,15 +566,12 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.join(process.cwd(), 'dist');
-    // Vite fingerprints everything under /assets with a content hash, so those
-    // URLs never change meaning and can be cached for a year. The shell and
-    // unhashed public files (index.html, favicon) keep revalidating, otherwise
-    // a deploy could be hidden behind a stale cached shell.
+    // Fingerprinted assets are immutable and the shell revalidates; that rule
+    // lives in cacheControlFor() so tests/staticCache.test.mjs can pin it.
     app.use(
       express.static(distPath, {
         setHeaders(res, filePath) {
-          const immutable = filePath.includes(path.join('dist', 'assets') + path.sep);
-          res.setHeader('Cache-Control', immutable ? 'public, max-age=31536000, immutable' : 'no-cache');
+          res.setHeader('Cache-Control', cacheControlFor(filePath));
         },
       }),
     );
@@ -698,7 +700,7 @@ async function startServer() {
     stop: shutdown,
   };
 
-  server.listen(PORT, '0.0.0.0', () => {
+  server.listen(PORT, HOST, () => {
     log.info(`Voxel FPS server listening on 0.0.0.0:${PORT} (admin: ${ADMIN_TOKEN ? 'token-protected' : 'localhost-only'})`);
     // The banner lives here because only the server knows the resolved port.
     console.log(serverBanner({ settings: activeSettings }));

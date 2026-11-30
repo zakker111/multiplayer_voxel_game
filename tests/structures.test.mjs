@@ -157,8 +157,11 @@ test('every emplacement kind places, takes player and bot damage, and dismantles
     const third = craftAndPlace(quiet.game, quiet, kind, quietSpot);
     const stockBefore = quiet.game.workshopStock.blue;
     quiet.player.position = { ...third.position };
-    quiet.game.handleMessage(quiet.id, { type: 'dismantleEmplacement', emplacementId: third.id });
-    for (let i = 0; i < 60; i++) quiet.game.update(0.1); // X costs five seconds of work
+    // Five seconds of *held* X: releasing it resets the timer.
+    for (let i = 0; i < 60; i++) {
+      quiet.game.handleMessage(quiet.id, { type: 'dismantleEmplacement', emplacementId: third.id });
+      quiet.game.update(0.1);
+    }
     assert.equal(quiet.game.emplacements.get(third.id), undefined, `${kind} comes down with X`);
     assert.equal(quiet.game.workshopStock.blue, stockBefore + spec.cost, `${kind} refunds its cost on X`);
   }

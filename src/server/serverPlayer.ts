@@ -8,6 +8,7 @@ import {
   PLAYER_MOVE_BURST_SECONDS,
   PLAYER_MAX_FALL_SPEED,
   WORLD_SIZE,
+  WORLD_FLOOR_Y,
   GROUND_LEVEL,
   MAX_RESERVE_MAGAZINES,
   WEAPONS,
@@ -160,7 +161,7 @@ export class ServerPlayer {
       if (
         input.position.x >= -half && input.position.x <= half &&
         input.position.z >= -half && input.position.z <= half &&
-        input.position.y >= -20 && input.position.y <= 60
+        input.position.y >= WORLD_FLOOR_Y && input.position.y <= 60
       ) {
         const next = MOVE_VALIDATION ? this.clampClientPosition(input.position) : input.position;
         this.position.x = next.x;

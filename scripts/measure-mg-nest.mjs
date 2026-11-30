@@ -7,7 +7,7 @@ process.env.SERVER_BOT_COUNT = '0';
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
 const { EMPLACEMENT_MG_SPREAD, emplacementSpec, SPAWN_PROTECTION_SECONDS } = require('../dist/tests/sharedTypes.cjs');
 
-const RANGES = [30, 45, 60, 75, 88];
+const RANGES = (process.env.RANGES || '30,45,60,75,88').split(',').map(Number);
 const TRIALS = Number(process.env.TRIALS || 60);
 // Beta bots spawn at 130 HP (players have 100), so the bots are the harder case.
 const TARGET_HP = Number(process.env.TARGET_HP || 130);
@@ -84,21 +84,26 @@ const laneOpen = (nest, target, yaw, range) => {
   }
   return true;
 };
-// Pick a lane that is genuinely open at every test range.
+// Pick a lane that is genuinely open at every test range. Long bands cross
+// rolling ground, so the height allowance widens until a lane clears; the ray
+// test below is what actually proves the burst is unobstructed.
 let laneYaw = null;
-for (let i = 0; i < 48 && laneYaw === null; i++) {
-  const yaw = (i / 48) * Math.PI * 2;
-  const dir = dirAt(yaw);
-  let ok = true;
-  for (const d of RANGES) {
-    const tx = gun.position.x + dir.x * d;
-    const tz = gun.position.z + dir.z * d;
-    if (Math.abs(tx) > 150 || Math.abs(tz) > 150) { ok = false; break; }
-    const ty = ground(game, tx, tz);
-    if (Math.abs(ty - gun.position.y) > 1.5) { ok = false; break; }
-    if (!laneOpen(gun.position, { x: tx, y: ty, z: tz }, yaw, d)) { ok = false; break; }
+for (const allowance of [1.5, 3, 6, 10]) {
+  for (let i = 0; i < 96 && laneYaw === null; i++) {
+    const yaw = (i / 96) * Math.PI * 2;
+    const dir = dirAt(yaw);
+    let ok = true;
+    for (const d of RANGES) {
+      const tx = gun.position.x + dir.x * d;
+      const tz = gun.position.z + dir.z * d;
+      if (Math.abs(tx) > 150 || Math.abs(tz) > 150) { ok = false; break; }
+      const ty = ground(game, tx, tz);
+      if (Math.abs(ty - gun.position.y) > allowance) { ok = false; break; }
+      if (!laneOpen(gun.position, { x: tx, y: ty, z: tz }, yaw, d)) { ok = false; break; }
+    }
+    if (ok) laneYaw = yaw;
   }
-  if (ok) laneYaw = yaw;
+  if (laneYaw !== null) break;
 }
 if (laneYaw === null) throw new Error('no clear lane from the nest');
 console.log('lane yaw', laneYaw.toFixed(3), 'spread', EMPLACEMENT_MG_SPREAD, 'targetHp', TARGET_HP);

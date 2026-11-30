@@ -9,6 +9,8 @@ process.env.SERVER_BOT_COUNT = '0';
 
 test('separate logistics bot gathers natural blocks and deposits them at its workshop', () => {
   const game = new ServerGame();
+  // Exact stock arithmetic below: no HQ trickle while the clock is advanced.
+  game.workshopIncomeRate = 0;
   for (const id of [...game.players.keys()]) game.removeBot(id);
   const first = game.addBot('blue', 'Engineer one');
   const second = game.addBot('blue', 'Engineer two');

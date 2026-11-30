@@ -7,11 +7,13 @@
 // gunner looked.
 import { emplacementSpec, type Footprint, type Position } from './types';
 
-/** Muzzle speed of a cannon round. Flat and fast: direct fire. */
-export const CANNON_SHELL_SPEED = 85;
+/** Muzzle speed of a cannon round. Flat and fast: direct fire. Raised from 85
+ *  so the round is a straight line at fighting range — at 100 m the gun has to
+ *  pitch ~3° instead of ~7°, and a shell crosses the 120 m band in ~0.9 s. */
+export const CANNON_SHELL_SPEED = 130;
 /** Muzzle speed of a mortar round. Chosen so a high-arc shot reaches the
- *  mortar's 120 m max range: v² / g = 122 m at 45°. */
-export const MORTAR_SHELL_SPEED = 47;
+ *  mortar's 140 m max range with a margin: v² / g = 144 m at 45°. */
+export const MORTAR_SHELL_SPEED = 51;
 
 /** How far a mortar round may fall from the aimed point, in metres. A mortar is
  *  area fire: the landing ring is the target, not a pinpoint, so a gunner who

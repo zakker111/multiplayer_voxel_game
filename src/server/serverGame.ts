@@ -27,6 +27,38 @@ function isTeam(value: unknown): value is 'red' | 'blue' {
   return value === 'red' || value === 'blue';
 }
 
+export type CarryOutcome = 'carried' | 'captured' | 'died' | 'dropped' | 'roundEnded';
+
+/** One flag pickup, from the moment the flag leaves its post until the carrier
+ *  scores, dies, drops it or the round ends. `progress` is the fraction of the
+ *  stand-to-stand route covered (0 = enemy flag, 1 = home), which is the useful
+ *  "where did the carrier die" number: raw x/z needs the map to read. */
+export interface CarryTelemetry {
+  team: 'blue' | 'red';
+  playerId: string;
+  /** Round seconds when the flag was taken and when the carry ended. */
+  startedAt: number;
+  endedAt: number | null;
+  carrySeconds: number | null;
+  startProgress: number;
+  bestProgress: number;
+  endProgress: number | null;
+  outcome: CarryOutcome;
+  endPosition: { x: number; z: number } | null;
+}
+
+/** One round of CTF evidence. A round that records no captures has to leave
+ *  behind why: how many flags were touched, how far each carrier got, how long
+ *  they held it and what ended the carry. */
+export interface RoundTelemetry {
+  round: number;
+  seconds: number;
+  captures: { blue: number; red: number };
+  touches: { blue: number; red: number };
+  returns: { blue: number; red: number };
+  carries: CarryTelemetry[];
+}
+
 /** Check the private-server password without leaking its length.
  *  The join gate treats a missing/wrong value as a plain refusal. */
 function passwordMatches(provided: unknown, expected: string): boolean {
@@ -52,6 +84,7 @@ import {
   DEFAULT_ROUND_MINUTES,
   INTERMISSION_SECONDS,
   SPAWN_PROTECTION_SECONDS,
+  CAPTURE_ESCAPE_SECONDS,
   REGEN_DELAY_SECONDS,
   REGEN_RATE,
   VOXEL_AIR,
@@ -68,10 +101,13 @@ import {
   WORKSHOP_CENTERS,
   WORKSHOP_START_STOCK,
   WORKSHOP_CAPACITY,
+  WORKSHOP_TRICKLE_PER_SECOND,
+  CAPTURE_BLOCK_REWARD,
   WORKSHOP_REACH,
   GROUND_LEVEL,
   gunStats,
   isOutOfWorld,
+  WORLD_FLOOR_Y,
   isWorkshopProtectedCell,
   Workshops,
   JeepSnapshot,
@@ -80,9 +116,11 @@ import {
   SUPPLY_CRATE_CAPACITY, SUPPLY_CRATE_DRAW, SPOTTING_POST_RADIUS,
   SHELL_PACK_COST, SHELL_PACK_LIMIT, SHELL_PACK_ROUNDS, WRECK_LIFETIME_SECONDS,
   emplacementAmmoCap, emplacementDismantleRefund, EMPLACEMENT_DISMANTLE_SECONDS,
+  EMPLACEMENT_DISMANTLE_HOLD_GRACE,
+  emplacementTeamLimit, AMMO_CACHE_RADIUS, EMPLACEMENT_LABELS,
   EMPLACEMENT_FIRE_INTERVAL, EMPLACEMENT_ROUND_DAMAGE, EMPLACEMENT_MAX_PITCH, emplacedShotDirection,
   EMPLACEMENT_SHELL_GRAVITY, CANNON_BLAST_RADIUS, CANNON_BLAST_DAMAGE, MORTAR_BLAST_RADIUS, MORTAR_BLAST_DAMAGE,
-  type Footprint, type EmplacementSpec, type EmplacementSnapshot, type BlueprintSlots, type SpotContact,
+  type Footprint, type EmplacementSpec, type EmplacementSnapshot, type BlueprintSlots, type BlueprintCounts, type SpotContact,
 } from '../shared/types';
 import { surfaceGround, vehicleClear, vehicleExitSpot, vehicleGround, vehicleRectsOverlap } from '../shared/vehiclePhysics';
 import { CANNON_SHELL_SPEED, MORTAR_SHELL_SPEED, SHELL_IMPACT_SAMPLE, ballisticVelocity, blastBuildHits, blastDistance, blastFalloff, blastVoxelHits, mortarImpactPoint, shellStopsAt, type ShellObstacle } from '../shared/ballistics';
@@ -182,6 +220,11 @@ export class ServerGame {
    *  tiebreak step after captures, so a round where one side crossed the map
    *  and touched the flag is not scored as a 0:0 draw. */
   private flagTouches = { red: 0, blue: 0 };
+  /** Live carry tracking per team (both flags can be on the move at once). */
+  private activeCarries = new Map<'blue' | 'red', CarryTelemetry>();
+  private closedCarries: CarryTelemetry[] = [];
+  /** Last 20 finished rounds, newest last: what the balance probes read. */
+  roundTelemetryHistory: RoundTelemetry[] = [];
   /** Own dropped flag walked back home by a teammate, per round. Second
    *  tiebreak step: defence that actually recovered the flag counts. Automatic
    *  returns (the drop timer) are not a team action and are not counted. */
@@ -212,6 +255,15 @@ export class ServerGame {
   // ---------------- Spawn protection & regeneration ----------------
   /** world.serverTime at which each player's spawn shield expires. */
   private spawnProtectedUntil = new Map<string, number>();
+  /** Fresh flag carriers are briefly invulnerable so a grab at the enemy stand
+   *  is not an automatic death: telemetry showed most carrier deaths within a
+   *  few seconds of the pickup, at 0-10% of the return route. */
+  private carrierEscapeUntil = new Map<string, number>();
+  /** Seconds of that window. `CAPTURE_ESCAPE_SECONDS=0` turns it off, which is
+   *  how scripts/ctf-sim.mjs measures the before/after of this rule. */
+  carrierEscapeSeconds = Number.isFinite(Number(process.env.CAPTURE_ESCAPE_SECONDS))
+    ? Number(process.env.CAPTURE_ESCAPE_SECONDS)
+    : CAPTURE_ESCAPE_SECONDS;
   /** world.serverTime of each player's last damage (drives regen delay). */
   private lastDamagedAt = new Map<string, number>();
   /** Last integer HP broadcast, so regen syncs at ~1-2Hz instead of 20Hz. */
@@ -230,6 +282,15 @@ export class ServerGame {
   private depositableBlocks = new Map<string, number>();
   private joinedPlayers = new Set<string>();
   private workshopStock = { red: WORKSHOP_START_STOCK, blue: WORKSHOP_START_STOCK };
+  /** Unpaid fractions of the HQ trickle, per team: 0.4 blocks/s must pay one
+   *  block every 2.5s rather than rounding to nothing each tick. */
+  private workshopTrickle = { red: 0, blue: 0 };
+  /** Blocks per second a workshop earns while a round is live. Hosts can tune
+   *  it with `WORKSHOP_INCOME_PER_SECOND`; tests that assert exact stock switch
+   *  it off with 0 so the trickle cannot move the numbers under them. */
+  workshopIncomeRate = Number.isFinite(Number(process.env.WORKSHOP_INCOME_PER_SECOND))
+    ? Number(process.env.WORKSHOP_INCOME_PER_SECOND)
+    : WORKSHOP_TRICKLE_PER_SECOND;
   /** Crafted-but-unplaced blueprints the player carries. Consumed on placement,
    *  cleared on round reset with no refund — they are spent supply, like a
    *  bought jeep that rolled off the shop floor. */
@@ -244,7 +305,7 @@ export class ServerGame {
   /** Last round fired per emplacement, on the server clock. */
   private emplacementFireAt = new Map<string, number>();
   /** Dismantles in progress, one per player: which build, and when it drops. */
-  private dismantles = new Map<string, { emplacementId: string; endsAt: number }>();
+  private dismantles = new Map<string, { emplacementId: string; endsAt: number; lastHoldAt: number }>();
   private shells = new Map<string, ServerShell>();
   private shellSequence = 0;
   private emplacementSync = 0;
@@ -330,6 +391,8 @@ export class ServerGame {
     if (typeof kind !== 'string' || !isVec3(position)) return { ok: false, reason: 'Bad blueprint' };
     const spec = emplacementSpec(kind);
     if (!spec) return { ok: false, reason: 'Unknown blueprint' };
+    // The ammo cache is a beta rule: standard servers never see the kind.
+    if (spec.kind === 'ammoCache' && !this.betaDev) return { ok: false, reason: 'Unknown blueprint' };
 
     const extent = Math.hypot(spec.halfWidth, spec.halfLength);
     if (Math.abs(position.x) > WORLD_HALF - extent - 1 || Math.abs(position.z) > WORLD_HALF - extent - 1) {
@@ -367,7 +430,7 @@ export class ServerGame {
     }
 
     const built = [...this.emplacements.values()].filter(e => e.team === player.team && e.kind === spec.kind && !e.wreck).length;
-    if (built >= spec.teamLimit) return { ok: false, reason: 'Team limit for that build reached' };
+    if (built >= emplacementTeamLimit(spec.kind, this.betaDev)) return { ok: false, reason: 'Team limit for that build reached' };
 
     return { ok: true, spec, spot, rotation };
   }
@@ -401,6 +464,31 @@ export class ServerGame {
     this.createEmplacement(player.team, verdict.spec, verdict.spot, verdict.rotation);
     this.broadcastBlueprints(playerId);
     this.broadcastWorkshops();
+    // The cache is a one-shot resupply: every friendly gun in range is topped
+    // up the moment the crate lands, then it sits as ordinary hardware.
+    if (verdict.spec.kind === 'ammoCache') {
+      const rearmed = this.rearmTeamGuns(player.team, verdict.spot);
+      this.emplacementMessage(playerId, rearmed > 0
+        ? `Ammo cache resupplied ${rearmed} structure${rearmed === 1 ? '' : 's'}`
+        : 'Ammo cache placed — no friendly guns in range');
+    }
+  }
+
+  /** Beta ammo cache: refill each friendly gun within AMMO_CACHE_RADIUS to its
+   *  belt cap and report how many builds took rounds. */
+  private rearmTeamGuns(team: 'red' | 'blue', at: Position): number {
+    let rearmed = 0;
+    for (const emplacement of this.emplacements.values()) {
+      if (emplacement.wreck || emplacement.team !== team) continue;
+      if (!MANNED_EMPLACEMENTS.includes(emplacement.kind)) continue;
+      if (Math.hypot(emplacement.position.x - at.x, emplacement.position.z - at.z) > AMMO_CACHE_RADIUS) continue;
+      const cap = emplacementAmmoCap(emplacement.kind);
+      if (emplacement.ammo >= cap) continue;
+      emplacement.ammo = cap;
+      rearmed++;
+    }
+    if (rearmed > 0) this.broadcastEmplacements();
+    return rearmed;
   }
 
   private createEmplacement(team: 'red' | 'blue', spec: EmplacementSpec, spot: Position, rotation: number): EmplacementSnapshot {
@@ -419,6 +507,9 @@ export class ServerGame {
     };
     this.emplacements.set(emplacement.id, emplacement);
     this.broadcastEmplacements();
+    // Every build that lands — placed or bot-built — can push the team past
+    // what its spare blueprints can still place.
+    this.releaseUnplaceableBlueprints(team);
     return emplacement;
   }
 
@@ -460,12 +551,29 @@ export class ServerGame {
     // Tearing a build down is hands-on work: five seconds standing at it, traced
     // by the HUD bar, before the blocks come back. An instant keypress made a
     // misplaced nest free to undo and impossible to punish.
+    // Holding X is the work: every message is a hold refresh. A repeat that
+    // arrives after a gap means the player let go and pressed again, so the
+    // five seconds start over instead of resuming.
+    const now = this.world.serverTime;
     const pending = this.dismantles.get(playerId);
-    if (pending?.emplacementId === emplacement.id) return; // already under way
+    if (pending?.emplacementId === emplacement.id) {
+      if (now - pending.lastHoldAt > EMPLACEMENT_DISMANTLE_HOLD_GRACE) {
+        pending.endsAt = now + EMPLACEMENT_DISMANTLE_SECONDS;
+      }
+      pending.lastHoldAt = now;
+      return;
+    }
     this.dismantles.set(playerId, {
       emplacementId: emplacement.id,
-      endsAt: this.world.serverTime + EMPLACEMENT_DISMANTLE_SECONDS,
+      endsAt: now + EMPLACEMENT_DISMANTLE_SECONDS,
+      lastHoldAt: now,
     });
+  }
+
+  /** X released: drop the work immediately. The HUD bar is client-side, but the
+   *  server's timer is the one that pays out, so both have to stop. */
+  private cancelDismantle(playerId: string): void {
+    this.dismantles.delete(playerId);
   }
 
   /** The build's cost comes back less the rounds it has already fired, plus
@@ -511,6 +619,12 @@ export class ServerGame {
         this.emplacementMessage(playerId, 'Step back to the build to dismantle it');
         continue;
       }
+      // Letting go of X resets the work: the player has to hold it again.
+      if (now - pending.lastHoldAt > EMPLACEMENT_DISMANTLE_HOLD_GRACE) {
+        this.dismantles.delete(playerId);
+        this.emplacementMessage(playerId, 'Hold X to keep dismantling');
+        continue;
+      }
       if (now < pending.endsAt) continue;
       this.dismantles.delete(playerId);
       this.completeDismantle(playerId, emplacement);
@@ -526,12 +640,14 @@ export class ServerGame {
     const options: Array<{ kind: string; standing: number }> = [];
     for (const kind of Object.keys(EMPLACEMENTS) as EmplacementKind[]) {
       const spec = EMPLACEMENTS[kind];
+      // Bots already carry their ammo; the cache is a human support build.
+      if (kind === 'ammoCache') continue;
       if (this.workshopStock[team] < spec.cost) continue;
       let standing = 0;
       for (const emplacement of this.emplacements.values()) {
         if (!emplacement.wreck && emplacement.team === team && emplacement.kind === kind) standing++;
       }
-      if (standing >= spec.teamLimit) continue;
+      if (standing >= emplacementTeamLimit(kind, this.betaDev)) continue;
       options.push({ kind, standing });
     }
     return options;
@@ -581,6 +697,65 @@ export class ServerGame {
   private hasBlueprint(playerId: string, slot: number, kind: string): boolean {
     const slots = this.craftedBlueprints.get(playerId);
     return Boolean(slots && slots[slot] === kind);
+  }
+
+  /** Hand one slot's blueprint back for its full cost and free the slot. The
+   *  bench charged the whole cost up front, so the refund is the whole cost too
+   *  (capped by the workshop, like every other refund). */
+  private refundBlueprint(playerId: string, slot: number, message: (blocks: number) => string): void {
+    const player = this.players.get(playerId);
+    const slots = this.craftedBlueprints.get(playerId);
+    const kind = slots?.[slot];
+    if (!player || !slots || !kind) return;
+    const refund = this.refundWorkshop(player.team, emplacementSpec(kind)?.cost ?? 0);
+    slots[slot] = null;
+    this.broadcastBlueprints(playerId);
+    this.emplacementMessage(playerId, message(refund));
+  }
+
+  /** Return a crafted blueprint from the bench: it is not on the ground yet, so
+   *  the build it pays for is still the player's to give up. */
+  private returnBlueprint(playerId: string, slot: unknown): void {
+    const player = this.players.get(playerId);
+    if (!player || player.isDead || player.isSpectating || this.roundPhase !== 'live') {
+      return this.emplacementMessage(playerId, 'Cannot return a blueprint right now');
+    }
+    if (typeof slot !== 'number' || !Number.isInteger(slot) || slot < 0 || slot > 2) {
+      return this.emplacementMessage(playerId, 'Choose slot 1, 2 or 3');
+    }
+    const bench = benchPosition(this.getWorkshops()[player.team].position);
+    if (Math.hypot(player.position.x - bench.x, player.position.y - bench.y, player.position.z - bench.z) > BENCH_REACH) {
+      return this.emplacementMessage(playerId, 'Stand at your blueprint bench to return a blueprint');
+    }
+    const kind = this.craftedBlueprints.get(playerId)?.[slot];
+    if (!kind) return this.emplacementMessage(playerId, 'That slot is empty');
+
+    this.refundBlueprint(playerId, slot, blocks =>
+      `↩ Returned ${EMPLACEMENT_LABELS[kind]} to team stock (+${blocks} blocks)`);
+  }
+
+  /** Builds that never came through a slot (bot construction) can fill the
+   *  team's allowance after a spare was paid for. That spare can no longer go
+   *  down, so its cost goes back instead of sitting dead in the slot — the
+   *  player keeps every spare that still fits. */
+  private releaseUnplaceableBlueprints(team: 'red' | 'blue'): void {
+    for (const kind of Object.keys(EMPLACEMENTS) as EmplacementKind[]) {
+      const limit = emplacementTeamLimit(kind, this.betaDev);
+      const built = [...this.emplacements.values()]
+        .filter(entry => entry.team === team && entry.kind === kind && !entry.wreck).length;
+      let excess = built + (this.teamBlueprintCounts(team)[kind] ?? 0) - limit;
+      while (excess > 0) {
+        // Whichever holder the map yields first gives its spare up; that is
+        // deterministic per round and never touches a slot that still fits.
+        const holder = [...this.craftedBlueprints.entries()]
+          .find(([id, slots]) => this.players.get(id)?.team === team && slots.includes(kind));
+        if (!holder) break;
+        const [holderId, holderSlots] = holder;
+        this.refundBlueprint(holderId, holderSlots.lastIndexOf(kind), blocks =>
+          `Team limit reached — ${EMPLACEMENT_LABELS[kind]} blueprint returned to stock (+${blocks} blocks)`);
+        excess--;
+      }
+    }
   }
 
   /** Same rules as a real placement, so the ghost tint can be trusted. The
@@ -1399,10 +1574,35 @@ export class ServerGame {
 
   /** Blueprints are per player: only the crafter sees their own bench slots. */
   private broadcastBlueprints(playerId: string): void {
-    this.sendToPlayer(playerId, {
-      type: 'blueprintsUpdated',
-      blueprints: [...(this.craftedBlueprints.get(playerId) ?? [null, null, null])] as BlueprintSlots,
-    });
+    const player = this.players.get(playerId);
+    if (player) this.broadcastTeamBlueprints(player.team);
+  }
+
+  /** Each teammate gets their own slots plus the team's blueprint tally, which
+   *  the bench counts against the per-team limit alongside placed builds. */
+  private broadcastTeamBlueprints(team: 'red' | 'blue'): void {
+    const teamBlueprints = this.teamBlueprintCounts(team);
+    for (const [id, mate] of this.players) {
+      if (mate.team !== team) continue;
+      this.sendToPlayer(id, {
+        type: 'blueprintsUpdated',
+        blueprints: [...(this.craftedBlueprints.get(id) ?? [null, null, null])] as BlueprintSlots,
+        teamBlueprints,
+      });
+    }
+  }
+
+  /** Blueprints this team is holding in slots right now, by kind. Each one will
+   *  take a team slot when it is placed, so the limit has to count them. */
+  private teamBlueprintCounts(team: 'red' | 'blue'): BlueprintCounts {
+    const counts: BlueprintCounts = {};
+    for (const [id, slots] of this.craftedBlueprints) {
+      if (this.players.get(id)?.team !== team) continue;
+      for (const kind of slots) {
+        if (kind) counts[kind] = (counts[kind] ?? 0) + 1;
+      }
+    }
+    return counts;
   }
 
   private resetResources(playerId: string): void {
@@ -1437,6 +1637,28 @@ export class ServerGame {
     }
 
     const spec = emplacementSpec(kind)!;
+    if (spec.kind === 'ammoCache' && !this.betaDev) {
+      return this.emplacementMessage(playerId, 'That is not a real blueprint');
+    }
+    // The team limit is a placement rule, but charging for a blueprint that can
+    // never be placed burns team stock for nothing: refuse it at the bench too.
+    // Blueprints in this player's slots will take a team slot when placed, so
+    // they count as well — otherwise the bench sells a spare that cannot go down.
+    const limit = emplacementTeamLimit(spec.kind, this.betaDev);
+    const built = [...this.emplacements.values()]
+      .filter(entry => entry.team === player.team && entry.kind === spec.kind && !entry.wreck).length;
+    const spares = this.teamBlueprintCounts(player.team)[spec.kind] ?? 0;
+    if (built + spares >= limit) {
+      const spareSlot = slots.indexOf(spec.kind);
+      return this.emplacementMessage(
+        playerId,
+        built >= limit
+          ? `Team already has ${built}/${limit} ${EMPLACEMENT_LABELS[spec.kind]} — dismantle one first`
+          : spareSlot !== -1
+            ? `${EMPLACEMENT_LABELS[spec.kind]} already in slot ${spareSlot + 5} — place it before crafting another`
+            : `A teammate is holding ${spares} ${EMPLACEMENT_LABELS[spec.kind]} blueprint${spares === 1 ? '' : 's'} — the team limit is full`,
+      );
+    }
     if (this.workshopStock[player.team] < spec.cost) {
       return this.emplacementMessage(playerId, 'Not enough workshop blocks for that build');
     }
@@ -1632,6 +1854,12 @@ export class ServerGame {
    *  client-driven path; they used to disagree (6.5 vs 7.0). */
   private readonly CAPTURE_SCORE_RADIUS = 7.0;
   /** How far from the player's body a build request may target. */
+  /** Beta development rules: `SERVER_BETA=1` on the server, `?mode=beta` on the
+   *  client. Read lazily so a host or a test can flip it without a restart. */
+  private get betaDev(): boolean {
+    return process.env.SERVER_BETA === '1' || process.env.SERVER_BETA === 'true';
+  }
+
   private readonly BUILD_REACH = 6.5;
   
   // Flag state tracking
@@ -2027,7 +2255,9 @@ export class ServerGame {
     const target = this.players.get(targetId);
     const attacker = this.players.get(attackerId);
     if (!target || target.isDead) return;
-    if (this.isSpawnProtected(targetId)) return; // shield soaks the round
+    // Shields soak the round: a spawn shield, or the escape window a carrier
+    // gets right after taking the flag.
+    if (this.isSpawnProtected(targetId) || this.isCarrierEscaped(targetId)) return;
 
     target.takeDamage(damage);
     this.noteDamaged(targetId);
@@ -2087,6 +2317,25 @@ export class ServerGame {
     return until > this.world.serverTime;
   }
 
+  /** Start the escape window on a fresh pickup. Nothing to do when the rule is
+   *  switched off (measurement runs). */
+  private grantCarrierEscape(playerId: string): void {
+    if (this.carrierEscapeSeconds <= 0) return;
+    this.carrierEscapeUntil.set(playerId, this.world.serverTime + this.carrierEscapeSeconds);
+  }
+
+  /** True while the carrier's escape window is still open. Expired entries are
+   *  dropped on read so the map cannot grow across a round. */
+  private isCarrierEscaped(playerId: string): boolean {
+    const until = this.carrierEscapeUntil.get(playerId) ?? 0;
+    if (until === 0) return false;
+    if (until <= this.world.serverTime) {
+      this.carrierEscapeUntil.delete(playerId);
+      return false;
+    }
+    return true;
+  }
+
   /** Reset the regeneration delay for a player that just took damage. */
   private noteDamaged(playerId: string): void {
     this.lastDamagedAt.set(playerId, this.world.serverTime);
@@ -2097,6 +2346,9 @@ export class ServerGame {
     const now = this.world.serverTime;
     for (const player of this.players.values()) {
       // Shield expiry: flip the flag and tell clients the shield is gone.
+      const escapeUntil = this.carrierEscapeUntil.get(player.id) ?? 0;
+      if (escapeUntil > 0 && escapeUntil <= now) this.carrierEscapeUntil.delete(player.id);
+
       const until = this.spawnProtectedUntil.get(player.id) ?? 0;
       if (until > 0 && until <= now && player.spawnProtected) {
         player.spawnProtected = false;
@@ -2144,6 +2396,7 @@ export class ServerGame {
   /** Round clock and phase transitions, driven from the game loop. */
   private updateRound(dt: number): void {
     if (this.roundPhase === 'live') {
+      this.updateWorkshopIncome(dt);
       this.roundTimeLeft = Math.max(0, this.roundTimeLeft - dt);
       if (this.roundTimeLeft <= 0) {
         this.endRound();
@@ -2161,6 +2414,24 @@ export class ServerGame {
     if (this.roundSyncAccumulator >= 1) {
       this.roundSyncAccumulator = 0;
       this.broadcastRound();
+    }
+  }
+
+  /** HQ trickle: a small income that needs no miner, so a team of bots can
+   *  still field builds after the opening stock is spent. Fractions accumulate
+   *  per team, so 0.4 blocks/s pays one block every 2.5s instead of flooring to
+   *  nothing on every tick. */
+  private updateWorkshopIncome(dt: number): void {
+    for (const team of ['red', 'blue'] as const) {
+      if (this.workshopStock[team] >= WORKSHOP_CAPACITY) {
+        this.workshopTrickle[team] = 0;
+        continue;
+      }
+      this.workshopTrickle[team] += this.workshopIncomeRate * dt;
+      const blocks = Math.floor(this.workshopTrickle[team]);
+      if (blocks <= 0) continue;
+      this.workshopTrickle[team] -= blocks;
+      this.refundWorkshop(team, blocks);
     }
   }
 
@@ -2193,6 +2464,14 @@ export class ServerGame {
     this.intermissionTimeLeft = INTERMISSION_SECONDS;
     this.roundSyncAccumulator = 0;
 
+    // Close any flag run still in progress so the round's telemetry adds up,
+    // then keep it for the balance probes before the next round clears it.
+    for (const team of ['red', 'blue'] as const) this.finishCarry(team, 'roundEnded');
+    const telemetry = this.getRoundTelemetry();
+    this.roundTelemetryHistory.push(telemetry);
+    if (this.roundTelemetryHistory.length > 20) this.roundTelemetryHistory.shift();
+    this.logRoundTelemetry(telemetry);
+
     this.resetFlags();
     this.broadcast({
       type: 'roundEnded',
@@ -2215,6 +2494,8 @@ export class ServerGame {
   private startNextRound(): void {
     this.roundNumber++;
     this.captures = { red: 0, blue: 0 };
+    this.activeCarries.clear();
+    this.closedCarries = [];
     this.flagTouches = { red: 0, blue: 0 };
     this.flagReturns = { red: 0, blue: 0 };
     this.roundKills = { red: 0, blue: 0 };
@@ -2265,6 +2546,7 @@ export class ServerGame {
       player.carryingFlag = false;
     }
     this.craftedBlueprints.clear();
+    for (const id of this.players.keys()) this.broadcastBlueprints(id);
     // Clients reposition the flag meshes from these events.
     this.broadcast({ type: 'flagReturned', flagTeam: 'blue' });
     this.broadcast({ type: 'flagReturned', flagTeam: 'red' });
@@ -2770,6 +3052,7 @@ export class ServerGame {
       jeeps: this.jeepSnapshots(),
       emplacements: this.emplacementSnapshots(),
       blueprints: [...(this.craftedBlueprints.get(playerId) ?? [null, null, null])] as BlueprintSlots,
+      teamBlueprints: this.teamBlueprintCounts(player.team),
       voxelChanges: this.world.getModifiedVoxels(),
       // Full authoritative flag snapshot so late joiners see flags that were
       // picked up / dropped / captured BEFORE they connected (events alone
@@ -2809,8 +3092,11 @@ export class ServerGame {
     this.botJeepTasks.delete(playerId);
     this.botJeepCooldown.delete(playerId);
 
+    const leavingTeam = player?.team;
     this.players.delete(playerId);
     this.craftedBlueprints.delete(playerId);
+    // The departed player's slots leave the tally, freeing a team-limit place.
+    if (leavingTeam) this.broadcastTeamBlueprints(leavingTeam);
     this.connections.delete(playerId);
     this.inventories.delete(playerId);
     this.depositableBlocks.delete(playerId);
@@ -2832,6 +3118,7 @@ export class ServerGame {
     this.lastToolTime.delete(playerId);
     this.respawnTimers.delete(playerId);
     this.spawnProtectedUntil.delete(playerId);
+    this.carrierEscapeUntil.delete(playerId);
     this.lastDamagedAt.delete(playerId);
     this.lastHpBroadcast.delete(playerId);
     
@@ -3070,6 +3357,8 @@ export class ServerGame {
           playerId,
           state: player.getState(),
         });
+        // A rejoining player brings its crafted slots back into the team tally.
+        this.broadcastBlueprints(playerId);
         break;
 
       case 'playerInput': {
@@ -3121,11 +3410,17 @@ export class ServerGame {
       case 'craftBlueprint':
         this.craftBlueprint(playerId, message.kind, message.slot);
         break;
+      case 'returnBlueprint':
+        this.returnBlueprint(playerId, message.slot);
+        break;
       case 'mountEmplacement':
         this.mountEmplacement(playerId, message.emplacementId);
         break;
       case 'dismantleEmplacement':
         this.dismantleEmplacement(playerId, message.emplacementId);
+        break;
+      case 'cancelDismantle':
+        this.cancelDismantle(playerId);
         break;
 
       case 'dismountEmplacement':
@@ -3251,15 +3546,15 @@ export class ServerGame {
             // terrain (the reported loop was y = -7.93 on ground at y = 8).
             // Re-asserting it revived the player inside the void, where they
             // died again on the next frame — an endless "respawning in 4s" loop.
-            // Terrain is only generated down to y = 0, so a mined pit bottoms
-            // out on real blocks at or above that layer and a miner this low is
-            // never standing on anything: it is a fall into the void. Compare
-            // against the world floor, not the column's surface, so a player
-            // under a roof (a tunnel, a build they put overhead) is never
-            // mistaken for a void death. Spectators are exempt: their body does
-            // not move, and their camera is free to go anywhere.
+            // Terrain is solid down to WORLD_FLOOR_Y, so a miner in a deep
+            // shaft is standing on real blocks and only a fall *below the
+            // floor* is a void death. Compare against the world floor, not the
+            // column's surface, so a player under a roof (a tunnel, a build
+            // they put overhead) is never mistaken for a void death.
+            // Spectators are exempt: their body does not move, and their
+            // camera is free to go anywhere.
             const fellOutOfWorld = !player.isSpectating
-              && (isOutOfWorld(player.position) || player.position.y < 0);
+              && (isOutOfWorld(player.position) || player.position.y < WORLD_FLOOR_Y);
             if (fellOutOfWorld) {
               player.hp = 0;
               player.isDead = true;
@@ -3493,9 +3788,10 @@ export class ServerGame {
       const target = confirmedTarget.player;
       const targetId = confirmedTarget.id;
 
-      // Spawn shield: the round lands on nothing. Returning here also skips the
-      // hit marker and every death/score path, so the shield cannot leak kills.
-      if (this.isSpawnProtected(targetId)) return;
+      // Spawn shield or carrier escape window: the round lands on nothing.
+      // Returning here also skips the hit marker and every death/score path, so
+      // the shield cannot leak kills.
+      if (this.isSpawnProtected(targetId) || this.isCarrierEscaped(targetId)) return;
 
       target.takeDamage(damage);
       this.noteDamaged(targetId);
@@ -3765,6 +4061,8 @@ export class ServerGame {
         this.redFlagAtBase = false;
         this.redFlagCarrier = playerId;
         player.carryingFlag = true;
+        this.beginCarry(player.team, playerId, player.position);
+        this.grantCarrierEscape(playerId);
         this.flagTouches.blue++;
         log.info(`RED flag picked up by ${playerId}`);
         
@@ -3777,6 +4075,8 @@ export class ServerGame {
         this.blueFlagAtBase = false;
         this.blueFlagCarrier = playerId;
         player.carryingFlag = true;
+        this.beginCarry(player.team, playerId, player.position);
+        this.grantCarrierEscape(playerId);
         this.flagTouches.red++;
         log.info(`BLUE flag picked up by ${playerId}`);
         
@@ -3814,6 +4114,8 @@ export class ServerGame {
             this.blueFlagCarrier = playerId;
           }
           player.carryingFlag = true;
+          this.beginCarry(player.team, playerId, player.position);
+          this.grantCarrierEscape(playerId);
           
           this.broadcast({
             type: 'flagPickedUp',
@@ -3869,6 +4171,9 @@ export class ServerGame {
    * which is why bot captures never appeared on the scoreboard).
    */
   private awardCapture(playerId: string, player: ServerPlayer): void {
+    // Close the carry before the carrier flag is cleared: this is the only place
+    // a run can succeed, so its time-to-capture is recorded here.
+    this.finishCarry(player.team, 'captured', player.position);
     if (player.team === 'blue') {
       this.captures.blue++;
       this.redFlagAtBase = false; // captured flag disappears while respawning
@@ -3884,6 +4189,11 @@ export class ServerGame {
     this.getStats(playerId).captures++;
     this.broadcastStats();
     audit.info(`flag captured by ${playerId} (${player.team}) — score blue:${this.captures.blue} red:${this.captures.red}`);
+
+    // A capture pays the squad as well as the scoreboard, so a team that plays
+    // the objective can afford its next build without a miner on the roster.
+    const reward = this.refundWorkshop(player.team, CAPTURE_BLOCK_REWARD);
+    this.sendToPlayer(playerId, { type: 'emplacementMessage', message: `🚩 Capture scored · +${reward} workshop blocks` });
 
     this.broadcast({
       type: 'flagCaptured',
@@ -3909,6 +4219,10 @@ export class ServerGame {
     if (!player || !player.carryingFlag) return;
 
     player.carryingFlag = false;
+    // A disconnect or spectator switch also ends a carry; a death already closed
+    // it in handlePlayerDeath, and finishCarry ignores a missing record.
+    this.finishCarry(player.team, 'dropped', player.position);
+    this.carrierEscapeUntil.delete(playerId);
 
     // Snap the dropped flag to solid ground so clients (and late joiners
     // reading the init snapshot) never render it floating in mid-air.
@@ -3936,9 +4250,104 @@ export class ServerGame {
     this.broadcastStats();
 
     this.clearSpawnProtection(playerId);
+    // Record where the carrier fell before the flag is dropped: after this the
+    // carrying flag is gone and the death would look like any other.
+    if (player.carryingFlag) this.finishCarry(player.team, 'died', player.position);
     this.dropCarriedFlag(playerId);
     this.exitJeep(playerId, true);
     this.dismountEmplacement(playerId, true);
+  }
+
+  /** Seconds elapsed in the current round — the clock telemetry stamps. */
+  private roundElapsed(): number {
+    return Math.max(0, this.roundSeconds - this.roundTimeLeft);
+  }
+
+  /** Fraction of the flag route covered at `position`: 0 at the enemy stand,
+   *  1 at home. Distance-to-home over the stand-to-stand distance, so it reads
+   *  the same on any map size. */
+  private carryProgress(team: 'blue' | 'red', position: Position): number {
+    const home = team === 'blue' ? this.BLUE_FLAG_POS : this.RED_FLAG_POS;
+    const enemy = team === 'blue' ? this.RED_FLAG_POS : this.BLUE_FLAG_POS;
+    const route = Math.hypot(home.x - enemy.x, home.z - enemy.z) || 1;
+    const remaining = Math.hypot(home.x - position.x, home.z - position.z);
+    return Math.max(0, Math.min(1, 1 - remaining / route));
+  }
+
+  /** A flag was picked up: open the carry record that placement telemetry reads. */
+  private beginCarry(team: 'blue' | 'red', playerId: string, position: Position): void {
+    if (this.activeCarries.has(team)) return; // one flag per team, one carrier
+    const progress = this.carryProgress(team, position);
+    this.activeCarries.set(team, {
+      team,
+      playerId,
+      startedAt: this.roundElapsed(),
+      endedAt: null,
+      carrySeconds: null,
+      startProgress: progress,
+      bestProgress: progress,
+      endProgress: null,
+      outcome: 'carried',
+      endPosition: null,
+    });
+  }
+
+  /** Close the team's open carry. Called on every ending a flag run can have, so
+   *  a carry is never left open across a round boundary. */
+  private finishCarry(team: 'blue' | 'red', outcome: CarryOutcome, position?: Position): void {
+    const carry = this.activeCarries.get(team);
+    if (!carry) return;
+    this.activeCarries.delete(team);
+    const progress = position ? this.carryProgress(team, position) : carry.bestProgress;
+    carry.outcome = outcome;
+    carry.endedAt = this.roundElapsed();
+    carry.carrySeconds = Math.max(0, carry.endedAt - carry.startedAt);
+    carry.endProgress = progress;
+    carry.bestProgress = Math.max(carry.bestProgress, progress);
+    carry.endPosition = position ? { x: Math.round(position.x), z: Math.round(position.z) } : null;
+    this.closedCarries.push(carry);
+  }
+
+  /** Best progress is sampled every tick: a carrier that jinks or backtracks
+   *  still keeps the deepest point it reached, which is what tells "died over
+   *  the halfway line" from "died twenty steps from the enemy flag". */
+  private updateCarryProgress(): void {
+    for (const [team, carry] of this.activeCarries) {
+      const carrier = this.players.get(carry.playerId);
+      if (!carrier) continue;
+      carry.bestProgress = Math.max(carry.bestProgress, this.carryProgress(team, carrier.position));
+    }
+  }
+
+  /** Current round's CTF evidence (finished carries plus any still running). */
+  getRoundTelemetry(): RoundTelemetry {
+    const carries = [...this.closedCarries, ...[...this.activeCarries.values()].map(c => ({ ...c }))];
+    return {
+      round: this.roundNumber,
+      seconds: this.roundSeconds,
+      captures: { ...this.captures },
+      touches: { ...this.flagTouches },
+      returns: { ...this.flagReturns },
+      carries,
+    };
+  }
+
+  /** One log line a round: the numbers a balance pass needs, without replaying
+   *  the match. Medians, because one lucky run would skew a mean. */
+  private logRoundTelemetry(telemetry: RoundTelemetry): void {
+    const median = (values: number[]): number | null => {
+      if (values.length === 0) return null;
+      const sorted = [...values].sort((a, b) => a - b);
+      return Math.round(sorted[Math.floor((sorted.length - 1) / 2)]);
+    };
+    const captured = telemetry.carries.filter(c => c.outcome === 'captured');
+    const died = telemetry.carries.filter(c => c.outcome === 'died');
+    log.info(
+      `round ${telemetry.round} ctf — carries:${telemetry.carries.length} captured:${captured.length} died:${died.length} ` +
+      `touches blue:${telemetry.touches.blue} red:${telemetry.touches.red} ` +
+      `medianTimeToCapture:${median(captured.map(c => c.carrySeconds ?? 0))}s ` +
+      `medianDeathProgress:${median(died.map(c => Math.round(c.bestProgress * 100)))}%`,
+    );
   }
 
   update(dt: number): void {
@@ -4065,6 +4474,7 @@ export class ServerGame {
     // is a genuine pause in scoring even though the world keeps simulating.
     if (this.roundPhase === 'live') {
       this.checkFlagCaptures();
+      this.updateCarryProgress();
     }
 
     // Spawn shields + out-of-combat regeneration

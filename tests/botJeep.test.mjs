@@ -9,6 +9,8 @@ const conn = () => ({ send: () => {}, isOpen: () => true });
 
 function fixture() {
   const game = new ServerGame();
+  // Exact stock arithmetic below: no HQ trickle while the clock is advanced.
+  game.workshopIncomeRate = 0;
   const id = game.addBot('blue', 'Driver');
   const bot = game.players.get(id);
   bot.role = 'assault'; bot.engineer = false;
@@ -52,6 +54,8 @@ test('bots build, board and drive; engineers and support stay on foot', () => {
 test('each team can drive across real terrain and exit near the enemy objective', () => {
   for (const team of ['blue', 'red']) {
     const game = new ServerGame();
+  // Exact stock arithmetic below: no HQ trickle while the clock is advanced.
+  game.workshopIncomeRate = 0;
     const id = game.addBot(team, 'Route driver');
     const bot = game.players.get(id);
     bot.role = 'assault'; bot.engineer = false;
@@ -157,4 +161,20 @@ test('damaged or repeatedly stuck drivers exit with bounded recovery', () => {
   assert.ok(game.botJeepStats.abandoned > 0);
   assert.equal(game.botJeepTasks.has(id), false);
   assert.ok(game.botJeepVehicleCooldown.get(jeep.id) > game.world.serverTime, 'abandoned jeep is temporarily avoided');
+});
+
+test('a bot driver takes a teammate standing beside the jeep', () => {
+  const { game, id } = fixture();
+  run(game, 7);
+  const jeep = game.driverJeep(id);
+  assert.ok(jeep, 'a bot is at the wheel');
+  const mateId = game.addBot('blue', 'Mate');
+  const mate = game.players.get(mateId);
+  mate.role = 'assault';
+  mate.engineer = false;
+  mate.position = { x: jeep.position.x + 2, y: jeep.position.y, z: jeep.position.z };
+  game.update(0.05);
+  assert.equal(jeep.passengerId, mateId, 'the free second seat takes the nearby teammate');
+  assert.equal(game.botJeepStats.passengerRides, 1);
+  assert.ok(game.jeepSnapshots().some(j => j.passengerId === mateId), 'the snapshot carries the rider');
 });

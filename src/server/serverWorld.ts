@@ -2,6 +2,7 @@ import {
   WORLD_SIZE,
   WORLD_HALF,
   GROUND_LEVEL,
+  WORLD_FLOOR_Y,
   MAX_BUILD_UP,
   MAX_DIG_DOWN,
   VOXEL_AIR,
@@ -73,17 +74,21 @@ export class ServerWorld {
 
   private generateTerrain(): void {
     const half = WORLD_SIZE / 2;
+    // The map is 640x640 with a solid underground down to WORLD_FLOOR_Y (~17M
+    // cells), so a setVoxel() call per cell made construction slow. Untouched
+    // terrain has no live record anyway: write the column straight into the
+    // packed array, one stride hop per layer.
+    const stride = WORLD_SIZE * WORLD_SIZE;
 
     for (let x = -half; x < half; x++) {
       for (let z = -half; z < half; z++) {
         const height = GROUND_LEVEL + Math.floor(Math.sin(x * 0.1) * Math.cos(z * 0.1) * 2);
+        const base = this.indexOf(x, WORLD_FLOOR_Y, z);
+        if (base < 0) continue;
 
-        for (let y = 0; y <= height; y++) {
-          let type = VOXEL_DIRT;
-          if (y === height) type = VOXEL_GRASS;
-          else if (y < height - 2) type = VOXEL_STONE;
-
-          this.setVoxel(x, y, z, type, VOXEL_MAX_DURABILITY);
+        for (let y = WORLD_FLOOR_Y; y <= height; y++) {
+          const type = y === height ? VOXEL_GRASS : y >= height - 2 ? VOXEL_DIRT : VOXEL_STONE;
+          this.types[base + (y - WORLD_FLOOR_Y) * stride] = type;
         }
       }
     }
@@ -155,7 +160,7 @@ export class ServerWorld {
     const iz = Math.round(z);
 
     // Search from high above down to find the topmost solid block
-    for (let y = GROUND_LEVEL + MAX_BUILD_UP + 10; y >= 0; y--) {
+    for (let y = GROUND_LEVEL + MAX_BUILD_UP + 10; y >= WORLD_FLOOR_Y; y--) {
       if (this.isSolid(ix, y, iz)) {
         return y + 1; // Return position ON TOP of the solid block
       }
@@ -169,8 +174,8 @@ export class ServerWorld {
   getGroundHeightBelow(x: number, currentY: number, z: number): number {
     const ix = Math.round(x);
     const iz = Math.round(z);
-    const startY = Math.min(GROUND_LEVEL + MAX_BUILD_UP + 10, Math.max(0, Math.floor(currentY + 1.25)));
-    for (let y = startY; y >= 0; y--) {
+    const startY = Math.min(GROUND_LEVEL + MAX_BUILD_UP + 10, Math.max(WORLD_FLOOR_Y, Math.floor(currentY + 1.25)));
+    for (let y = startY; y >= WORLD_FLOOR_Y; y--) {
       if (this.isSolid(ix, y, iz)) {
         return y + 1;
       }
@@ -179,7 +184,8 @@ export class ServerWorld {
   }
 
   canDig(_x: number, y: number, _z: number): boolean {
-    return y >= GROUND_LEVEL - MAX_DIG_DOWN;
+    // The floor layer is bedrock: mining can reach it but never remove it.
+    return y >= GROUND_LEVEL - MAX_DIG_DOWN && y > WORLD_FLOOR_Y;
   }
 
   canBuild(x: number, y: number, z: number): boolean {

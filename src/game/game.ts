@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { VoxelWorld, VOXEL_BUILT, VOXEL_SIZE, WORLD_SIZE, CHUNK_SIZE } from './world';
+import { VoxelDebrisSystem } from './voxelDebris';
 import { Player } from './player';
 import { vehicleClear, vehicleExitSpot, vehicleGround, vehicleRectsOverlap, type ClearanceBodies } from '../shared/vehiclePhysics';
 import { SoundManager } from './sounds';
@@ -23,11 +24,14 @@ import {
   INTERMISSION_SECONDS,
   relativeBearingDegrees,
   WORKSHOP_REACH, JEEP_ENTER_REACH, BENCH_REACH, benchPosition,
-  WORKSHOP_CENTERS, WORKSHOP_CAPACITY, WORLD_HALF, vehicleSpec, WRECK_LIFETIME_SECONDS,
-  VOXEL_AIR, VOXEL_DIRT, VOXEL_GRASS, GROUND_LEVEL,
+  WORKSHOP_CENTERS, WORKSHOP_CAPACITY, WORKSHOP_TRICKLE_PER_SECOND, CAPTURE_BLOCK_REWARD,
+  CAPTURE_ESCAPE_SECONDS,
+  WORLD_HALF, vehicleSpec, WRECK_LIFETIME_SECONDS,
+  VOXEL_AIR, VOXEL_DIRT, VOXEL_GRASS, GROUND_LEVEL, WORLD_FLOOR_Y,
   VOXEL_MAX_DURABILITY, VOXEL_SHOT_DAMAGE,
-  emplacementSpec, emplacementDismantleRefund, EMPLACEMENTS, EMPLACEMENT_DISMANTLE_SECONDS, type EmplacementKind, type BlueprintSlots, type EmplacementSnapshot,
+  emplacementSpec, emplacementDismantleRefund, EMPLACEMENTS, EMPLACEMENT_DISMANTLE_SECONDS, type EmplacementKind, type BlueprintSlots, type BlueprintCounts, type EmplacementSnapshot,
   MANNED_EMPLACEMENTS, EMPLACEMENT_MOUNT_REACH, EMPLACEMENT_SHELL_GRAVITY,
+  emplacementTeamLimit, emplacementAmmoCap, AMMO_CACHE_RADIUS, EMPLACEMENT_LABELS,
   EMPLACEMENT_USE_REACH, EMPLACEMENT_MAX_PITCH, emplacedShotDirection,
   CANNON_BLAST_RADIUS, MORTAR_BLAST_RADIUS, CANNON_BLAST_DAMAGE, MORTAR_BLAST_DAMAGE,
   SUPPLY_CRATE_CAPACITY, SUPPLY_CRATE_DRAW, SPOTTING_POST_RADIUS,
@@ -135,6 +139,8 @@ const BOT_LOS_TOLERANCE = 0.1;
 
 /** Offline Beta runs one bot jeep errand per team at a time, like the server. */
 const BOT_JEEP_MAX_DRIVERS_PER_TEAM = 1;
+/** Wheel radius used for both the jeep model and its rolling speed. */
+const JEEP_WHEEL_RADIUS = 0.45;
 const BOT_JEEP_COOLDOWN_SECONDS = 30;
 /** A jeep errand ends once it is this close to the enemy flag stand. */
 const BOT_JEEP_ARRIVE_RADIUS = 75;
@@ -249,10 +255,20 @@ export interface GameState {
   benchOpen: boolean;
   /** Blueprints crafted into the bench slots, in slot order (5/6/7). */
   blueprints: BlueprintSlots;
+  /** Every blueprint this team is holding in slots, by kind. They count toward
+   *  the per-team limit with the placed builds, because each one will take a
+   *  team slot when it is placed. */
+  teamBlueprints: BlueprintCounts;
   /** What each slot builds, so the HUD can name an empty one. */
   blueprintCatalogue: EmplacementKind[];
   /** The bench menu overlay is up; the cursor is free and the game keys idle. */
   benchMenuOpen: boolean;
+  /** Beta development rules (`?mode=beta`): beta-only builds appear at the bench. */
+  betaDev: boolean;
+  /** Live (non-wreck) builds this player's team holds, by kind. The bench
+   *  disables a build the team is already at its limit for: stock spent on it
+   *  could never be placed. */
+  teamBuildCounts: Partial<Record<EmplacementKind, number>>;
   /** Latest craft answer from the server, shown inside the bench menu because
    *  the menu overlay covers the normal HUD message line. */
   benchFeedback: string;
@@ -551,10 +567,14 @@ export class Game {
   inventory: number = 0;
   depositable: number = 0;
   workshops: Workshops | null = null;
+  /** Offline fraction of the HQ trickle, per team (the server owns it online). */
+  private localTrickle = { red: 0, blue: 0 };
   private workshopMeshes: THREE.Group[] = [];
   private jeeps = new Map<string, {
     state: JeepSnapshot; mesh: THREE.Group;
     seats: { driver: THREE.Object3D; passenger: THREE.Object3D };
+    /** The four wheel pivots, spun from the jeep's speed each frame. */
+    wheels: THREE.Object3D[];
     charred: boolean;
   }>();
   private drivingJeepId: string | null = null;
@@ -588,10 +608,18 @@ export class Game {
 
   // ---- Blueprint placement (Phase 4 prototype) ----
   /** What the bench can build into each slot (slot 1..3 = index 0..2). */
-  private readonly blueprintCatalogue: EmplacementKind[] = ['mgNest', 'supplyCrate', 'spottingPost'];
+  private readonly benchKinds: EmplacementKind[] = ['mgNest', 'supplyCrate', 'spottingPost'];
+
+  /** The bench offers the beta-only ammo cache on top of the standard builds. */
+  private get blueprintCatalogue(): EmplacementKind[] {
+    return this.betaDev ? [...this.benchKinds, 'ammoCache'] : this.benchKinds;
+  }
   /** Server-owned crafted blueprints. A slot must be filled at the bench before
    *  its ghost can go green; placing consumes it. */
   private craftedSlots: BlueprintSlots = [null, null, null];
+  /** The team's blueprints by kind, online from the server. Offline this is
+   *  computed from `craftedSlots`, which are the only slots in the match. */
+  private teamBlueprints: BlueprintCounts = {};
   private benchOpen = false;
   private benchMenuOpen = false;
   /** Last craft success/refusal, mirrored into the menu overlay. */
@@ -714,6 +742,8 @@ export class Game {
   /** Landing bursts, stepped in one pass so a spraying nest cannot spawn a
    *  requestAnimationFrame loop per round. */
   private impactBursts: ImpactBurst[] = [];
+  /** Visual-only falling blocks: see voxelDebris.ts. */
+  private readonly voxelDebris: VoxelDebrisSystem;
   private readonly impactFlashGeometry = new THREE.SphereGeometry(0.26, 6, 4);
   private readonly impactChipGeometry = new THREE.BoxGeometry(0.18, 0.18, 0.18);
   private readonly impactRingGeometry = new THREE.RingGeometry(0.22, 0.5, 14);
@@ -857,6 +887,10 @@ export class Game {
   /** Password for a private server; empty for an open one. */
   private serverPassword = '';
 
+  /** True when the page started in `?mode=beta`. `gameMode` folds Beta into the
+   *  online/multiplayer paths, so an unreleased behaviour needs this flag. */
+  private readonly betaDev: boolean;
+
   constructor(canvas: HTMLCanvasElement, mode: GameMode = 'multiplayer', team: Team = 'blue', serverUrl?: string, playerName?: string, serverPassword?: string) {
     try {
     this.canvas = canvas;
@@ -865,6 +899,7 @@ export class Game {
     // Keep the HUD audio control in sync with the M-key shortcut.
     this.sounds.onSettingsChange(() => this.emitState());
     this.gameMode = mode;
+    this.betaDev = mode === 'beta';
     // Beta is only an entry point for unreleased changes: it runs the standard
     // game, so it must never gate the workshop or vehicle systems.
     // Beta rides the server-authoritative path only when a server was named
@@ -905,6 +940,10 @@ export class Game {
 
     this.world = new VoxelWorld();
     this.scene.add(this.world.mesh);
+    this.voxelDebris = new VoxelDebrisSystem(this.scene);
+    // Cosmetic only: a block that leaves the world drops a chunk of itself for
+    // a moment. Nothing in the simulation reads debris, so it blocks nothing.
+    this.world.onVoxelDestroyed = (x, y, z, type) => this.spawnVoxelDebris(x, y, z, type);
 
     this.addTeamZoneMarkers();
 
@@ -970,7 +1009,14 @@ export class Game {
     this.boundKeyUp = this.onKeyUp.bind(this);
     // If the window loses focus while Tab is held, keyup never arrives —
     // clear the flag so the scoreboard can't get stuck open.
-    this.boundBlur = () => { this.tabHeld = false; if (this.drivingJeepId) { this.player.clearKeys(); this.jeepBrake = false; } };
+    this.boundBlur = () => {
+      this.tabHeld = false;
+      // A blurred window never delivers the keyup, so release X here too or a
+      // teardown would keep counting (and finish) with nobody holding the key.
+      this.dismantleKeyHeld = false;
+      this.cancelDismantle();
+      if (this.drivingJeepId) { this.player.clearKeys(); this.jeepBrake = false; }
+    };
     this.boundMouseMove = this.onMouseMove.bind(this);
     // Stored (not an inline arrow) so destroy() can remove it; the inline version
     // leaked one listener per game instance.
@@ -1074,7 +1120,26 @@ export class Game {
         box(1.8, 0.45, 1.15, 0, 1.42, -1, color);
         box(1.8, 0.4, 0.7, 0, 1.45, 1, color);
         box(1.65, 0.65, 0.12, 0, 1.8, -0.35, 0xaad8ee);
-        for (const x of [-1.15, 1.15]) for (const z of [-1.1, 1.1]) box(0.65, 0.85, 0.85, x, 0.5, z, 0x252930);
+        // Wheels are their own pivots so the animate loop can roll them at the
+        // jeep's real speed. A cylinder alone looks frozen turning on its own
+        // axis, so each wheel carries a hub bar that makes the spin readable.
+        const wheel = (x: number, z: number) => {
+          const pivot = new THREE.Group();
+          pivot.position.set(x, 0.5, z);
+          const tire = new THREE.Mesh(
+            new THREE.CylinderGeometry(JEEP_WHEEL_RADIUS, JEEP_WHEEL_RADIUS, 0.62, 10),
+            new THREE.MeshStandardMaterial({ color: 0x252930, roughness: 0.95, flatShading: true }),
+          );
+          tire.rotation.z = Math.PI / 2; // axle along X, the jeep's width
+          const hub = new THREE.Mesh(
+            new THREE.BoxGeometry(0.67, 0.15, 0.4),
+            new THREE.MeshStandardMaterial({ color: 0x8a9099, roughness: 0.7 }),
+          );
+          pivot.add(tire, hub);
+          mesh.add(pivot);
+          return pivot;
+        };
+        const wheels = [wheel(-1.15, -1.1), wheel(1.15, -1.1), wheel(-1.15, 1.1), wheel(1.15, 1.1)];
         box(0.45, 0.25, 0.12, -0.65, 1, -1.76, 0xffdf77);
         box(0.45, 0.25, 0.12, 0.65, 1, -1.76, 0xffdf77);
         // Seated crew: a jeep reads as crewed even though the occupant's own
@@ -1111,7 +1176,7 @@ export class Game {
         mesh.position.set(state.position.x, state.position.y, state.position.z);
         mesh.rotation.y = state.yaw;
         this.scene.add(mesh);
-        jeep = { state, mesh, seats, charred: false }; this.jeeps.set(state.id, jeep);
+        jeep = { state, mesh, seats, wheels, charred: false }; this.jeeps.set(state.id, jeep);
       }
       jeep.state = state;
       jeep.seats.driver.visible = showSeatFigure(state.driverId, localId, state.wreck);
@@ -1530,9 +1595,42 @@ export class Game {
       wreck: false,
     };
     this.localEmplacements.push(snapshot);
+    if (kind === 'ammoCache') {
+      let rearmed = 0;
+      for (const other of this.localEmplacements) {
+        if (other === snapshot || other.wreck || other.team !== this.playerTeam) continue;
+        if (!MANNED_EMPLACEMENTS.includes(other.kind)) continue;
+        if (Math.hypot(other.position.x - snapshot.position.x, other.position.z - snapshot.position.z) > AMMO_CACHE_RADIUS) continue;
+        other.ammo = emplacementAmmoCap(other.kind);
+        rearmed++;
+      }
+      this.showMessage(rearmed > 0
+        ? `📦 Ammo cache resupplied ${rearmed} structure${rearmed === 1 ? '' : 's'}`
+        : '📦 Ammo cache placed — no friendly guns in range');
+    }
     this.applyEmplacements(this.localEmplacements);
     this.cancelBlueprint();
-    this.showMessage(`🏗️ ${kind} placed · slot ${slot + 1} spent`);
+    // Slot numbers are the HUD keys (5/6/7), never the 0-based array index.
+    this.showMessage(`🏗️ ${kind} placed · slot ${slot + 5} spent`);
+    this.releaseUnplaceableLocalBlueprints();
+  }
+
+  /** Offline mirror of the server's HQ trickle. Fractions accumulate per team so
+   *  a slow rate still pays whole blocks. */
+  private updateLocalWorkshopIncome(dt: number): void {
+    if (!this.workshops) return;
+    for (const team of ['red', 'blue'] as const) {
+      const workshop = this.workshops[team];
+      if (workshop.stock >= workshop.capacity) {
+        this.localTrickle[team] = 0;
+        continue;
+      }
+      this.localTrickle[team] += WORKSHOP_TRICKLE_PER_SECOND * dt;
+      const blocks = Math.floor(this.localTrickle[team]);
+      if (blocks <= 0) continue;
+      this.localTrickle[team] -= blocks;
+      this.refundLocalWorkshop(team, blocks);
+    }
   }
 
   /** Put blocks back into a team's local workshop, capped like the server's
@@ -1550,10 +1648,16 @@ export class Game {
    *  The HUD bar reads from here, and the same five seconds are the server's own
    *  timer, so the build drops as the bar fills. */
   private dismantling: { id: string; endsAt: number; label: string } | null = null;
+  /** X is down: dismantling is hands-on work, so letting go resets the bar. */
+  private dismantleKeyHeld = false;
+  /** Last time the hold was sent to the server, so an online dismantle keeps
+   *  its timer alive without a message every frame. */
+  private lastDismantleHoldAt = 0;
 
   /** X: begin the teardown. A second press on the same build is ignored so the
    *  bar cannot be restarted into an instant removal. */
   private startDismantle(id: string): void {
+    this.lastDismantleHoldAt = performance.now();
     if (this.dismantling?.id === id) return;
     const snapshot = this.emplacedSnapshots.get(id);
     if (!snapshot || snapshot.wreck) return;
@@ -1572,6 +1676,23 @@ export class Game {
   private updateDismantle(): void {
     const pending = this.dismantling;
     if (!pending) return;
+    // X has to stay down for the whole five seconds. Releasing it throws the
+    // progress away: the player must press X again to start over.
+    const now = performance.now();
+    if (!this.dismantleKeyHeld) {
+      this.cancelDismantle();
+      return;
+    }
+    // Online the server owns the timer, so the hold has to be kept alive there
+    // too; a gap of more than the shared grace resets it on that side. Send for
+    // the build being worked on, not whatever `dismantleCandidate()` picks now:
+    // with two builds in reach the nearest one can change underfoot (a step, a
+    // wreck landing closer), and re-deriving it stopped the refresh and made a
+    // held teardown silently restart.
+    if (this.gameMode === 'online' && now - this.lastDismantleHoldAt > 150) {
+      this.networkClient?.send({ type: 'dismantleEmplacement', emplacementId: pending.id });
+      this.lastDismantleHoldAt = now;
+    }
     const snapshot = this.emplacedSnapshots.get(pending.id);
     const lost = !snapshot || snapshot.wreck || snapshot.team !== this.playerTeam
       || this.player.isDead || this.isSpectating || this.drivingJeepId || this.ridingJeepId
@@ -1587,6 +1708,14 @@ export class Game {
     this.dismantling = null;
     if (this.gameMode === 'online') return;
     this.dismantleLocalEmplacement(pending.id);
+  }
+
+  /** X released or the work invalidated: drop the bar and tell the server, so
+   *  a quick re-press starts a fresh five seconds instead of resuming. */
+  private cancelDismantle(): void {
+    if (!this.dismantling) return;
+    this.dismantling = null;
+    if (this.gameMode === 'online') this.networkClient?.send({ type: 'cancelDismantle' });
   }
 
   /** X offline: the server's dismantle, run here. Every rule — own team, in
@@ -1674,7 +1803,7 @@ export class Game {
     }
 
     const built = this.localEmplacements.filter(e => !e.wreck && e.team === team && e.kind === kind).length;
-    if (built >= spec.teamLimit) return { ok: false, reason: 'Team limit for that build reached' };
+    if (built >= emplacementTeamLimit(spec.kind, this.betaDev)) return { ok: false, reason: 'Team limit for that build reached' };
     return { ok: true, spec, spot, rotation };
   }
 
@@ -1708,17 +1837,30 @@ export class Game {
     if (this.player.isDead || this.drivingJeepId) { this.showBenchMessage('Cannot craft right now'); return; }
     const spec = emplacementSpec(kind);
     if (!spec) { this.showBenchMessage('That is not a real blueprint'); return; }
+    if (spec.kind === 'ammoCache' && !this.betaDev) { this.showBenchMessage('That is not a real blueprint'); return; }
     const bench = this.workshops ? benchPosition(this.workshops[this.playerTeam].position) : null;
     if (!bench || this.player.position.distanceTo(new THREE.Vector3(bench.x, bench.y, bench.z)) > BENCH_REACH) {
       this.showBenchMessage('Stand at your blueprint bench to craft');
       return;
     }
-    if (this.craftedSlots[slot] !== null) { this.showBenchMessage('That slot already has a blueprint in it'); return; }
+    if (this.craftedSlots[slot] !== null) { this.showBenchMessage(`Slot ${slot + 5} already has a blueprint in it`); return; }
+    // A blueprint the team cannot place is stock thrown away, so the limit is
+    // checked before the charge, exactly as the server's spot rule does. The
+    // blueprints in this player's own slots count too: a spare would not fit.
+    const limit = emplacementTeamLimit(spec.kind, this.betaDev);
+    const built = this.localEmplacements.filter(entry => !entry.wreck && entry.team === this.playerTeam && entry.kind === kind).length;
+    const spares = this.craftedSlots.filter(entry => entry === kind).length;
+    if (built + spares >= limit) {
+      this.showBenchMessage(built >= limit
+        ? `Team already has ${built}/${limit} ${EMPLACEMENT_LABELS[kind]} — dismantle one first`
+        : `${EMPLACEMENT_LABELS[kind]} already in slot ${this.craftedSlots.indexOf(kind) + 5} — place it before crafting another`);
+      return;
+    }
     const workshop = this.workshops![this.playerTeam];
     if (workshop.stock < spec.cost) { this.showBenchMessage('Not enough workshop blocks for that build'); return; }
     workshop.stock -= spec.cost;
     this.craftedSlots[slot] = kind;
-    this.showBenchMessage(`🔧 Crafted ${kind} into slot ${slot + 1} · -${spec.cost} blocks`);
+    this.showBenchMessage(`🔧 Crafted ${kind} into slot ${slot + 5} · -${spec.cost} blocks`);
   }
 
   /** Climb into one of your own nests offline: reach, team, occupancy and the
@@ -1978,8 +2120,11 @@ export class Game {
     // never sees a fight.
     if (Math.hypot(bot.position.x - enemyFlag.x, bot.position.z - enemyFlag.z)
       > Math.hypot(bot.position.x - ownFlag.x, bot.position.z - ownFlag.z) - 40) return false;
+    // Beta lets a squad field four nests, so bots space them closer and set up
+    // more often along a lane instead of one nest per 60 m.
+    const nestSpacing = this.betaDev ? 30 : 60;
     if (this.localEmplacements.some(e => !e.wreck && e.kind === 'mgNest' && e.team === bot.team
-      && Math.hypot(e.position.x - bot.position.x, e.position.z - bot.position.z) < 60)) return false;
+      && Math.hypot(e.position.x - bot.position.x, e.position.z - bot.position.z) < nestSpacing)) return false;
     const spec = emplacementSpec('mgNest');
     const workshop = this.workshops[bot.team];
     if (!spec || workshop.stock < spec.cost) { bot.buildCooldown = 8; return false; }
@@ -2003,9 +2148,20 @@ export class Game {
     };
     this.localEmplacements.push(built);
     this.applyEmplacements(this.localEmplacements);
+    this.releaseUnplaceableLocalBlueprints();
     this.mountBotNest(bot, built);
     this.updateBotNameTag(bot, '🏗️ SETTING UP MG NEST', '#ffd166');
     return true;
+  }
+
+  /** Pop visual debris for a removed block. Visual only: debris lives outside
+   *  the voxel world, so bullets, players and bots all pass straight through
+   *  it. Nearby blocks only, which keeps the pool and the loop cheap. */
+  private spawnVoxelDebris(x: number, y: number, z: number, type: number): void {
+    const dx = x + 0.5 - this.player.position.x;
+    const dz = z + 0.5 - this.player.position.z;
+    if (dx * dx + dz * dz > 45 * 45) return;
+    this.voxelDebris.spawn(x, y, z, type, this.world.getGroundHeight(x + 0.5, z + 0.5));
   }
 
   /** One round from the manned build. The nest aims itself: yaw comes from the
@@ -3293,12 +3449,17 @@ export class Game {
 
           if (distToHome < 7.0 && Math.abs(carrierPos.y - baseGroundY) < 6.5) {
             // CAPTURE OCCURRED!
+            // This branch is the offline match (online returns above and lets the
+            // server own the stockpile, which reports its reward in its own
+            // frame), so the local workshop pays the capture bonus.
+            const reward = this.refundLocalWorkshop(carrierTeam!, CAPTURE_BLOCK_REWARD);
+            const rewardNote = reward > 0 ? ` · +${reward} team blocks` : '';
             if (carrierTeam! === 'blue') {
               this.blueCaptures++;
-              this.showMessage(`🎉 BLUE TEAM (${carrier.name}) CAPTURED THE RED FLAG! Flag respawns in 8s...`);
+              this.showMessage(`🎉 BLUE TEAM (${carrier.name}) CAPTURED THE RED FLAG!${rewardNote} Flag respawns in 8s...`);
             } else {
               this.redCaptures++;
-              this.showMessage(`🚩 RED TEAM (${carrier.name}) CAPTURED THE BLUE FLAG! Flag respawns in 8s...`);
+              this.showMessage(`🚩 RED TEAM (${carrier.name}) CAPTURED THE BLUE FLAG!${rewardNote} Flag respawns in 8s...`);
             }
 
             this.sounds.capture();
@@ -3358,7 +3519,7 @@ export class Game {
               flag.mesh.visible = false;
               this.player.carryingFlag = true;
               this.sounds.capture();
-              this.showMessage(`🚩 YOU TOOK THE ${flag.team.toUpperCase()} FLAG! Bring it to base!`);
+              this.showMessage(`🚩 YOU TOOK THE ${flag.team.toUpperCase()} FLAG! Bring it to base! (${CAPTURE_ESCAPE_SECONDS}s escape)`);
             } else if (flag.isDropped) {
               // Friendly dropped flag - return it to base!
               this.resetFlagToBase(flag);
@@ -3991,6 +4152,9 @@ export class Game {
       // Bench blueprints survive reconnects: the server sends this player's
       // crafted slots with the rest of the init snapshot.
       this.craftedSlots = Array.isArray(msg.blueprints) ? (msg.blueprints as BlueprintSlots) : [null, null, null];
+      this.teamBlueprints = msg.teamBlueprints && typeof msg.teamBlueprints === 'object'
+        ? (msg.teamBlueprints as BlueprintCounts)
+        : {};
       // Scoreboard: adopt the server's authoritative K/D/capture tallies.
       // Clear stale singleplayer tallies first so they don't linger in online play.
       this.statsById.clear();
@@ -4355,6 +4519,9 @@ export class Game {
     });
     this.networkClient.onMessage('blueprintsUpdated', (msg: any) => {
       if (!Array.isArray(msg.blueprints)) return;
+      if (msg.teamBlueprints && typeof msg.teamBlueprints === 'object') {
+        this.teamBlueprints = msg.teamBlueprints as BlueprintCounts;
+      }
       const previous = this.craftedSlots;
       this.craftedSlots = msg.blueprints as BlueprintSlots;
       // Say what the bench just built; the slot update alone is invisible in a
@@ -4362,7 +4529,7 @@ export class Game {
       const craftedAt = this.craftedSlots.findIndex((kind, i) => kind !== null && previous[i] === null);
       if (craftedAt >= 0) {
         const spec = emplacementSpec(this.craftedSlots[craftedAt]!);
-        if (spec) this.showBenchMessage(`🔧 Crafted ${spec.kind} into slot ${craftedAt + 1} · -${spec.cost} blocks`);
+        if (spec) this.showBenchMessage(`🔧 Crafted ${spec.kind} into slot ${craftedAt + 5} · -${spec.cost} blocks`);
       }
       // Placing a blueprint empties its slot, so the ghost must go away rather
       // than linger as a ghost the server would refuse.
@@ -4521,7 +4688,7 @@ export class Game {
           this.serverCarryingEnemyFlag = true;
           this.serverCarriedFlagTeam = msg.flagTeam === 'blue' ? 'blue' : 'red';
           this.sounds.flagPickup();
-          this.showMessage(`🚩 YOU TOOK THE ${msg.flagTeam.toUpperCase()} FLAG! RUN TO BASE!`);
+          this.showMessage(`🚩 YOU TOOK THE ${msg.flagTeam.toUpperCase()} FLAG! RUN TO BASE! (${CAPTURE_ESCAPE_SECONDS}s escape)`);
         } else {
           this.sounds.flagAlarm();
           this.showMessage(`⚠️ ${msg.flagTeam.toUpperCase()} FLAG TAKEN by Player ${msg.playerId.slice(-4)}!`);
@@ -4904,7 +5071,7 @@ export class Game {
     this.ghost.visible = false;
     this.ghost.rotation.y = this.ghostYaw;
     this.scene.add(this.ghost);
-    this.showMessage(`🔧 ${spec.kind} blueprint in slot ${index + 1} · aimed at the enemy · Q adjust · click place · right-click cancel`);
+    this.showMessage(`🔧 ${spec.kind} blueprint in slot ${index + 5} · aimed at the enemy · Q adjust · click place · right-click cancel`);
   }
 
   /** B at the bench opens the build menu. Opening it frees the cursor so the
@@ -4946,6 +5113,46 @@ export class Game {
     if (!this.benchOpen) { this.showBenchMessage('Stand at your blueprint bench to craft'); return; }
     if (this.gameMode !== 'online') { this.craftLocalBlueprint(kind, slot); return; }
     this.networkClient?.send({ type: 'craftBlueprint', kind, slot });
+  }
+
+  /** Hand a crafted blueprint back and open the slot again. Online the server
+   *  owns the refund and the broadcast; offline the local match pays it. */
+  returnBlueprint(slot: number): void {
+    if (!this.benchOpen) { this.showBenchMessage('Stand at your blueprint bench to return a blueprint'); return; }
+    if (this.gameMode !== 'online') { this.returnLocalBlueprint(slot); return; }
+    this.networkClient?.send({ type: 'returnBlueprint', slot });
+  }
+
+  /** Offline mirror of the server's return: full cost back, capped by the local
+   *  workshop, and the slot opens up. */
+  private returnLocalBlueprint(slot: number): void {
+    const kind = this.craftedSlots[slot];
+    if (!kind) { this.showBenchMessage('That slot is empty'); return; }
+    this.craftedSlots[slot] = null;
+    if (this.blueprintIndex === slot) this.cancelBlueprint();
+    const refund = this.refundLocalWorkshop(this.playerTeam, emplacementSpec(kind)?.cost ?? 0);
+    this.showBenchMessage(`↩ Returned ${EMPLACEMENT_LABELS[kind]} to team stock (+${refund} blocks)`);
+  }
+
+  /** Offline mirror of the server rule: a bot build can fill the allowance after
+   *  a spare was paid for, and a spare that can never be placed is dead stock. */
+  private releaseUnplaceableLocalBlueprints(): void {
+    const held = this.craftedSlots.filter((entry): entry is EmplacementKind => entry !== null);
+    for (const kind of new Set(held)) {
+      const limit = emplacementTeamLimit(kind, this.betaDev);
+      const built = this.localEmplacements
+        .filter(entry => !entry.wreck && entry.team === this.playerTeam && entry.kind === kind).length;
+      let excess = built + this.craftedSlots.filter(entry => entry === kind).length - limit;
+      while (excess > 0) {
+        const slot = this.craftedSlots.lastIndexOf(kind);
+        if (slot === -1) break;
+        this.craftedSlots[slot] = null;
+        if (this.blueprintIndex === slot) this.cancelBlueprint();
+        const refund = this.refundLocalWorkshop(this.playerTeam, emplacementSpec(kind)!.cost);
+        this.showMessage(`Team limit reached — ${EMPLACEMENT_LABELS[kind]} blueprint returned to stock (+${refund} blocks)`);
+        excess--;
+      }
+    }
   }
 
   /** Buy one magazine at the bench. The server validates reach, team stock and
@@ -5073,11 +5280,16 @@ export class Game {
       const tube = box(pivot, 0.26, 1.9, 0.26, 0, 0.35, -0.2, weaponMaterial);
       tube.rotation.x = -0.55; // elevated toward -z, the mortar's lob
       muzzle(1.3 + Math.cos(0.55) * 0.95, -0.2 - Math.sin(0.55) * 0.95);
-    } else if (kind === 'supplyCrate') {
+    } else if (kind === 'supplyCrate' || kind === 'ammoCache') {
       box(group, 1.4, 1.0, 1.4, 0, 0, 0);
       box(group, 1.5, 0.12, 1.5, 0, 1.0, 0);
       box(group, 1.46, 0.14, 0.16, 0, 0.3, 0.66, weaponMaterial);
       box(group, 1.46, 0.14, 0.16, 0, 0.7, 0.66, weaponMaterial);
+      if (kind === 'ammoCache') {
+        // Rounds stacked on the lid: the cache reads apart from a supply crate.
+        box(group, 0.5, 0.5, 0.5, -0.36, 1.05, 0.1, weaponMaterial);
+        box(group, 0.5, 0.5, 0.5, 0.36, 1.05, 0.1, weaponMaterial);
+      }
     } else {
       box(group, 0.16, 3.6, 0.16, -0.5, 0, -0.5);
       box(group, 0.16, 3.6, 0.16, 0.5, 0, -0.5);
@@ -5631,6 +5843,22 @@ export class Game {
     this.player.isAiming = false;
   }
 
+  /** Digit1–4 put a weapon in hand, the way the HUD lists them. Answers false for
+   *  any other key so the seated passenger can share the one call. */
+  private selectEquipmentBySlot(code: string): boolean {
+    const slot: EquipmentType | null =
+      code === 'Digit1' ? 'rifle' :
+      code === 'Digit2' ? 'smg' :
+      code === 'Digit3' ? 'spade' :
+      code === 'Digit4' ? 'pickaxe' : null;
+    if (!slot) return false;
+    this.equipment = slot;
+    this.switchWeaponModel(slot);
+    this.isAiming = false;
+    this.player.isAiming = false;
+    return true;
+  }
+
   private onKeyDown(e: KeyboardEvent): void {
     // Tab (held) opens the scoreboard; preventDefault stops browser focus-switching.
     if (e.code === 'Tab') {
@@ -5737,6 +5965,7 @@ export class Game {
     // Without it a misplaced nest or a wedged jeep sits in the squad's way
     // until an enemy removes it.
     if (!e.repeat && e.code === 'KeyX') {
+      this.dismantleKeyHeld = true;
       const target = this.dismantleCandidate();
       if (target?.type === 'build') {
         if (this.gameMode === 'online') this.networkClient?.send({ type: 'dismantleEmplacement', emplacementId: target.id });
@@ -5753,7 +5982,10 @@ export class Game {
     }
     if (this.ridingJeepId) {
       // The driver owns the controls; the passenger only looks around and fires.
+      // Beta lets that passenger still pick a weapon: their hands are free, and
+      // every other key stays with the driver.
       if (['KeyW', 'KeyA', 'KeyS', 'KeyD', 'Space'].includes(e.code)) e.preventDefault();
+      if (this.betaDev) this.selectEquipmentBySlot(e.code);
       return;
     }
     if (e.code === 'KeyG' && !e.repeat && !this.player.isDead && this.workshops) {
@@ -5792,10 +6024,7 @@ export class Game {
     }
 
     // Normal player mode controls:
-    if (e.code === 'Digit1') { this.equipment = 'rifle'; this.switchWeaponModel('rifle'); this.isAiming = false; this.player.isAiming = false; }
-    if (e.code === 'Digit2') { this.equipment = 'smg'; this.switchWeaponModel('smg'); this.isAiming = false; this.player.isAiming = false; }
-    if (e.code === 'Digit3') { this.equipment = 'spade'; this.switchWeaponModel('spade'); this.isAiming = false; this.player.isAiming = false; }
-    if (e.code === 'Digit4') { this.equipment = 'pickaxe'; this.switchWeaponModel('pickaxe'); this.isAiming = false; this.player.isAiming = false; }
+    this.selectEquipmentBySlot(e.code);
     if (e.code === 'Digit5' || e.code === 'Digit6' || e.code === 'Digit7') {
       this.toggleBlueprint(Number(e.code.slice(-1)) - 5);
     }
@@ -5816,6 +6045,11 @@ export class Game {
 
   private onKeyUp(e: KeyboardEvent): void {
     if (e.code === 'Space') this.jeepBrake = false;
+    // Letting go of X cancels a teardown: the work is only done while held.
+    if (e.code === 'KeyX') {
+      this.dismantleKeyHeld = false;
+      this.cancelDismantle();
+    }
     if (e.code === 'Tab') {
       this.tabHeld = false;
       return;
@@ -6879,16 +7113,30 @@ export class Game {
       }
       this.player.velocity.set(0, 0, 0);
     } else this.player.update(dt);
+    // The underground is generated on demand, so keep the columns around the
+    // player loaded: a shaft always has stone walls and a floor under it.
+    this.world.prepareDeepAt(this.player.position.x, this.player.position.z);
+    this.voxelDebris.update(dt, this.player.camera.position);
     // Offline matches drive their own jeeps; a connected server stays the owner.
     if (this.gameMode !== 'online') {
       this.updateLocalVehicles(dt);
       this.updateLocalEmplacements(dt);
     }
     this.updateDismantle();
-    for (const { state, mesh } of this.jeeps.values()) {
+    // Beta: the hull you ride inside must not fill your own view. The driver has
+    // a chase camera outside it; the passenger sits in the cockpit.
+    const rideHull = this.betaDev && seatedPassenger ? seatedPassenger.mesh : null;
+    for (const { state, mesh, wheels } of this.jeeps.values()) {
       mesh.position.lerp(new THREE.Vector3(state.position.x, state.position.y, state.position.z), Math.min(dt * 14, 1));
       const delta = Math.atan2(Math.sin(state.yaw - mesh.rotation.y), Math.cos(state.yaw - mesh.rotation.y));
       mesh.rotation.y += delta * Math.min(dt * 14, 1);
+      // Roll the wheels by the jeep's own forward speed: rolling distance per
+      // frame divided by the radius gives the angle. Speed is 0 when parked or
+      // wrecked, so the wheels stop instead of idling, and reverse spins them
+      // the other way.
+      const roll = (state.speed / JEEP_WHEEL_RADIUS) * dt;
+      for (const wheel of wheels) wheel.rotation.x -= roll;
+      if (this.betaDev) mesh.visible = mesh !== rideHull;
     }
 
     if (this.benchMenuOpen && (!this.benchOpen || this.isSpectating || this.player.isDead || this.drivingJeepId)) {
@@ -7400,6 +7648,16 @@ export class Game {
       const back = new THREE.Vector3(Math.sin(state.yaw), 0, Math.cos(state.yaw));
       this.player.camera.position.set(state.position.x + back.x * 7, state.position.y + 4, state.position.z + back.z * 7);
       this.player.camera.lookAt(state.position.x - back.x * 3, state.position.y + 1.4, state.position.z - back.z * 3);
+    } else if (seatedPassenger && this.betaDev) {
+      // Beta: sit in the second seat and look where the passenger looks. The mesh
+      // transform is used, not the raw snapshot, because the mesh is what the
+      // screen shows — following the snapshot instead made the view wobble
+      // against the body it was meant to be inside. The seat's hull is hidden
+      // above, so nothing of the jeep itself covers the cockpit view.
+      const mesh = seatedPassenger.mesh;
+      const seat = new THREE.Vector3(0.45, 1.5, 0.15).applyAxisAngle(new THREE.Vector3(0, 1, 0), mesh.rotation.y);
+      this.player.camera.position.set(mesh.position.x + seat.x, mesh.position.y + seat.y, mesh.position.z + seat.z);
+      this.player.camera.rotation.set(this.player.pitch, this.player.yaw, 0, 'YXZ');
     } else {
       // First-person player camera
       this.player.updateCamera();
@@ -7419,6 +7677,10 @@ export class Game {
       }
       if (this.roundWinnerTimer > 0) this.roundWinnerTimer = Math.max(0, this.roundWinnerTimer - dt);
     }
+
+    // Offline HQ trickle: the server runs the same income for online matches,
+    // so a match with no miner still keeps building.
+    if (this.gameMode !== 'online' && this.roundPhase === 'live') this.updateLocalWorkshopIncome(dt);
 
     // Latency probe: one round-trip every couple of seconds while connected.
     if (this.networkClient && this.networkClient.isConnected()) {
@@ -7597,7 +7859,7 @@ export class Game {
           bot.isInTrench = false;
           bot.flankRoute = null;
           bot.flankProgress = 0;
-          bot.inventoryBlocks = 14 + Math.floor(Math.random() * 10);
+          bot.inventoryBlocks = this.betaDev ? 50 : 14 + Math.floor(Math.random() * 10);
           bot.tacticalState = bot.role === 'defender' ? 'defending' : 'capturing';
           bot.tacticalStateTimer = 8 + Math.random() * 4;
           bot.buildCooldown = 2.0;
@@ -7620,7 +7882,7 @@ export class Game {
       // WORLD_SIZE (map was enlarged; old hardcoded ±155 tele-killed bots in
       // the outer field that is now playable terrain).
       const VOID_BOUND = WORLD_SIZE / 2 - CHUNK_SIZE / 2;
-      if (bot.position.y < -5 || bot.position.y > 60 || Math.abs(bot.position.x) > VOID_BOUND || Math.abs(bot.position.z) > VOID_BOUND) {
+      if (bot.position.y < WORLD_FLOOR_Y - 4 || bot.position.y > 60 || Math.abs(bot.position.x) > VOID_BOUND || Math.abs(bot.position.z) > VOID_BOUND) {
         bot.hp = 0;
         bot.isDead = true;
         bot.mesh.visible = false;
@@ -8976,6 +9238,22 @@ export class Game {
       const benchDistance = bench ? this.player.position.distanceTo(new THREE.Vector3(bench.x, bench.y, bench.z)) : null;
       this.benchOpen = benchDistance !== null && benchDistance <= BENCH_REACH;
       const crate = this.nearbySupplyCrate();
+      // Counts only the player's own team: the bench needs to know how close
+      // the team is to each build's limit, not how many the enemy has.
+      const teamBuilds = this.gameMode === 'online' ? [...this.emplacedSnapshots.values()] : this.localEmplacements;
+      const teamBuildCounts: Partial<Record<EmplacementKind, number>> = {};
+      for (const build of teamBuilds) {
+        if (build.wreck || build.team !== this.playerTeam) continue;
+        teamBuildCounts[build.kind] = (teamBuildCounts[build.kind] ?? 0) + 1;
+      }
+      // Offline this player's slots are the whole team's; online the server sends
+      // the team-wide tally so a teammate's spare cannot be forgotten either.
+      const teamBlueprints = this.gameMode === 'online'
+        ? this.teamBlueprints
+        : this.craftedSlots.reduce<BlueprintCounts>((counts, kind) => {
+            if (kind) counts[kind] = (counts[kind] ?? 0) + 1;
+            return counts;
+          }, {});
 
       this.onStateChange({
         hp: this.player.hp,
@@ -8998,8 +9276,11 @@ export class Game {
         benchDistance,
         benchOpen: this.benchOpen,
         blueprints: [...this.craftedSlots],
+        teamBlueprints,
         blueprintCatalogue: this.blueprintCatalogue,
         benchMenuOpen: this.benchMenuOpen,
+        betaDev: this.betaDev,
+        teamBuildCounts,
         benchFeedback: this.benchMenuOpen ? this.benchFeedback : '',
         manningEmplacement: Boolean(this.mountedEmplacementId),
         manningKind: this.mountedEmplacementId

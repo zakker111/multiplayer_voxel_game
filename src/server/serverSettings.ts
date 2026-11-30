@@ -33,6 +33,9 @@ export interface ServerSettings {
   logFile: string | null;
   /** Log one audit line per death (off by default: 20 bots churn the file). */
   logDeaths: boolean;
+  /** Beta development rules (`SERVER_BETA=1`): every structure caps at four, the
+   *  ammo-cache blueprint exists, and bots start with 50 blocks. Off by default. */
+  beta: boolean;
 }
 
 export const DEFAULT_SETTINGS: ServerSettings = {
@@ -44,6 +47,7 @@ export const DEFAULT_SETTINGS: ServerSettings = {
   password: '',
   logFile: 'logs/server.log',
   logDeaths: false,
+  beta: false,
 };
 
 export interface LoadOptions {
@@ -60,7 +64,7 @@ export interface LoadResult {
   warnings: string[];
 }
 
-const KNOWN_KEYS = ['port', 'maxPlayers', 'bots', 'roundMinutes', 'private', 'password', 'logFile', 'logDeaths'];
+const KNOWN_KEYS = ['port', 'maxPlayers', 'bots', 'roundMinutes', 'private', 'password', 'logFile', 'logDeaths', 'beta'];
 
 function fail(source: string, message: string): never {
   throw new Error(`${source}: ${message}`);
@@ -155,6 +159,7 @@ export function loadServerSettings(options: LoadOptions = {}): LoadResult {
       settings.logFile = data.logFile === null ? null : readString(label, 'logFile', data.logFile);
     }
     if (data.logDeaths !== undefined) settings.logDeaths = readBool(label, 'logDeaths', data.logDeaths);
+    if (data.beta !== undefined) settings.beta = readBool(label, 'beta', data.beta);
     if (data.bots !== undefined) {
       const bots = data.bots;
       if (!bots || typeof bots !== 'object' || Array.isArray(bots)) fail(label, '"bots" must be an object');
@@ -197,6 +202,9 @@ export function loadServerSettings(options: LoadOptions = {}): LoadResult {
   if (env.LOG_DEATHS !== undefined && env.LOG_DEATHS !== '') {
     settings.logDeaths = envBool('LOG_DEATHS', env.LOG_DEATHS);
   }
+  if (env.SERVER_BETA !== undefined && env.SERVER_BETA !== '') {
+    settings.beta = envBool('SERVER_BETA', env.SERVER_BETA);
+  }
 
   if (settings.private && !settings.password) {
     fail(
@@ -226,6 +234,7 @@ export function applyServerSettings(
   env.SERVER_PRIVATE = settings.private ? '1' : '0';
   env.SERVER_PASSWORD = settings.password;
   env.LOG_DEATHS = settings.logDeaths ? '1' : '0';
+  env.SERVER_BETA = settings.beta ? '1' : '0';
   if (settings.logFile) env.LOG_FILE = settings.logFile;
   else delete env.LOG_FILE;
   return env;
@@ -240,6 +249,7 @@ export function describeSettings(settings: ServerSettings): string[] {
     `bots          ${bots}`,
     `round         ${settings.roundMinutes} minutes`,
     `private       ${settings.private ? 'yes (password required)' : 'no'}`,
+    `beta rules    ${settings.beta ? 'on (cap 4, ammo cache, 50-block bots)' : 'off'}`,
     `log file      ${settings.logFile ?? 'terminal only'}`,
   ];
 }

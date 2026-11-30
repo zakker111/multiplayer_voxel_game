@@ -519,7 +519,9 @@ test('a bot engaging a manned nest out-ranges it instead of walking into the muz
   // in the kill zone backs out past maxRange and answers with rifle fire
   // (140m full range) instead of charging the muzzle.
   const reach = emplacementSpec('mgNest').maxRange;
-  const { closest, final } = engageNest(true, 160, 60);
+  // Enough ticks to walk out from 60m to the (now 110m) standoff ring: the bot
+  // covers ~0.28m a tick, so the retreat alone needs ~180.
+  const { closest, final } = engageNest(true, 300, 60);
   assert.ok(closest >= 59.5, `the bot never dives on the gun (closest ${closest.toFixed(1)}m)`);
   assert.ok(final >= reach, `it pulls back outside the gun's reach (final ${final.toFixed(1)}m)`);
 });
@@ -530,7 +532,7 @@ test('a bot that breaks off and re-engages the same nest gets a fresh standoff w
   // already past the 6s cap on its first tick back, so it charged the muzzle
   // it had just backed away from.
   const reach = emplacementSpec('mgNest').maxRange;
-  const { bot, ctx, target, nestPos, final } = engageNest(true, 160, 60);
+  const { bot, ctx, target, nestPos, final } = engageNest(true, 300, 60);
   assert.ok(final >= reach, `the first fight backs out past the gun (final ${final.toFixed(1)}m)`);
 
   // Break off, then meet the same gun again from far out — the range a bot

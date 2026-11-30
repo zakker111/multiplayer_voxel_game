@@ -19,6 +19,8 @@ const {
 function benchSetup(stock = 200) {
   const frames = [];
   const game = new ServerGame();
+  // Exact stock arithmetic below: no HQ trickle while the clock is advanced.
+  game.workshopIncomeRate = 0;
   game.roundPhase = 'live';
   const id = game.addPlayer({
     send: (d) => frames.push(JSON.parse(d)), isOpen: () => true, close: () => {},
@@ -33,6 +35,16 @@ function benchSetup(stock = 200) {
 
 const message = (frames, pattern) =>
   frames.some((m) => m.type === 'emplacementMessage' && pattern.test(m.message));
+
+/** X is five seconds of hands-on work, and the hold has to stay alive: refresh
+ *  it every tick or the server resets the timer. */
+function holdDismantle(game, id, emplacementId) {
+  game.handleMessage(id, { type: 'dismantleEmplacement', emplacementId });
+  for (let i = 0; i < 60; i++) {
+    game.handleMessage(id, { type: 'dismantleEmplacement', emplacementId });
+    game.update(0.1);
+  }
+}
 
 function gunAt(game, kind, x = 10, z = 10) {
   return game.createEmplacement('blue', emplacementSpec(kind), { x, y: 20, z }, 0);
@@ -200,8 +212,7 @@ test('a damaged gun refunds less, so rebuilding is not a free repair', () => {
   player.position = { ...gun.position };
   gun.hp = spec.maxHp / 2;
 
-  game.handleMessage(id, { type: 'dismantleEmplacement', emplacementId: gun.id });
-  for (let i = 0; i < 60; i++) game.update(0.1); // X is five seconds of hands-on work
+  holdDismantle(game, id, gun.id);
 
   // Half the 30-block hardware value plus the full 60-block belt.
   assert.equal(game.workshopStock.blue, 75, 'damage is not refunded');
@@ -221,8 +232,7 @@ test('dismantling refunds the rounds still in the belt, not the whole build', ()
   gun.ammo = 6; // four of the ten starting shells fired
   const expected = spec.cost - 4 * (SHELL_PACK_COST / 5);
 
-  game.handleMessage(id, { type: 'dismantleEmplacement', emplacementId: gun.id });
-  for (let i = 0; i < 60; i++) game.update(0.1); // X is five seconds of hands-on work
+  holdDismantle(game, id, gun.id);
 
   assert.equal(game.emplacements.size, 0, 'the gun is gone');
   assert.equal(game.workshopStock.blue, expected, 'fired shells are not refunded');
@@ -232,20 +242,26 @@ test('dismantling refunds the rounds still in the belt, not the whole build', ()
   const empty = gunAt(game, 'cannon', 12, 12);
   empty.ammo = 0;
   player.position = { ...empty.position };
-  game.handleMessage(id, { type: 'dismantleEmplacement', emplacementId: empty.id });
-  for (let i = 0; i < 60; i++) game.update(0.1); // X is five seconds of hands-on work
+  holdDismantle(game, id, empty.id);
   assert.equal(game.workshopStock.blue, expected + spec.cost - spec.ammo * (SHELL_PACK_COST / 5));
 });
 
 test('firing a gun dry and rebuilding it costs the belt instead of reloading free', () => {
-  const { game, id, player } = benchSetup(200);
+  // Stock stays under the capacity so the refunds below are not clipped.
+  const start = 120;
+  const { game, id, player } = benchSetup(start);
   const spec = emplacementSpec('cannon');
 
   // The build price is paid when the blueprint is crafted, not on placement.
   game.handleMessage(id, { type: 'craftBlueprint', kind: 'cannon', slot: 0 });
-  assert.equal(game.workshopStock.blue, 200 - spec.cost, 'the first cannon is paid for');
+  assert.equal(game.workshopStock.blue, start - spec.cost, 'the first cannon is paid for');
 
+  // gunAt spawns the stand-in directly, standing in for a build that used the
+  // cannon's one team place. The spare blueprint can no longer be placed, so the
+  // bench hands its cost straight back — the slot does not stay stranded.
   const gun = gunAt(game, 'cannon');
+  assert.deepEqual(game.craftedBlueprints.get(id), [null, null, null], 'the spare is returned, not stranded');
+  assert.equal(game.workshopStock.blue, start, 'and its cost is back');
   player.position = { ...gun.position };
   gun.gunnerId = id;
   player.rotation.pitch = 0;
@@ -255,9 +271,8 @@ test('firing a gun dry and rebuilding it costs the belt instead of reloading fre
   }
   assert.equal(gun.ammo, 0, 'the belt is empty');
 
-  game.handleMessage(id, { type: 'dismantleEmplacement', emplacementId: gun.id });
-  for (let i = 0; i < 60; i++) game.update(0.1); // X is five seconds of hands-on work
-  const afterDismantle = 200 - spec.cost + 30;
+  holdDismantle(game, id, gun.id);
+  const afterDismantle = start + 30;
   assert.equal(game.workshopStock.blue, afterDismantle, 'an empty gun refunds only its hardware');
 
   // Rebuilding means paying the build price again. The old full refund left
@@ -265,8 +280,8 @@ test('firing a gun dry and rebuilding it costs the belt instead of reloading fre
   player.position = { ...benchPosition(game.getWorkshops().blue.position) };
   game.handleMessage(id, { type: 'craftBlueprint', kind: 'cannon', slot: 1 });
   assert.equal(game.workshopStock.blue, afterDismantle - spec.cost, 'the rebuild is paid for');
-  assert.equal(game.workshopStock.blue, 200 - 2 * spec.cost + 30, 'the fired belt cost 60 blocks');
-  assert.ok(game.workshopStock.blue < 200, 'the loop is not free');
+  assert.equal(game.workshopStock.blue, start - 60, 'the fired belt cost 60 blocks');
+  assert.ok(game.workshopStock.blue < start, 'the loop is not free');
 });
 
 test('an empty gun costs more to rebuild than its refund, closing the free reload', () => {

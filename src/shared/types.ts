@@ -72,11 +72,16 @@ export type ClientMessage =
   | { type: 'placeEmplacement'; kind: EmplacementKind; position: Position; yaw: number; slot: number }
   | { type: 'previewEmplacement'; kind: EmplacementKind; position: Position; yaw: number; slot: number }
   | { type: 'craftBlueprint'; kind: EmplacementKind; slot: number }
+  // Hand a crafted blueprint back for its cost and open the slot again. The
+  // bench charges up front, so a blueprint that can never be placed would hold
+  // team stock hostage without this.
+  | { type: 'returnBlueprint'; slot: number }
   | { type: 'mountEmplacement'; emplacementId: string }
   | { type: 'dismountEmplacement' }
   // Tear down a friendly structure and return its cost to the team stock, so a
   // build dropped in a doorway is not permanent.
   | { type: 'dismantleEmplacement'; emplacementId: string }
+  | { type: 'cancelDismantle' }
   // `target` is the ground point a mortar should land on (the crosshair hit).
   // The server validates the range and solves the arc itself.
   | { type: 'fireEmplacement'; target?: Position }
@@ -181,8 +186,12 @@ export interface JeepSnapshot {
   wreck: boolean;
 }
 
+/** Blueprints a team holds in slots, by kind. Every one of them will take a
+ *  team slot when placed, so they count against the per-team build limit. */
+export type BlueprintCounts = Partial<Record<EmplacementKind, number>>;
+
 export type ServerMessage =
-  | { type: 'init'; playerId: string; sessionToken?: string; state: PlayerState; players: Array<{ id: string; state: PlayerState }>; scores: { red: number; blue: number }; captures: { red: number; blue: number }; stats?: Record<string, PlayerStats>; inventory?: number; depositable?: number; workshops?: Workshops;   jeeps?: JeepSnapshot[]; emplacements?: EmplacementSnapshot[]; voxelChanges?: VoxelChange[]; flags?: { blue: FlagSnapshot; red: FlagSnapshot }; round?: RoundSnapshot; blueprints?: BlueprintSlots }
+  | { type: 'init'; playerId: string; sessionToken?: string; state: PlayerState; players: Array<{ id: string; state: PlayerState }>; scores: { red: number; blue: number }; captures: { red: number; blue: number }; stats?: Record<string, PlayerStats>; inventory?: number; depositable?: number; workshops?: Workshops;   jeeps?: JeepSnapshot[]; emplacements?: EmplacementSnapshot[]; voxelChanges?: VoxelChange[]; flags?: { blue: FlagSnapshot; red: FlagSnapshot }; round?: RoundSnapshot; blueprints?: BlueprintSlots; teamBlueprints?: BlueprintCounts }
   | { type: 'roundUpdate'; round: RoundSnapshot }
   | { type: 'roundEnded'; round: number; winner: RoundWinner; captures: { red: number; blue: number }; touches?: { red: number; blue: number }; returns?: { red: number; blue: number }; wins: { red: number; blue: number } }
   | { type: 'gameState'; state: GameState }
@@ -214,7 +223,7 @@ export type ServerMessage =
   | { type: 'shellFired'; id: string; kind: EmplacementKind; position: Position; velocity: Position }
   | { type: 'shellImpact'; id: string; kind: EmplacementKind; position: Position; radius: number }
   | { type: 'emplacementExited'; position: Position }
-  | { type: 'blueprintsUpdated'; blueprints: BlueprintSlots }
+  | { type: 'blueprintsUpdated'; blueprints: BlueprintSlots; teamBlueprints?: BlueprintCounts }
   | { type: 'jeepExited'; position: Position }
   | { type: 'jeepMessage'; message: string }
   | { type: 'flagCaptured'; team: 'red' | 'blue'; flagTeam?: 'red' | 'blue'; playerId: string; captures: { red: number; blue: number } }
@@ -234,7 +243,7 @@ export interface GameState {
 // Constants (shared between client and server)
 // NOTE: single source of truth for map size. The client voxel world
 // (src/game/world.ts) imports this value — do not re-declare it there.
-export const WORLD_SIZE = 512; // 32 chunks of CHUNK_SIZE(16); keeps half=256 aligned to chunk grid
+export const WORLD_SIZE = 640; // 40 chunks of CHUNK_SIZE(16); keeps half=320 aligned to chunk grid
 export const CHUNK_SIZE = 16;
 
 /** Half-extent of the playable map. Derived from WORLD_SIZE so that resizing
@@ -242,8 +251,9 @@ export const CHUNK_SIZE = 16;
  *  world\" bounds (a hardcoded 124 here made every spawn self-eliminate). */
 export const WORLD_HALF = WORLD_SIZE / 2;
 
-/** Below this Y a player has fallen out of the world. */
-export const VOID_KILL_Y = -8;
+/** Below this Y a player has fallen out of the world. Sits under the terrain
+ *  floor so a deep mine shaft is a fight, not an instant void death. */
+export const VOID_KILL_Y = -48;
 
 /** True when a position is outside the playable map or below the void floor. */
 export function isOutOfWorld(pos: { x: number; y: number; z: number }): boolean {
@@ -256,7 +266,11 @@ export function isOutOfWorld(pos: { x: number; y: number; z: number }): boolean 
 
 export const GROUND_LEVEL = 8;
 export const MAX_BUILD_UP = 20;
-export const MAX_DIG_DOWN = 20;
+/** The deepest terrain layer. Solid stone, and the one layer digging cannot
+ *  remove, so a full-depth shaft always has a floor under it. */
+export const WORLD_FLOOR_Y = -32;
+/** How far below GROUND_LEVEL a player may mine. Reaches the floor layer. */
+export const MAX_DIG_DOWN = 40;
 export const VOXEL_SIZE = 1;
 
 export const VOXEL_AIR = 0;
@@ -283,8 +297,8 @@ export const VOXEL_DURABILITY_EPSILON = 1e-9;
 // The garage is a protected visual structure, not a destructible voxel entity.
 // A fixed footprint keeps its floor and future vehicle pad clear of edits.
 export const WORKSHOP_CENTERS = {
-  blue: { x: 45, z: -185 },
-  red: { x: 45, z: 185 },
+  blue: { x: 56, z: -231 },
+  red: { x: 56, z: 231 },
 } as const;
 
 /** Blocks each team can spend before anyone has mined. It has to cover the MG
@@ -294,6 +308,16 @@ export const WORKSHOP_CENTERS = {
 export const WORKSHOP_START_STOCK = 80;
 export const WORKSHOP_CAPACITY = 200;
 export const WORKSHOP_REACH = 8;
+
+/** HQ trickle: blocks each workshop earns per second of a live round without
+ *  anyone mining. Bots never mine, so a bot-heavy team otherwise stalls at its
+ *  opening stock and the bench, jeeps and nests all stop mattering. Mining still
+ *  pays far more per minute; this is the floor, not the income. */
+export const WORKSHOP_TRICKLE_PER_SECOND = 0.4;
+
+/** Blocks a capture is worth to the scoring team, on top of the point. It makes
+ *  playing the objective pay for the next build. */
+export const CAPTURE_BLOCK_REWARD = 40;
 
 /** A destroyed vehicle or build keeps smoking for this long before it is
  *  removed. The wreck no longer counts against its team's limit, so a squad can
@@ -356,7 +380,7 @@ export function vehicleSpec(kind: VehicleKind): VehicleSpec {
   return VEHICLES[kind];
 }
 
-export type EmplacementKind = 'mgNest' | 'cannon' | 'mortar' | 'supplyCrate' | 'spottingPost';
+export type EmplacementKind = 'mgNest' | 'cannon' | 'mortar' | 'supplyCrate' | 'spottingPost' | 'ammoCache';
 
 /** The three blueprint slots a player carries. A crafted slot holds one kind and
  *  is emptied when that blueprint is placed. */
@@ -383,11 +407,31 @@ export interface EmplacementSpec extends Footprint {
 }
 
 export const EMPLACEMENTS: Record<EmplacementKind, EmplacementSpec> = {
-  mgNest: { kind: 'mgNest', cost: 70, maxHp: 300, teamLimit: 2, halfWidth: 1.1, halfLength: 1.1, height: 1.6, arc: Math.PI, fireInterval: 0.09, ammo: 200, minRange: 0, maxRange: 90 },
+  // Was 90 m. The nest is the belt-fed hose, so it reaches further than it did
+  // while the cannon keeps the longer direct shot: measured with
+  // scripts/measure-mg-nest.mjs, a 130 HP bot drops in ~2 s at 75 m, ~2.6 s at
+  // 100 m and ~4.2 s at this 110 m edge.
+  mgNest: { kind: 'mgNest', cost: 70, maxHp: 300, teamLimit: 2, halfWidth: 1.1, halfLength: 1.1, height: 1.6, arc: Math.PI, fireInterval: 0.09, ammo: 200, minRange: 0, maxRange: 110 },
   cannon: { kind: 'cannon', cost: 90, maxHp: 350, teamLimit: 1, halfWidth: 1.2, halfLength: 1.6, height: 1.5, arc: Math.PI / 3, fireInterval: 2.5, ammo: 10, minRange: 8, maxRange: 120 },
-  mortar: { kind: 'mortar', cost: 80, maxHp: 250, teamLimit: 1, halfWidth: 0.9, halfLength: 0.9, height: 1.2, arc: Math.PI, fireInterval: 3, ammo: 6, minRange: 25, maxRange: 120 },
+  // The mortar out-ranges the cannon on purpose: it is the lobbed area-fire
+  // piece, so its band reaches further while the cannon stays a direct shot.
+  mortar: { kind: 'mortar', cost: 80, maxHp: 250, teamLimit: 1, halfWidth: 0.9, halfLength: 0.9, height: 1.2, arc: Math.PI, fireInterval: 3, ammo: 6, minRange: 25, maxRange: 140 },
   supplyCrate: { kind: 'supplyCrate', cost: 20, maxHp: 150, teamLimit: 3, halfWidth: 0.9, halfLength: 0.9, height: 1.1, arc: 0, fireInterval: 0, ammo: 0, minRange: 0, maxRange: 0 },
   spottingPost: { kind: 'spottingPost', cost: 40, maxHp: 200, teamLimit: 1, halfWidth: 0.9, halfLength: 0.9, height: 4, arc: 0, fireInterval: 0, ammo: 0, minRange: 0, maxRange: 0 },
+  // Beta only, gated at the bench and in the server's spot rules: a crate that
+  // hands every friendly gun in range a full belt the moment it is placed.
+  ammoCache: { kind: 'ammoCache', cost: 100, maxHp: 120, teamLimit: 2, halfWidth: 0.8, halfLength: 0.8, height: 1.0, arc: 0, fireInterval: 0, ammo: 0, minRange: 0, maxRange: 0 },
+};
+
+/** Player-facing names for the builds. One table so the bench rows, the craft
+ *  refusals and the HUD all name a build the same way. */
+export const EMPLACEMENT_LABELS: Record<EmplacementKind, string> = {
+  mgNest: 'MG nest',
+  cannon: 'Cannon',
+  mortar: 'Mortar',
+  supplyCrate: 'Supply crate',
+  spottingPost: 'Spotting post',
+  ammoCache: 'Ammo cache',
 };
 
 /** Blocks a shell pack costs, whether bought at the bench or beside the gun.
@@ -413,6 +457,20 @@ export const EMPLACEMENT_ROUND_VALUE: Partial<Record<EmplacementKind, number>> =
   mortar: SHELL_PACK_COST / 3,
   mgNest: 0.2,
 };
+
+/**
+ * Beta rule: every structure caps at four per team instead of its own limit.
+ * Client and server both read this through emplacementTeamLimit(), so a beta
+ * match enforces one number on both sides.
+ */
+export const BETA_STRUCTURE_LIMIT = 4;
+
+export function emplacementTeamLimit(kind: EmplacementKind, beta: boolean): number {
+  return beta ? BETA_STRUCTURE_LIMIT : EMPLACEMENTS[kind].teamLimit;
+}
+
+/** How far an ammo cache hands rounds to the team's guns. */
+export const AMMO_CACHE_RADIUS = 12;
 
 /** Rounds a gun may hold, including bought packs. Unarmed builds keep 0. */
 export function emplacementAmmoCap(kind: EmplacementKind): number {
@@ -480,6 +538,9 @@ export const EMPLACEMENT_USE_REACH = 4;
 /** Hands-on work before a build comes apart. The HUD bar and the server's own
  *  teardown timer read the same number, so the bar ends as the build drops. */
 export const EMPLACEMENT_DISMANTLE_SECONDS = 5;
+/** How long a dismantle survives without the key still held: the client sends a
+ *  hold refresh while X is down, and a gap longer than this resets the work. */
+export const EMPLACEMENT_DISMANTLE_HOLD_GRACE = 0.45;
 /** How far a live spotting post marks enemies for its owning team. */
 export const SPOTTING_POST_RADIUS = 45;
 /** Mined blocks a forward supply crate can hold before it is full. */
@@ -556,6 +617,12 @@ export const INTERMISSION_SECONDS = 20;
 /** Spawn invulnerability. Given on join, respawn and round start; a player's
  *  own shot cancels it early so it can never be used as an attack shield. */
 export const SPAWN_PROTECTION_SECONDS = 2.5;
+
+/** A fresh flag carrier cannot be hurt for this long after the pickup. Round
+ *  telemetry showed carriers dying within seconds of the grab, at the enemy
+ *  stand: the run ended before it started, whatever the round length or map
+ *  size. Three seconds is enough to clear the stand's killing zone. */
+export const CAPTURE_ESCAPE_SECONDS = 3;
 
 /** Health regenerates only after this long without taking damage (long enough
  *  that a firefight is still decided by aim, short enough that a survivor can
@@ -722,16 +789,16 @@ export const TOOLS = {
 // of the spawn band, so a defender was back on the flag seconds after dying and
 // no steal survived; the nearest spawn is now 70m away (tests/spawnBounds.test.mjs
 // enforces ≥60m).
-export const BLUE_FLAG_POS = { x: 0, z: -140 };
-export const RED_FLAG_POS = { x: 0, z: 140 };
+export const BLUE_FLAG_POS = { x: 0, z: -175 };
+export const RED_FLAG_POS = { x: 0, z: 175 };
 
 // Spawns are placed behind the base flag and spread in x so teams do not all
 // start in one lane. The band is far enough back that a team still has to cross
 // most of the map to reach the enemy flag, and far enough from its own stand
 // that dying on defence costs a real run back. If the map is enlarged later,
 // keep spawns well inside the playable half and recheck spawnBounds.test.mjs.
-export const BLUE_SPAWN_Z_MIN = -240;
-export const BLUE_SPAWN_Z_MAX = -210;
-export const RED_SPAWN_Z_MIN = 210;
-export const RED_SPAWN_Z_MAX = 240;
-export const SPAWN_X_RANGE = 120;
+export const BLUE_SPAWN_Z_MIN = -300;
+export const BLUE_SPAWN_Z_MAX = -262;
+export const RED_SPAWN_Z_MIN = 262;
+export const RED_SPAWN_Z_MAX = 300;
+export const SPAWN_X_RANGE = 150;

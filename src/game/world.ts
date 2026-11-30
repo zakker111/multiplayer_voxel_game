@@ -1,7 +1,9 @@
 import * as THREE from 'three';
 import {
   WORLD_SIZE,
+  WORLD_HALF,
   GROUND_LEVEL,
+  WORLD_FLOOR_Y,
   MAX_BUILD_UP,
   MAX_DIG_DOWN,
   CHUNK_SIZE,
@@ -14,7 +16,7 @@ import {
   VOXEL_DURABILITY_EPSILON,
 } from '../shared/types';
 
-export { WORLD_SIZE, GROUND_LEVEL, MAX_BUILD_UP, MAX_DIG_DOWN, CHUNK_SIZE, VOXEL_AIR, VOXEL_DIRT, VOXEL_STONE, VOXEL_GRASS, VOXEL_BUILT };
+export { WORLD_SIZE, WORLD_HALF, GROUND_LEVEL, WORLD_FLOOR_Y, MAX_BUILD_UP, MAX_DIG_DOWN, CHUNK_SIZE, VOXEL_AIR, VOXEL_DIRT, VOXEL_STONE, VOXEL_GRASS, VOXEL_BUILT };
 
 export const VOXEL_SIZE = 1;
 
@@ -37,6 +39,10 @@ interface Chunk {
 export class VoxelWorld {
   mesh: THREE.Group;
   chunks: Map<string, Chunk> = new Map();
+  /** Fired when a solid cell becomes air (mined, collapsed or removed by the
+   *  server). The game uses it for cosmetic debris; nothing in the world
+   *  simulation depends on it. */
+  onVoxelDestroyed: ((x: number, y: number, z: number, type: number) => void) | null = null;
   
   private static sharedGeometry: THREE.BoxGeometry | null = null;
   private static sharedMaterial: THREE.MeshLambertMaterial | null = null;
@@ -112,6 +118,46 @@ export class VoxelWorld {
     }
   }
 
+  /** Columns whose full depth has been generated on demand. */
+  private readonly fullColumns = new Set<string>();
+  /** Cells the game already wrote (mined, built or sent by the server), so
+   *  lazy generation never puts a block back into a hole somebody opened. */
+  private readonly editedCells = new Set<string>();
+  private generatingColumn = false;
+
+  /** Fill one column down to the bedrock floor. The client only needs the
+   *  blocks somebody can actually reach, so load-time generation stops three
+   *  layers under the grass and this fills the rest around the player. The
+   *  result matches the server's terrain exactly. */
+  private ensureColumn(x: number, z: number): void {
+    if (x < -WORLD_HALF || x >= WORLD_HALF || z < -WORLD_HALF || z >= WORLD_HALF) return;
+    const column = `${x},${z}`;
+    if (this.fullColumns.has(column)) return;
+    this.fullColumns.add(column);
+    const height = GROUND_LEVEL + Math.floor(Math.sin(x * 0.1) * Math.cos(z * 0.1) * 2);
+    this.generatingColumn = true;
+    for (let y = WORLD_FLOOR_Y; y <= height - 3; y++) {
+      if (this.editedCells.has(this.key(x, y, z)) || this.getVoxel(x, y, z)) continue;
+      this.setVoxel(x, y, z, VOXEL_STONE, VOXEL_MAX_DURABILITY);
+    }
+    this.generatingColumn = false;
+  }
+
+  /** Generate the deep stone around a point. Called from the game loop for the
+   *  player (and local bots), so digging always has real blocks under it while
+   *  the rest of the underground stays ungenerated and free. Never triggered
+   *  from getVoxel(): face culling at the surface reads cells below y=0 and
+   *  would otherwise pull in the whole map. */
+  prepareDeepAt(x: number, z: number, radius: number = 2): void {
+    const cx = Math.round(x);
+    const cz = Math.round(z);
+    for (let dx = -radius; dx <= radius; dx++) {
+      for (let dz = -radius; dz <= radius; dz++) {
+        this.ensureColumn(cx + dx, cz + dz);
+      }
+    }
+  }
+
   getVoxel(x: number, y: number, z: number): VoxelData | null {
     const chunk = this.chunks.get(this.getChunkKey(x, z));
     if (!chunk) return null;
@@ -121,9 +167,14 @@ export class VoxelWorld {
   setVoxel(x: number, y: number, z: number, type: number, durability: number = VOXEL_MAX_DURABILITY): void {
     const chunk = this.getOrCreateChunk(x, z);
     const key = this.key(x, y, z);
+    if (!this.generatingColumn) this.editedCells.add(key);
     
     if (type === VOXEL_AIR) {
+      const previous = chunk.voxels.get(key);
       chunk.voxels.delete(key);
+      if (previous && previous.type !== VOXEL_AIR && !this.generatingColumn) {
+        this.onVoxelDestroyed?.(x, y, z, previous.type);
+      }
     } else {
       chunk.voxels.set(key, { type, durability });
     }
@@ -154,23 +205,26 @@ export class VoxelWorld {
 
   private generateTerrain(): void {
     const half = WORLD_SIZE / 2;
+    this.generatingColumn = true;
     for (let x = -half; x < half; x++) {
       for (let z = -half; z < half; z++) {
         const height = GROUND_LEVEL + Math.floor(Math.sin(x * 0.1) * Math.cos(z * 0.1) * 2);
-        for (let y = 0; y <= height; y++) {
-          let type = VOXEL_DIRT;
-          if (y === height) type = VOXEL_GRASS;
-          else if (y < height - 2) type = VOXEL_STONE;
+        // Only the top three layers at load. Everything under them is filled by
+        // prepareDeepAt() around the player, which keeps a 640-wide, 40-deep
+        // world cheaper to load than the old shallow map.
+        for (let y = Math.max(0, height - 2); y <= height; y++) {
+          const type = y === height ? VOXEL_GRASS : VOXEL_DIRT;
           this.setVoxel(x, y, z, type, VOXEL_MAX_DURABILITY);
         }
       }
     }
+    this.generatingColumn = false;
   }
 
   getGroundHeight(x: number, z: number): number {
     const ix = Math.round(x);
     const iz = Math.round(z);
-    for (let y = GROUND_LEVEL + MAX_BUILD_UP + 5; y >= 0; y--) {
+    for (let y = GROUND_LEVEL + MAX_BUILD_UP + 5; y >= WORLD_FLOOR_Y; y--) {
       if (this.isSolid(ix, y, iz)) {
         return y + 0.5;
       }
@@ -182,8 +236,8 @@ export class VoxelWorld {
   getGroundHeightBelow(x: number, currentY: number, z: number): number {
     const ix = Math.round(x);
     const iz = Math.round(z);
-    const startY = Math.min(GROUND_LEVEL + MAX_BUILD_UP + 5, Math.max(0, Math.floor(currentY + 1.25)));
-    for (let y = startY; y >= 0; y--) {
+    const startY = Math.min(GROUND_LEVEL + MAX_BUILD_UP + 5, Math.max(WORLD_FLOOR_Y, Math.floor(currentY + 1.25)));
+    for (let y = startY; y >= WORLD_FLOOR_Y; y--) {
       if (this.isSolid(ix, y, iz)) {
         return y + 0.5;
       }
@@ -196,7 +250,8 @@ export class VoxelWorld {
   }
 
   canDig(_x: number, y: number, _z: number): boolean {
-    return y >= GROUND_LEVEL - MAX_DIG_DOWN;
+    // The floor layer is bedrock: mining can reach it but never remove it.
+    return y >= GROUND_LEVEL - MAX_DIG_DOWN && y > WORLD_FLOOR_Y;
   }
 
   canBuild(x: number, y: number, z: number): boolean {

@@ -3,7 +3,7 @@
 // Every team spawn must be INSIDE the "fell out of the world" bounds, otherwise
 // the client eliminates a player on the very first frame after spawning
 // ("player spawns eliminated"). The bound used to be a hardcoded 124 while the
-// map is 512 wide and spawns sit at |z| 210..240.
+// map is 640 wide and spawns sit at |z| 262..300.
 import { test } from 'node:test';
 import assert from 'node:assert';
 import { createRequire } from 'node:module';
@@ -19,6 +19,8 @@ const {
   BLUE_FLAG_POS,
   RED_FLAG_POS,
   GROUND_LEVEL,
+  VOID_KILL_Y,
+  WORLD_FLOOR_Y,
   isOutOfWorld,
 } = require('../dist/tests/sharedTypes.cjs');
 
@@ -70,7 +72,10 @@ test('flag bases are inside the world', () => {
 });
 
 test('genuinely out-of-world positions are still detected', () => {
-  assert.strictEqual(isOutOfWorld({ x: 0, y: -9, z: 0 }), true, 'below void floor');
+  // The underground is solid down to the floor layer, so shallow negative Y is
+  // a legal mine shaft; only below the void line is a fall out of the world.
+  assert.strictEqual(isOutOfWorld({ x: 0, y: WORLD_FLOOR_Y, z: 0 }), false, 'the bedrock floor is in the world');
+  assert.strictEqual(isOutOfWorld({ x: 0, y: VOID_KILL_Y - 1, z: 0 }), true, 'below void floor');
   assert.strictEqual(isOutOfWorld({ x: WORLD_HALF + 1, y: GROUND_LEVEL, z: 0 }), true, 'past +x edge');
   assert.strictEqual(isOutOfWorld({ x: 0, y: GROUND_LEVEL, z: -WORLD_HALF - 1 }), true, 'past -z edge');
 });

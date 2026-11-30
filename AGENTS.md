@@ -90,7 +90,7 @@ Welcome to the **Voxel FPS** codebase. This guide provides artificial intelligen
    - Server synchronizes players, positions, equipment, flag states, voxel modifications, and match scores at 20Hz. Teams are kept at 10v10 by retiring a bot when a human joins that team and backfilling a bot when a human leaves/is kicked/disconnects.
    - Legacy client-side bots are DISABLED in online mode (server owns all bots) to prevent duplicates.
 2. **🤖 Bot Match (`'multiplayer'` client mode)**:
-   - Offline local simulation with client-side tactical AI bots on Red and Blue teams across the 512m arena (only used when NOT connected to a server).
+   - Offline local simulation with client-side tactical AI bots on Red and Blue teams across the 640m arena (only used when NOT connected to a server).
    - Runs the standard game's field systems locally: workshops, blueprint bench, emplacements, jeeps and shells (`Game.fieldSystems`).
    - Player can play as either team or enter Spectator mode (`P`).
 3. **🧪 Free Sandbox (`'singleplayer'` client mode)**:
@@ -98,6 +98,11 @@ Welcome to the **Voxel FPS** codebase. This guide provides artificial intelligen
 4. **🧪 Beta Development Mode (`'beta'` client mode)**:
    - A separate menu entry and `?mode=beta` URL; the HUD shows a Beta badge.
    - The beta feature set is the standard game now: bot matches and online play both run workshops, blueprints, emplacements, jeeps and shells. Beta remains an entry point for testing the next unreleased change; `Game.fieldSystems` (mode, not a beta flag) decides whether the workshop/vehicle systems run.
+   - `Game.betaDev` (the start mode, kept beside the folded `gameMode`) marks unreleased behaviour. Today that is the jeep passenger (the second seat gets a cockpit camera with the ridden hull hidden from its own view, and the weapon keys stay live while riding) plus the beta rules below. A bot driver picking up a nearby teammate is server behaviour and applies in every mode.
+   - **Beta rules** (`Game.betaDev` on the client, `SERVER_BETA=1` / `"beta": true` on the server; both default off):
+     - `emplacementTeamLimit(kind, beta)` in `src/shared/types.ts` caps **every** structure at `BETA_STRUCTURE_LIMIT` (4) per team; standard play keeps each spec's `teamLimit`.
+     - The bench offers an `ammoCache` build (100 blocks, beta-only at craft and in the server's spot rules). Placing it refills every friendly mgNest/cannon/mortar within `AMMO_CACHE_RADIUS` (12 m) to `emplacementAmmoCap`.
+     - Bots field more structures (the cap of 4 lets the AI place up to four of each kind; offline bot nests space at 30 m instead of 60) and spawn with 50 blocks (`ServerBot.spawnBlocks()`, via `SERVER_BETA`).
 
 ### Audio controls
 `sounds.ts` routes every procedural effect through one master `GainNode`.
@@ -170,19 +175,20 @@ percentages and no staged timers: the overlay clears only after
 ## 5. Arena Sizing, Spawns & Anti-Clipping System
 
 ### Arena Dimensions & Spawn Positioning
-- **World Dimensions**: Arena size `WORLD_SIZE = 512` meters (`-256` to `+256` along X and Z; chunk-aligned at 32x32 chunks of 16m).
+- **World Dimensions**: Arena size `WORLD_SIZE = 640` meters (`-320` to `+320` along X and Z; chunk-aligned at 40x40 chunks of 16m).
+- **Underground**: terrain is solid from the surface (`GROUND_LEVEL = 8`) down to the bedrock layer `WORLD_FLOOR_Y = -32`; `MAX_DIG_DOWN = 40` reaches it, and the floor layer itself cannot be mined (`canDig`). `VOID_KILL_Y = -48` sits under the floor. The server generates the whole underground at startup; the client generates the top three layers and fills the rest of each column lazily around the player (`VoxelWorld.prepareDeepAt`), so the bigger map loads cheaper than the old shallow one.
 - **Flag Positions** (`BLUE_FLAG_POS` / `RED_FLAG_POS` in `src/shared/types.ts`):
-  - Blue Flag: `(0, y, -140)`
-  - Red Flag: `(0, y, +140)` — 280m apart, so a flag run covers most of the 512m arena
+  - Blue Flag: `(0, y, -175)`
+  - Red Flag: `(0, y, +175)` — 350m apart, so a flag run covers most of the 640m arena
 - **Spawn Zones**: Positioned deep behind home flags to ensure safe rallies and tactical progression:
-  - Blue Team Spawn: `Z = -240` to `-210`, `X = ±120`
-  - Red Team Spawn: `Z = +210` to `+240`, `X = ±120`
+  - Blue Team Spawn: `Z = -300` to `-262`, `X = ±150`
+  - Red Team Spawn: `Z = +262` to `+300`, `X = ±150`
   - The nearest spawn is 70-100m behind the stand on purpose: at 32m defenders
     respawned onto their own flag and attackers never held it.
     `tests/spawnBounds.test.mjs` enforces ≥60m.
 - **Out-of-world check**: `isOutOfWorld()` / `VOID_KILL_Y` are derived from `WORLD_SIZE`
   (`WORLD_HALF`); never hardcode a map bound — a stale `124` was what made spawns
-  self-eliminate on the 512m map.
+  self-eliminate on the 640m map.
 - **Guaranteed Solid Ground & Headroom**:
   - Spawning checks up to 25 candidate spots using `world.getGroundHeight(x, z)` to position entity feet exactly on the surface (`pos.y = groundY`).
   - Headspace clearance is verified at `y + 0.8` and `y + 1.6` meters to prevent entities from ever spawning embedded inside blocks.
@@ -192,6 +198,7 @@ percentages and no staged timers: the overlay clears only after
 - Voxel bounding box: `[x - 0.5, x + 0.5] × [y - 0.5, y + 0.5] × [z - 0.5, z + 0.5]`.
 - Voxel size is `VOXEL_SIZE = 1.0` meter.
 - Types: `0 = AIR`, `1 = DIRT`, `2 = STONE`, `3 = GRASS`, `4 = BUILT` (player-placed).
+- **Falling-voxel debris** (`src/game/voxelDebris.ts`, client only): when a solid cell becomes air (`VoxelWorld.onVoxelDestroyed`, fired from `setVoxel`), a chunk pops loose and falls. It is a **visual system only** — one `InstancedMesh` pool of 160, outside the voxel world, so debris blocks no bullets, players and bots walk through it, and nothing can stand on it. Blocks within 45 m of the player spawn debris, rest on the ground for 2 s, then shrink out; the whole pool costs ~2.5 µs of update per frame.
 - **Raycasting Coordinate Alignment**: Because voxels are centered at `(x, y, z)` with boundaries at `(x ± 0.5, y ± 0.5, z ± 0.5)`, voxel raycasting algorithms (`world.raycast` and `serverWorld.raycast`) offset the ray origin by `+0.5` (`sx = origin.x + 0.5`, etc.). This maps the voxel cubes cleanly onto the standard integer grid cells `[voxel, voxel + 1]`, guaranteeing that bullets and tools hit the exact voxel and surface boundary without offset drift.
 
 ### Entity Clearance Check (`doesVoxelIntersectAnyEntity` & `canPlaceBlock`)
@@ -246,6 +253,12 @@ a supply crate as a forward store, preferring a kind the team has none of yet.
 Every armed build is crew-able: cannon and mortar shells go through the same
 seat/aim/fire path a human uses, so bots gun them. `ServerBot.emplacedByKind`
 records what each engineer actually placed (diagnostics only).
+
+The two guns are deliberately different shapes: the cannon is direct fire
+(`CANNON_SHELL_SPEED` 130 m/s, so at 100 m the gun only pitches ~3°), while the
+mortar lobs (`MORTAR_SHELL_SPEED` 51 m/s at 45°, a 144 m physical reach) and has
+the longer range band (140 m against the cannon's 120 m). Keep those apart if
+the ballistics are retuned.
 
 A manned cannon or mortar gets a gunner zoom (right-click, FOV 40), and the
 mortar HUD prints the aimed landing point (X / Z / range). Mortar rounds are
@@ -348,7 +361,8 @@ rate-limited to one action per 2.5s and capped at four attempts:
   (20 bots, 296 deaths). The latest 30-minute run produced **1 capture, 12
   pickups, 450 deaths, 585 blocks and 17 completed structures** (5 trench,
   10 L-trench, 2 bunker, 0 firing-port) with **84 recoveries**; starts matched
-  completions exactly. The 512m layout (stands ±140, spawns ±210–240) moved the
+  completions exactly. The 512m layout used for these runs (stands ±140, spawns
+  ±210–240; the arena is now 640m with stands at ±175) moved the
   objective: two 30-minute runs produced **17 and 33 captures** with 38 and 88
   pickups, 381–411 deaths, 1428–3284 blocks and 6–18 completed structures of all
   four kinds, against 0–12 captures and 12–63 pickups on the old 448m layout
@@ -362,11 +376,19 @@ rate-limited to one action per 2.5s and capped at four attempts:
   `structuresStarted`, so back-to-back plans are not collapsed into one.
 
 ### Rounds (`serverGame.ts`)
-- A round is a fixed-length window of CTF: `ROUND_MINUTES` (default 30) → `roundSeconds`. Rounds are long on purpose (512m arena, ~280m flag runs).
+- A round is a fixed-length window of CTF: `ROUND_MINUTES` (default 30) → `roundSeconds`. Rounds are long on purpose (640m arena, ~350m flag runs).
 - `updateRound(dt)` runs from the game loop: live → clock down → `endRound()` (more captures wins, equal is a draw) → 20s intermission → `startNextRound()` (captures reset, flags home, everyone respawns at their own spawn).
 - Scoring is frozen outside a live round: `handleFlagPickup()` and `handleFlagCapture()` early-return, and `update()` skips `checkFlagCaptures()`. The world keeps simulating so the battle stays alive through the intermission.
 - `getRoundSnapshot()` is the single source for the HUD (`init` + `roundUpdate`) and `/api/status`.
 - `tests/roundLifecycle.test.mjs` drives a shortened round through the real `ServerGame` clock.
+- **Carrier escape window**: a fresh pickup grants `CAPTURE_ESCAPE_SECONDS` (3 s, `src/shared/types.ts`) of invulnerability — `grantCarrierEscape()` from the same three pickup sites, checked beside the spawn shield in `applyDamage()` and in the human shot raycast, cleared when the flag drops and on `removePlayer()`. It exists because round telemetry showed most carrier deaths within a few seconds of the grab at 0–10% of the route: the run ended at the enemy stand, which no round length or arena change could fix. Humans and bots both get the window and the pickup message says how long it is. `CAPTURE_ESCAPE_SECONDS=0` turns it off (also `npm run sim:ctf -- --escape 0`), which is how the before/after was measured.
+
+### CTF telemetry (`serverGame.ts`)
+- Every flag pickup opens a `CarryTelemetry` record (`beginCarry`, called from the three pickup sites in `handleFlagPickup`): round-clock start, starting progress, best progress sampled each tick, and then `finishCarry` on `awardCapture` (`captured`), `handlePlayerDeath` (`died`, with the death spot), `dropCarriedFlag` (`dropped`) or `endRound` (`roundEnded`).
+- Progress is map-size independent: `1 - distanceToOwnStand / standToStandDistance`, so 0 is the enemy flag and 1 is home. That is the "where did the carrier die" number to quote, not raw x/z.
+- `getRoundTelemetry()` returns the current round; `roundTelemetryHistory` keeps the last 20 finished rounds; `endRound()` also logs one `round N ctf — carries:… captured:… died:… touches … medianTimeToCapture … medianDeathProgress …` line.
+- `npm run sim:ctf -- --rounds 3 --bots 10` runs the real server headless and prints per-carry detail; keep the default 0.05 s step — a coarse step (0.2 s) starves bot decisions and undercounts flag runs by ~5x. `--escape 0` reproduces the pre-window rules for A/B runs (the header prints the window in effect).
+- `tests/ctfTelemetry.test.mjs` covers capture, death and round-end closing, plus the team tally; `tests/carrierEscape.test.mjs` covers the escape window (soaks damage, closes on time and on a drop, off at 0 s, capture still scores inside it).
 
 ### Spawn protection & regeneration (`serverGame.ts`)
 - Every real spawn (join, manual respawn, scheduled respawn, round start) calls
@@ -483,9 +505,11 @@ The single source of truth is `ClientMessage` in `src/shared/types.ts`.
 ```bash
 npm install
 npm run lint        # tsc --noEmit (client + server)
-npm test            # node --test tests/ — 377 regression tests (voxel rules, bots, rounds,
-                    # workshop/jeep/logistics, spawn shield/regen, feedback, integrity)
-                    # (pretest bundles src/server/serverWorld.ts, serverBot.ts, shared/types.ts into dist/tests/)
+npm test            # node --test tests/ — 413 regression tests (voxel rules, bots, rounds,
+                    # workshop/jeep/logistics, spawn shield/regen, feedback, integrity,
+                    # CTF telemetry, and a two-client WebSocket smoke test)
+                    # (pretest bundles src/server/* and server.ts into dist/tests/ — the smoke
+                    #  test spawns that server bundle on 127.0.0.1 and drives it over ws)
 npm run smoke       # live check against an already-running server (SMOKE_PORT, default 3110):
                     # WS join/input/respawn, malformed frames, HTTP token auth, SSE init
 npm run measure:bots -- 30   # headless bot-only round: captures, pickups, deaths,

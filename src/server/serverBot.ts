@@ -202,6 +202,12 @@ const EMPLACEMENT_SUPPRESS_SECONDS = 6;
 // Difficulty knobs (env-overridable so Render can tune without code changes)
 const BOT_MAX_HP = Number(process.env.SERVER_BOT_HP ?? 130); // beefier than players (100)
 const BOT_BLOCKS = Number(process.env.SERVER_BOT_BLOCKS ?? 36); // building budget per life
+/** Beta development: bots spawn with 50 blocks, not the standard budget. */
+const BOT_BLOCKS_BETA = 50;
+
+function spawnBlocks(): number {
+  return process.env.SERVER_BETA === '1' || process.env.SERVER_BETA === 'true' ? BOT_BLOCKS_BETA : BOT_BLOCKS;
+}
 
 type TrenchCell = { x: number; y: number; z: number; roof?: boolean };
 
@@ -323,7 +329,8 @@ export class ServerBot extends ServerPlayer {
     // Vicious: tougher than players (respawn() also honors maxHp)
     this.maxHp = BOT_MAX_HP;
     this.hp = BOT_MAX_HP;
-    this.botBlocks = BOT_BLOCKS;
+    this.botBlockBudget = spawnBlocks();
+    this.botBlocks = this.botBlockBudget;
     // Smarter default personalities (higher aggression/building than before)
     this.aggroBias = 0.35 + Math.random() * 0.4;
     this.campBias = 0.15 + Math.random() * 0.25;
@@ -789,7 +796,7 @@ export class ServerBot extends ServerPlayer {
     const pinned = t < this.pinnedDownUntil;
     const dugRecently = t - this.lastTrenchAt > 25;
     const midfieldTrigger =
-      Math.abs(signedMid) < 40 && this.remainingBlocks >= BOT_BLOCKS * 0.5 && dugRecently;
+      Math.abs(signedMid) < 40 && this.remainingBlocks >= this.botBlockBudget * 0.5 && dugRecently;
     const reactiveTrigger =
       pinned && signedMid < 5 && distToEnemyFlag > 55 && this.remainingBlocks >= 8 && dugRecently;
     if ((midfieldTrigger || reactiveTrigger) && !this.trenchPlan) {
@@ -849,7 +856,7 @@ export class ServerBot extends ServerPlayer {
       // A build is a fixed target: hold a ring instead of closing on it.
       // blockedBy already keeps bots out of the pad, but walking up to the
       // footprint put them in the muzzle of a manned nest. A manned gun is
-      // answered from outside its range: the rifle reaches 140m, the nest 90m.
+      // answered from outside its range: the rifle reaches 140m, the nest 110m.
       if (enemy.emplacement.manned) {
         const spec = emplacementSpec(enemy.emplacement.kind as Parameters<typeof emplacementSpec>[0]);
         // Never time out while still inside the gun's reach: a bot that starts
@@ -2212,6 +2219,9 @@ export class ServerBot extends ServerPlayer {
     return this.botBlocks;
   }
   private botBlocks: number = 12;
+  /** The budget this life started with (36 normally, 50 under SERVER_BETA).
+   *  Thresholds that mean "most of the budget is left" must scale with it. */
+  private botBlockBudget: number = 12;
 
   private tryBuildColumnAt(ctx: BotContext, gx: number, gy: number, gz: number, height: number): void {
     for (let i = 0; i < height; i++) {
@@ -2306,7 +2316,8 @@ export class ServerBot extends ServerPlayer {
   }
 
   refillBlocks(): void {
-    this.botBlocks = BOT_BLOCKS;
+    this.botBlockBudget = spawnBlocks();
+    this.botBlocks = this.botBlockBudget;
     this.aimTargetId = null;
     this.trenchPlan = null; // drop any half-built trench on death/respawn
     this.buildPlan = null; // ...and any unfinished bastion blueprint

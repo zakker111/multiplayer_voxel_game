@@ -28,7 +28,7 @@ test('a mortar solution lands on the point it was aimed at', () => {
 });
 
 test('the mortar can reach its full range band and refuses the impossible', () => {
-  assert.ok(ballisticRange(MORTAR_SHELL_SPEED, GRAVITY) >= 120, 'max range 120m is reachable');
+  assert.ok(ballisticRange(MORTAR_SHELL_SPEED, GRAVITY) >= 140, 'the mortar\'s 140m band is reachable');
   assert.equal(
     ballisticVelocity({ x: 0, y: 0, z: 0 }, { x: 0, y: 0, z: 0 }, MORTAR_SHELL_SPEED, GRAVITY),
     null,
@@ -74,6 +74,22 @@ test('scatter stays inside the range band and snaps to the ground', () => {
     mortarImpactPoint({ x: 60, z: 0 }, from, spec, groundAt, seeded),
     'a supplied random makes the burst reproducible for tests',
   );
+});
+
+test('the cannon fires flat where the mortar lobs, so the two read as different guns', () => {
+  const origin = { x: 0, y: 0, z: 0 };
+  const target = { x: 100, y: 0, z: 0 };
+  const cannon = ballisticVelocity(origin, target, CANNON_SHELL_SPEED, GRAVITY, 'low');
+  const mortar = ballisticVelocity(origin, target, MORTAR_SHELL_SPEED, GRAVITY, 'high');
+  assert.ok(cannon && mortar);
+  const cannonPitch = Math.atan2(cannon.y, Math.hypot(cannon.x, cannon.z));
+  const mortarPitch = Math.atan2(mortar.y, Math.hypot(mortar.x, mortar.z));
+  assert.ok((cannonPitch * 180) / Math.PI < 4, `the cannon barely pitches (${((cannonPitch * 180) / Math.PI).toFixed(1)}°)`);
+  assert.ok((mortarPitch * 180) / Math.PI > 30, `the mortar lobs (${((mortarPitch * 180) / Math.PI).toFixed(1)}°)`);
+
+  // The mortar also reaches further than the cannon's band.
+  const { emplacementSpec } = require('../dist/tests/sharedTypes.cjs');
+  assert.ok(emplacementSpec('mortar').maxRange > emplacementSpec('cannon').maxRange, 'the mortar out-ranges the cannon');
 });
 
 test('the high arc clears cover and the low arc stays flat', () => {

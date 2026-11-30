@@ -1,16 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Game, GameState } from './game/game';
-import { GAME_VERSION, WORKSHOP_REACH, JEEP_COST, JEEP_MAX_HP, JEEP_TEAM_LIMIT, SUPPLY_CRATE_CAPACITY, SUPPLY_CRATE_DRAW, SHELL_PACK_COST, SHELL_PACK_LIMIT, EMPLACEMENT_DISMANTLE_SECONDS, emplacementSpec, type EmplacementKind } from './shared/types';
+import { GAME_VERSION, WORKSHOP_REACH, WORKSHOP_TRICKLE_PER_SECOND, JEEP_COST, JEEP_MAX_HP, JEEP_TEAM_LIMIT, SUPPLY_CRATE_CAPACITY, SUPPLY_CRATE_DRAW, SHELL_PACK_COST, SHELL_PACK_LIMIT, EMPLACEMENT_DISMANTLE_SECONDS, EMPLACEMENT_LABELS, emplacementSpec, emplacementTeamLimit, type EmplacementKind } from './shared/types';
 import { Globe, Shield, ArrowLeft, Play, Check, Crosshair, Copy, Link2, Volume2, VolumeX, RadioTower, RefreshCw, Lock } from 'lucide-react';
-
-/** HUD names for the bench blueprints; the shared table only carries numbers. */
-const EMPLACEMENT_LABELS: Record<EmplacementKind, string> = {
-  mgNest: 'MG nest',
-  cannon: 'Cannon',
-  mortar: 'Mortar',
-  supplyCrate: 'Supply crate',
-  spottingPost: 'Spotting post',
-};
 
 /** What each bench build is for, so the menu explains itself. */
 const BLUEPRINT_HINTS: Record<EmplacementKind, string> = {
@@ -19,6 +10,7 @@ const BLUEPRINT_HINTS: Record<EmplacementKind, string> = {
   mortar: 'Indirect fire — click where it should land',
   supplyCrate: 'Forward block store for the squad',
   spottingPost: 'Marks enemies for your whole team',
+  ammoCache: 'Beta: refills every friendly gun in range',
 };
 
 /** Round clock as m:ss (rounds are half an hour long, so no hour component). */
@@ -172,6 +164,40 @@ function waitForServerConnection(
   });
 }
 
+/** One bench purchase line (shell pack, ammo magazine): a name and price, one
+ *  sentence of context, and the Buy button that spends team stock. */
+function BenchBuyRow({ label, price, detail, canBuy, onBuy }: {
+  label: string;
+  price: string | number;
+  detail: string;
+  canBuy: boolean;
+  onBuy: () => void;
+}) {
+  return (
+    <div className="mt-2 flex items-center gap-2 rounded-lg bg-gray-800/70 px-3 py-2">
+      <div className="min-w-0 flex-1">
+        <div className="flex items-baseline gap-2">
+          <span className="text-sm text-white">{label}</span>
+          <span className={`text-xs font-mono ${canBuy ? 'text-amber-300' : 'text-gray-500'}`}>{price}</span>
+        </div>
+        <div className="text-[11px] text-gray-400">{detail}</div>
+      </div>
+      <button
+        type="button"
+        disabled={!canBuy}
+        onClick={onBuy}
+        className={`rounded-md border px-2 py-1 text-xs ${
+          canBuy
+            ? 'border-emerald-500/60 text-emerald-200 hover:bg-emerald-500/20'
+            : 'cursor-not-allowed border-gray-700 text-gray-500'
+        }`}
+      >
+        Buy
+      </button>
+    </div>
+  );
+}
+
 function App() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const gameRef = useRef<Game | null>(null);
@@ -182,7 +208,7 @@ function App() {
     benchDistance: null, benchOpen: false,
     blueprints: [null, null, null],
     blueprintCatalogue: ['mgNest', 'supplyCrate', 'spottingPost'],
-    benchMenuOpen: false, benchFeedback: '',
+    benchMenuOpen: false, betaDev: false, teamBuildCounts: {}, teamBlueprints: {}, benchFeedback: '',
     manningEmplacement: false, manningKind: null, manningAmmo: null, manningAim: null, emplacementNearby: false,
     crateNearby: false, crateStock: null, dismantleTarget: null, dismantleProgress: null, dismantleLabel: null,
     shellPacks: 0, shellGunNearby: false,
@@ -896,13 +922,13 @@ function App() {
             {!isPointerLocked && !gameState.isSpectating && (
               <div 
                 onClick={handleCanvasClick}
-                className="bg-gray-900/90 backdrop-blur-md px-3.5 py-2 rounded-xl border border-gray-700 text-xs text-gray-300 flex items-center gap-2 cursor-pointer hover:bg-gray-800 transition-colors shadow-lg"
+                className="bg-gray-900/90 backdrop-blur-md px-3.5 py-2 rounded-xl border border-gray-700 text-xs text-gray-300 flex items-center gap-2 whitespace-nowrap cursor-pointer hover:bg-gray-800 transition-colors shadow-lg"
                 title="Click anywhere to lock pointer aim"
               >
                 <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
                 <span><b>Click Canvas</b> to Lock Aim</span>
-                <span className="text-gray-500">|</span>
-                <span className="text-gray-400">Drag/Arrows to turn</span>
+                <span className="hidden text-gray-500 sm:inline">|</span>
+                <span className="hidden text-gray-400 sm:inline">Drag/Arrows to turn</span>
               </div>
             )}
             
@@ -1266,6 +1292,9 @@ function App() {
                     <div className="font-bold text-amber-300">{selectedTeam.toUpperCase()} WORKSHOP</div>
                     <div>Team stock: {gameState.workshopStock} / {gameState.workshopCapacity}</div>
                     <div>Carried mined blocks: {gameState.depositable}</div>
+                    <div className="text-xs text-gray-400">
+                      HQ trickle +{Math.round(WORKSHOP_TRICKLE_PER_SECOND * 60)} blocks/min · no miner needed
+                    </div>
                     <div className="text-xs text-gray-400 mt-1">
                       {gameState.workshopDistance <= WORKSHOP_REACH
                         ? 'Press E to deposit mined blocks'
@@ -1349,29 +1378,38 @@ function App() {
                 </div>
               )}
 
-              {/* Two steps above bottom-44: this clears the health/workshop
-                  stack below even with the workshop jeep prompt and spawn
-                  shield showing at once. */}
+              {/* Sits above the bottom-8 health/workshop stack so it clears it
+                  even with the jeep prompt and spawn shield showing at once. */}
               {fieldSystems && (
-                <div className="absolute bottom-52 left-8 z-10 w-64 bg-gray-900/90 backdrop-blur-sm rounded-xl px-4 py-3 border border-sky-500/50 text-sm text-gray-200">
-                  <div className="font-bold text-sky-300">BLUEPRINT BENCH</div>
+                <div className="absolute bottom-72 left-8 z-10 w-64 bg-gray-900/90 backdrop-blur-sm rounded-xl px-4 py-3 border border-sky-500/50 text-sm text-gray-200">
+                  <div className="flex items-baseline justify-between gap-2">
+                    <div className="font-bold text-sky-300">BLUEPRINT BENCH</div>
+                    <div className="text-[10px] uppercase tracking-wider text-gray-500">5 / 6 / 7 place</div>
+                  </div>
                   <div className="mt-1 space-y-0.5">
                     {gameState.blueprints.map((crafted, index) => (
                       <div key={index} className="flex items-baseline gap-2 text-gray-400">
-                        <span className="font-mono w-3">{index + 5}</span>
-                        <span className="truncate">
-                          {EMPLACEMENT_LABELS[crafted ?? gameState.blueprintCatalogue[index]]}
-                        </span>
-                        <span className={`ml-auto text-xs ${crafted ? 'text-emerald-400' : 'text-gray-500'}`}>
-                          {crafted ? 'ready' : 'empty'}
-                        </span>
+                        <span className="font-mono w-3 text-gray-500">{index + 5}</span>
+                        {crafted ? (
+                          <>
+                            <span className="truncate text-gray-100">{EMPLACEMENT_LABELS[crafted]}</span>
+                            <span className="ml-auto rounded bg-emerald-500/15 px-1.5 text-[10px] font-bold uppercase tracking-wide text-emerald-300">
+                              ready
+                            </span>
+                          </>
+                        ) : (
+                          <>
+                            <span className="truncate text-gray-500">empty slot</span>
+                            <span className="ml-auto text-[10px] uppercase tracking-wide text-gray-600">craft at bench</span>
+                          </>
+                        )}
                       </div>
                     ))}
                   </div>
-                  <div className="text-xs text-gray-400 mt-1 border-t border-gray-700 pt-1">
+                  <div className="text-[11px] text-gray-400 mt-1 border-t border-gray-700 pt-1">
                     {gameState.benchOpen
-                      ? 'Press B to open the bench'
-                      : `Bench ${Math.round(gameState.benchDistance ?? 0)}m away`}
+                      ? 'At the bench · crafting pays team stock · placing is free'
+                      : `Bench ${Math.round(gameState.benchDistance ?? 0)}m away · press B to craft`}
                   </div>
                   {gameState.spotPost && (
                     <div
@@ -1468,195 +1506,248 @@ function App() {
                   slot. B at the bench opens it with the pointer released. */}
               {gameState.benchMenuOpen && (
                 <div className="absolute inset-0 z-40 flex items-center justify-center bg-black/60">
-                  <div className="w-[34rem] max-w-[92vw] rounded-2xl border-2 border-sky-500/60 bg-gray-900/95 p-5 text-gray-200 shadow-2xl">
-                    <div className="flex items-baseline justify-between gap-4">
-                      <h2 className="text-xl font-bold text-sky-300">Blueprint Bench</h2>
-                      <div className="text-xs text-gray-400">
-                        Team stock <span className="font-mono text-amber-300">{gameState.workshopStock}</span> / {gameState.workshopCapacity}
-                      </div>
-                    </div>
-
-                    <div className="mt-2 grid grid-cols-3 gap-2">
-                      {gameState.blueprints.map((crafted, slot) => (
-                        <div
-                          key={slot}
-                          className={`rounded-lg border px-2 py-1 text-xs ${
-                            crafted
-                              ? 'border-emerald-500/50 bg-emerald-500/10 text-emerald-300'
-                              : 'border-gray-700 bg-gray-800/60 text-gray-500'
-                          }`}
-                          title={crafted ? `Slot ready — press ${slot + 5} to place it` : `Empty slot ${slot + 1}`}
-                        >
-                          <div className="flex items-center justify-between gap-1">
-                            <span className="font-mono text-[10px] text-sky-300">{slot + 5}</span>
-                            <span className="truncate">
-                              {crafted ? EMPLACEMENT_LABELS[crafted] : 'empty'}
-                            </span>
-                          </div>
-                          <div className="mt-0.5 text-[10px] text-gray-400">
-                            {crafted ? 'ready to place' : 'craft below'}
-                          </div>
+                  <div className="flex max-h-[92vh] w-[34rem] max-w-[92vw] flex-col rounded-2xl border-2 border-sky-500/60 bg-gray-900/95 text-gray-200 shadow-2xl">
+                    <div className="min-h-0 flex-1 overflow-y-auto p-5">
+                      <div className="flex items-baseline justify-between gap-4">
+                        <h2 className="text-xl font-bold text-sky-300">Blueprint Bench</h2>
+                        <div className="text-xs text-gray-400">
+                          Team stock <span className="font-mono text-amber-300">{gameState.workshopStock}</span> / {gameState.workshopCapacity}
                         </div>
-                      ))}
-                    </div>
-
-                    {/* Shell packs are carried to a cannon or mortar and loaded
-                        with R beside (or manning) the gun. */}
-                    {gameMode === 'online' && (
-                      <div className="mt-2 flex items-center gap-2 rounded-lg bg-gray-800/70 px-3 py-2">
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-baseline gap-2">
-                            <span className="text-sm text-white">Shell pack</span>
-                            <span className={`text-xs font-mono ${canBuyShellPack ? 'text-amber-300' : 'text-gray-500'}`}>
-                              {SHELL_PACK_COST}
-                            </span>
-                          </div>
-                          <div className="text-[11px] text-gray-400">
-                            Cannon 5 shells / mortar 3 bombs · carrying {gameState.shellPacks}/{SHELL_PACK_LIMIT} · R beside a gun
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          disabled={!canBuyShellPack}
-                          onClick={() => gameRef.current?.buyShellPack()}
-                          className={`rounded-md border px-2 py-1 text-xs ${
-                            canBuyShellPack
-                              ? 'border-emerald-500/60 text-emerald-200 hover:bg-emerald-500/20'
-                              : 'cursor-not-allowed border-gray-700 text-gray-500'
-                          }`}
-                        >
-                          Buy
-                        </button>
                       </div>
-                    )}
 
-                    {/* Ammo is bought with the same bench stock the builds use. */}
-                    {gameMode === 'online' && (
-                      <div className="mt-3 flex items-center gap-2 rounded-lg bg-gray-800/70 px-3 py-2">
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-baseline gap-2">
-                            <span className="text-sm text-white">Ammo magazine</span>
-                            <span className={`text-xs font-mono ${canBuyAmmo ? 'text-amber-300' : 'text-gray-500'}`}>
-                              {ammoCost ?? '—'}
-                            </span>
-                          </div>
-                          <div className="text-[11px] text-gray-400">
-                            {ammoCost === null
+                      {/* Crafting and placing are two steps with different costs;
+                          spelling them out is what made the bench confusing. */}
+                      <div className="mt-2 grid grid-cols-[auto_1fr] items-center gap-x-2 gap-y-1 rounded-lg border border-sky-500/25 bg-sky-500/10 px-3 py-2 text-[11px] leading-tight text-sky-100">
+                        <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-sky-500/30 font-bold">1</span>
+                        <span><b>Craft</b> it into a slot — team stock pays the cost once.</span>
+                        <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-sky-500/30 font-bold">2</span>
+                        <span><b>Place</b> it with <b>5</b>/<b>6</b>/<b>7</b> in the field — free.</span>
+                      </div>
+
+                      <div className="mt-3">
+                        <div className="mb-1 flex items-baseline justify-between text-[10px] uppercase tracking-wider text-gray-500">
+                          <span>Your slots</span>
+                          <span>{gameState.blueprints.filter(Boolean).length} of 3 ready to place</span>
+                        </div>
+                        <div className="grid grid-cols-3 gap-2">
+                          {gameState.blueprints.map((crafted, slot) => (
+                            <div
+                              key={slot}
+                              className={`min-w-0 rounded-lg border px-2 py-1 text-xs ${
+                                crafted
+                                  ? 'border-emerald-500/50 bg-emerald-500/10 text-emerald-300'
+                                  : 'border-gray-700 bg-gray-800/60 text-gray-500'
+                              }`}
+                              title={crafted
+                                ? `Press ${slot + 5} in the field to place it — placing is free`
+                                : `Empty slot ${slot + 5} — craft a build into it below`}
+                            >
+                              <div className="flex items-baseline justify-between gap-1">
+                                <span className="font-mono text-[10px] text-sky-300">SLOT {slot + 5}</span>
+                                <span className="truncate">{crafted ? EMPLACEMENT_LABELS[crafted] : 'empty'}</span>
+                              </div>
+                              <div className="mt-0.5 truncate text-[10px]">
+                                {crafted ? `press ${slot + 5} to place` : 'craft below'}
+                              </div>
+                              {crafted && (
+                                <button
+                                  type="button"
+                                  onClick={() => gameRef.current?.returnBlueprint(slot)}
+                                  title={`Return the ${EMPLACEMENT_LABELS[crafted]} blueprint to team stock (+${emplacementSpec(crafted)?.cost ?? 0} blocks)`}
+                                  className="mt-1 w-full rounded border border-emerald-500/40 px-1 py-0.5 text-[10px] text-emerald-200/80 hover:border-amber-400/70 hover:text-amber-300"
+                                >
+                                  ↩ return +{emplacementSpec(crafted)?.cost ?? 0}
+                                </button>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+
+                      {/* Both buys spend the same bench stock the builds use;
+                          shell packs are carried and loaded with R beside a gun. */}
+                      {gameMode === 'online' && (
+                        <>
+                          <BenchBuyRow
+                            label="Shell pack"
+                            price={SHELL_PACK_COST}
+                            detail={`Cannon 5 shells / mortar 3 bombs · carrying ${gameState.shellPacks}/${SHELL_PACK_LIMIT} · R beside a gun`}
+                            canBuy={canBuyShellPack}
+                            onBuy={() => gameRef.current?.buyShellPack()}
+                          />
+                          <BenchBuyRow
+                            label="Ammo magazine"
+                            price={ammoCost ?? '—'}
+                            detail={ammoCost === null
                               ? 'Equip a rifle or SMG to buy ammo'
                               : `One ${gameState.equipment.toUpperCase()} magazine · pouch ${gameState.ammoReserve} rounds`}
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          disabled={!canBuyAmmo}
-                          onClick={() => gameRef.current?.buyAmmo()}
-                          className={`rounded-md border px-2 py-1 text-xs ${
-                            canBuyAmmo
-                              ? 'border-emerald-500/60 text-emerald-200 hover:bg-emerald-500/20'
-                              : 'cursor-not-allowed border-gray-700 text-gray-500'
-                          }`}
-                        >
-                          Buy
-                        </button>
-                      </div>
-                    )}
+                            canBuy={canBuyAmmo}
+                            onBuy={() => gameRef.current?.buyAmmo()}
+                          />
+                        </>
+                      )}
 
-                    <div className="mt-3 space-y-2">
-                      {(Object.keys(EMPLACEMENT_LABELS) as EmplacementKind[]).map((kind) => {
-                        const spec = emplacementSpec(kind);
-                        if (!spec) return null;
-                        const affordable = gameState.workshopStock >= spec.cost;
-                        const slotHolding = gameState.blueprints.findIndex((entry) => entry === kind);
-                        return (
-                          <div key={kind} className="flex items-center gap-2 rounded-lg bg-gray-800/70 px-3 py-2">
-                            <div className="min-w-0 flex-1">
-                              <div className="flex items-baseline gap-2">
+                      <div className="mt-3 space-y-2">
+                        {(Object.keys(EMPLACEMENT_LABELS) as EmplacementKind[])
+                          .filter((kind) => kind !== 'ammoCache' || gameState.betaDev)
+                          .map((kind) => {
+                          const spec = emplacementSpec(kind);
+                          if (!spec) return null;
+                          const affordable = gameState.workshopStock >= spec.cost;
+                          const slotHolding = gameState.blueprints.findIndex((entry) => entry === kind);
+                          // Blueprints the team has already paid for will take a
+                          // team slot when placed, so they count toward the limit
+                          // with the builds on the ground: a spare would only ever
+                          // be unplaceable.
+                          const limit = emplacementTeamLimit(kind, gameState.betaDev);
+                          const built = gameState.teamBuildCounts[kind] ?? 0;
+                          const spares = gameState.teamBlueprints[kind] ?? 0;
+                          const atLimit = built + spares >= limit;
+                          const ownSpare = slotHolding !== -1;
+                          // The refusal sentence and the greyed style are written
+                          // once here instead of in each of the four controls.
+                          const limitNote = built >= limit
+                            ? `Team already has ${built}/${limit} — dismantle one to build another`
+                            : ownSpare
+                              ? `${EMPLACEMENT_LABELS[kind]} already in slot ${slotHolding + 5} — place it before crafting another`
+                              : `A teammate is holding ${spares} ${EMPLACEMENT_LABELS[kind]} blueprint${spares === 1 ? '' : 's'} — the team limit is full`;
+                          const offCraft = 'cursor-not-allowed border-gray-800 text-gray-600';
+                          return (
+                            <div
+                              key={kind}
+                              className={`rounded-lg px-3 py-2 ${
+                                atLimit ? 'bg-rose-950/25 ring-1 ring-inset ring-rose-500/40' : 'bg-gray-800/70'
+                              }`}
+                            >
+                              <div className="flex flex-wrap items-baseline gap-x-2">
                                 <span className="text-sm text-white">{EMPLACEMENT_LABELS[kind]}</span>
-                                <span className={`text-xs font-mono ${affordable ? 'text-amber-300' : 'text-red-400'}`}>
-                                  {spec.cost}
+                                <span
+                                  className={`rounded px-1 font-mono text-[11px] ${
+                                    affordable ? 'bg-amber-500/15 text-amber-300' : 'bg-red-500/15 text-red-300'
+                                  }`}
+                                >
+                                  {spec.cost} blocks
                                 </span>
+                                {!affordable && !atLimit && (
+                                  <span className="text-[10px] text-red-400">
+                                    need {spec.cost - gameState.workshopStock} more
+                                  </span>
+                                )}
+                                {atLimit && (
+                                  <span
+                                    className="rounded bg-rose-500/20 px-1 font-mono text-[11px] text-rose-300"
+                                    title={limitNote}
+                                  >
+                                    {built >= limit
+                                      ? `team limit ${built}/${limit}`
+                                      : ownSpare ? `spare in slot ${slotHolding + 5}` : 'teammate spare'}
+                                  </span>
+                                )}
                               </div>
                               <div className="text-[11px] text-gray-400">{BLUEPRINT_HINTS[kind]}</div>
                               <div className="text-[10px] text-gray-500">
-                                {spec.maxHp} HP · max {spec.teamLimit}/team
+                                {spec.maxHp} HP · max {limit}/team
                                 {spec.ammo > 0 ? ` · ${spec.ammo} rounds` : ' · unarmed'}
                                 {spec.arc > 0 ? ` · ${Math.round((spec.arc * 180) / Math.PI)}° arc` : ''}
                               </div>
-                            </div>
-                            {[0, 1, 2].map((slot) => {
-                              // One reason per button drives its label, title and
-                              // styling. The button stays clickable so the server
-                              // can answer; a disabled one looked like a dead click.
-                              const block = gameState.blueprints[slot]
-                                ? 'taken'
-                                : affordable ? null : 'stock';
-                              return (
+                              {/* The three buttons are the *destination* slots, so
+                                  they carry a caption instead of relying on the
+                                  numbers alone to explain themselves. */}
+                              <div className="mt-1.5 flex flex-wrap items-center justify-end gap-x-2 gap-y-1 border-t border-gray-700/60 pt-1.5">
+                                <span className="text-[9px] uppercase tracking-wide text-gray-500">into slot</span>
+                                <div className="flex items-center gap-1">
+                                  {[0, 1, 2].map((slot) => {
+                                    // One reason per button drives its label, title and
+                                    // styling. Taken and unaffordable buttons stay
+                                    // clickable so the game can answer; a button at the
+                                    // team limit is truly disabled, because nothing a
+                                    // click could do would make the blueprint placeable.
+                                    const block = atLimit
+                                      ? 'limit'
+                                      : gameState.blueprints[slot]
+                                        ? 'taken'
+                                        : affordable ? null : 'stock';
+                                    return (
+                                      <button
+                                        key={slot}
+                                        type="button"
+                                        disabled={block === 'limit'}
+                                        aria-label={`Craft ${EMPLACEMENT_LABELS[kind]} into slot ${slot + 5}`}
+                                        title={
+                                          block === 'limit'
+                                            ? limitNote
+                                            : block === 'taken'
+                                              ? 'That slot already holds a blueprint'
+                                              : block === 'stock'
+                                                ? `Not enough team stock (needs ${spec.cost})`
+                                                : `Craft into slot ${slot + 5} (press ${slot + 5} in the field to place)`
+                                        }
+                                        onClick={() => gameRef.current?.craftFromBench(kind, slot)}
+                                        className={`h-8 w-8 rounded-md border font-mono text-xs ${
+                                          block === 'limit'
+                                            ? offCraft
+                                            : block
+                                              ? 'cursor-pointer border-gray-700 text-gray-500 hover:border-gray-500 hover:text-gray-300'
+                                              : 'border-sky-500/60 text-sky-200 hover:bg-sky-500/20'
+                                        }`}
+                                      >
+                                        {block === 'taken' ? '—' : slot + 5}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
                                 <button
-                                  key={slot}
                                   type="button"
-                                  aria-disabled={block !== null}
-                                  aria-label={`Craft ${EMPLACEMENT_LABELS[kind]} into slot ${slot + 1}`}
+                                  disabled={atLimit}
                                   title={
-                                    block === 'taken'
-                                      ? 'That slot already holds a blueprint'
-                                      : block === 'stock'
-                                        ? `Not enough team stock (needs ${spec.cost})`
-                                        : `Craft into slot ${slot + 1} (press ${slot + 5} to place)`
+                                    atLimit
+                                      ? limitNote
+                                      : slotHolding !== -1
+                                        ? `Already crafted in slot ${slotHolding + 5}`
+                                        : affordable
+                                          ? 'Craft into the first free slot'
+                                          : `Not enough team stock (needs ${spec.cost})`
                                   }
-                                  onClick={() => gameRef.current?.craftFromBench(kind, slot)}
-                                  className={`h-8 w-8 rounded-md border font-mono text-xs ${
-                                    block
-                                      ? 'cursor-pointer border-gray-700 text-gray-500 hover:border-gray-500 hover:text-gray-300'
-                                      : 'border-sky-500/60 text-sky-200 hover:bg-sky-500/20'
+                                  onClick={() => gameRef.current?.craftFromBenchNext(kind)}
+                                  className={`shrink-0 rounded-md border px-2 py-1 text-[11px] ${
+                                    atLimit
+                                      ? offCraft
+                                      : affordable && slotHolding === -1
+                                        ? 'border-emerald-500/60 text-emerald-200 hover:bg-emerald-500/20'
+                                        : 'border-gray-700 text-gray-500 hover:border-gray-500 hover:text-gray-300'
                                   }`}
                                 >
-                                  {block === 'taken' ? '—' : slot + 5}
+                                  {atLimit ? 'At limit' : slotHolding !== -1 ? `→ ${slotHolding + 5}` : 'Any free'}
                                 </button>
-                              );
-                            })}
-                            <button
-                              type="button"
-                              aria-disabled={!affordable || slotHolding !== -1}
-                              title={
-                                slotHolding !== -1
-                                  ? `Already crafted in slot ${slotHolding + 1}`
-                                  : affordable
-                                    ? 'Craft into the first free slot'
-                                    : `Not enough team stock (needs ${spec.cost})`
-                              }
-                              onClick={() => gameRef.current?.craftFromBenchNext(kind)}
-                              className={`rounded-md border px-2 py-1 text-xs ${
-                                affordable && slotHolding === -1
-                                  ? 'border-emerald-500/60 text-emerald-200 hover:bg-emerald-500/20'
-                                  : 'border-gray-700 text-gray-500 hover:border-gray-500 hover:text-gray-300'
-                              }`}
-                            >
-                              {slotHolding !== -1 ? `slot ${slotHolding + 1}` : 'Craft'}
-                            </button>
-                          </div>
-                        );
-                      })}
-                    </div>
-
-                    <div
-                      role="status"
-                      aria-live="polite"
-                      className="mt-3 min-h-[2.25rem] rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs text-sky-100"
-                    >
-                      {gameState.benchFeedback || 'Pick a build and a slot.'}
-                    </div>
-
-                    <div className="mt-4 flex items-center justify-between gap-3">
-                      <div className="text-xs text-gray-500">
-                        B or Esc closes · Craft fills the first free slot · press 5/6/7 in the field to place it
+                              </div>
+                            </div>
+                          );
+                        })}
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => gameRef.current?.closeBenchMenu()}
-                        className="rounded-md bg-gray-700 px-3 py-1 text-sm hover:bg-gray-600"
+                    </div>
+
+                    {/* Close and the last craft answer live outside the scrolling
+                        body, so they stay visible on a short viewport without a
+                        sticky overlay or negative margins. */}
+                    <div className="border-t border-sky-500/30 px-5 py-3">
+                      <div
+                        role="status"
+                        aria-live="polite"
+                        className="min-h-[2.25rem] rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs text-sky-100"
                       >
-                        Close
-                      </button>
+                        {gameState.benchFeedback || 'Pick a build, then craft it into one of your slots.'}
+                      </div>
+
+                      <div className="mt-3 flex items-center justify-between gap-3">
+                        <div className="text-xs text-gray-500">B or Esc closes the bench</div>
+                        <button
+                          type="button"
+                          onClick={() => gameRef.current?.closeBenchMenu()}
+                          className="rounded-md bg-gray-700 px-3 py-1 text-sm hover:bg-gray-600"
+                        >
+                          Close
+                        </button>
+                      </div>
                     </div>
                   </div>
                 </div>

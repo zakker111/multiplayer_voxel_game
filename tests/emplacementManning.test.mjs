@@ -196,6 +196,43 @@ test('a round never reaches past the gun range', () => {
   assert.equal(red.player.hp, startHp, 'a target past the gun range is never hit');
 });
 
+test('the nest reaches its long band past the old 90m cap', () => {
+  const game = new ServerGame();
+  const frames = [];
+  const blue = join(game, 'blue', frames);
+  const [spot] = findSpots(game, 1);
+  const nest = nestAt(game, blue.id, blue.player, spot, 0);
+  blue.player.position = { ...nest.position };
+  mount(game, blue.id, nest);
+
+  // A raised lane: the round climbs, so terrain cannot stop it short and the
+  // only thing that can end it early is the range cap.
+  const pitch = 0.4;
+  const dir = { x: 0, y: Math.sin(pitch), z: -Math.cos(pitch) };
+  const origin = { x: nest.position.x, y: nest.position.y + 1.15, z: nest.position.z - 0.9 };
+  const range = 105;
+  const red = join(game, 'red');
+  red.player.position = {
+    x: origin.x + dir.x * range,
+    y: origin.y + dir.y * range - 1,
+    z: origin.z + dir.z * range,
+  };
+  game.spawnProtectedUntil.delete(red.id);
+  blue.player.rotation.pitch = pitch;
+  const startHp = red.player.hp;
+
+  const random = Math.random;
+  Math.random = () => 0.5; // no cone offset, so the shot is exactly on the line
+  try {
+    game.handleMessage(blue.id, { type: 'fireEmplacement' });
+  } finally {
+    Math.random = random;
+  }
+
+  assert.ok(emplacementSpec('mgNest').maxRange >= 110, 'the nest band was extended');
+  assert.ok(red.player.hp < startHp, 'an enemy inside the long band is hit');
+});
+
 test('an empty belt refuses to fire', () => {
   const game = new ServerGame();
   const frames = [];
