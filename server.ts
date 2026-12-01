@@ -13,6 +13,7 @@ import { WebSocketServer, WebSocket } from 'ws';
 import { ServerGame, GameConnection } from './src/server/serverGame';
 import { normalizeIp } from './src/server/banStore';
 import { ConnectionLimiter, SessionRateLimiter, TokenBucket } from './src/server/limits';
+import { isOriginAllowed, normalizeAllowedOrigins } from './src/server/originGuard';
 import { TickClock } from './src/server/tickClock';
 import { GAME_VERSION, type ClientMessage } from './src/shared/types';
 import { createLogger } from './src/server/logger';
@@ -84,6 +85,30 @@ async function startServer() {
   });
 
   const server = http.createServer(app);
+
+  // Cross-origin session guard. /api/game/events hands out a session token on
+  // open and /api/game/message or the socket then drives the match, so a page on
+  // another site must not be able to open a session through a visitor's browser.
+  // Same-origin and Origin-less requests pass; ALLOWED_ORIGINS covers a client
+  // served from another host (the GitHub Pages build).
+  const ALLOWED_ORIGINS = normalizeAllowedOrigins(process.env.ALLOWED_ORIGINS);
+  log.info(
+    ALLOWED_ORIGINS.length
+      ? `origin policy: same-origin + ${ALLOWED_ORIGINS.join(', ')}`
+      : 'origin policy: same-origin only (set ALLOWED_ORIGINS for a client on another host)',
+  );
+  const refuseForeignOrigin = (req: express.Request, res: express.Response): boolean => {
+    const allowed = isOriginAllowed(
+      { origin: req.headers.origin, secFetchSite: req.headers['sec-fetch-site'] },
+      req.headers.host,
+      ALLOWED_ORIGINS,
+    );
+    if (allowed) return false;
+    const seen = req.headers.origin ?? req.headers['sec-fetch-site'] ?? 'unknown';
+    log.warn(`cross-origin request refused origin=${seen} path=${req.path}`);
+    res.status(403).json({ error: 'Cross-origin game requests are not allowed' });
+    return true;
+  };
 
   // Create game instance & WebSocket server
   const game = new ServerGame();
@@ -266,6 +291,7 @@ async function startServer() {
 
   // SSE Game stream fallback (guarantees connectivity behind HTTP proxies, iframes, and restrictive firewalls)
   app.get('/api/game/events', (req, res) => {
+    if (refuseForeignOrigin(req, res)) return;
     const ip = clientIpOf(req);
 
     // Banned clients are refused here too, or the fallback would be a way back in.
@@ -320,6 +346,7 @@ async function startServer() {
   });
 
   app.post('/api/game/message', (req, res) => {
+    if (refuseForeignOrigin(req, res)) return;
     // The HTTP fallback is not bound to a socket, so it must present the session
     // token issued in `init`. Trusting a client-supplied playerId let anyone act
     // as any player (spoof captures, rejoin, respawn someone else).
@@ -493,6 +520,14 @@ async function startServer() {
     };
     if (game.isIpBanned(upgradeIp)) {
       rejectUpgrade('403 Forbidden', 'banned');
+      return;
+    }
+    if (!isOriginAllowed(
+      { origin: request.headers.origin, secFetchSite: request.headers['sec-fetch-site'] },
+      request.headers.host,
+      ALLOWED_ORIGINS,
+    )) {
+      rejectUpgrade('403 Forbidden', `cross-origin origin=${request.headers.origin ?? request.headers['sec-fetch-site'] ?? 'unknown'}`);
       return;
     }
     if (!wsLimiter.canAccept(upgradeIp)) {
