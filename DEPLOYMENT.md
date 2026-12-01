@@ -176,18 +176,20 @@ prints the shutdown summary.
     with 15 bots a side and no network, which is how a change is checked from
     the static GitHub Pages client.
 
-    **The two are meant to be indistinguishable.** Both field 15 bots a side from
-    one shared number — `DEV_MODE_BOTS_PER_TEAM` in `src/shared/types.ts`, which
-    the dev unit passes as `SERVER_BOT_COUNT` — both run the same build from
-    `main` (the dev deploy copies the public `dist/`), and both are bots-only. The
-    dev server on 3355 is the server-authoritative, passworded instance
-    (`SERVER_PRIVATE=1`, `MAX_PLAYERS=6`, 10-minute rounds) of exactly what the
-    button runs offline, so a fix verified in one is verified in the other.
+    **The two play the same battle.** Both field 15 bots a side from one shared
+    number — `DEV_MODE_BOTS_PER_TEAM` in `src/shared/types.ts`, which the dev unit
+    passes as `SERVER_BOT_COUNT` — both run the same build from `main` (the dev
+    deploy copies the public `dist/`), both are bots-only, and both use the
+    standard rules and the standard 30-minute round clock. The dev unit no longer
+    sets `SERVER_BETA` or `ROUND_MINUTES`: those put beta structure caps, the ammo
+    cache and 10-minute rounds on the dev server while Dev Mode played the standard
+    game, so a fix checked in one could not be trusted in the other.
 
-    The one rule switch that differs is `SERVER_BETA=1` in the dev unit: it turns
-    on the beta rules (four structures per team, the ammo cache, bots with 50
-    blocks), which Dev Mode does not have. Drop that line and restart the unit if
-    you want the two to be identical in rules as well as in code.
+    What still differs is access and convenience, not the battle: the dev server
+    is server-authoritative and passworded (`SERVER_PRIVATE=1`), allows
+    `MAX_PLAYERS=6` so a couple of LAN friends can join, and its
+    `SERVER_STARTING_BLOCKS=200` saves the tester the first mining run. Set those
+    back to the defaults (or drop the lines) for a byte-for-byte dev-mode match.
 
 For a server that must survive logouts and reboots, use Option 4 (VPS +
 PM2/Nginx); the PM2 boot hook needs root, which is why this option stops at a
