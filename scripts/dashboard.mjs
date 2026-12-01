@@ -267,6 +267,16 @@ const page = `<!doctype html>
   .puburl { font: 650 17px/1.25 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     color: var(--blue); text-decoration: none; word-break: break-all; }
   .puburl:hover { text-decoration: underline; }
+  .copybtn { font-size: 11px; padding: 3px 10px; }
+  .copybtn.ok { color: var(--green); border-color: #1e4027; }
+  .links { margin-top: 12px; border-top: 1px solid var(--line); padding-top: 11px;
+    display: flex; flex-direction: column; gap: 7px; }
+  .linkrow { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .linklabel { flex: 0 0 82px; font-size: 11px; font-weight: 600; letter-spacing: .08em;
+    text-transform: uppercase; color: var(--muted); }
+  .linklabel.blue { color: var(--blue); } .linklabel.red { color: var(--red); }
+  .linkurl { flex: 1 1 260px; min-width: 0; font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    color: #9fb0c4; word-break: break-all; }
   .nodes { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 9px; }
   .node { font-size: 11px; padding: 1px 8px; border-radius: 999px;
     border: 1px solid var(--line); color: var(--muted); font-variant-numeric: tabular-nums; }
@@ -327,9 +337,22 @@ const page = `<!doctype html>
     <div class="pubbar">
       <a id="puburl" class="puburl" rel="noreferrer" target="_blank">—</a>
       <span id="pubpill" class="pill">checking…</span>
+      <button id="copypublic" class="copybtn" type="button">Copy</button>
     </div>
     <div class="sub" id="pubsub">asking check-host.net from outside vantage points…</div>
     <div class="nodes" id="pubnodes"></div>
+    <div class="links">
+      <div class="linkrow">
+        <span class="linklabel blue">Blue team</span>
+        <code class="linkurl" id="linkblue">—</code>
+        <button id="copyblue" class="copybtn" type="button">Copy</button>
+      </div>
+      <div class="linkrow">
+        <span class="linklabel red">Red team</span>
+        <code class="linkurl" id="linkred">—</code>
+        <button id="copyred" class="copybtn" type="button">Copy</button>
+      </div>
+    </div>
   </section>
 
   <section class="card">
@@ -365,11 +388,65 @@ const up = (s) => { s = Math.max(0, Math.round(s)); const d = Math.floor(s/86400
 const ago = (s) => { s = Math.max(0, Math.round(s));
   return s < 60 ? s + 's' : s < 3600 ? Math.round(s / 60) + ' min' : Math.round(s / 3600) + ' h'; };
 
+// The links players get. The invite URLs are the same shape the game's own
+// "Invite a friend" button copies (?mode=online&team=blue|red), which boots the
+// client straight into that team on whichever server served the page.
+let shareUrls = { public: '', blue: '', red: '' };
+
+function legacyCopy(text) {
+  try {
+    const area = document.createElement('textarea');
+    area.value = text;
+    area.setAttribute('readonly', '');
+    area.style.position = 'fixed';
+    area.style.opacity = '0';
+    document.body.appendChild(area);
+    area.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(area);
+    return ok;
+  } catch (err) {
+    return false;
+  }
+}
+
+function copyLink(text, btn) {
+  if (!text) return;
+  const flash = (label) => {
+    btn.textContent = label;
+    btn.classList.toggle('ok', label === 'Copied');
+    clearTimeout(btn._flash);
+    btn._flash = setTimeout(() => { btn.textContent = 'Copy'; btn.classList.remove('ok'); }, 2000);
+  };
+  const fallback = () => flash(legacyCopy(text) ? 'Copied' : 'Ctrl+C');
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(() => flash('Copied'), fallback);
+  } else {
+    fallback();
+  }
+}
+
+$('copypublic').addEventListener('click', () => copyLink(shareUrls.public, $('copypublic')));
+$('copyblue').addEventListener('click', () => copyLink(shareUrls.blue, $('copyblue')));
+$('copyred').addEventListener('click', () => copyLink(shareUrls.red, $('copyred')));
+
 function renderPublic(p) {
   if (!p) return;
   const url = $('puburl');
   if (p.url) { url.textContent = p.url; url.href = p.url; }
   else { url.textContent = '—'; url.removeAttribute('href'); }
+
+  // No regex here: the page is a template literal, and an escaped slash would
+  // reach the browser as a broken one.
+  let base = String(p.url || '');
+  while (base.endsWith('/')) base = base.slice(0, -1);
+  shareUrls = {
+    public: base,
+    blue: base ? base + '/?mode=online&team=blue' : '',
+    red: base ? base + '/?mode=online&team=red' : '',
+  };
+  $('linkblue').textContent = shareUrls.blue || '—';
+  $('linkred').textContent = shareUrls.red || '—';
 
   const pill = $('pubpill'), sub = $('pubsub'), banner = $('pubbanner'), nodes = $('pubnodes');
   const total = p.open + p.closed;
