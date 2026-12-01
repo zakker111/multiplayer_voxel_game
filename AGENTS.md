@@ -155,9 +155,8 @@ three field tips plus an indeterminate bar (`.loading-bar-indeterminate`,
 `@keyframes loading-bar-slide` in `src/index.css`). There are no simulated
 percentages and no staged timers: the overlay clears only after
 `Game.start()` has rendered the first frame synchronously.
-- `nextPaint()` waits two animation frames so the overlay paints before the
-  synchronous `Game` constructor blocks the thread, with a 250 ms watchdog for
-  hidden/throttled tabs. Do not turn this into a progress stage.
+- `nextPaint()` waits two animation frames so the overlay paints before the synchronous `Game` constructor blocks the thread, with a 250 ms watchdog for hidden/throttled tabs. Do not turn this into a progress stage.
+- **The lobby is its own bundle.** `App.tsx` type-imports `Game`/`GameState` only and `await import('./game/game')` inside the boot effect, so `index.html` preloads React, the icon set and CSS, and three.js plus the game chunk (464 kB raw / 97 kB brotli) download only once a mode is deployed. Measured on the built bundle: 87 kB brotli before the menu paints, against 362 kB when the lobby and engine shipped together. Do not add a static import of anything under `src/game/` to `App.tsx` or the split is undone; `scripts/verify-deploy.mjs` still reads `index-<hash>.js` as the freshness marker.
 - A failed construction or first frame lands in the overlay's error state: the
   bar hides, the tips stay, and **Try again** (`bootAttempt` re-runs the boot
   effect) / **Back to menu** (`gameMode` back to `null`) are offered.

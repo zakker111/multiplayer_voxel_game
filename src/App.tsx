@@ -1,5 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
-import { Game, GameState } from './game/game';
+// Types only: the engine (three.js plus the whole game module) is a separate
+// bundle, fetched when a mode is actually deployed, so the lobby paints before
+// a megabyte of WebGL code has downloaded.
+import type { Game, GameState } from './game/game';
 import { GAME_VERSION, WORKSHOP_REACH, WORKSHOP_TRICKLE_PER_SECOND, JEEP_COST, JEEP_MAX_HP, JEEP_TEAM_LIMIT, SUPPLY_CRATE_CAPACITY, SUPPLY_CRATE_DRAW, SHELL_PACK_COST, SHELL_PACK_LIMIT, EMPLACEMENT_DISMANTLE_SECONDS, EMPLACEMENT_LABELS, emplacementSpec, emplacementTeamLimit, type EmplacementKind } from './shared/types';
 import { Globe, Shield, ArrowLeft, Play, Check, Crosshair, Copy, Link2, Volume2, VolumeX, RadioTower, RefreshCw, Lock } from 'lucide-react';
 
@@ -447,6 +450,12 @@ function App() {
         setLoadError('');
         setLoadNotice('');
         await nextPaint();
+        if (cancelled) return;
+
+        // The deployment screen is on screen now; this is the point the engine
+        // starts downloading. Until it resolves the player sees the mode's
+        // loading screen rather than a blank menu waiting on the network.
+        const { Game } = await import('./game/game');
         if (cancelled) return;
 
         const game = new Game(canvas, gameMode, selectedTeam, serverUrl, playerName, serverPassword);
