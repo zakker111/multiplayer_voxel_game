@@ -144,7 +144,7 @@ Because browser iframe sandboxes often restrict the HTML5 Pointer Lock API:
 - **Alternative Keyboard Aiming**: Arrow keys (`ArrowLeft`, `ArrowRight`, `ArrowUp`, `ArrowDown`) steer the camera smoothly.
 - **Spectator Controls**:
   - `P`: Toggles Spectator Mode on/off.
-  - `C`: Toggles between **Action Combat Cam** (auto-orbits active firefights and flag carriers) and **Free-Fly Drone Cam** (WASD + Space/Shift to fly). The orbit lifts itself above intervening ground so hills cannot hide the tracked fight.
+  - `C`: Toggles between **Action Combat Cam** (auto-orbits active firefights and flag carriers) and **Free-Fly Drone Cam** (WASD + Space/Shift to fly). The orbit lifts itself above intervening ground so hills cannot hide the tracked fight: `src/shared/spectatorCamera.ts` samples the sight line every 0.5 m (48 points across the 24 m orbit) plus a half-step fall margin, because six samples used to leave a thin ridge or a one-voxel build wall clipping a metre of the fight. Keep the spacing at or below one voxel and keep `tests/spectatorSightLine.test.mjs` passing if you touch the lift.
   - Entering spectator mode kills your body and hands the slot to a bot; leaving it retires the bot and respawns you at base.
 
 ### Boot & Loading Screen (`src/App.tsx`)

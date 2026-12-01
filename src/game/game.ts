@@ -7,6 +7,7 @@ import { vehicleClear, vehicleExitSpot, vehicleGround, vehicleRectsOverlap, type
 import { SoundManager } from './sounds';
 import { NetworkClient } from './networkClient';
 import { spotPostCoverage, type SpotPostCoverage } from '../shared/spotting';
+import { liftCameraOverSightLine } from '../shared/spectatorCamera';
 import { PlayerState, Position, PlayerStats, Workshops, JeepSnapshot, WorkshopSnapshot } from '../shared/types';
 // Local copies previously drifted from the server (shared/types) values;
 // now sourced from the shared module so client and server agree on spawns/flags.
@@ -7923,18 +7924,21 @@ export class Game {
         let camY = Math.max(groundY, this.spectatorTarget.y + camHeight);
         // A fixed-height orbit puts hills and built-up slopes between the camera
         // and the fight, so the action vanished behind terrain. Raise the camera
-        // until the line down to the target clears the ground it crosses.
+        // until the line down to the target clears the ground it crosses; the
+        // lift samples that line every half metre, because six samples used to
+        // let a thin ridge or a one-voxel wall clip the tracked fight.
         const sightY = this.spectatorTarget.y + 1.2;
         const liftCap = this.spectatorTarget.y + camHeight + 45;
-        for (let step = 1; step <= 6; step++) {
-          const t = step / 7;
-          const sx = camX + (this.spectatorTarget.x - camX) * t;
-          const sz = camZ + (this.spectatorTarget.z - camZ) * t;
-          const clear = this.world.getGroundHeight(sx, sz) + 1.5;
-          // The sight line is lerp(camY, sightY, t); solve that for camY.
-          const needed = (clear - sightY * t) / (1 - t);
-          if (needed > camY) camY = Math.min(needed, liftCap);
-        }
+        camY = liftCameraOverSightLine({
+          camX,
+          camZ,
+          targetX: this.spectatorTarget.x,
+          targetZ: this.spectatorTarget.z,
+          sightY,
+          baseCamY: camY,
+          liftCap,
+          groundAt: (x, z) => this.world.getGroundHeight(x, z),
+        });
 
         this.spectatorPos.set(camX, camY, camZ);
         this.player.camera.position.copy(this.spectatorPos);
