@@ -3494,15 +3494,22 @@ export class ServerGame {
    *  `connectedPlayers` in /api/status is `wss.clients.size`, so a healthy
    *  bot-filled match reports 0 there. This is the number a human sees on the
    *  scoreboard: both sides of the map, humans and bots together. */
+  /** Who is in the match right now: bots, plus the humans who joined.
+   *  A connection that has only opened a stream is a *session*, not a player: it
+   *  holds its token and slot, but it has not picked a side or retired a bot, so
+   *  counting it made an idle tab read as `humans: 1, blue: 13` next to a full
+   *  bot roster. The body appears in the roster the moment it joins. */
   getRosterCounts(): { red: number; blue: number; total: number; humans: number; bots: number } {
     let red = 0;
     let blue = 0;
     let humans = 0;
     let bots = 0;
-    for (const p of this.players.values()) {
+    for (const [id, p] of this.players) {
+      const isBot = p instanceof ServerBot;
+      if (!isBot && !this.joinedPlayers.has(id)) continue;
       if (p.team === 'red') red++;
       else blue++;
-      if (p instanceof ServerBot) bots++;
+      if (isBot) bots++;
       else humans++;
     }
     return { red, blue, total: red + blue, humans, bots };
