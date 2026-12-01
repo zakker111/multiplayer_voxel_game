@@ -169,6 +169,13 @@ prints the shutdown summary.
     reused deploy. `journalctl --user -u voxel-fps-dev-deploy -f` shows the
     `reuse:` lines.
 
+    The same dev battle is also available **without any server**: the landing
+    page's **Dev Mode — 15v15 bots** button (`?mode=dev`) runs an offline match
+    with 15 bots a side and no network, which is how a change is checked from
+    the static GitHub Pages client. Dev Mode mirrors what the dev server is for;
+    the dev server itself keeps its own settings (`SERVER_PRIVATE=1`, 4 bots a
+    side, `MAX_PLAYERS=6`) on port 3355.
+
 For a server that must survive logouts and reboots, use Option 4 (VPS +
 PM2/Nginx); the PM2 boot hook needs root, which is why this option stops at a
 terminal that stays open.
@@ -300,7 +307,7 @@ Clients on HTTPS domains automatically use `wss://` — no code edits required a
 ## 📄 Option 5: GitHub Pages (static client only) + External Server
 
 `.github/workflows/deploy-pages.yml` publishes the client to `https://<user>.github.io/<repo>/` on pushes to main. Pages is static (no game server), so players either:
-- play local modes (Bot Match / Sandbox / Spectator), or
+- play local modes (Bot Match / **Dev Mode 15v15** / Sandbox / Spectator) — Dev Mode (`?mode=dev`, or the landing page's second button) is the serverless twin of the dev server, so a deploy can be checked with the full 15v15 bot battle before any server is involved, or
 - open **Multiplayer** and paste your deployed server URL (Render/VPS/tunnel) into the address field under the server list, or bake it into the link: `https://<user>.github.io/<repo>/?mode=online&server=wss://your-app.onrender.com`.
 
 ---

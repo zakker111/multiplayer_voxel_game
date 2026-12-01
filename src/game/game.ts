@@ -152,6 +152,8 @@ const WORLD_RENDER_RADIUS = 400;
 const BOT_JEEP_COOLDOWN_SECONDS = 30;
 /** A jeep errand ends once it is this close to the enemy flag stand. */
 const BOT_JEEP_ARRIVE_RADIUS = 75;
+/** Bots per side in Dev Mode: the dev server's 15v15 roster, played offline. */
+const DEV_BOTS_PER_TEAM = 15;
 /** Give up walking to the workshop / driving if the errand stalls this long. */
 const BOT_JEEP_APPROACH_SECONDS = 35;
 // The jeep collides with infantry exactly as it does on the server, so a
@@ -225,7 +227,7 @@ export interface ScoreboardData {
 
 export type EquipmentType = 'rifle' | 'smg' | 'spade' | 'pickaxe';
 type Team = 'red' | 'blue';
-type GameMode = 'multiplayer' | 'singleplayer' | 'online' | 'beta';
+type GameMode = 'multiplayer' | 'singleplayer' | 'online' | 'beta' | 'dev';
 
 export interface RadioMessage {
   id: string;
@@ -856,6 +858,10 @@ export class Game {
   captureZoneSize: number = 4;
 
   gameMode: GameMode = 'multiplayer';
+  /** Dev Mode: the offline 15v15 bot match that mirrors the dev server. It runs
+   *  local bots like `multiplayer` but keeps its own mode so the roster size
+   *  and the HUD badge stay distinguishable. */
+  private devMode = false;
   /** Workshops, blueprints, emplacements, jeeps and shells are the standard
    *  game: every mode except Free Sandbox runs them, online or offline, so this
    *  follows the mode instead of any beta-only flag. */
@@ -959,6 +965,7 @@ export class Game {
     // Keep the HUD audio control in sync with the M-key shortcut.
     this.sounds.onSettingsChange(() => this.emitState());
     this.gameMode = mode;
+    this.devMode = mode === 'dev';
     this.betaDev = mode === 'beta';
     // Beta is only an entry point for unreleased changes: it runs the standard
     // game, so it must never gate the workshop or vehicle systems.
@@ -1055,7 +1062,7 @@ export class Game {
     this.createFlags();
     this.createCaptureZones();
 
-    if (this.gameMode === 'multiplayer') this.startLocalMatch();
+    if (this.gameMode === 'multiplayer' || this.gameMode === 'dev') this.startLocalMatch();
 
     if (this.gameMode === 'online') {
       // Server spawns authoritative AI bots in online mode; spawning client-side
@@ -3833,7 +3840,11 @@ export class Game {
       backpackFlagGroup.visible = false;
       botMesh.add(backpackFlagGroup);
 
-      const botName = `${team === 'blue' ? 'Blue' : 'Red'} Bot ${i + 1}`;
+      // Dev Mode numbers bots the way the dev server does (`bot1`, `bot2`, …),
+      // continuing across teams so no two bodies share a name.
+      const botName = this.devMode
+        ? `bot${this.bots.length + 1}`
+        : `${team === 'blue' ? 'Blue' : 'Red'} Bot ${i + 1}`;
       const { sprite: nameTag, canvas: nameTagCanvas, texture: nameTagTexture } = this.createBotNameTag();
       nameTag.position.y = 2.65;
       botMesh.add(nameTag);
@@ -5094,16 +5105,26 @@ export class Game {
    *  online session that cannot reach a server reports it on the loading screen
    *  instead of quietly turning into this. */
   private startLocalMatch(): void {
-    this.gameMode = 'multiplayer';
+    this.gameMode = this.devMode ? 'dev' : 'multiplayer';
     this.player.serverAuthoritativeRespawn = false;
     // A bot match owns the standard field systems offline too: the client builds
     // the sites the server would describe and drives its own jeeps. Free Sandbox
     // never reaches this method, so no mode check is needed here.
     this.localPlayerId = this.localPlayerId ?? 'local-player';
     this.startLocalWorkshops();
-    this.spawnTeamBots('blue', 6);
-    this.spawnTeamBots('red', 7);
-    this.showMessage('🏭 Mine blocks, bank them at your workshop (E), craft at the bench (B). G builds a jeep, F mans a gun.');
+    // Dev Mode mirrors the dev server's 15v15: a full roster to play against
+    // alone, so a change can be checked from the page (GitHub Pages included)
+    // without a running server. The standard bot match stays 6v7 (13 bots),
+    // which is what a browser can carry comfortably on older laptops.
+    if (this.devMode) {
+      this.spawnTeamBots('blue', DEV_BOTS_PER_TEAM);
+      this.spawnTeamBots('red', DEV_BOTS_PER_TEAM);
+      this.showMessage(`🧪 Dev Mode: ${DEV_BOTS_PER_TEAM}v${DEV_BOTS_PER_TEAM} bots. Mine, bank at the workshop (E), craft at the bench (B).`);
+    } else {
+      this.spawnTeamBots('blue', 6);
+      this.spawnTeamBots('red', 7);
+      this.showMessage('🏭 Mine blocks, bank them at your workshop (E), craft at the bench (B). G builds a jeep, F mans a gun.');
+    }
   }
 
   private addRemotePlayer(id: string, state: PlayerState): void {

@@ -107,7 +107,7 @@ type ServerProbe = {
   maxPlayers?: number;
 };
 
-type StartMode = 'multiplayer' | 'singleplayer' | 'online' | 'beta';
+type StartMode = 'multiplayer' | 'singleplayer' | 'online' | 'beta' | 'dev';
 
 /** Loading-screen copy for each start mode. The tips are the first things a
  *  player needs in that mode, so the screen teaches while the arena builds. */
@@ -137,6 +137,15 @@ const MODE_LOADING: Record<StartMode, { name: string; blurb: string; tips: strin
       'Mine blocks, bank them at your workshop (E), then craft at the bench (B).',
       'Press G at your workshop to build a jeep; F mans guns and boards jeeps.',
       'Grab the enemy flag and carry it back to your own stand.',
+    ],
+  },
+  dev: {
+    name: 'Dev Mode',
+    blurb: 'Offline 15v15 bot match — the page-side twin of the dev server',
+    tips: [
+      'Fifteen bots a side, no server and no other players: test anything from the page.',
+      'Mine blocks, bank them at your workshop (E), craft at the bench (B). G builds a jeep.',
+      'Works exactly like the dev server on :3355, so a change can be checked from GitHub Pages.',
     ],
   },
   singleplayer: {
@@ -325,6 +334,9 @@ function App() {
       } else if (modeParam === 'beta') {
         setSelectedTeam(teamParam);
         setGameMode('beta');
+      } else if (modeParam === 'dev') {
+        setSelectedTeam(teamParam);
+        setGameMode('dev');
       }
     } catch {
       // Ignore URL parsing errors in restricted sandbox environments
@@ -641,6 +653,13 @@ function App() {
               >
                 <Globe className="w-5 h-5" /> <span>Multiplayer (Choose Server & Team)</span>
               </button>
+              <button
+                onClick={() => setGameMode('dev')}
+                className="px-6 py-3.5 bg-gradient-to-r from-emerald-600 to-teal-600 text-white font-bold text-lg rounded-xl hover:from-emerald-500 hover:to-teal-500 transition-all shadow-lg shadow-emerald-600/30 cursor-pointer flex items-center gap-2.5"
+                title="Offline 15v15 bot match — checks changes without a server, straight from this page"
+              >
+                <span>🧪</span> <span>Dev Mode — 15v15 bots</span>
+              </button>
             </div>
             
             <p className="text-xs text-emerald-300/80 mb-2">
@@ -677,6 +696,7 @@ function App() {
                   <p>🏗️ <b>How to build:</b> Harvest blocks with pickaxe (4), press E at your workshop to bank them, then press B at the blueprint bench and craft a build into slot 5, 6 or 7. G builds a jeep at the workshop.</p>
                   <p>💥 All terrain is destroyable by gunfire (3 shots per voxel)</p>
                   <p>🧪 Singleplayer mode: No bots, test building & combat freely</p>
+                  <p>🧪 Dev Mode: offline 15v15 bot match — the dev server's roster without a server, so it runs on GitHub Pages too</p>
                 </div>
               </div>
             </div>
@@ -1249,6 +1269,15 @@ function App() {
             </div>
           )}
           
+          {/* Dev Mode indicator */}
+          {gameMode === 'dev' && (
+            <div className="absolute top-4 left-1/2 -translate-x-1/2 z-10">
+              <div className="bg-emerald-900/80 rounded-xl px-6 py-2 border-2 border-emerald-600">
+                <span className="text-emerald-200 font-bold text-sm">🧪 DEV MODE — 15v15 BOTS</span>
+              </div>
+            </div>
+          )}
+
           {/* Singleplayer mode indicator */}
           {gameMode === 'singleplayer' && (
             <div className="absolute top-4 left-1/2 -translate-x-1/2 z-10">

@@ -79,11 +79,12 @@ Welcome to the **Voxel FPS** codebase. This guide provides artificial intelligen
 
 ## 3. Game Modes & Lobby
 
-The landing page is a single screen with one **Multiplayer (Choose Server & Team)**
-button, which opens the lobby modal. There are no Beta, Bot Match or Sandbox menu
-buttons. The other start modes still exist as URL launch parameters (`?mode=bots`,
-`?mode=spectator`, `?mode=sandbox`, `?mode=beta`), which is how automated harnesses
-start them; the menu's Multiplayer button is the only start path a player sees.
+The landing page is a single screen with two buttons: **Multiplayer (Choose Server
+& Team)**, which opens the lobby modal, and **Dev Mode — 15v15 bots**, which starts
+the offline dev match immediately. There are no Beta, Bot Match or Sandbox menu
+buttons. Every mode is also reachable as a URL launch parameter (`?mode=bots`,
+`?mode=spectator`, `?mode=sandbox`, `?mode=beta`, `?mode=dev`), which is how
+automated harnesses start them.
 
 1. **🌐 Online Multiplayer (`'online'` client mode)**:
    - Interactive lobby: a **probed server list** (this page's own origin, entries in `public/servers.json`, servers joined before) plus an address field for anything else, custom callsign, team pick (Blue/Red). Invite links via `?mode=online&team=red`.
@@ -101,8 +102,13 @@ start them; the menu's Multiplayer button is the only start path a player sees.
    - Player can play as either team or enter Spectator mode (`P`).
 3. **🧪 Free Sandbox (`'singleplayer'` client mode)**:
    - No bots or enemies; used for free building, terrain destruction testing, and weapon mechanics.
-4. **🧪 Beta Development Mode (`'beta'` client mode)**:
-   - Launched with the `?mode=beta` URL — there is no Beta menu entry since the landing page was reduced to the Multiplayer button; the HUD shows a Beta badge.
+4. **🧪 Dev Mode (`'dev'` client mode)**:
+   - The landing page's second button, or `?mode=dev`; the HUD shows a `DEV MODE — 15v15 BOTS` badge.
+   - Offline like Bot Match and runs the same field systems, but with **15 bots a side** (`DEV_BOTS_PER_TEAM` in `src/game/game.ts`), numbered `bot1…bot30` across both teams the way the dev server numbers its roster.
+   - It is the page-side twin of the dev server on `:3355`: the same 15v15 bot battle, with no server process, which is how changes are checked from GitHub Pages. The dev *server* keeps its own settings (4 bots a side, password) — Dev Mode mirrors its purpose, not its config.
+   - `Game.devMode` stays true for the session (`Game.gameMode` is `'dev'`, not folded into `'multiplayer'`), so the roster size and the badge stay distinguishable.
+5. **🧪 Beta Development Mode (`'beta'` client mode)**:
+   - Launched with the `?mode=beta` URL — there is no Beta menu entry; the HUD shows a Beta badge.
    - The beta feature set is the standard game now: bot matches and online play both run workshops, blueprints, emplacements, jeeps and shells. Beta remains an entry point for testing the next unreleased change; `Game.fieldSystems` (mode, not a beta flag) decides whether the workshop/vehicle systems run.
    - `Game.betaDev` (the start mode, kept beside the folded `gameMode`) marks unreleased behaviour. Today that is the jeep passenger (the second seat gets a cockpit camera with the ridden hull hidden from its own view, and the weapon keys stay live while riding) plus the beta rules below. A bot driver picking up a nearby teammate is server behaviour and applies in every mode.
    - **Beta rules** (`Game.betaDev` on the client, `SERVER_BETA=1` / `"beta": true` on the server; both default off):
@@ -132,6 +138,7 @@ The application supports direct URL launch parameters:
 - `?mode=bots`: Automatically starts a local bot match on the Blue team.
 - `?mode=online`: Automatically connects to the local WebSocket multiplayer server.
 - `?mode=beta`: Standard game (online server or offline bot match) with the Beta (development) HUD badge.
+- `?mode=dev`: Offline Dev Mode — 15 bots a side (`bot1…bot30`), same game as the dev server, no network.
 - `?mode=sandbox`: Starts free sandbox mode.
 - `&team=red` or `&team=blue`: Preselects team side (default: `blue`).
 - `&server=<ws_url>`: Specifies custom WebSocket endpoint.
