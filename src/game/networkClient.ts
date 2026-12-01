@@ -243,21 +243,31 @@ export class NetworkClient {
       let settled = false;
 
       const finishConnect = (transportType: 'websocket' | 'sse') => {
+        // A real transport makes this client connected even when connect() has
+        // already given up and settled on the multi-tab mesh. Booting the arena
+        // blocks the main thread for ~50s on a slow GPU (measured: 21s WebGL
+        // context, 28s first frame), so the socket's `init` is only handled after
+        // the 3.5s mesh fallback has fired. The old `if (!settled)` guard treated
+        // that late socket as "nothing to do" and left wsConnected false for the
+        // whole session: state streamed in while the loading screen told the
+        // player the server never answered and the match gave up on them.
+        const wasConnected = this.isConnected();
+        if (transportType === 'websocket') this.wsConnected = true;
+        else this.sseConnected = true;
+        if (!wasConnected) {
+          // First real transport of this connect(): it owns the session. A
+          // transport that replaces an ended one is a fresh server session and
+          // must send join again, which is what onConnect does.
+          this.transport = transportType;
+          this.disconnectNotified = false;
+          this.onConnectCallback?.();
+        } else if (transportType === 'websocket' && this.transport !== 'websocket') {
+          // The stream that was carrying the session has been superseded.
+          this.transport = 'websocket';
+        }
         if (!settled) {
           settled = true;
-          this.transport = transportType;
-          if (transportType === 'websocket') this.wsConnected = true;
-          if (transportType === 'sse') this.sseConnected = true;
-          this.disconnectNotified = false;
-          if (this.onConnectCallback) {
-            this.onConnectCallback();
-          }
           resolve();
-        } else if (transportType === 'sse' && !this.wsConnected) {
-          // A fallback that opens after the initial connection has ended is a
-          // fresh server session and must send join again.
-          this.transport = 'sse';
-          this.onConnectCallback?.();
         }
       };
 

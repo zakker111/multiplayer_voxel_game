@@ -13,6 +13,49 @@ const { NetworkClient } = require('../dist/tests/networkClient.cjs');
  * unnamed forever, which is exactly how Beta/online play appeared as "no bots,
  * can't dig".
  */
+/**
+ * Booting the arena blocks the main thread long enough for connect()'s 3.5s
+ * multi-tab fallback to settle before the socket's `init` is handled. The later
+ * socket is still the real session: without it the client keeps a live socket,
+ * receives state, and still reports "no game server answered", which is how a
+ * slow machine could never get into a match.
+ */
+test('a WebSocket that answers after the mesh fallback still counts as the session', (t) => {
+  const sent = [];
+  let socket = null;
+
+  class LateWebSocket {
+    constructor(url) {
+      this.url = url;
+      socket = this;
+    }
+    send(data) { sent.push(JSON.parse(data)); }
+    close() {}
+  }
+
+  globalThis.window = { location: { protocol: 'http:', host: 'localhost:3000' } };
+  globalThis.WebSocket = LateWebSocket;
+  globalThis.EventSource = class { constructor() { throw new Error('no SSE needed'); } };
+  globalThis.fetch = () => Promise.resolve({ ok: true });
+
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const client = new NetworkClient('ws://127.0.0.1:9', 'blue', 'Slowboot');
+  client.connect();
+
+  // The blocked main thread lets the mesh fallback run first.
+  t.mock.timers.tick(3500);
+  assert.equal(client.isConnected(), false, 'the mesh is not a server connection');
+
+  // The socket's init is only delivered once that work is done.
+  socket.onmessage({ data: JSON.stringify({ type: 'init', playerId: 'p1', sessionToken: 'tok-1' }) });
+  assert.equal(client.isConnected(), true, 'the late socket is the real session');
+  assert.equal(client.transport, 'websocket');
+  assert.equal(sent.filter((message) => message.type === 'join').length, 1, 'the joined session is announced once');
+
+  client.disconnect();
+  t.mock.timers.reset();
+});
+
 test('a reconnect re-sends join with the new session token', () => {
   const posted = [];
 
