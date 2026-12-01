@@ -39,6 +39,15 @@ function wsAddressOf(raw: string): string {
 /** Port the private dev server listens on beside the game server. */
 const DEV_SERVER_PORT = '3355';
 
+/** The port an origin listens on, with the scheme default filled in. */
+function portOf(origin: string): string {
+  try {
+    return new URL(origin).port || (origin.startsWith('https:') ? '443' : '80');
+  } catch {
+    return '';
+  }
+}
+
 /**
  * The private dev server next to this page: the same host on its own port.
  * Empty from a public hostname, where no dev server exists — loopback and the
@@ -381,11 +390,15 @@ function App() {
 
     const discover = async () => {
       const devOrigin = devServerOrigin();
+      // Named by role and port, because "This server" and "Private dev server"
+      // are indistinguishable when both rows point at the same host. A page
+      // served by the dev server itself is that private server, not a public one.
+      const hereIsDev = devOrigin !== '' && devOrigin === here;
       const candidates = [
-        { name: 'This server', origin: here },
-        ...(devOrigin ? [{ name: 'Private dev server', origin: devOrigin }] : []),
+        { name: hereIsDev ? `Private dev server (${portOf(here)})` : `Public server (${portOf(here)})`, origin: here },
+        ...(devOrigin && !hereIsDev ? [{ name: `Private dev server (${DEV_SERVER_PORT})`, origin: devOrigin }] : []),
         ...(await listed()),
-        ...readSavedServers().map((origin) => ({ name: 'Saved server', origin })),
+        ...readSavedServers().map((origin) => ({ name: `Saved server (${portOf(origin)})`, origin })),
       ];
       const seen = new Set<string>();
       const unique = candidates.filter((candidate) => {
