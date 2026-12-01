@@ -200,7 +200,7 @@ export interface JeepSnapshot {
 export type BlueprintCounts = Partial<Record<EmplacementKind, number>>;
 
 export type ServerMessage =
-  | { type: 'init'; playerId: string; sessionToken?: string; state: PlayerState; players: Array<{ id: string; state: PlayerState }>; scores: { red: number; blue: number }; captures: { red: number; blue: number }; stats?: Record<string, PlayerStats>; inventory?: number; depositable?: number; workshops?: Workshops;   jeeps?: JeepSnapshot[]; emplacements?: EmplacementSnapshot[]; voxelChanges?: VoxelChange[]; flags?: { blue: FlagSnapshot; red: FlagSnapshot }; round?: RoundSnapshot; blueprints?: BlueprintSlots; teamBlueprints?: BlueprintCounts; workshopIncomePerSecond?: number; /** The server runs the beta ruleset (cap 4, ammo cache): the client mirrors it. */ betaRules?: boolean }
+  | { type: 'init'; playerId: string; sessionToken?: string; state: PlayerState; players: Array<{ id: string; state: PlayerState }>; scores: { red: number; blue: number }; captures: { red: number; blue: number }; stats?: Record<string, PlayerStats>; inventory?: number; depositable?: number; workshops?: Workshops;   jeeps?: JeepSnapshot[]; emplacements?: EmplacementSnapshot[]; voxelChanges?: VoxelChange[]; flags?: { blue: FlagSnapshot; red: FlagSnapshot }; round?: RoundSnapshot; blueprints?: BlueprintSlots; teamBlueprints?: BlueprintCounts; workshopIncomePerSecond?: number; /** The server runs the beta ruleset (cap 4, ammo cache): the client mirrors it. */ betaRules?: boolean; /** False when this server keeps the spectator camera for admins only. */ canSpectate?: boolean }
   | { type: 'roundUpdate'; round: RoundSnapshot }
   | { type: 'roundEnded'; round: number; winner: RoundWinner; captures: { red: number; blue: number }; touches?: { red: number; blue: number }; returns?: { red: number; blue: number }; wins: { red: number; blue: number } }
   | { type: 'gameState'; state: GameState }
@@ -581,6 +581,9 @@ export const SPOTTING_POST_RADIUS = 45;
 export const SUPPLY_CRATE_CAPACITY = 60;
 /** Blocks one draw hands to a teammate's build inventory. */
 export const SUPPLY_CRATE_DRAW = 5;
+/** Build blocks a player spawns (and respawns) with. A server can override it
+ *  with SERVER_STARTING_BLOCKS (the dev server runs 200). */
+export const STARTING_BUILD_BLOCKS = 20;
 /** Seconds between MG nest rounds: an emplaced nest outguns a rifle. */
 export const EMPLACEMENT_FIRE_INTERVAL = 0.09;
 /** Gravity pulling cannon and mortar shells, shared so the client can draw the

@@ -712,6 +712,9 @@ export class Game {
   blueCaptures: number = 0;
   redCaptures: number = 0;
   isSpectating: boolean = false;
+  /** Whether this server lets players use the spectator camera. A public server
+   *  sets it false (init.canSpectate): flying the camera reveals the whole map. */
+  canSpectate: boolean = true;
   spectatorPos: THREE.Vector3 = new THREE.Vector3(0, 22, -40);
   spectatorTarget: THREE.Vector3 = new THREE.Vector3(0, 5, 0);
   spectatorMode: 'action' | 'free' = 'action';
@@ -4345,6 +4348,7 @@ export class Game {
     this.networkClient.onMessage('init', (msg: any) => {
       this.localPlayerId = msg.playerId;
       this.serverBetaRules = msg.betaRules === true;
+      this.canSpectate = msg.canSpectate !== false;
       // Fresh session: drop any feedback left over from a previous server.
       this.killfeed = [];
       this.damageSources = [];
@@ -6388,6 +6392,10 @@ export class Game {
   }
 
   toggleSpectator(): void {
+    if (!this.isSpectating && !this.canSpectate) {
+      this.showMessage('🎥 Spectating is admin-only on this server');
+      return;
+    }
     this.isSpectating = !this.isSpectating;
     if (this.isSpectating) {
       this.spectatorFlyUp = false;

@@ -124,7 +124,7 @@ import {
   JeepSnapshot,
   WORLD_HALF, vehicleSpec, emplacementSpec, EMPLACEMENTS, BENCH_REACH, benchPosition, EmplacementKind,
   MANNED_EMPLACEMENTS, EMPLACEMENT_MOUNT_REACH, EMPLACEMENT_USE_REACH,
-  SUPPLY_CRATE_CAPACITY, SUPPLY_CRATE_DRAW, SPOTTING_POST_RADIUS,
+  SUPPLY_CRATE_CAPACITY, SUPPLY_CRATE_DRAW, SPOTTING_POST_RADIUS, STARTING_BUILD_BLOCKS,
   SHELL_PACK_COST, SHELL_PACK_LIMIT, SHELL_PACK_ROUNDS, WRECK_LIFETIME_SECONDS, JEEP_IDLE_LIFETIME_SECONDS,
   emplacementAmmoCap, emplacementDismantleRefund, EMPLACEMENT_DISMANTLE_SECONDS,
   EMPLACEMENT_DISMANTLE_HOLD_GRACE,
@@ -292,6 +292,16 @@ export class ServerGame {
   private lastShootTime: Map<string, number> = new Map();
   private lastToolTime: Map<string, number> = new Map();
   private inventories: Map<string, number> = new Map();
+  /** Public servers can keep the spectator camera for admins: a player flying
+   *  it sees the whole map and every enemy position, which is a cheat when the
+   *  server is open to strangers. SERVER_ADMIN_ONLY_SPECTATE=1 turns it off. */
+  private readonly spectatorsAllowed = process.env.SERVER_ADMIN_ONLY_SPECTATE !== '1';
+
+  /** Build blocks a human spawns with: SERVER_STARTING_BLOCKS, else the default. */
+  private static startingBlocks(): number {
+    const raw = Number(process.env.SERVER_STARTING_BLOCKS);
+    return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : STARTING_BUILD_BLOCKS;
+  }
   /** Natural blocks carried for deposit (and optionally ordinary building). */
   private depositableBlocks = new Map<string, number>();
   private joinedPlayers = new Set<string>();
@@ -2698,10 +2708,10 @@ export class ServerGame {
       const spawnPos = this.getSpawnPosition(player.team);
       player.respawn(spawnPos);
       this.grantSpawnProtection(player.id);
-      this.inventories.set(player.id, 20);
+      this.inventories.set(player.id, ServerGame.startingBlocks());
       if (player instanceof ServerBot) player.refillBlocks();
       this.broadcast({ type: 'playerRespawned', playerId: player.id, position: spawnPos });
-      this.sendToPlayer(player.id, { type: 'inventoryUpdated', inventory: 20 });
+      this.sendToPlayer(player.id, { type: 'inventoryUpdated', inventory: ServerGame.startingBlocks() });
     }
   }
 
@@ -3189,7 +3199,7 @@ export class ServerGame {
     player.ip = normalizeIp(ip);
     this.players.set(playerId, player);
     this.connections.set(playerId, ws);
-    this.inventories.set(playerId, 20);
+    this.inventories.set(playerId, ServerGame.startingBlocks());
     this.depositableBlocks.set(playerId, 0);
     
     // Send full init state to the new player
@@ -3209,7 +3219,8 @@ export class ServerGame {
       stats: Object.fromEntries(
         [...this.playerStats].map(([id, s]) => [id, { ...s }]),
       ),
-      inventory: this.inventories.get(playerId) ?? 20,
+      inventory: this.inventories.get(playerId) ?? ServerGame.startingBlocks(),
+      canSpectate: this.spectatorsAllowed,
       depositable: this.depositableBlocks.get(playerId) ?? 0,
       workshops: this.getWorkshops(),
       jeeps: this.jeepSnapshots(),
@@ -3675,6 +3686,11 @@ export class ServerGame {
         break;
 
       case 'toggleSpectator':
+        if (!this.spectatorsAllowed) {
+          this.sendToPlayer(playerId, { type: 'announcement', message: 'Spectating is admin-only on this server' });
+          log.info(`spectate refused for ${playerId} (admin-only server)`);
+          break;
+        }
         // A spectator is frozen out of play, so a flag they were carrying would
         // be stranded on a non-moving player forever — drop it first.
         if (!player.isSpectating) {
@@ -3770,7 +3786,7 @@ export class ServerGame {
           // Clear any pending respawn timer so the scheduled respawn doesn't
           // fire redundantly on top of this one.
           this.respawnTimers.delete(playerId);
-          this.inventories.set(playerId, 20);
+          this.inventories.set(playerId, ServerGame.startingBlocks());
           this.resetResources(playerId);
           this.broadcast({
             type: 'playerRespawned',
@@ -3779,7 +3795,7 @@ export class ServerGame {
           });
           this.sendToPlayer(playerId, {
             type: 'inventoryUpdated',
-            inventory: 20,
+            inventory: ServerGame.startingBlocks(),
           });
           this.broadcast({
             type: 'playerUpdated',
@@ -4626,7 +4642,7 @@ export class ServerGame {
             player.respawn(spawnPos);
             this.grantSpawnProtection(playerId);
             // Restore build inventory on respawn (matches join-time value)
-            this.inventories.set(playerId, 20);
+            this.inventories.set(playerId, ServerGame.startingBlocks());
             this.resetResources(playerId);
             if (player instanceof ServerBot) {
               player.refillBlocks();
@@ -4638,7 +4654,7 @@ export class ServerGame {
             });
             this.sendToPlayer(playerId, {
               type: 'inventoryUpdated',
-              inventory: 20,
+              inventory: ServerGame.startingBlocks(),
             });
           }
         } else {
