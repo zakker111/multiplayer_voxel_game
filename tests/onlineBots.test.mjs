@@ -85,6 +85,44 @@ test('leaving spectator mode retires the stand-in bot and respawns the human', (
   assert.strictEqual(blueBots(game), before, 'the stand-in retires so the roster does not grow');
 });
 
+test('entering spectator mode does not count a death', () => {
+  const { game, id } = joinMatch('blue');
+  assert.strictEqual(game.getStats(id).deaths, 0, 'a fresh player has no deaths');
+
+  game.handleMessage(id, { type: 'toggleSpectator' });
+
+  assert.strictEqual(game.players.get(id).isDead, true, 'the body leaves the round');
+  assert.strictEqual(game.getStats(id).deaths, 0, 'watching the match is not a death');
+});
+
+test('a rejoin while spectating never revives the body', () => {
+  const { game, id } = joinMatch('blue');
+  const player = game.players.get(id);
+  const before = blueBots(game);
+
+  game.handleMessage(id, { type: 'toggleSpectator' });
+  assert.strictEqual(player.isDead, true, 'the spectating body is out of the round');
+  assert.strictEqual(blueBots(game), before + 1, 'a stand-in bot holds the slot');
+
+  // Reconnect shape: the session comes back and the server replays join for the
+  // same player while the spectate flag is still set (the flag it used to clear
+  // by reviving the body at full health).
+  game.joinedPlayers.delete(id);
+  game.handleMessage(id, { type: 'join', team: 'blue', name: 'Probe' });
+
+  assert.strictEqual(player.isSpectating, true, 'the player is still spectating');
+  assert.strictEqual(player.isDead, true, 'a rejoin must not revive a spectating body');
+  assert.strictEqual(player.isAlive(), false, 'and it cannot be fought either');
+  assert.strictEqual(blueBots(game), before + 1, 'no second stand-in is spawned');
+
+  // The revive primitive itself refuses, and the loop cannot restore the body.
+  player.respawn({ x: 0, y: 8, z: 0 });
+  assert.strictEqual(player.isDead, true, 'respawn() refuses while spectating');
+  for (let i = 0; i < 12; i++) game.update(0.5);
+  assert.strictEqual(player.isDead, true, 'no respawn timer puts the body back');
+  assert.strictEqual(game.getStats(id).deaths, 0, 'and the rejoin is not a death either');
+});
+
 test('bot positions keep streaming, which is what keeps them on screen', () => {
   const { game, sent } = joinMatch();
   sent.length = 0; // drop join/init chatter

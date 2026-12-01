@@ -2076,7 +2076,7 @@ export class ServerGame {
     if (!player.isDead) {
       player.hp = 0;
       player.isDead = true;
-      this.handlePlayerDeath(playerId); // stats, flag, jeep and gun seat
+      this.handlePlayerDeath(playerId, false); // flag, jeep and gun seat — no death
       this.broadcast({ type: 'playerDied', playerId });
       this.broadcast({ type: 'playerUpdated', playerId, state: player.getState() });
     }
@@ -3556,7 +3556,8 @@ export class ServerGame {
           player.team = team;
           // Keep teams balanced: retire one bot from this team so the human
           // takes their slot (e.g. stays 12v12 with bots filling the roster).
-          this.makeRoomForHuman(team);
+          // A spectating body holds no fighting slot — its stand-in bot keeps it.
+          if (!player.isSpectating) this.makeRoomForHuman(team);
           if (typeof message.name === 'string' && message.name.trim()) {
             const name = message.name.trim().slice(0, 24);
             player.name = name;
@@ -3581,15 +3582,17 @@ export class ServerGame {
           `humans=${this.humanSeats().taken}/${this.humanSeats().maxPlayers || 'unlimited'}`,
         );
         // Rejoining connections must never start life dead/eliminated: clear any
-        // stale death/spectate state and pending respawn timers from a previous
-        // session before the join is acknowledged ("spawn already dead" bug).
+        // stale death and pending respawn timers from a previous session before
+        // the join is acknowledged ("spawn already dead" bug). A spectating body
+        // is the exception: it stays out of the round until the player leaves
+        // spectator mode, which respawns it explicitly. Reviving it here put an
+        // immortal, un-fightable body back on the field with no slot and no bot.
         this.respawnTimers.delete(playerId);
         if (!player.isSpectating) {
           player.respawn(player.position);
           this.grantSpawnProtection(playerId);
         } else {
-          player.hp = player.maxHp;
-          player.isDead = false;
+          this.killBodyIntoSpectator(player);
         }
         this.sendToPlayer(playerId, { type: 'joined', state: player.getState() });
         this.broadcast({
@@ -4550,14 +4553,17 @@ export class ServerGame {
     }
   }
 
-  private handlePlayerDeath(playerId: string): void {
+  private handlePlayerDeath(playerId: string, countDeath = true): void {
     const player = this.players.get(playerId);
     if (!player) return;
 
     // Scoreboard bookkeeping: count the death (handlePlayerDeath is the single
     // choke point every kill path funnels through, so deaths can't be missed).
-    this.getStats(playerId).deaths++;
-    this.broadcastStats();
+    // Leaving the round to spectate is not a death and passes false.
+    if (countDeath) {
+      this.getStats(playerId).deaths++;
+      this.broadcastStats();
+    }
 
     this.clearSpawnProtection(playerId);
     // 'died' rather than 'dropped': the carry record keeps the spot where the

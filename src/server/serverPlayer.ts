@@ -269,6 +269,10 @@ export class ServerPlayer {
   }
 
   respawn(position: Position): void {
+    // A spectating body is out of the round. Leaving spectator mode clears the
+    // flag before respawning, so anything that reaches here while it is set is
+    // a stray revive (a rejoin, a leftover timer) and must not land.
+    if (this.isSpectating) return;
     this.position = { ...position };
     this.velocity = { x: 0, y: 0, z: 0 };
     this.hp = this.maxHp;
