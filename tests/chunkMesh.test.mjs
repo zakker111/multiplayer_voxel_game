@@ -64,15 +64,17 @@ test('damage recolours the faces a voxel was meshed with', () => {
   world.update(true);
 
   const chunk = world.chunks.get(`${Math.floor(x / CHUNK_SIZE)},${Math.floor(z / CHUNK_SIZE)}`);
-  assert.ok(chunk?.mesh, 'the built block is meshed');
+  assert.ok(chunk?.slot, 'the built block is meshed into the world batch');
+  const batch = world.batchMeshFor(x, z);
+  assert.ok(batch, 'the region batch for that chunk exists');
   const packed = chunk.voxelIndices.get(`${x},${top + 1},${z}`);
   assert.equal(typeof packed, 'number', 'a voxel maps to one packed entry, not an array');
   const first = Math.floor(packed / 8);
   const count = (packed % 8) + 1;
   assert.ok(count >= 1 && count <= 6, `a voxel draws between one and six faces, got ${count}`);
-  assert.ok(first + count <= chunk.mesh.count, 'its faces are inside the instance buffer');
+  assert.ok(first + count <= batch.count, 'its faces are inside the instance buffer');
 
-  const color = chunk.mesh.instanceColor;
+  const color = batch.instanceColor;
   const red = [];
   for (let i = 0; i < count; i++) red.push(color.array[(first + i) * 3]);
   world.updateVoxelColor(x, top + 1, z, VOXEL_STONE, 1);

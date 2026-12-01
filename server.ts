@@ -2,7 +2,7 @@
 // bot roster and round clock are read from the environment when their modules
 // load, so the file must be applied before anything else runs.
 import { activeSettings, settingsWarnings } from './src/server/settingsBoot';
-import express from 'express';
+import express, { type Request, type Response } from 'express';
 import http from 'http';
 import path from 'path';
 import { WebSocketServer, WebSocket } from 'ws';
@@ -22,6 +22,7 @@ import { attachConsole, DEFAULT_STOP_NOTICE_SECONDS } from './src/server/console
 import { createGracefulStop, createShutdown } from './src/server/shutdown';
 import { LoopHealth } from './src/server/loopHealth';
 import { cacheControlFor } from './src/server/staticCache';
+import { encodedStatic } from './src/server/compression';
 
 const log = createLogger('server');
 /** Host-facing record; joins/kicks/bans land in the same file as the game log. */
@@ -572,6 +573,46 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.join(process.cwd(), 'dist');
+    const shellPath = path.join(distPath, 'index.html');
+    /** Serve a compressed copy of a text asset, or answer false when this
+     *  request has nothing to compress (the caller then falls through to the
+     *  plain static handler). */
+    const sendCompressed = (req: Request, res: Response, filePath: string): boolean => {
+      const encoded = encodedStatic(filePath, String(req.headers['accept-encoding'] ?? ''));
+      if (!encoded) return false;
+      res.setHeader('Content-Type', encoded.type);
+      res.setHeader('Content-Encoding', encoded.encoding);
+      res.setHeader('Vary', 'Accept-Encoding');
+      res.setHeader('Cache-Control', cacheControlFor(filePath));
+      res.setHeader('ETag', encoded.etag);
+      if (req.headers['if-none-match'] === encoded.etag) {
+        res.status(304).end();
+        return true;
+      }
+      res.setHeader('Content-Length', encoded.body.length);
+      res.end(req.method === 'HEAD' ? undefined : encoded.body);
+      return true;
+    };
+    // The built client is ~1.8 MB of unminified JS and the wire was most of a
+    // measured 12.2 s cold load, so every text asset goes out compressed (see
+    // compression.ts) and a source map is never served at all.
+    app.use((req, res, next) => {
+      if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+      if (req.path.endsWith('.map')) return res.status(404).end();
+      let filePath: string;
+      try {
+        // `/` is the SPA shell: a directory has no bytes of its own, so without
+        // this the shell was the one asset sent uncompressed.
+        filePath = req.path === '/' ? shellPath : path.join(distPath, decodeURIComponent(req.path));
+      } catch {
+        return next(); // malformed escape: let the static handler answer it
+      }
+      // Anything outside dist (".." after decoding) falls through to the
+      // static handler, which applies its own containment rules.
+      if (!filePath.startsWith(distPath + path.sep)) return next();
+      if (sendCompressed(req, res, filePath)) return;
+      next();
+    });
     // Fingerprinted assets are immutable and the shell revalidates; that rule
     // lives in cacheControlFor() so tests/staticCache.test.mjs can pin it.
     app.use(
@@ -588,6 +629,8 @@ async function startServer() {
     app.get('/{*splat}', (req, res, next) => {
       // Unknown API paths stay real 404s instead of returning HTML.
       if (req.path.startsWith('/api/')) return next();
+      // A deep link is the same shell: send its compressed copy too.
+      if (sendCompressed(req, res, shellPath)) return;
       // Root-relative on purpose: res.sendFile() with an absolute path applies
       // its dotfile rule to the whole path, so an install under a dotted folder
       // (~/.local/app, this repo's .freebuff worktree) answered 404 for every
