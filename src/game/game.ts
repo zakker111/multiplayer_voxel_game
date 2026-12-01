@@ -67,6 +67,8 @@ const BUILD_STEP_HEIGHT = 99;
 function showSeatFigure(id: string | null | undefined, localId: string, wreck: boolean): boolean {
   return !!id && !wreck && id !== localId;
 }
+/** Fireball drawn where an abandoned jeep burns itself down. */
+const JEEP_SCUTTLE_BLAST_RADIUS = 2.6;
 import { WreckSmoke } from './wreckSmoke';
 
 /** How long a killfeed row stays on screen. */
@@ -1525,9 +1527,14 @@ export class Game {
       const idleAt = this.localJeepIdleAt.get(jeep.id);
       if (idleAt === undefined) { this.localJeepIdleAt.set(jeep.id, this.localTime); continue; }
       if (this.localTime - idleAt < JEEP_IDLE_LIFETIME_SECONDS) continue;
-      this.localJeeps = this.localJeeps.filter(v => v.id !== jeep.id);
+      // Online parity: the leftovers explode in place and burn as a wreck; the
+      // wreck timer above tows the husk away once its time is up.
+      jeep.wreck = true;
+      jeep.speed = 0;
+      this.markLocalJeepWreck(jeep);
       this.localJeepIdleAt.delete(jeep.id);
-      this.localWreckExpiry.delete(`jeep:${jeep.id}`);
+      this.spawnBlast(jeep.position, JEEP_SCUTTLE_BLAST_RADIUS);
+      this.sounds.collapse();
       idleRemoved = true;
     }
     if (wreckRemoved || idleRemoved) this.applyJeeps(this.localJeeps);
@@ -2484,11 +2491,7 @@ export class Game {
   /** Blast visuals and the terrain crater. Victim damage was already resolved
    *  by `stepOfflineShells`; this path must never damage a body as well. */
   private explodeLocalShell(shell: { kind: 'cannon' | 'mortar'; velocity: Position }, impact: Position, radius: number): void {
-    const material = new THREE.MeshBasicMaterial({ color: 0xffb347, transparent: true, opacity: 0.85, depthWrite: false });
-    const mesh = new THREE.Mesh(new THREE.SphereGeometry(radius * 0.6, 12, 8), material);
-    mesh.position.set(impact.x, impact.y, impact.z);
-    this.scene.add(mesh);
-    this.shellBlasts.push({ mesh, material, until: performance.now() / 1000 + 0.35 });
+    this.spawnBlast(impact, radius);
     this.sounds.collapse();
     // The same distance-driven crater the server carves, so an offline round
     // digs the hole the online one would and future explosives only have to
@@ -2500,6 +2503,16 @@ export class Game {
       this.world.damageVoxel(x, y, z, damage);
     }
     this.debrisOrigin = null;
+  }
+
+  /** The orange fireball over a blast, shared by shell craters and a jeep that
+   *  scuttles itself after sitting abandoned. It expands briefly, then fades. */
+  private spawnBlast(position: Position, radius: number): void {
+    const material = new THREE.MeshBasicMaterial({ color: 0xffb347, transparent: true, opacity: 0.85, depthWrite: false });
+    const mesh = new THREE.Mesh(new THREE.SphereGeometry(radius * 0.6, 12, 8), material);
+    mesh.position.set(position.x, position.y, position.z);
+    this.scene.add(mesh);
+    this.shellBlasts.push({ mesh, material, until: performance.now() / 1000 + 0.35 });
   }
 
   /** Start a wreck's three-minute clock at the moment it is destroyed, not when
@@ -4740,11 +4753,14 @@ export class Game {
       }
       if (!msg.position) return;
       const radius = typeof msg.radius === 'number' && msg.radius > 0 ? msg.radius : 2;
-      const material = new THREE.MeshBasicMaterial({ color: 0xffb347, transparent: true, opacity: 0.85, depthWrite: false });
-      const mesh = new THREE.Mesh(new THREE.SphereGeometry(radius * 0.6, 12, 8), material);
-      mesh.position.set(msg.position.x, msg.position.y, msg.position.z);
-      this.scene.add(mesh);
-      this.shellBlasts.push({ mesh, material, until: performance.now() / 1000 + 0.35 });
+      this.spawnBlast(msg.position, radius);
+    });
+    // An abandoned jeep burns itself down: the blast goes up where it stood and
+    // the husk smokes until the wreck timer takes it, like any other kill.
+    this.networkClient.onMessage('jeepExploded', (msg: any) => {
+      if (!msg.position) return;
+      this.spawnBlast(msg.position, JEEP_SCUTTLE_BLAST_RADIUS);
+      this.sounds.collapse();
     });
     this.networkClient.onMessage('emplacementMessage', (msg: any) => {
       if (typeof msg.message === 'string') this.showBenchMessage(msg.message);

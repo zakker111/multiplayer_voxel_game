@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
-const { JEEP_COST, JEEP_MAX_HP, JEEP_IDLE_LIFETIME_SECONDS, RED_FLAG_POS } = require('../dist/tests/sharedTypes.cjs');
+const { JEEP_COST, JEEP_MAX_HP, JEEP_IDLE_LIFETIME_SECONDS, WRECK_LIFETIME_SECONDS, RED_FLAG_POS } = require('../dist/tests/sharedTypes.cjs');
 process.env.SERVER_BOT_COUNT = '0';
 const conn = () => ({ send: () => {}, isOpen: () => true });
 
@@ -180,9 +180,9 @@ test('a bot assigned a jeep that idles out tears the task down and can take a ne
 
   jeep.idleSince = game.world.serverTime - (JEEP_IDLE_LIFETIME_SECONDS - 1);
   run(game, 2);
-  assert.equal(game.jeeps.has(jeep.id), false, 'the untouched jeep is removed');
+  assert.equal(jeep.wreck, true, 'the untouched jeep burns down where it stood');
   assert.equal([...game.botJeepTasks.values()].filter((task) => task.jeepId === jeep.id).length, 0,
-    'no task is left pointing at the missing jeep');
+    'no task is left pointing at the burning jeep');
   assert.equal(game.botJeepTasks.has(id), false, 'the approach is torn down, not stalled');
   assert.ok(game.botJeepCooldown.get(id) > game.world.serverTime,
     'the bot waits out the jeep cooldown instead of retrying the same ghost every tick');
@@ -196,6 +196,13 @@ test('a bot assigned a jeep that idles out tears the task down and can take a ne
   game.workshopStock.blue = 200;
   game.assignBotJeepTasks();
   assert.equal(game.botJeepTasks.has(id), true, 'the bot can be handed a fresh jeep job');
+
+  // The burning husk is towed after the usual wreck lifetime, and no task is
+  // left pointing at a jeep that no longer exists.
+  run(game, WRECK_LIFETIME_SECONDS + 2);
+  assert.equal(game.jeeps.has(jeep.id), false, 'the scuttled wreck is removed after its time is up');
+  assert.equal([...game.botJeepTasks.values()].filter((task) => task.jeepId === jeep.id).length, 0,
+    'nothing still points at the towed jeep');
 });
 
 test('a jeep a bot built and left empty idles away without stalling the bot', () => {
@@ -212,15 +219,18 @@ test('a jeep a bot built and left empty idles away without stalling the bot', ()
 
   const start = { ...bot.position };
   run(game, 2);
-  assert.equal(game.jeeps.has(jeep.id), false, 'the empty bot jeep idles out');
+  assert.equal(jeep.wreck, true, 'the empty bot jeep blows up where it was parked');
   assert.equal([...game.botJeepTasks.values()].filter((task) => task.jeepId === jeep.id).length, 0,
-    'no task references the removed jeep');
+    'no task references the burning jeep');
   assert.equal([...game.botRideTasks.values()].filter((ride) => ride.jeepId === jeep.id).length, 0,
     'no passenger ride is left hanging on it');
 
   run(game, 4);
   assert.ok(Math.hypot(bot.position.x - start.x, bot.position.z - start.z) > 1,
     `the bot is not standing over the empty pad (${Math.hypot(bot.position.x - start.x, bot.position.z - start.z).toFixed(1)}m)`);
+
+  run(game, WRECK_LIFETIME_SECONDS + 2);
+  assert.equal(game.jeeps.has(jeep.id), false, 'the husk is towed once the wreck lifetime is up');
 });
 
 test('a bot driver takes a teammate standing beside the jeep', () => {

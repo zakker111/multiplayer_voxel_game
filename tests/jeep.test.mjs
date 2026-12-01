@@ -456,23 +456,33 @@ function parkedJeep() {
   game.workshopStock.blue = 200;
   game.handleMessage(id, { type: 'buildJeep' });
   const jeep = [...game.jeeps.values()][0];
-  return { game, id, player, workshop, jeep };
+  return { game, id, player, workshop, jeep, frames };
 }
 
-test('a parked jeep nobody has touched is removed after five idle minutes', () => {
-  const { game, player, workshop, jeep } = parkedJeep();
+test('a parked jeep nobody has touched explodes after five idle minutes, then its wreck is towed', () => {
+  const { game, player, workshop, jeep, frames } = parkedJeep();
   assert.ok(jeep, 'jeep built');
   assert.equal(jeep.driverId, null);
   player.position = { ...workshop, z: workshop.z - 20 }; // walk away and leave it
 
   game.update(JEEP_IDLE_LIFETIME_SECONDS - 1);
   assert.equal(game.jeeps.size, 1, 'still parked a second before five minutes');
+  assert.equal(jeep.wreck, false);
 
   game.update(2);
-  assert.equal(game.jeeps.size, 0, 'an empty, untouched jeep is gone after five minutes');
+  assert.equal(game.jeeps.size, 1, 'the abandoned jeep does not vanish: it is still there as a wreck');
+  assert.equal(jeep.wreck, true, 'it blows up instead of quietly disappearing');
+  assert.equal(jeep.driverId, null);
+  assert.ok(jeep.wreckUntil >= game.world.serverTime + WRECK_LIFETIME_SECONDS - 1,
+    'the husk keeps the usual wreck lifetime');
+  assert.ok(frames.some((f) => f.type === 'jeepExploded' && f.jeepId === jeep.id && f.position),
+    'the explosion goes out to the clients');
+
+  game.update(WRECK_LIFETIME_SECONDS);
+  assert.equal(game.jeeps.size, 0, 'the wreck is towed away once its time is up');
 });
 
-test('the idle clock starts when the last occupant leaves, and a crewed jeep never idles out', () => {
+test('the idle clock starts when the last occupant leaves, and a crewed jeep never explodes', () => {
   const { game, id, player, jeep } = parkedJeep();
   player.position = { x: jeep.position.x - 3, y: jeep.position.y, z: jeep.position.z };
   game.handleMessage(id, { type: 'enterJeep', vehicleId: jeep.id });
@@ -489,5 +499,9 @@ test('the idle clock starts when the last occupant leaves, and a crewed jeep nev
   assert.equal(game.jeeps.size, 1, 'the five minutes restart when the driver steps out');
 
   game.update(2);
-  assert.equal(game.jeeps.size, 0, 'and it is removed five minutes after that');
+  assert.equal(jeep.wreck, true, 'and it explodes five minutes after that');
+  assert.equal(game.jeeps.size, 1, 'the wreck stays on the map for now');
+
+  game.update(WRECK_LIFETIME_SECONDS);
+  assert.equal(game.jeeps.size, 0, 'then the wreck is removed once its time is up');
 });

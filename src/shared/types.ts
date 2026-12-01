@@ -219,6 +219,8 @@ export type ServerMessage =
   | { type: 'resourcesUpdated'; depositable: number }
   | { type: 'workshopsUpdated'; workshops: Workshops }
   | { type: 'jeepsUpdated'; jeeps: JeepSnapshot[] }
+  /** An abandoned jeep scuttled itself where it stood: draw the blast there. */
+  | { type: 'jeepExploded'; jeepId: string; position: Position }
   | { type: 'emplacementsUpdated'; emplacements: EmplacementSnapshot[] }
   | { type: 'spotReport'; contacts: SpotContact[] }
   | { type: 'emplacementDamaged'; emplacementId: string; damage: number; hp: number; maxHp: number }

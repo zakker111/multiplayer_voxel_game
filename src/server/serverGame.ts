@@ -218,7 +218,8 @@ interface ServerJeep extends JeepSnapshot {
   lastInput: number;
   wreckUntil: number;
   /** Server clock when the last occupant left (or the jeep was built). An
-   *  empty jeep untouched for JEEP_IDLE_LIFETIME_SECONDS is removed. */
+   *  empty jeep untouched for JEEP_IDLE_LIFETIME_SECONDS scuttles itself: it
+   *  explodes into a wreck, which is towed once WRECK_LIFETIME_SECONDS is up. */
   idleSince: number;
 }
 
@@ -1451,9 +1452,12 @@ export class ServerGame {
       if (jeep.wreck) { if (this.world.serverTime >= jeep.wreckUntil) { this.jeeps.delete(jeep.id); this.botJeepVehicleCooldown.delete(jeep.id); removed = true; } continue; }
       // Abandoned and untouched: an empty jeep does not litter the map forever.
       // A crewed jeep never idles out, and structures have no idle rule at all.
+      // The leftovers go up in a scuttle blast and burn as a wreck, so the map
+      // is cleared with the same smoke and tow-away as any other destruction.
       if (!jeep.driverId && !jeep.passengerId && this.world.serverTime - jeep.idleSince >= JEEP_IDLE_LIFETIME_SECONDS) {
-        this.jeeps.delete(jeep.id);
+        jeep.wreck = true; jeep.speed = 0; jeep.wreckUntil = this.world.serverTime + WRECK_LIFETIME_SECONDS;
         this.botJeepVehicleCooldown.delete(jeep.id);
+        this.broadcast({ type: 'jeepExploded', jeepId: jeep.id, position: { ...jeep.position } });
         removed = true;
         continue;
       }
