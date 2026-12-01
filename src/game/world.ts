@@ -38,8 +38,14 @@ interface Chunk {
   maxX: number;
   minZ: number;
   maxZ: number;
-  /** Voxel key -> the face instances drawn for it (one per exposed side). */
-  voxelIndices: Map<string, number[]>;
+  /** Occupancy for one rebuild, kept per chunk so a remesh refills the same
+   *  hash table instead of allocating another 10k-entry Set. */
+  packed?: Set<number>;
+  /** Voxel key -> its face instances, packed as `first * 8 + (count - 1)`. A
+   *  voxel's faces are emitted back to back, so one number is enough: the old
+   *  `number[]` per voxel allocated ~950k little arrays on a full remesh (most
+   *  of its ~600 MB of garbage), and nothing but a damage recolour reads it. */
+  voxelIndices: Map<string, number>;
   /** Instance slots allocated on the mesh, so an edit can rewrite it in place. */
   capacity?: number;
 }
@@ -57,6 +63,7 @@ export class VoxelWorld {
   /** One rotation per face, mapping the plane's +Z normal to +X, -X, +Y, -Y,
    *  +Z, -Z (in that order, matching FACE_OFFSETS). */
   private static faceQuats: THREE.Quaternion[] | null = null;
+
 
   constructor() {
     this.mesh = new THREE.Group();
@@ -246,6 +253,20 @@ export class VoxelWorld {
     }
     
     chunk.dirty = true;
+
+    // Mining anywhere must not open a window onto the sky. Only the top three
+    // layers are generated up front (the rest is filled on demand around the
+    // player), so a hole dug or blown outside those columns would have nothing
+    // under it and nothing in its side walls: the face culling then draws no
+    // floor and no walls, and the pit reads as sky. Filling the 3x3 columns
+    // around a removal before the chunk rebuild reads them keeps every hole
+    // solid, and matches the server's terrain. Cached in `fullColumns`, so a
+    // dig inside already-prepared ground costs a Set lookup per column.
+    if (type === VOXEL_AIR && !this.generatingColumn && !this.resetting) {
+      for (let dx = -1; dx <= 1; dx++) {
+        for (let dz = -1; dz <= 1; dz++) this.ensureColumn(x + dx, z + dz);
+      }
+    }
     
     // Mark neighboring chunks dirty if on edge
     const localX = x - chunk.minX;
@@ -557,11 +578,13 @@ export class VoxelWorld {
     if (!chunk || !chunk.mesh) return;
 
     const key = this.key(x, y, z);
-    const indices = chunk.voxelIndices.get(key);
-    if (!indices) return;
+    const packed = chunk.voxelIndices.get(key);
+    if (packed === undefined) return;
 
     const color = this.getColorWithDurability(type, durability);
-    for (const index of indices) chunk.mesh.setColorAt(index, color);
+    const first = Math.floor(packed / 8);
+    const count = (packed % 8) + 1;
+    for (let i = 0; i < count; i++) chunk.mesh.setColorAt(first + i, color);
     if (chunk.mesh.instanceColor) {
       chunk.mesh.instanceColor.needsUpdate = true;
     }
@@ -585,7 +608,8 @@ export class VoxelWorld {
     // Set lookups; only cells on the chunk border fall back to the world.
     const width = chunk.maxX - chunk.minX + 1;
     const depth = chunk.maxZ - chunk.minZ + 1;
-    const packed = new Set<number>();
+    const packed = chunk.packed ?? (chunk.packed = new Set<number>());
+    packed.clear();
     for (const v of chunk.voxels.values()) {
       packed.add(((v.x - chunk.minX) * depth + (v.z - chunk.minZ)) * 512 + (v.y + 128));
     }
@@ -615,12 +639,18 @@ export class VoxelWorld {
 
       const type = v.type;
       const durability = v.durability;
+      const first = faces.length;
       if (!solidPX) faces.push({ x, y, z, face: 0, type, durability, key: voxelKey });
       if (!solidNX) faces.push({ x, y, z, face: 1, type, durability, key: voxelKey });
       if (!solidPY) faces.push({ x, y, z, face: 2, type, durability, key: voxelKey });
       if (!solidNY) faces.push({ x, y, z, face: 3, type, durability, key: voxelKey });
       if (!solidPZ) faces.push({ x, y, z, face: 4, type, durability, key: voxelKey });
       if (!solidNZ) faces.push({ x, y, z, face: 5, type, durability, key: voxelKey });
+      // One number per voxel instead of an array: the faces it just pushed are
+      // contiguous, so the recolour path needs only a start and a count.
+      if (faces.length > first) {
+        chunk.voxelIndices.set(voxelKey, first * 8 + (faces.length - first - 1));
+      }
     }
 
     if (faces.length === 0) {
@@ -690,10 +720,6 @@ export class VoxelWorld {
         (base & 0xFF) / 255 * factor,
       );
       mesh.setColorAt(i, color);
-
-      const list = chunk.voxelIndices.get(f.key);
-      if (list) list.push(i);
-      else chunk.voxelIndices.set(f.key, [i]);
     }
 
     mesh.instanceMatrix.needsUpdate = true;
