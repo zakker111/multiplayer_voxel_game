@@ -96,7 +96,7 @@ export type ClientMessage =
   | { type: 'loadShellPack'; emplacementId: string }
   | { type: 'join'; team: 'red' | 'blue'; position?: Position; name?: string; password?: string }
   | { type: 'playerInput'; input: PlayerInput }
-  | { type: 'shoot'; origin: Position; direction: Position; targetId?: string; isHeadshot?: boolean }
+  | { type: 'shoot'; origin: Position; direction: Position; targetId?: string; isHeadshot?: boolean; /** The shooter's measured round trip, so the server can rewind the target to where it was drawn. */ latencyMs?: number }
   | { type: 'useTool'; tool: 'pickaxe' | 'spade'; target: Position }
   | { type: 'build'; position: Position }
   | { type: 'depositWorkshop'; team: 'red' | 'blue' }

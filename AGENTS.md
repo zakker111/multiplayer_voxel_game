@@ -493,12 +493,14 @@ an over-budget POST answers **429** with `Retry-After: 1` and never reaches the 
 
 All messages are JSON. The server REJECTS `playerInput`/`shoot`/`build`/`useTool`/`pickupFlag` from dead or spectating clients (ghost-update protection) and validates every voxel edit through `serverWorld.canBuild()` / mining rules.
 
+Shots are **lag-compensated**. The server keeps one second of every body's positions at tick rate (`recordPositions`, ~20 Hz) and hit-tests an enemy against where it stood `rtt / 2 + 70 ms` ago — the downlink half of the round trip plus the client's `dt * 14` smoothing of remote meshes — capped at `MAX_REWIND_SECONDS = 0.25`. Damage still lands on the live body, and terrain, jeeps and emplacements are tested where they are now. The client sends its measured `pingMs` with the shot and the server clamps it; the cap is what a tampered client could gain. `rewoundPosition` falls back to the live position when a body has no history yet (a fresh spawn).
+
 ### Client -> Server Messages
 The single source of truth is `ClientMessage` in `src/shared/types.ts`.
 - `join`: `{ type: 'join', team: 'red' | 'blue', position?: Position, name?: string }`
 - `playerInput`: `{ type: 'playerInput', input: PlayerInput }` where `PlayerInput` is
   `{ moveX, moveZ, jump, crouch, sprint, yaw, pitch, position?, equipment?, isAiming? }`
-- `shoot`: `{ type: 'shoot', origin: Position, direction: Position, targetId?: string, isHeadshot?: boolean }`
+- `shoot`: `{ type: 'shoot', origin: Position, direction: Position, targetId?: string, isHeadshot?: boolean, latencyMs?: number }`
   (`targetId` is only a hint: the server re-raycasts and validates line of sight.)
 - `useTool`: `{ type: 'useTool', tool: 'pickaxe' | 'spade', target: Position }` — the pickaxe gathers and takes exactly the cell it hit; the spade is the trenching tool and takes that cell plus the one under it (both online here and offline in `useSpade`), so a spade swing digs two blocks.
 - `dismantleEmplacement`: `{ type: 'dismantleEmplacement', emplacementId: string }` —

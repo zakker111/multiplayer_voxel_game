@@ -683,13 +683,15 @@ export class NetworkClient {
     this.send({ type: 'playerInput', input });
   }
 
-  sendShoot(origin: Position, direction: Position, hitTarget?: { targetId: string; isHeadshot: boolean }): void {
+  sendShoot(origin: Position, direction: Position, hitTarget?: { targetId: string; isHeadshot: boolean }, latencyMs?: number): void {
     this.send({
       type: 'shoot',
       origin,
       direction,
       targetId: hitTarget?.targetId,
       isHeadshot: hitTarget?.isHeadshot,
+      // The server rewinds the target by half of this plus its own smoothing lag.
+      latencyMs: Math.max(0, Math.round(latencyMs ?? 0)),
     });
   }
 

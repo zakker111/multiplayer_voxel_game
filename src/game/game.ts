@@ -6631,7 +6631,8 @@ export class Game {
       this.networkClient.sendShoot(
         { x: cameraPos.x, y: cameraPos.y, z: cameraPos.z },
         { x: dir.x, y: dir.y, z: dir.z },
-        hitRemoteId ? { targetId: hitRemoteId, isHeadshot: hitRemoteHeadshot } : undefined
+        hitRemoteId ? { targetId: hitRemoteId, isHeadshot: hitRemoteHeadshot } : undefined,
+        this.pingMs,
       );
     }
 

@@ -2030,6 +2030,22 @@ export class ServerGame {
   /** Bot that took a spectating human's slot, keyed by the human's id. */
   private spectatorReplacements = new Map<string, string>();
 
+  /** Furthest a shot may be rewound. This cap is what a tampered client could
+   *  gain from reporting a huge latency, so it stays under a quarter second
+   *  (about two metres at walking speed). */
+  private static readonly MAX_REWIND_SECONDS = 0.25;
+  /** Remote bodies are drawn from snapshots that arrive late and are smoothed
+   *  toward the newest one (`mesh.position.lerp(..., dt * 14)`), so the shooter's
+   *  screen is behind the server by about half the round trip plus this lag. */
+  private static readonly REMOTE_SMOOTHING_SECONDS = 0.07;
+  /** One second of 20 Hz snapshots: enough to cover the whole rewind cap. */
+  private static readonly HISTORY_SECONDS = 1.0;
+
+  /** Every body's positions by rewind-clock time, newest last. */
+  private positionHistory = new Map<string, Array<{ t: number; x: number; y: number; z: number }>>();
+  /** Latency the client last reported with a shot, in milliseconds. */
+  private reportedLatency = new Map<string, number>();
+
   /** A spawn-name no live bot is using, so the scoreboard stays readable. */
   private nextBotName(): string {
     const taken = new Set([...this.players.values()].map((p) => p.name ?? ''));
@@ -2037,6 +2053,51 @@ export class ServerGame {
       if (!taken.has(`🤖 ${name}`)) return `🤖 ${name}`;
     }
     return `🤖 ${ServerGame.BOT_NAMES[Math.floor(Math.random() * ServerGame.BOT_NAMES.length)]}`;
+  }
+
+  /** Keep the last second of every body's positions, so a shot can be tested
+   *  against where the shooter's screen had the target when they fired. */
+  private recordPositions(): void {
+    const now = this.world.serverTime;
+    const cutoff = now - ServerGame.HISTORY_SECONDS;
+    for (const [id, player] of this.players) {
+      let history = this.positionHistory.get(id);
+      if (!history) {
+        history = [];
+        this.positionHistory.set(id, history);
+      }
+      history.push({ t: now, x: player.position.x, y: player.position.y, z: player.position.z });
+      while (history.length > 2 && history[0].t < cutoff) history.shift();
+    }
+  }
+
+  /** Where `playerId` stood `seconds` ago, or null when there is nothing to
+   *  rewind to. Damage always lands on the live body; only the hit test moves. */
+  private rewoundPosition(playerId: string, seconds: number): Position | null {
+    if (!(seconds > 0)) return null;
+    const history = this.positionHistory.get(playerId);
+    if (!history || history.length === 0) return null;
+    const want = this.world.serverTime - seconds;
+    let best = history[0];
+    for (const sample of history) {
+      if (Math.abs(sample.t - want) < Math.abs(best.t - want)) best = sample;
+    }
+    return { x: best.x, y: best.y, z: best.z };
+  }
+
+  /** How far back a shot from `playerId` is rewound: half the round trip the
+   *  client measured (the time the target's position spent in flight) plus the
+   *  smoothing lag of the shooter's own view, capped. A client may report a
+   *  larger latency, but never more than the cap, and the muzzle itself is
+   *  validated separately against the shooter's live position. */
+  private shotRewindSeconds(playerId: string, clientLatencyMs?: number): number {
+    const reported = Number(clientLatencyMs);
+    if (Number.isFinite(reported) && reported >= 0) {
+      this.reportedLatency.set(playerId, Math.min(reported, 1000));
+    }
+    const rttMs = this.reportedLatency.get(playerId) ?? 0;
+    const seconds = rttMs / 2000 + ServerGame.REMOTE_SMOOTHING_SECONDS;
+    return Math.min(seconds, ServerGame.MAX_REWIND_SECONDS);
   }
 
   /** Spawn a balanced set of AI bots (flank / camp / build / trench behaviors).
@@ -3342,6 +3403,8 @@ export class ServerGame {
     this.depositableBlocks.delete(playerId);
     this.joinedPlayers.delete(playerId);
     this.spectatorReplacements.delete(playerId);
+    this.positionHistory.delete(playerId);
+    this.reportedLatency.delete(playerId);
     const joinedAt = this.joinedAt.get(playerId);
     this.joinedAt.delete(playerId);
     if (joinedAt) {
@@ -3695,7 +3758,7 @@ export class ServerGame {
       }
       case 'shoot':
         if (!isVec3(message.origin) || !isVec3(message.direction)) break;
-        this.handleShoot(playerId, message.origin, message.direction, message.targetId, message.isHeadshot);
+        this.handleShoot(playerId, message.origin, message.direction, message.targetId, message.isHeadshot, message.latencyMs);
         break;
 
       case 'useTool':
@@ -3887,7 +3950,7 @@ export class ServerGame {
     }
   }
 
-  private handleShoot(playerId: string, origin: Position, direction: Position, clientTargetId?: string, clientIsHeadshot?: boolean): void {
+  private handleShoot(playerId: string, origin: Position, direction: Position, clientTargetId?: string, clientIsHeadshot?: boolean, clientLatencyMs?: number): void {
     const player = this.players.get(playerId);
     if (!player || player.isDead || player.isSpectating || this.driverJeep(playerId)) return;
 
@@ -3905,6 +3968,11 @@ export class ServerGame {
     // One unit aim vector for every geometric test below: the round, the cover
     // ray and the fallback hit test must all travel the same line.
     const aim = { x: direction.x / dirLength, y: direction.y / dirLength, z: direction.z / dirLength };
+    // Lag compensation: a shooter aims at the picture they were sent, which is
+    // half a round trip plus the client's smoothing behind the server, so the
+    // hit test uses where each enemy stood back then. Damage still lands on the
+    // live body, and terrain/vehicles are tested where they are now.
+    const rewind = this.shotRewindSeconds(playerId, clientLatencyMs);
 
     const now = Date.now() / 1000;
     const weapon = WEAPONS[player.equipment as 'rifle' | 'smg'];
@@ -3978,9 +4046,10 @@ export class ServerGame {
     if (clientTargetId && this.players.has(clientTargetId)) {
       const target = this.players.get(clientTargetId)!;
       if (!target.isDead && target.team !== player.team) {
-          const dx = target.position.x - origin.x;
-          const dy = target.position.y + 1.0 - origin.y;
-          const dz = target.position.z - origin.z;
+          const seen = this.rewoundPosition(target.id, rewind) ?? target.position;
+          const dx = seen.x - origin.x;
+          const dy = seen.y + 1.0 - origin.y;
+          const dz = seen.z - origin.z;
           const dist = Math.hypot(dx, dy, dz);
           // Distance of the target along the bullet's own ray. The cover test
           // uses that ray, not a separate ray to the torso: a wall block in
@@ -4006,10 +4075,11 @@ export class ServerGame {
         if (targetId === playerId || target.isDead) continue;
         if (target.team === player.team) continue; // No friendly fire
 
+        const seen = this.rewoundPosition(targetId, rewind) ?? target.position;
         const toTarget = {
-          x: target.position.x - origin.x,
-          y: target.position.y - origin.y,
-          z: target.position.z - origin.z,
+          x: seen.x - origin.x,
+          y: seen.y - origin.y,
+          z: seen.z - origin.z,
         };
 
         const dot = toTarget.x * aim.x + toTarget.y * aim.y + toTarget.z * aim.z;
@@ -4019,8 +4089,8 @@ export class ServerGame {
             y: origin.y + aim.y * dot,
             z: origin.z + aim.z * dot,
           };
-          const horizDist = Math.hypot(pointOnRay.x - target.position.x, pointOnRay.z - target.position.z);
-          const vertDist = pointOnRay.y - target.position.y;
+          const horizDist = Math.hypot(pointOnRay.x - seen.x, pointOnRay.z - seen.z);
+          const vertDist = pointOnRay.y - seen.y;
 
           if (horizDist < 0.85 && vertDist >= -0.3 && vertDist <= 2.3) {
             const isHeadshot = vertDist >= 1.45;
@@ -4760,6 +4830,8 @@ export class ServerGame {
 
     // Run bot AI (movement, aiming, flanking, camping, building)
     this.updateBots(botCtx);
+    // Snapshot every body for the next shot's lag compensation.
+    this.recordPositions();
     
     // Update dropped flag timers
     this.updateDroppedFlags(dt);
