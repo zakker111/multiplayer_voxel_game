@@ -11,7 +11,7 @@ Welcome to the **Voxel FPS** codebase. This guide provides artificial intelligen
 - **Frontend Tech Stack**: React 18, Three.js (`^0.186.0`), Tailwind CSS v4, Lucide React icons, Vite.
 - **Backend Tech Stack**: Node.js, Express (`^5.2.1`), `ws` (`^8.21.3`), `esbuild`, `tsx`.
 - **Target Runtime**: Node.js 24+ (`engines` in `package.json`; CI and the Dockerfile pin 26, the tested target) binding host `0.0.0.0`, port from **environment > `server-settings.json` > default** (`3000`; Render injects its own `PORT`).
-- **Game Balance**: Server maintains a full `SERVER_BOT_COUNT` (default 10) roster per team at all times — humans retiring bots on join, bot backfills spawning on leave/kick/disconnect.
+- **Game Balance**: Server maintains a full `SERVER_BOT_COUNT` (default 12) roster per team at all times — humans retiring bots on join, bot backfills spawning on leave/kick/disconnect.
 - **Authority Model**: The server is authoritative for damage, deaths, respawns, inventories, voxel edits, and all CTF events. Clients render state; they never decide it.
 
 ---
@@ -79,6 +79,12 @@ Welcome to the **Voxel FPS** codebase. This guide provides artificial intelligen
 
 ## 3. Game Modes & Lobby
 
+The landing page is a single screen with one **Multiplayer (Choose Server & Team)**
+button, which opens the lobby modal. There are no Beta, Bot Match or Sandbox menu
+buttons. The other start modes still exist as URL launch parameters (`?mode=bots`,
+`?mode=spectator`, `?mode=sandbox`, `?mode=beta`), which is how automated harnesses
+start them; the menu's Multiplayer button is the only start path a player sees.
+
 1. **🌐 Online Multiplayer (`'online'` client mode)**:
    - Interactive lobby: a **probed server list** (this page's own origin, entries in `public/servers.json`, servers joined before) plus an address field for anything else, custom callsign, team pick (Blue/Red). Invite links via `?mode=online&team=red`.
      A probe that returns `blocked` (an http origin while the page is https) is not an
@@ -87,7 +93,7 @@ Welcome to the **Voxel FPS** codebase. This guide provides artificial intelligen
      (`copyServerAddress`, 2.5 s `Copied` state) because the row itself is disabled and
      cannot be clicked. The address opens that server directly in its own tab; the https
      address of the same server can be selected normally.
-   - Server synchronizes players, positions, equipment, flag states, voxel modifications, and match scores at 20Hz. Teams are kept at 10v10 by retiring a bot when a human joins that team and backfilling a bot when a human leaves/is kicked/disconnects.
+   - Server synchronizes players, positions, equipment, flag states, voxel modifications, and match scores at 20Hz. Teams are kept at a full `SERVER_BOT_COUNT` per side (12v12 by default) by retiring a bot when a human joins that team and backfilling a bot when a human leaves/is kicked/disconnects.
    - Legacy client-side bots are DISABLED in online mode (server owns all bots) to prevent duplicates.
 2. **🤖 Bot Match (`'multiplayer'` client mode)**:
    - Offline local simulation with client-side tactical AI bots on Red and Blue teams across the 640m arena (only used when NOT connected to a server).
@@ -96,7 +102,7 @@ Welcome to the **Voxel FPS** codebase. This guide provides artificial intelligen
 3. **🧪 Free Sandbox (`'singleplayer'` client mode)**:
    - No bots or enemies; used for free building, terrain destruction testing, and weapon mechanics.
 4. **🧪 Beta Development Mode (`'beta'` client mode)**:
-   - A separate menu entry and `?mode=beta` URL; the HUD shows a Beta badge.
+   - Launched with the `?mode=beta` URL — there is no Beta menu entry since the landing page was reduced to the Multiplayer button; the HUD shows a Beta badge.
    - The beta feature set is the standard game now: bot matches and online play both run workshops, blueprints, emplacements, jeeps and shells. Beta remains an entry point for testing the next unreleased change; `Game.fieldSystems` (mode, not a beta flag) decides whether the workshop/vehicle systems run.
    - `Game.betaDev` (the start mode, kept beside the folded `gameMode`) marks unreleased behaviour. Today that is the jeep passenger (the second seat gets a cockpit camera with the ridden hull hidden from its own view, and the weapon keys stay live while riding) plus the beta rules below. A bot driver picking up a nearby teammate is server behaviour and applies in every mode.
    - **Beta rules** (`Game.betaDev` on the client, `SERVER_BETA=1` / `"beta": true` on the server; both default off):
@@ -141,7 +147,8 @@ Because browser iframe sandboxes often restrict the HTML5 Pointer Lock API:
   - `C`: Toggles between **Action Combat Cam** (auto-orbits active firefights and flag carriers) and **Free-Fly Drone Cam** (WASD + Space/Shift to fly).
 
 ### Boot & Loading Screen (`src/App.tsx`)
-Starting any mode (`handleStart`) sets `gameMode`; while `!started && gameMode` a
+Starting a mode sets `gameMode` (the lobby's `handleDeployMultiplayer` for
+Multiplayer, the `?mode=` launch effect for URL modes); while `!started && gameMode` a
 full-screen deployment overlay shows the mode's `MODE_LOADING` name, blurb and
 three field tips plus an indeterminate bar (`.loading-bar-indeterminate`,
 `@keyframes loading-bar-slide` in `src/index.css`). There are no simulated
@@ -235,7 +242,7 @@ Located in `src/game/game.ts`:
 
 ## 6. Server-Side Bot AI (`src/server/serverBot.ts`)
 
-Bots are authoritative server entities running a finite-state machine. Defaults: **10 per team** (`SERVER_BOT_COUNT`), **130 HP** (`SERVER_BOT_HP`), **36-block** build budget (`SERVER_BOT_BLOCKS`), 4s respawn (same as humans).
+Bots are authoritative server entities running a finite-state machine. Defaults: **12 per team** (`SERVER_BOT_COUNT`), **130 HP** (`SERVER_BOT_HP`), **36-block** build budget (`SERVER_BOT_BLOCKS`), 4s respawn (same as humans).
 
 ### Roles
 Every bot gets a role for life, derived deterministically from its id (no RNG draw):
@@ -547,7 +554,7 @@ The single source of truth is `ClientMessage` in `src/shared/types.ts`.
 ```bash
 npm install
 npm run lint        # tsc --noEmit (client + server)
-npm test            # node --test tests/ — 414 regression tests (voxel rules, bots, rounds,
+npm test            # node --test tests/ — 447 regression tests (voxel rules, bots, rounds,
                     # workshop/jeep/logistics, spawn shield/regen, feedback, integrity,
                     # CTF telemetry, and a two-client WebSocket smoke test)
                     # (pretest bundles src/server/* and server.ts into dist/tests/ — the smoke
