@@ -180,7 +180,11 @@ test('jeep construction, authority, terrain, exits, damage and lifecycle', () =>
   game.handleMessage(id, { type: 'enterJeep', vehicleId: next.id });
   game.handleMessage(id, { type: 'toggleSpectator' });
   assert.equal(next.driverId, null, 'spectator transition releases driver');
+  // Spectating also kills the body on purpose; this test drives the state
+  // directly instead of going through the spectator round trip.
   p.isSpectating = false;
+  p.isDead = false;
+  p.hp = 100;
   p.position = { ...next.position, x: next.position.x - 3 };
   game.handleMessage(id, { type: 'enterJeep', vehicleId: next.id });
   game.handlePlayerDeath(id);

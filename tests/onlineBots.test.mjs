@@ -51,6 +51,40 @@ test('a human takes a bot slot, so their team stays full of bots', () => {
     'one bot retires for the human, eleven keep playing');
 });
 
+// Spectating is a dev tool, not an immortal slot: the body dies where it stands
+// and a bot takes the freed seat, so the teams keep the same fighting strength
+// while somebody is only watching.
+const blueBots = (game) => [...game.players.values()].filter((p) => p.team === 'blue' && isBot(p)).length;
+
+test('spectating kills the body and a bot takes the freed slot', () => {
+  const { game, id } = joinMatch('blue');
+  const player = game.players.get(id);
+  const before = blueBots(game);
+
+  game.handleMessage(id, { type: 'toggleSpectator' });
+
+  assert.strictEqual(player.isSpectating, true, 'the player is spectating');
+  assert.strictEqual(player.isDead, true, 'a spectator is out of the round, not immortal');
+  assert.strictEqual(player.isAlive(), false, 'the body cannot be fought or targeted');
+  assert.strictEqual(blueBots(game), before + 1, 'a bot fills the seat the body vacated');
+});
+
+test('leaving spectator mode retires the stand-in bot and respawns the human', () => {
+  const { game, id } = joinMatch('blue');
+  const player = game.players.get(id);
+  const before = blueBots(game);
+
+  game.handleMessage(id, { type: 'toggleSpectator' });
+  assert.strictEqual(blueBots(game), before + 1, 'the seat is filled while the player watches');
+
+  game.handleMessage(id, { type: 'toggleSpectator' });
+
+  assert.strictEqual(player.isSpectating, false, 'the player is back in play');
+  assert.strictEqual(player.isDead, false, 'the body returns to the field');
+  assert.strictEqual(player.hp, player.maxHp, 'and comes back at full health');
+  assert.strictEqual(blueBots(game), before, 'the stand-in retires so the roster does not grow');
+});
+
 test('bot positions keep streaming, which is what keeps them on screen', () => {
   const { game, sent } = joinMatch();
   sent.length = 0; // drop join/init chatter

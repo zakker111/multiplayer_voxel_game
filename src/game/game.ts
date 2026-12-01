@@ -4622,7 +4622,9 @@ export class Game {
           if (this.serverCarriedFlagTeam === 'blue') this.serverBlueFlagCarrierId = null;
           if (this.serverCarriedFlagTeam === 'red') this.serverRedFlagCarrierId = null;
           this.serverCarriedFlagTeam = null;
-          this.player.respawnTimer = 4;
+          // Entering spectator mode kills the body on purpose, and no respawn
+          // is coming until the player steps back in.
+          this.player.respawnTimer = this.isSpectating ? 0 : 4;
           // Dying releases the seat on the server, but it only sends
           // emplacementExited to a gunner who is still alive. Clearing it here
           // matters: a stale mount pins the camera to the nest and drops the
@@ -4630,8 +4632,12 @@ export class Game {
           this.mountedEmplacementId = null;
           this.isLeftDown = false;
           this.weaponContainer.visible = !this.isSpectating;
-          this.sounds.deathSound();
-          this.showMessage('☠️ You were eliminated! Respawning in 4s...');
+          if (this.isSpectating) {
+            this.showMessage('🎥 Spectating — your body is out of the round');
+          } else {
+            this.sounds.deathSound();
+            this.showMessage('☠️ You were eliminated! Respawning in 4s...');
+          }
         }
       } else {
         const remote = this.remotePlayers.get(msg.playerId);
@@ -7480,8 +7486,6 @@ export class Game {
     // arc and landing ring stay in view.
     for (const [id, mesh] of this.emplacementMeshes) mesh.visible = id !== this.mountedEmplacementId;
     this.world.update();
-    // Fog ends at 400: anything past it is drawn entirely in fog colour.
-    this.world.cull(this.player.camera.position.x, this.player.camera.position.z, WORLD_RENDER_RADIUS);
     for (const smoke of this.wreckSmoke.values()) smoke.update(dt);
     // An abandoned jeep in its last seconds hisses a warning before it blows.
     this.updateScuttleWarnings();
@@ -7915,7 +7919,21 @@ export class Game {
         const camX = this.spectatorTarget.x + Math.sin(this.spectatorAngle) * camDist;
         const camZ = this.spectatorTarget.z + Math.cos(this.spectatorAngle) * camDist;
         const groundY = this.world.getGroundHeight(camX, camZ) + 3;
-        const camY = Math.max(groundY, this.spectatorTarget.y + camHeight);
+        let camY = Math.max(groundY, this.spectatorTarget.y + camHeight);
+        // A fixed-height orbit puts hills and built-up slopes between the camera
+        // and the fight, so the action vanished behind terrain. Raise the camera
+        // until the line down to the target clears the ground it crosses.
+        const sightY = this.spectatorTarget.y + 1.2;
+        const liftCap = this.spectatorTarget.y + camHeight + 45;
+        for (let step = 1; step <= 6; step++) {
+          const t = step / 7;
+          const sx = camX + (this.spectatorTarget.x - camX) * t;
+          const sz = camZ + (this.spectatorTarget.z - camZ) * t;
+          const clear = this.world.getGroundHeight(sx, sz) + 1.5;
+          // The sight line is lerp(camY, sightY, t); solve that for camY.
+          const needed = (clear - sightY * t) / (1 - t);
+          if (needed > camY) camY = Math.min(needed, liftCap);
+        }
 
         this.spectatorPos.set(camX, camY, camZ);
         this.player.camera.position.copy(this.spectatorPos);
@@ -8028,6 +8046,12 @@ export class Game {
       this.emitState();
     }
     this.updateEmplacementFlashes(performance.now());
+    // Fog ends at 400: anything past it is drawn entirely in fog colour. Cull
+    // against the camera this frame actually renders from, after it has been
+    // placed: the spectator camera is moved near the end of the frame and can
+    // swing to a different firefight, so culling earlier hid the terrain around
+    // the new view for a frame.
+    this.world.cull(this.player.camera.position.x, this.player.camera.position.z, WORLD_RENDER_RADIUS);
     this.renderer.render(this.scene, this.player.camera);
   };
 

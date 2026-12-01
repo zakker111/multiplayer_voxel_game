@@ -2019,18 +2019,33 @@ export class ServerGame {
 
   // ---------------- AI Bots ----------------
 
+  /** Names for every bot the server spawns itself: the opening roster, the
+   *  backfill for a vacated seat, and the stand-in for a spectating human. */
+  private static readonly BOT_NAMES = [
+    'Rook', 'Vex', 'Milo', 'Dana', 'Cinder', 'Flint', 'Echo', 'Wren',
+    'Bishop', 'Kite', 'Onyx', 'Pike', 'Quill', 'Riven', 'Sable', 'Talon',
+    'Umbra', 'Volt', 'Wisp', 'Zephyr', 'Ash', 'Bramble', 'Cobalt', 'Dusk',
+  ];
+
+  /** Bot that took a spectating human's slot, keyed by the human's id. */
+  private spectatorReplacements = new Map<string, string>();
+
+  /** A spawn-name no live bot is using, so the scoreboard stays readable. */
+  private nextBotName(): string {
+    const taken = new Set([...this.players.values()].map((p) => p.name ?? ''));
+    for (const name of ServerGame.BOT_NAMES) {
+      if (!taken.has(`🤖 ${name}`)) return `🤖 ${name}`;
+    }
+    return `🤖 ${ServerGame.BOT_NAMES[Math.floor(Math.random() * ServerGame.BOT_NAMES.length)]}`;
+  }
+
   /** Spawn a balanced set of AI bots (flank / camp / build / trench behaviors).
    *  Default fills the match to 12v12; humans replacing bots via makeRoomForHuman(). */
   spawnDefaultBots(countPerTeam: number = Number(process.env.SERVER_BOT_COUNT ?? 12)): void {
-    const names = [
-      'Rook', 'Vex', 'Milo', 'Dana', 'Cinder', 'Flint', 'Echo', 'Wren',
-      'Bishop', 'Kite', 'Onyx', 'Pike', 'Quill', 'Riven', 'Sable', 'Talon',
-      'Umbra', 'Volt', 'Wisp', 'Zephyr', 'Ash', 'Bramble', 'Cobalt', 'Dusk',
-    ];
     let i = 0;
     for (const team of ['blue', 'red'] as const) {
       for (let n = 0; n < countPerTeam; n++) {
-        this.addBot(team, `🤖 ${names[i % names.length]}`);
+        this.addBot(team, `🤖 ${ServerGame.BOT_NAMES[i % ServerGame.BOT_NAMES.length]}`);
         i++;
       }
     }
@@ -2048,6 +2063,50 @@ export class ServerGame {
     const victim = bots[bots.length - 1];
     log.info(`human joined ${team} — retiring bot "${victim.name}" (${victim.id}) to keep balance`);
     this.removeBot(victim.id);
+  }
+
+  /** Spectating takes the body out of the round (the camera is a dev tool, not
+   *  an immortal player): it dies where it stands and a bot takes the vacant
+   *  slot, so the teams keep the same number of bodies while somebody watches.
+   *  `returnFromSpectator` trades the bot back for the human. */
+  private killBodyIntoSpectator(player: ServerPlayer): void {
+    const playerId = player.id;
+    // A death timer would otherwise put the body back in the world mid-ramble.
+    this.respawnTimers.delete(playerId);
+    if (!player.isDead) {
+      player.hp = 0;
+      player.isDead = true;
+      this.handlePlayerDeath(playerId); // stats, flag, jeep and gun seat
+      this.broadcast({ type: 'playerDied', playerId });
+      this.broadcast({ type: 'playerUpdated', playerId, state: player.getState() });
+    }
+    // Count combatants only: the dead spectator still sits in `players`, and
+    // counting it would put the team one body over.
+    const target = Number(process.env.SERVER_BOT_COUNT ?? 12);
+    const combatants = [...this.players.values()].filter((p) =>
+      p !== player && p.team === player.team && !p.isDead && !p.isSpectating,
+    ).length;
+    if (combatants >= target) return;
+    const botId = this.addBot(player.team, this.nextBotName());
+    this.spectatorReplacements.set(playerId, botId);
+    log.info(`bot ${botId} took the slot freed by spectating id=${playerId} team=${player.team}`);
+  }
+
+  /** Leaving spectator mode hands the slot back to the human: the stand-in bot
+   *  retires and the player respawns at their own base. */
+  private returnFromSpectator(player: ServerPlayer): void {
+    const standIn = this.spectatorReplacements.get(player.id);
+    this.spectatorReplacements.delete(player.id);
+    if (standIn) this.removeBot(standIn);
+    this.respawnTimers.delete(player.id);
+    const spawnPos = this.getSpawnPosition(player.team);
+    player.respawn(spawnPos);
+    this.grantSpawnProtection(player.id);
+    this.inventories.set(player.id, ServerGame.startingBlocks());
+    this.resetResources(player.id);
+    this.broadcast({ type: 'playerRespawned', playerId: player.id, position: spawnPos });
+    this.sendToPlayer(player.id, { type: 'inventoryUpdated', inventory: ServerGame.startingBlocks() });
+    log.info(`player ${player.id} left spectator mode — retired its stand-in${standIn ? ` ${standIn}` : ''}`);
   }
 
   addBot(team: 'red' | 'blue', name: string): string {
@@ -3282,6 +3341,7 @@ export class ServerGame {
     this.inventories.delete(playerId);
     this.depositableBlocks.delete(playerId);
     this.joinedPlayers.delete(playerId);
+    this.spectatorReplacements.delete(playerId);
     const joinedAt = this.joinedAt.get(playerId);
     this.joinedAt.delete(playerId);
     if (joinedAt) {
@@ -3318,9 +3378,7 @@ export class ServerGame {
       const countOnTeam = [...this.players.values()].filter((p) => p.team === team).length;
       const target = Number(process.env.SERVER_BOT_COUNT ?? 12);
       if (countOnTeam < target) {
-        const names = ['Rook', 'Vex', 'Milo', 'Dana', 'Cinder', 'Flint', 'Echo', 'Wren',
-          'Bishop', 'Kite', 'Onyx', 'Pike', 'Quill', 'Riven', 'Sable', 'Talon'];
-        this.addBot(team, `🤖 ${names[Math.floor(Math.random() * names.length)]}`);
+        this.addBot(team, this.nextBotName());
         log.info(`backfill bot spawned for team=${team} to keep ${target}v${target}`);
       }
     }
@@ -3693,14 +3751,20 @@ export class ServerGame {
         }
         // A spectator is frozen out of play, so a flag they were carrying would
         // be stranded on a non-moving player forever — drop it first.
-        if (!player.isSpectating) {
-          this.dropCarriedFlag(playerId);
-          this.exitJeep(playerId, true);
-          // A spectator's body no longer moves, so a seat it held would stay
-          // occupied (and unmannable by teammates) for the rest of the round.
-          this.dismountEmplacement(playerId, true);
-        }
-        player.isSpectating = !player.isSpectating;
+                  if (!player.isSpectating) {
+            this.dropCarriedFlag(playerId);
+            this.exitJeep(playerId, true);
+            // A spectator's body no longer moves, so a seat it held would stay
+            // occupied (and unmannable by teammates) for the rest of the round.
+            this.dismountEmplacement(playerId, true);
+            player.isSpectating = true;
+            // Spectating is a dev tool, not a way to sit invulnerable in the
+            // world: the body dies where it stands and a bot takes its slot.
+            this.killBodyIntoSpectator(player);
+          } else {
+            player.isSpectating = false;
+            this.returnFromSpectator(player);
+          }
         this.broadcast({
           type: 'spectatorToggled',
           playerId,
@@ -3731,6 +3795,9 @@ export class ServerGame {
         // place them inside enemy lines/terrain where hazards kill them on
         // the very first tick ("instant elimination on join" bug).
         {
+          // A spectator's body stays dead until they leave spectator mode,
+          // which respawns it explicitly.
+          if (player.isSpectating) break;
           if (!player.isDead) {
             if (this.jeepOf(playerId)) break;
             // The client dies when it falls below the void line (VOID_KILL_Y),
@@ -4637,6 +4704,9 @@ export class ServerGame {
         if (remaining <= 0) {
           this.respawnTimers.delete(playerId);
           const player = this.players.get(playerId);
+          // A spectating body is out of the round: a timer left over from a
+          // death must never put it back in the world mid-spectate.
+          if (player?.isSpectating) continue;
           if (player && player.isDead) {
             const spawnPos = this.getSpawnPosition(player.team);
             player.respawn(spawnPos);

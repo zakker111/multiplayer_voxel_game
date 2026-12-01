@@ -11,7 +11,7 @@ Welcome to the **Voxel FPS** codebase. This guide provides artificial intelligen
 - **Frontend Tech Stack**: React 18, Three.js (`^0.186.0`), Tailwind CSS v4, Lucide React icons, Vite.
 - **Backend Tech Stack**: Node.js, Express (`^5.2.1`), `ws` (`^8.21.3`), `esbuild`, `tsx`.
 - **Target Runtime**: Node.js 24+ (`engines` in `package.json`; CI and the Dockerfile pin 26, the tested target) binding host `0.0.0.0`, port from **environment > `server-settings.json` > default** (`3000`; Render injects its own `PORT`).
-- **Game Balance**: Server maintains a full `SERVER_BOT_COUNT` (default 12) roster per team at all times — humans retiring bots on join, bot backfills spawning on leave/kick/disconnect.
+- **Game Balance**: Server maintains a full `SERVER_BOT_COUNT` (default 12) roster per team at all times — humans retiring bots on join, bot backfills spawning on leave/kick/disconnect. Entering spectator mode is not a free immortal slot: the server kills the body where it stands (`killBodyIntoSpectator`) and spawns a bot in the freed slot, and leaving spectator mode retires that stand-in and respawns the human (`returnFromSpectator`), so the teams keep the same number of bodies while somebody is watching.
 - **Authority Model**: The server is authoritative for damage, deaths, respawns, inventories, voxel edits, and all CTF events. Clients render state; they never decide it.
 
 ---
@@ -144,7 +144,8 @@ Because browser iframe sandboxes often restrict the HTML5 Pointer Lock API:
 - **Alternative Keyboard Aiming**: Arrow keys (`ArrowLeft`, `ArrowRight`, `ArrowUp`, `ArrowDown`) steer the camera smoothly.
 - **Spectator Controls**:
   - `P`: Toggles Spectator Mode on/off.
-  - `C`: Toggles between **Action Combat Cam** (auto-orbits active firefights and flag carriers) and **Free-Fly Drone Cam** (WASD + Space/Shift to fly).
+  - `C`: Toggles between **Action Combat Cam** (auto-orbits active firefights and flag carriers) and **Free-Fly Drone Cam** (WASD + Space/Shift to fly). The orbit lifts itself above intervening ground so hills cannot hide the tracked fight.
+  - Entering spectator mode kills your body and hands the slot to a bot; leaving it retires the bot and respawns you at base.
 
 ### Boot & Loading Screen (`src/App.tsx`)
 Starting a mode sets `gameMode` (the lobby's `handleDeployMultiplayer` for
