@@ -104,9 +104,10 @@ automated harnesses start them.
    - No bots or enemies; used for free building, terrain destruction testing, and weapon mechanics.
 4. **🧪 Dev Mode (`'dev'` client mode)**:
    - The landing page's second button, or `?mode=dev`; the HUD shows a `DEV MODE — 15v15 BOTS` badge.
-   - Offline like Bot Match and runs the same field systems, but with **15 bots a side** (`DEV_BOTS_PER_TEAM` in `src/game/game.ts`), numbered `bot1…bot30` across both teams the way the dev server numbers its roster.
-   - It is the page-side twin of the dev server on `:3355`: the same 15v15 bot battle, with no server process, which is how changes are checked from GitHub Pages. The dev *server* keeps its own settings (4 bots a side, password) — Dev Mode mirrors its purpose, not its config.
+   - Offline like Bot Match and runs the same field systems, but with **15 bots a side** (`DEV_MODE_BOTS_PER_TEAM` in `src/shared/types.ts`), numbered `bot1…bot30` across both teams the way the dev server numbers its roster.
+   - **Dev Mode and the dev server on `:3355` are a mirror and must stay one.** The roster size is a single shared constant: the client spawns `DEV_MODE_BOTS_PER_TEAM` per side and the dev unit sets `SERVER_BOT_COUNT` to that same number (15). Both run the same build from `main` (the dev deploy copies the public `dist/` via `DEPLOY_REUSE_FROM`), both are bots-only 15v15, and the only differences are structural: the dev server is server-authoritative, passworded (`SERVER_PRIVATE=1`), on `MAX_PLAYERS=6` seats and 10-minute rounds. Change the number in one place, not two.
    - `Game.devMode` stays true for the session (`Game.gameMode` is `'dev'`, not folded into `'multiplayer'`), so the roster size and the badge stay distinguishable.
+   - It needs no server at all, which is how a change is checked from the static GitHub Pages build.
 5. **🧪 Beta Development Mode (`'beta'` client mode)**:
    - Launched with the `?mode=beta` URL — there is no Beta menu entry; the HUD shows a Beta badge.
    - The beta feature set is the standard game now: bot matches and online play both run workshops, blueprints, emplacements, jeeps and shells. Beta remains an entry point for testing the next unreleased change; `Game.fieldSystems` (mode, not a beta flag) decides whether the workshop/vehicle systems run.

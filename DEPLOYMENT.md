@@ -174,9 +174,15 @@ prints the shutdown summary.
     The same dev battle is also available **without any server**: the landing
     page's **Dev Mode — 15v15 bots** button (`?mode=dev`) runs an offline match
     with 15 bots a side and no network, which is how a change is checked from
-    the static GitHub Pages client. Dev Mode mirrors what the dev server is for;
-    the dev server itself keeps its own settings (`SERVER_PRIVATE=1`, 4 bots a
-    side, `MAX_PLAYERS=6`) on port 3355.
+    the static GitHub Pages client.
+
+    **The two are meant to be indistinguishable.** Both field 15 bots a side from
+    one shared number — `DEV_MODE_BOTS_PER_TEAM` in `src/shared/types.ts`, which
+    the dev unit passes as `SERVER_BOT_COUNT` — both run the same build from
+    `main` (the dev deploy copies the public `dist/`), and both are bots-only. The
+    dev server on 3355 is the server-authoritative, passworded instance
+    (`SERVER_PRIVATE=1`, `MAX_PLAYERS=6`, 10-minute rounds) of exactly what the
+    button runs offline, so a fix verified in one is verified in the other.
 
 For a server that must survive logouts and reboots, use Option 4 (VPS +
 PM2/Nginx); the PM2 boot hook needs root, which is why this option stops at a

@@ -17,6 +17,7 @@ import {
   RED_SPAWN_Z_MIN,
   RED_SPAWN_Z_MAX,
   SPAWN_X_RANGE,
+  DEV_MODE_BOTS_PER_TEAM,
   BLUE_FLAG_POS,
   RED_FLAG_POS,
   WEAPONS,
@@ -152,8 +153,6 @@ const WORLD_RENDER_RADIUS = 400;
 const BOT_JEEP_COOLDOWN_SECONDS = 30;
 /** A jeep errand ends once it is this close to the enemy flag stand. */
 const BOT_JEEP_ARRIVE_RADIUS = 75;
-/** Bots per side in Dev Mode: the dev server's 15v15 roster, played offline. */
-const DEV_BOTS_PER_TEAM = 15;
 /** Give up walking to the workshop / driving if the errand stalls this long. */
 const BOT_JEEP_APPROACH_SECONDS = 35;
 // The jeep collides with infantry exactly as it does on the server, so a
@@ -5117,9 +5116,11 @@ export class Game {
     // without a running server. The standard bot match stays 6v7 (13 bots),
     // which is what a browser can carry comfortably on older laptops.
     if (this.devMode) {
-      this.spawnTeamBots('blue', DEV_BOTS_PER_TEAM);
-      this.spawnTeamBots('red', DEV_BOTS_PER_TEAM);
-      this.showMessage(`🧪 Dev Mode: ${DEV_BOTS_PER_TEAM}v${DEV_BOTS_PER_TEAM} bots. Mine, bank at the workshop (E), craft at the bench (B).`);
+      // The roster size is shared with the dev server (`DEV_MODE_BOTS_PER_TEAM`),
+      // so the button and :3355 cannot drift apart.
+      this.spawnTeamBots('blue', DEV_MODE_BOTS_PER_TEAM);
+      this.spawnTeamBots('red', DEV_MODE_BOTS_PER_TEAM);
+      this.showMessage(`🧪 Dev Mode: ${DEV_MODE_BOTS_PER_TEAM}v${DEV_MODE_BOTS_PER_TEAM} bots. Mine, bank at the workshop (E), craft at the bench (B).`);
     } else {
       this.spawnTeamBots('blue', 6);
       this.spawnTeamBots('red', 7);

@@ -886,3 +886,13 @@ export const BLUE_SPAWN_Z_MAX = -262;
 export const RED_SPAWN_Z_MIN = 262;
 export const RED_SPAWN_Z_MAX = 300;
 export const SPAWN_X_RANGE = 150;
+
+/** Bots per side in Dev Mode, and the roster the dev server on :3355 fields.
+ *
+ * Both are the "test the game properly" setup: a full 15v15 to play against
+ * alone. The landing page's Dev Mode button spawns them offline in the client
+ * (this constant feeds `spawnTeamBots`), and the dev server runs the same build
+ * with `SERVER_BOT_COUNT` set to the same number, so the two stay a mirror. The
+ * value lives here, in the module client and server already share, rather than
+ * in each side's own file. */
+export const DEV_MODE_BOTS_PER_TEAM = 15;
