@@ -126,15 +126,26 @@ test('the framework banner is gone and CORS is answered per caller, not with a w
   assert.equal(plain.status, 200);
   assert.equal(plain.headers.get('x-powered-by'), null, 'X-Powered-By must not be sent');
 
-  // A third-party page gets no CORS grant at all.
-  const foreign = await fetch(`${base}/api/status`, { headers: { Origin: 'https://evil.example' } });
-  assert.equal(foreign.headers.get('access-control-allow-origin'), null);
-  assert.notEqual(foreign.headers.get('access-control-allow-origin'), '*');
+  // A third-party page gets no CORS grant at all — on any /api route, whatever
+  // its status, and not on the preflight either.
+  for (const path of ['/api/status', '/api/health', '/api/admin/players', '/api/not-a-route']) {
+    const foreign = await fetch(base + path, { headers: { Origin: 'https://evil.example' } });
+    assert.equal(foreign.headers.get('access-control-allow-origin'), null, `${path} must not grant a foreign origin`);
+    assert.notEqual(foreign.headers.get('access-control-allow-origin'), '*');
+    assert.equal(foreign.headers.get('cache-control'), 'no-store', `${path} must not be cached`);
+    assert.match(String(foreign.headers.get('vary') ?? ''), /Origin/i);
+  }
+  const preflight = await fetch(`${base}/api/game/message`, {
+    method: 'OPTIONS',
+    headers: { Origin: 'https://evil.example', 'Access-Control-Request-Method': 'POST' },
+  });
+  assert.equal(preflight.headers.get('access-control-allow-origin'), null, 'a foreign preflight gets no grant');
 
   // The static client's origin is echoed back, exactly and only itself.
   const allowed = await fetch(`${base}/api/status`, { headers: { Origin: ALLOWED } });
   assert.equal(allowed.headers.get('access-control-allow-origin'), ALLOWED);
   assert.match(String(allowed.headers.get('vary') ?? ''), /Origin/i);
+  assert.equal(allowed.headers.get('cache-control'), 'no-store');
 
   // A page served by the server itself is same-origin and keeps working.
   const own = await fetch(`${base}/api/status`, { headers: { Origin: base } });

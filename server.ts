@@ -100,10 +100,14 @@ async function startServer() {
   // neither read /api/status nor post a game message. Requests without an Origin
   // (scripts, the CLI) are unaffected either way.
   app.use('/api', (req, res, next) => {
+    // CORS answers differ per caller, so no cache may reuse one answer for
+    // another origin — not the browser's own heuristic cache, not a proxy. The
+    // API answers are live state anyway, so none of it is worth caching.
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Vary', 'Origin');
     const origin = req.headers.origin;
     if (typeof origin === 'string' && originAllowedFor(req)) {
       res.setHeader('Access-Control-Allow-Origin', origin);
-      res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept');
       res.setHeader('Access-Control-Max-Age', '600');
