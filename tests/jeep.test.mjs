@@ -5,7 +5,7 @@ const require = createRequire(import.meta.url);
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
 const {
   JEEP_COST, JEEP_MAX_HP, JEEP_TEAM_LIMIT, JEEP_ENTER_REACH,
-  VEHICLES, RED_FLAG_POS, VOXEL_BUILT, WRECK_LIFETIME_SECONDS,
+  VEHICLES, RED_FLAG_POS, VOXEL_BUILT, WRECK_LIFETIME_SECONDS, JEEP_IDLE_LIFETIME_SECONDS,
 } = require('../dist/tests/sharedTypes.cjs');
 process.env.SERVER_BOT_COUNT = '0';
 const conn = frames => ({ send: data => frames.push(JSON.parse(data)), isOpen: () => true });
@@ -442,4 +442,52 @@ test('wrecking a crewed jeep puts the driver and the passenger out', () => {
     Math.hypot(passenger.position.x - jeep.position.x, passenger.position.z - jeep.position.z) > 1,
     'the passenger is placed clear of the wreck',
   );
+});
+
+/** A joined blue player with enough stock and a jeep on the pad. */
+function parkedJeep() {
+  const game = new ServerGame();
+  const frames = [];
+  const id = game.addPlayer(conn(frames));
+  game.handleMessage(id, { type: 'join', team: 'blue' });
+  const player = game.players.get(id);
+  const workshop = game.getWorkshops().blue.position;
+  player.position = { ...workshop };
+  game.workshopStock.blue = 200;
+  game.handleMessage(id, { type: 'buildJeep' });
+  const jeep = [...game.jeeps.values()][0];
+  return { game, id, player, workshop, jeep };
+}
+
+test('a parked jeep nobody has touched is removed after five idle minutes', () => {
+  const { game, player, workshop, jeep } = parkedJeep();
+  assert.ok(jeep, 'jeep built');
+  assert.equal(jeep.driverId, null);
+  player.position = { ...workshop, z: workshop.z - 20 }; // walk away and leave it
+
+  game.update(JEEP_IDLE_LIFETIME_SECONDS - 1);
+  assert.equal(game.jeeps.size, 1, 'still parked a second before five minutes');
+
+  game.update(2);
+  assert.equal(game.jeeps.size, 0, 'an empty, untouched jeep is gone after five minutes');
+});
+
+test('the idle clock starts when the last occupant leaves, and a crewed jeep never idles out', () => {
+  const { game, id, player, jeep } = parkedJeep();
+  player.position = { x: jeep.position.x - 3, y: jeep.position.y, z: jeep.position.z };
+  game.handleMessage(id, { type: 'enterJeep', vehicleId: jeep.id });
+  assert.equal(jeep.driverId, id, 'the player drives it');
+
+  // Empty-seat time while someone is aboard does not count: only emptying the
+  // seats starts the clock.
+  game.update(JEEP_IDLE_LIFETIME_SECONDS - 1);
+  assert.equal(game.jeeps.size, 1, 'a crewed jeep is never removed for idling');
+
+  game.handleMessage(id, { type: 'exitJeep' });
+  assert.equal(jeep.driverId, null);
+  game.update(JEEP_IDLE_LIFETIME_SECONDS - 1);
+  assert.equal(game.jeeps.size, 1, 'the five minutes restart when the driver steps out');
+
+  game.update(2);
+  assert.equal(game.jeeps.size, 0, 'and it is removed five minutes after that');
 });

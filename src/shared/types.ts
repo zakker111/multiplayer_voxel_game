@@ -337,6 +337,12 @@ export const CAPTURE_BLOCK_REWARD = 40;
  *  replace it immediately. */
 export const WRECK_LIFETIME_SECONDS = 180;
 
+/** A jeep with nobody aboard and no input for this long is removed, so an
+ *  abandoned vehicle cannot sit on the map (and its team's limit) forever.
+ *  The clock starts when the last occupant leaves. Structures never idle out:
+ *  an unmanned nest is a defensive build, not litter. */
+export const JEEP_IDLE_LIFETIME_SECONDS = 300;
+
 /** The blueprint bench sits inside the workshop's protected cells (clear of the
  *  jeep pad at x+11), so a bench can never be dug out or built over. */
 export const BENCH_OFFSET = { x: -3, z: 5 } as const;

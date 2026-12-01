@@ -27,7 +27,7 @@ import {
   WORKSHOP_REACH, JEEP_ENTER_REACH, BENCH_REACH, benchPosition,
   WORKSHOP_CENTERS, WORKSHOP_CAPACITY, WORKSHOP_TRICKLE_PER_SECOND, CAPTURE_BLOCK_REWARD,
   CAPTURE_ESCAPE_SECONDS,
-  WORLD_HALF, vehicleSpec, WRECK_LIFETIME_SECONDS,
+  WORLD_HALF, vehicleSpec, WRECK_LIFETIME_SECONDS, JEEP_IDLE_LIFETIME_SECONDS,
   VOXEL_AIR, VOXEL_DIRT, VOXEL_GRASS, GROUND_LEVEL, WORLD_FLOOR_Y,
   VOXEL_MAX_DURABILITY, VOXEL_SHOT_DAMAGE,
   emplacementSpec, emplacementDismantleRefund, EMPLACEMENTS, EMPLACEMENT_DISMANTLE_SECONDS, type EmplacementKind, type BlueprintSlots, type BlueprintCounts, type EmplacementSnapshot,
@@ -594,6 +594,9 @@ export class Game {
   /** Local clock when each offline wreck should vanish, keyed `jeep:<id>` or
    *  `build:<id>`. Online wrecks are removed by the server. */
   private localWreckExpiry = new Map<string, number>();
+  /** Local clock when each offline jeep last had nobody aboard, for the same
+   *  five-minute idle removal the server applies. */
+  private localJeepIdleAt = new Map<string, number>();
   /** Rising smoke over every wreck currently on the map. */
   private wreckSmoke = new Map<string, WreckSmoke>();
   private localJeepSeq = 0;
@@ -1509,9 +1512,29 @@ export class Game {
       if (this.localTime < (this.localWreckExpiry.get(key) ?? Infinity)) continue;
       this.localJeeps = this.localJeeps.filter(v => v.id !== jeep.id);
       this.localWreckExpiry.delete(key);
+      this.localJeepIdleAt.delete(jeep.id);
       wreckRemoved = true;
     }
-    if (wreckRemoved) this.applyJeeps(this.localJeeps);
+    // Offline parity with the server: an empty jeep nobody has touched for five
+    // minutes is removed. Structures never idle out — an unmanned nest is a
+    // defensive build, not litter.
+    let idleRemoved = false;
+    for (const jeep of [...this.localJeeps]) {
+      if (jeep.wreck) continue;
+      if (jeep.driverId || jeep.passengerId) { this.localJeepIdleAt.set(jeep.id, this.localTime); continue; }
+      const idleAt = this.localJeepIdleAt.get(jeep.id);
+      if (idleAt === undefined) { this.localJeepIdleAt.set(jeep.id, this.localTime); continue; }
+      if (this.localTime - idleAt < JEEP_IDLE_LIFETIME_SECONDS) continue;
+      this.localJeeps = this.localJeeps.filter(v => v.id !== jeep.id);
+      this.localJeepIdleAt.delete(jeep.id);
+      this.localWreckExpiry.delete(`jeep:${jeep.id}`);
+      idleRemoved = true;
+    }
+    if (wreckRemoved || idleRemoved) this.applyJeeps(this.localJeeps);
+    if (this.localJeepIdleAt.size > 0) {
+      const live = new Set(this.localJeeps.map(v => v.id));
+      for (const id of this.localJeepIdleAt.keys()) if (!live.has(id)) this.localJeepIdleAt.delete(id);
+    }
     const seat = this.localSeat();
     if (seat && seat.seat === 'driver') {
       const jeep = seat.jeep;

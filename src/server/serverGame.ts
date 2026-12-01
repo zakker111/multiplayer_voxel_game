@@ -125,7 +125,7 @@ import {
   WORLD_HALF, vehicleSpec, emplacementSpec, EMPLACEMENTS, BENCH_REACH, benchPosition, EmplacementKind,
   MANNED_EMPLACEMENTS, EMPLACEMENT_MOUNT_REACH, EMPLACEMENT_USE_REACH,
   SUPPLY_CRATE_CAPACITY, SUPPLY_CRATE_DRAW, SPOTTING_POST_RADIUS,
-  SHELL_PACK_COST, SHELL_PACK_LIMIT, SHELL_PACK_ROUNDS, WRECK_LIFETIME_SECONDS,
+  SHELL_PACK_COST, SHELL_PACK_LIMIT, SHELL_PACK_ROUNDS, WRECK_LIFETIME_SECONDS, JEEP_IDLE_LIFETIME_SECONDS,
   emplacementAmmoCap, emplacementDismantleRefund, EMPLACEMENT_DISMANTLE_SECONDS,
   EMPLACEMENT_DISMANTLE_HOLD_GRACE,
   emplacementTeamLimit, AMMO_CACHE_RADIUS, EMPLACEMENT_LABELS,
@@ -217,6 +217,9 @@ interface ServerJeep extends JeepSnapshot {
   brake: boolean;
   lastInput: number;
   wreckUntil: number;
+  /** Server clock when the last occupant left (or the jeep was built). An
+   *  empty jeep untouched for JEEP_IDLE_LIFETIME_SECONDS is removed. */
+  idleSince: number;
 }
 
 const BOT_AMMO_STOCK_FLOOR = 25;
@@ -1328,7 +1331,7 @@ export class ServerGame {
     const position = { x: workshop.position.x + 11, y: workshop.position.y, z: workshop.position.z };
     const yaw = player.team === 'blue' ? Math.PI : 0;
     if (this.jeepGround(position, yaw, spec) === null || !this.jeepClear(position, yaw, spec)) return this.jeepMessage(playerId, 'Garage pad is blocked');
-    const jeep: ServerJeep = { id: `jeep_${++this.jeepSequence}`, kind: spec.kind, team: player.team, position, yaw, speed: 0, hp: spec.maxHp, driverId: null, passengerId: null, wreck: false, throttle: 0, steering: 0, brake: false, lastInput: this.world.serverTime, wreckUntil: 0 };
+    const jeep: ServerJeep = { id: `jeep_${++this.jeepSequence}`, kind: spec.kind, team: player.team, position, yaw, speed: 0, hp: spec.maxHp, driverId: null, passengerId: null, wreck: false, throttle: 0, steering: 0, brake: false, lastInput: this.world.serverTime, wreckUntil: 0, idleSince: this.world.serverTime };
     this.workshopStock[player.team] -= spec.cost;
     this.jeeps.set(jeep.id, jeep);
     this.broadcastWorkshops();
@@ -1394,6 +1397,7 @@ export class ServerGame {
     } else {
       jeep.passengerId = playerId;
     }
+    jeep.idleSince = this.world.serverTime; // crew aboard: the idle clock is off
     player.position = { ...jeep.position };
     player.velocity = { x: 0, y: 0, z: 0 };
     this.clearSpawnProtection(playerId);
@@ -1426,6 +1430,8 @@ export class ServerGame {
     } else {
       jeep.passengerId = null;
     }
+    // The five-minute idle clock runs from the moment the last person left.
+    jeep.idleSince = this.world.serverTime;
     this.botRideTasks.delete(playerId);
     if (player && !player.isDead) {
       player.position = exit ?? this.getSpawnPosition(player.team);
@@ -1443,6 +1449,14 @@ export class ServerGame {
     let removed = false;
     for (const jeep of this.jeeps.values()) {
       if (jeep.wreck) { if (this.world.serverTime >= jeep.wreckUntil) { this.jeeps.delete(jeep.id); this.botJeepVehicleCooldown.delete(jeep.id); removed = true; } continue; }
+      // Abandoned and untouched: an empty jeep does not litter the map forever.
+      // A crewed jeep never idles out, and structures have no idle rule at all.
+      if (!jeep.driverId && !jeep.passengerId && this.world.serverTime - jeep.idleSince >= JEEP_IDLE_LIFETIME_SECONDS) {
+        this.jeeps.delete(jeep.id);
+        this.botJeepVehicleCooldown.delete(jeep.id);
+        removed = true;
+        continue;
+      }
       const driver = jeep.driverId ? this.players.get(jeep.driverId) : undefined;
       if (!driver || driver.isDead || driver.isSpectating) { if (jeep.driverId) this.exitJeep(jeep.driverId, true); continue; }
       const passenger = jeep.passengerId ? this.players.get(jeep.passengerId) : undefined;
@@ -3519,6 +3533,7 @@ export class ServerGame {
         jeep.steering = Math.max(-1, Math.min(1, message.steering));
         jeep.brake = message.brake;
         jeep.lastInput = this.world.serverTime;
+        jeep.idleSince = this.world.serverTime;
         break;
       }
       case 'shoot':

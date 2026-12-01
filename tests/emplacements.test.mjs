@@ -11,7 +11,7 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
-const { EMPLACEMENTS, emplacementSpec, RED_FLAG_POS, WRECK_LIFETIME_SECONDS } = require('../dist/tests/sharedTypes.cjs');
+const { EMPLACEMENTS, emplacementSpec, RED_FLAG_POS, WRECK_LIFETIME_SECONDS, JEEP_IDLE_LIFETIME_SECONDS } = require('../dist/tests/sharedTypes.cjs');
 process.env.SERVER_BOT_COUNT = '0';
 
 /** Footprint samples the server's ground check uses. */
@@ -812,4 +812,21 @@ test('a refused block placement names the rule that stopped it', () => {
   game.world.setVoxel(1, supportY, 40, 4, 3); // a block on the ground to stack onto
   build(legal);
   assert.equal(frames.filter((f) => f.type === 'emplacementMessage').length, 0, 'no refusal on a legal build');
+});
+
+// The idle rule is for abandoned vehicles only. An unmanned nest is a defensive
+// build, so it keeps standing however long nobody mans it.
+test('an unmanned structure does not idle out', () => {
+  const { game, id } = setup();
+  const [spot] = findSpots(game, 1);
+  assert.ok(spot, 'the generated terrain has a flat spot to build on');
+  game.workshopStock.blue = 400;
+  craft(game, id, 'mgNest', 0);
+  place(game, id, 'mgNest', spot, 0, 0);
+  const nest = [...game.emplacements.values()][0];
+  assert.ok(nest, 'the nest was placed');
+  assert.equal(nest.gunnerId, null, 'nobody is manning it');
+
+  game.update(JEEP_IDLE_LIFETIME_SECONDS * 3);
+  assert.equal(game.emplacements.has(nest.id), true, 'a defensive build never idles away');
 });
