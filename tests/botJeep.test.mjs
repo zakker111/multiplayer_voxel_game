@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
-const { JEEP_COST, JEEP_MAX_HP, RED_FLAG_POS } = require('../dist/tests/sharedTypes.cjs');
+const { JEEP_COST, JEEP_MAX_HP, JEEP_IDLE_LIFETIME_SECONDS, RED_FLAG_POS } = require('../dist/tests/sharedTypes.cjs');
 process.env.SERVER_BOT_COUNT = '0';
 const conn = () => ({ send: () => {}, isOpen: () => true });
 
@@ -161,6 +161,66 @@ test('damaged or repeatedly stuck drivers exit with bounded recovery', () => {
   assert.ok(game.botJeepStats.abandoned > 0);
   assert.equal(game.botJeepTasks.has(id), false);
   assert.ok(game.botJeepVehicleCooldown.get(jeep.id) > game.world.serverTime, 'abandoned jeep is temporarily avoided');
+});
+
+test('a bot assigned a jeep that idles out tears the task down and can take a new one', () => {
+  const { game, id, bot } = fixture();
+  game.workshopStock.blue = 200;
+  // A jeep has been built and left standing empty on the garage pad.
+  game.buildJeep(id);
+  const jeep = [...game.jeeps.values()][0];
+  assert.ok(jeep, 'the jeep was built');
+  assert.equal(jeep.driverId, null);
+
+  // The normal garage assignment picks it up. The bot starts far enough away
+  // that it cannot reach the jeep before the idle clock runs out.
+  bot.position = { x: bot.position.x - 50, y: bot.position.y, z: bot.position.z };
+  game.assignBotJeepTasks();
+  assert.equal(game.botJeepTasks.get(id)?.jeepId, jeep.id, 'the bot is walking to the empty jeep');
+
+  jeep.idleSince = game.world.serverTime - (JEEP_IDLE_LIFETIME_SECONDS - 1);
+  run(game, 2);
+  assert.equal(game.jeeps.has(jeep.id), false, 'the untouched jeep is removed');
+  assert.equal([...game.botJeepTasks.values()].filter((task) => task.jeepId === jeep.id).length, 0,
+    'no task is left pointing at the missing jeep');
+  assert.equal(game.botJeepTasks.has(id), false, 'the approach is torn down, not stalled');
+  assert.ok(game.botJeepCooldown.get(id) > game.world.serverTime,
+    'the bot waits out the jeep cooldown instead of retrying the same ghost every tick');
+
+  // Back to normal duty, and still eligible for jeep work once the cooldown
+  // lapses and the garage has stock again: one lost jeep, not a lost bot.
+  const start = { ...bot.position };
+  run(game, 3);
+  assert.ok(Math.hypot(bot.position.x - start.x, bot.position.z - start.z) > 1, 'the bot carries on with its patrol');
+  game.botJeepCooldown.set(id, 0);
+  game.workshopStock.blue = 200;
+  game.assignBotJeepTasks();
+  assert.equal(game.botJeepTasks.has(id), true, 'the bot can be handed a fresh jeep job');
+});
+
+test('a jeep a bot built and left empty idles away without stalling the bot', () => {
+  const { game, id, bot } = fixture();
+  run(game, 7);
+  const jeep = game.driverJeep(id);
+  assert.ok(jeep, 'the bot built and boarded a jeep');
+
+  // The bot finishes its run and steps out; the jeep is now empty and parked.
+  game.finishBotJeepTask(bot, 'arrived');
+  assert.equal(jeep.driverId, null);
+  jeep.position = { x: 0, y: jeep.position.y, z: 0 }; // away from the garage, so nobody claims it
+  jeep.idleSince = game.world.serverTime - (JEEP_IDLE_LIFETIME_SECONDS - 1);
+
+  const start = { ...bot.position };
+  run(game, 2);
+  assert.equal(game.jeeps.has(jeep.id), false, 'the empty bot jeep idles out');
+  assert.equal([...game.botJeepTasks.values()].filter((task) => task.jeepId === jeep.id).length, 0,
+    'no task references the removed jeep');
+  assert.equal([...game.botRideTasks.values()].filter((ride) => ride.jeepId === jeep.id).length, 0,
+    'no passenger ride is left hanging on it');
+
+  run(game, 4);
+  assert.ok(Math.hypot(bot.position.x - start.x, bot.position.z - start.z) > 1,
+    `the bot is not standing over the empty pad (${Math.hypot(bot.position.x - start.x, bot.position.z - start.z).toFixed(1)}m)`);
 });
 
 test('a bot driver takes a teammate standing beside the jeep', () => {
