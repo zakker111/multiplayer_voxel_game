@@ -153,6 +153,21 @@ prints the shutdown summary.
     `~/voxel-fps/logs/deploy-state.json`. Run it by hand with `npm run deploy`
     (`--force` re-deploys the current commit), and watch it with
     `journalctl --user -u voxel-deploy -f`.
+11. **A second runtime does not pay for the build twice.**
+    `voxel-fps-dev-deploy.service` runs the same script from its own checkout
+    (`~/voxel-fps-src-dev`) against `~/voxel-fps-dev` on port 3355, with its own
+    state gate and its own `/api/health` check. Both runtimes always sit on the
+    same commit, so the dev unit sets `DEPLOY_REUSE_FROM=~/voxel-fps`: once the
+    public deploy has built, typechecked, tested and health-checked that commit,
+    the dev deploy copies that `dist/` instead of building again, which keeps a
+    push at one build and one test run. It waits up to
+    `DEPLOY_REUSE_WAIT_SECONDS` (default 180) for the public runtime to get
+    there, and falls back to a local build if that runtime failed the commit,
+    never reached it, or moved on while the copy was in flight. The dev run
+    still swaps its own `dist/`, restarts its own service and must answer on
+    3355; `reusedFrom` in `~/voxel-fps-dev/logs/deploy-state.json` records a
+    reused deploy. `journalctl --user -u voxel-fps-dev-deploy -f` shows the
+    `reuse:` lines.
 
 For a server that must survive logouts and reboots, use Option 4 (VPS +
 PM2/Nginx); the PM2 boot hook needs root, which is why this option stops at a

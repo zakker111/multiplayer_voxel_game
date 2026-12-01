@@ -45,6 +45,11 @@ const DASHBOARD = 'DEPLOY_DASHBOARD' in process.env
   : 'voxel-dashboard.service';
 const PORT = process.env.DEPLOY_PORT || '3333';
 const HEALTH_URL = process.env.DEPLOY_HEALTH_URL || `http://127.0.0.1:${PORT}/api/health`;
+// A second runtime (the private dev server) can reuse the dist another runtime
+// already built and health-checked for the same commit, instead of paying for a
+// second build and a second full test run on every push.
+const REUSE_FROM = process.env.DEPLOY_REUSE_FROM || '';
+const REUSE_WAIT_MS = Number(process.env.DEPLOY_REUSE_WAIT_SECONDS ?? 180) * 1000;
 const STATE = path.join(RUNTIME, 'logs', 'deploy-state.json');
 const BACKOFF_MS = 15 * 60 * 1000;
 const HEALTH_TIMEOUT_MS = 40 * 1000;
@@ -104,6 +109,77 @@ function run(label, command) {
     throw new Error(`${label} failed (exit ${r.status})\n${tailOut}\n${tailErr}`.trim());
   }
   return r.stdout || '';
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function readStateAt(runtime) {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(runtime, 'logs', 'deploy-state.json'), 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+/** A dist that can be served: the page, the server bundle and its entry chunk. */
+function distLooksComplete(dir) {
+  if (!fs.existsSync(path.join(dir, 'server.cjs')) || !fs.existsSync(path.join(dir, 'index.html'))) return false;
+  const html = fs.readFileSync(path.join(dir, 'index.html'), 'utf8');
+  const entry = /assets\/index-[A-Za-z0-9_-]+\.js/.exec(html);
+  return entry !== null && fs.existsSync(path.join(dir, entry[0]));
+}
+
+/**
+ * Copy the dist another runtime deployed and health-checked for this commit into
+ * the checkout, so build, typecheck and the test suite do not run twice.
+ *
+ * Waits (up to REUSE_WAIT_MS) for that runtime to reach the commit, because the
+ * two timers fire at different seconds and this one can easily arrive first. It
+ * gives up and builds locally if the other runtime failed this commit, never
+ * reaches it, or moves on while the copy is in flight.
+ */
+async function reuseDistIfReady(commit) {
+  if (!REUSE_FROM) return false;
+  const label = path.basename(REUSE_FROM);
+  const short = commit.slice(0, 7);
+  const deadline = Date.now() + REUSE_WAIT_MS;
+  let announced = false;
+  for (;;) {
+    const other = readStateAt(REUSE_FROM);
+    if (other.failedCommit === commit) {
+      log(`reuse: ${label} failed ${short}, building here`);
+      return false;
+    }
+    if (other.commit === commit) break;
+    if (Date.now() >= deadline) {
+      log(`reuse: ${label} is not on ${short} yet, building here`);
+      return false;
+    }
+    if (!announced) {
+      log(`reuse: waiting for ${label} to finish ${short}`);
+      announced = true;
+    }
+    await sleep(5000);
+  }
+
+  const source = path.join(REUSE_FROM, 'dist');
+  if (!distLooksComplete(source)) {
+    log(`reuse: ${label}/dist is incomplete, building here`);
+    return false;
+  }
+  run('reuse dist', `rsync -a --delete ${JSON.stringify(`${source}/`)} dist/`);
+  // The other timer can start the next commit while this copy runs; then the
+  // half-copied tree belongs to no tested build, so build locally instead.
+  if (readStateAt(REUSE_FROM).commit !== commit) {
+    log(`reuse: ${label} moved to a newer commit mid-copy, building here`);
+    return false;
+  }
+  if (!distLooksComplete(path.join(SRC, 'dist'))) {
+    log('reuse: copied dist did not validate, building here');
+    return false;
+  }
+  log(`reuse: took the tested dist from ${label} for ${short}`);
+  return true;
 }
 
 function systemctl(...args) {
@@ -174,20 +250,28 @@ async function main() {
       throw new Error(`node_modules in ${SRC} has no build tools — expected a link to ${RUNTIME}/node_modules`);
     }
 
-    const pkg = JSON.parse(fs.readFileSync(path.join(SRC, 'package.json'), 'utf8'));
-    log('building…');
-    run('build', pkg.scripts.build);
-    // The project's `build` is the development build (unminified, with source
-    // maps); the public tree must not carry the maps.
-    const maps = stripSourceMaps();
-    if (maps > 0) log(`stripped ${maps} source maps from dist`);
-    log('typecheck…');
-    run('typecheck', 'tsc --noEmit');
-    log('tests…');
-    run('pretest bundles', pkg.scripts.pretest);
-    const testOut = run('tests', 'node --test tests/*.test.mjs');
-    const summary = testOut.split('\n').filter((l) => /^ℹ (tests|pass|fail) /.test(l)).join(' · ');
-    log(`tests ok${summary ? ` (${summary})` : ''}`);
+    const reused = await reuseDistIfReady(remote);
+    if (reused) {
+      // The reused tree was built from this commit and health-checked elsewhere;
+      // its maps are already stripped, and stripping again is a no-op.
+      stripSourceMaps();
+    } else {
+      spawnSync('rm', ['-rf', path.join(SRC, 'dist')], { stdio: 'ignore' });
+      const pkg = JSON.parse(fs.readFileSync(path.join(SRC, 'package.json'), 'utf8'));
+      log('building…');
+      run('build', pkg.scripts.build);
+      // The project's `build` is the development build (unminified, with source
+      // maps); the public tree must not carry the maps.
+      const maps = stripSourceMaps();
+      if (maps > 0) log(`stripped ${maps} source maps from dist`);
+      log('typecheck…');
+      run('typecheck', 'tsc --noEmit');
+      log('tests…');
+      run('pretest bundles', pkg.scripts.pretest);
+      const testOut = run('tests', 'node --test tests/*.test.mjs');
+      const summary = testOut.split('\n').filter((l) => /^ℹ (tests|pass|fail) /.test(l)).join(' · ');
+      log(`tests ok${summary ? ` (${summary})` : ''}`);
+    }
 
     log('swapping dist…');
     spawnSync('rm', ['-rf', path.join(RUNTIME, 'dist.prev')], { stdio: 'ignore' });
@@ -203,8 +287,15 @@ async function main() {
     }
     if (DASHBOARD) systemctl('restart', DASHBOARD); // pick up any dashboard.mjs change
 
-    writeState({ commit: remote, subject, deployedAt: stamp(), failedCommit: null, failedAt: null });
-    log(`${stamp()} deployed ${short} — healthy`);
+    writeState({
+      commit: remote,
+      subject,
+      deployedAt: stamp(),
+      failedCommit: null,
+      failedAt: null,
+      reusedFrom: reused ? REUSE_FROM : null,
+    });
+    log(`${stamp()} deployed ${short} — healthy${reused ? ` (reused dist from ${path.basename(REUSE_FROM)})` : ''}`);
   } catch (err) {
     console.error(`deploy: ${short} FAILED — ${String(err.message).split('\n')[0]}`);
     for (const line of String(err.message).split('\n').slice(1)) console.error(`  ${line}`);
