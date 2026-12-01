@@ -580,9 +580,10 @@ npm run admin -- status|players|kick|ban|unban|bans [--url ... --token ...]
 The production static server (`NODE_ENV=production`, i.e. `npm start`) serves every
 text asset gzip/brotli-compressed through `src/server/compression.ts` — one pass
 per file per process, with a per-encoding ETag so the no-cache shell still gets a
-304 — and answers `.map` requests with 404. `scripts/deploy.mjs` also deletes the
-source maps the development build emits before syncing `dist/`, so the public
-tree carries neither the maps nor the bytes they cost.
+304 — and answers `.map` and `.cjs` requests with 404 (`dist/` also holds the
+server, admin and test bundles, which no browser asks for). `scripts/deploy.mjs`
+also deletes the source maps the development build emits before syncing `dist/`,
+so the public tree carries neither the maps nor the bytes they cost.
 
 The one-click entry points (`start-server.bat` / `start-server.sh`, also
 `npm run serve`) wrap `node scripts/start-local.mjs`; the decisions behind them

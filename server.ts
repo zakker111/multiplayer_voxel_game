@@ -595,10 +595,13 @@ async function startServer() {
     };
     // The built client is ~1.8 MB of unminified JS and the wire was most of a
     // measured 12.2 s cold load, so every text asset goes out compressed (see
-    // compression.ts) and a source map is never served at all.
+    // compression.ts). dist/ also holds the server bundle, the admin CLI and the
+    // test bundles, which a browser never needs: a source map or a .cjs is
+    // refused here, before the static handler can answer with it.
+    const PRIVATE_FILE = /\.(?:map|cjs)$/i;
     app.use((req, res, next) => {
       if (req.method !== 'GET' && req.method !== 'HEAD') return next();
-      if (req.path.endsWith('.map')) return res.status(404).end();
+      if (PRIVATE_FILE.test(req.path)) return res.status(404).end();
       let filePath: string;
       try {
         // `/` is the SPA shell: a directory has no bytes of its own, so without
