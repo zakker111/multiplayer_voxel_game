@@ -34,6 +34,8 @@ import {
   CHUNK_SIZE,
   EMPLACEMENT_MOUNT_REACH,
   emplacementSpec,
+  EMPLACEMENTS,
+  isWorkshopProtectedCell,
 } from '../shared/types';
 
 export type BotState =
@@ -110,6 +112,13 @@ export interface BotContext {
    *  picks from this list, so a squad fields the whole blueprint catalogue
    *  (guns, eyes, forward store) instead of stacking one kind. */
   availableEmplacements?: (bot: ServerBot) => Array<{ kind: string; standing: number }>;
+  /** Whether a kind is still under its team limit, ignoring stock. Mining can
+   *  raise the stock but never free a slot, so the two stalls differ. */
+  emplacementSlotFree?: (bot: ServerBot, kind: string) => boolean;
+  /** The team's current workshop stock. A base engineer compares it with the
+   *  price of its next gun and mines the difference instead of standing at an
+   *  unarmed position. */
+  teamStock?: () => number;
   canSee: (from: Position, to: Position) => boolean; // LOS check (terrain raycast)
   fireWeapon: (bot: ServerBot, target: BotTargetInfo, aimDir: Position, eyeY: number) => void;
   /** Fire the bot's weapon at an emplacement (used when the target is a build). */
@@ -141,6 +150,9 @@ const TRENCH_BUILD_INTERVAL = 2;
 // How often an engineer will try to emplace a gun at its firebase. A refusal
 // (no stock, rough ground) is retried on the next window, not every tick.
 const GUN_BUILD_COOLDOWN = 20;
+// A base engineer walks back to the stand from further than this before it
+// starts fortifying, so the position is built where it belongs.
+const BASE_ENGINEER_HOME_RANGE = 34;
 // Bots work the guns engineers leave behind: a defender walks to a free nest
 // within this radius, then shoots what it sees until the belt runs dry or it
 // has stared at an empty approach for a while.
@@ -279,6 +291,14 @@ export class ServerBot extends ServerPlayer {
   /** Dedicated engineer: only these bots start firebases (panic cover stays universal). */
   private readonly engineer: boolean;
   private readonly logistics: boolean;
+  /** One of a team's two engineers likes the base more than the wave: it digs
+   *  the home position before it moves out. The other keeps the old job. */
+  private readonly baseEngineer: boolean;
+  /** Base job: 0 main position, 1 second position, 2 gun, 3 done. */
+  private baseStage: number = 0;
+  private basePost: Position | null = null;
+  /** The bench could not pay for the position's gun: a mining trip is due. */
+  private benchSupplyDue: boolean = false;
   /** Last structure this bot started (for tests / diagnostics). */
   private lastStructureKind: StructureKind | null = null;
   // Stuck detection: sampled once per second, needs two strikes to act.
@@ -301,6 +321,8 @@ export class ServerBot extends ServerPlayer {
   };
   /** Guns this bot has emplaced for its team (telemetry + one-per-life gate). */
   gunsBuilt = 0;
+  /** Bench supply trips this bot completed (telemetry + tests). */
+  benchSupplies = 0;
   /** Which blueprint kinds this bot actually placed (diagnostics only). */
   emplacedByKind: Record<string, number> = {};
   private lastGunAt = -Infinity;
@@ -335,6 +357,8 @@ export class ServerBot extends ServerPlayer {
     logistics?: boolean,
     /** Pin the role instead of hashing it (see addBot's firebase engineer). */
     roleOverride?: 'assault' | 'support',
+    /** Pin the base job instead of hashing it (see addBot). */
+    baseEngineer?: boolean,
   ) {
     super(id, position, team);
     this.name = name;
@@ -362,6 +386,9 @@ export class ServerBot extends ServerPlayer {
     // firebase while the rest of the squad fights and screens it.
     this.engineer = engineer ?? (hash % 5 === 0);
     this.logistics = logistics ?? false;
+    // The server pins one of a team's two engineers as the base engineer. A
+    // standalone bot keeps the wave job unless a caller asks for a garrison.
+    this.baseEngineer = baseEngineer === true;
     this.laneSeed = (hash % 97) / 48.5 - 1; // -1..1, stable per bot
   }
 
@@ -393,6 +420,33 @@ export class ServerBot extends ServerPlayer {
   /** Whether this bot has the separate workshop logistics assignment. */
   get isLogistics(): boolean {
     return this.logistics;
+  }
+
+  /** Whether this engineer fortifies its own base before joining the wave. */
+  get isBaseEngineer(): boolean {
+    return this.baseEngineer;
+  }
+
+  /** Whether the bot is mid-dig or mid-blueprint and must not be pulled off. */
+  get hasPendingWork(): boolean {
+    return this.trenchPlan !== null || this.buildPlan !== null;
+  }
+
+  /** True while this base engineer waits for a bench supply trip. The server
+   *  hands it a mining task; it resumes the base job when the trip is done.
+   *  An idle TRENCH is eligible (the position's dig is finished and the gun was
+   *  refused); a dig with blocks left to place is not. */
+  get wantsBenchSupply(): boolean {
+    return this.baseEngineer && this.benchSupplyDue && !this.carryingFlag &&
+      !this.hasPendingWork;
+  }
+
+  /** The supply trip delivered stock, so the position can be armed again.
+   *  Only the base engineer tracks trips: the dedicated miners deliver too, and
+   *  their runs are not its bench count. */
+  noteBenchSupplyDelivered(): void {
+    this.benchSupplyDue = false;
+    if (this.baseEngineer) this.benchSupplies += 1;
   }
 
   /** Move toward a point using normal infantry obstacle avoidance. */
@@ -804,6 +858,35 @@ export class ServerBot extends ServerPlayer {
 
     const distToEnemyFlag = Math.hypot(enemyFlag.x - this.position.x, enemyFlag.z - this.position.z);
 
+    // Priority 1c: a base engineer fortifies the home approach before it joins
+    // the wave. This runs ahead of the assault/support split on purpose: the
+    // position is the job, and a few seconds of walls outranks the push.
+    if (this.baseEngineer && this.baseStage < 3 && this.hp > this.maxHp * 0.5 && !this.carryingFlag) {
+      const home = this.team === 'blue' ? BLUE_FLAG_POS : RED_FLAG_POS;
+      const dHome = Math.hypot(home.x - this.position.x, home.z - this.position.z);
+      if (dHome > BASE_ENGINEER_HOME_RANGE) {
+        // Spawned or pushed away from the stand: walk back to the site first.
+        this.waypoint = { x: home.x, y: GROUND_LEVEL, z: home.z + (this.team === 'blue' ? 16 : -16) };
+        this.transition('ADVANCE', t, 12);
+        return;
+      }
+      if (!this.hasNearbyEnemy(ctx, 26)) {
+        // Someone already topped the stock up: no trip needed after all.
+        if (this.benchSupplyDue && ctx.teamStock && ctx.teamStock() >= EMPLACEMENTS.mgNest.cost) {
+          this.benchSupplyDue = false;
+        }
+        if (this.benchSupplyDue) {
+          // The bench cannot pay for the gun: the supply run comes first.
+          this.transition('ADVANCE', t, 8);
+          return;
+        }
+        this.startBaseWork(ctx, t);
+        return;
+      }
+      // Enemies at the wire outrank the blueprint: fall through to the role,
+      // which defends or engages with what is already standing.
+    }
+
     if (supportDefend) {
       // A defender with nothing to defend goes hunting: with no enemy inside
       // 110m of the home stand and enough HP, it sorties into the midfield and
@@ -1073,6 +1156,26 @@ export class ServerBot extends ServerPlayer {
   }
 
   private doAdvance(ctx: BotContext, enemyFlag: { x: number; z: number }): void {
+    // A base engineer heading to its site is not pushing the enemy flag: the
+    // walk home is part of the job, and the generic advance would retarget the
+    // bot at the enemy stand within a few seconds (measured: the garrison
+    // marched 300m past its own base and never built a block).
+    if (this.baseEngineer && this.baseStage < 3 && !this.carryingFlag) {
+      const home = this.team === 'blue' ? BLUE_FLAG_POS : RED_FLAG_POS;
+      const towardEnemy = this.team === 'blue' ? 1 : -1;
+      const site = this.basePost ?? { x: home.x, y: GROUND_LEVEL, z: home.z + towardEnemy * 14 };
+      const dSite = Math.hypot(site.x - this.position.x, site.z - this.position.z);
+      if (dSite > 2) {
+        this.moveTo({ x: site.x, y: GROUND_LEVEL, z: site.z }, dtOf(ctx), ctx, true);
+      } else {
+        // On the site: hold until the next decision starts the build.
+        this.velocity.x = 0;
+        this.velocity.z = 0;
+        this.snapToGround(ctx);
+      }
+      return;
+    }
+
     if (!this.waypoint || ctx.serverTime >= this.wanderUntil) {
       // Head somewhere between midfield and the enemy flag with jitter, and on
       // this bot's own lane: a squad that walks one straight line gets mown
@@ -1296,8 +1399,10 @@ export class ServerBot extends ServerPlayer {
       // support bots died before placing more than a couple of blocks.
       const quietPost = !enemy || dist > 32;
       const underFire = t < this.pinnedDownUntil;
-      // A gun for the post, whenever the workshop can pay for one.
-      this.tryGunBuild(ctx, { x: Math.round(post.x), z: Math.round(post.z) }, t);
+      // A gun for the post, whenever the workshop can pay for one. A base
+      // engineer's post is part of the garrison, so it takes the defensive pick.
+      this.tryGunBuild(ctx, { x: Math.round(post.x), z: Math.round(post.z) }, t,
+        this.baseEngineer ? 'base' : 'front');
       if (
         this.fortifyStage === 0 &&
         this.remainingBlocks >= 14 &&
@@ -1518,11 +1623,12 @@ export class ServerBot extends ServerPlayer {
     ctx: BotContext,
     forced?: StructureKind,
     centerOverride?: { x: number; z: number },
+    preferred?: StructureKind[],
   ): void {
     const enemyFlag = this.team === 'blue' ? RED_FLAG_POS : BLUE_FLAG_POS;
     const towardEnemy = enemyFlag.z > this.position.z ? 1 : -1;
     const center = centerOverride ?? { x: Math.round(this.position.x), z: Math.round(this.position.z) };
-    const plan = this.chooseStructure(ctx, center, towardEnemy, forced);
+    const plan = this.chooseStructure(ctx, center, towardEnemy, forced, preferred);
     this.lastTrenchAt = ctx.serverTime;
     if (!plan) {
       // Nothing affordable or valid on this ground: don't stand around "digging".
@@ -1542,16 +1648,114 @@ export class ServerBot extends ServerPlayer {
   }
 
   /**
+   * The base engineer's build order: a firing-port bunker covering the home
+   * approach, a second position beside it, then a gun behind those walls. It
+   * runs before the wave leaves and keeps its stage across a respawn, so a bot
+   * finishes the position it started instead of scattering blocks each life.
+   */
+  private startBaseWork(ctx: BotContext, t: number): void {
+    if (!this.basePost) this.basePost = this.chooseBasePost(ctx);
+    const post = this.basePost;
+
+    if (this.baseStage === 0) {
+      // The base plan owns this life's one firebase; the generic support annex
+      // would only duplicate the second position built below.
+      this.fortifyStage = 2;
+      this.startStructure(ctx, undefined, { x: Math.round(post.x), z: Math.round(post.z) },
+        ['bunker-ports', 'bunker', 'l-trench', 'trench']);
+      // Rough ground can refuse every plan: do not stand at an empty site.
+      this.baseStage = this.trenchPlan ? 1 : 3;
+      return;
+    }
+    if (this.baseStage === 1) {
+      if (this.remainingBlocks >= 10) {
+        this.startStructure(ctx, undefined,
+          { x: Math.round(post.x) + (this.laneSeed >= 0 ? 9 : -9), z: Math.round(post.z) },
+          ['bunker', 'l-trench', 'trench']);
+        this.baseStage = 2;
+        if (this.trenchPlan) return;
+      } else {
+        this.baseStage = 2;
+      }
+    }
+    if (this.baseStage === 2) {
+      const built = this.tryGunBuild(ctx, { x: Math.round(post.x), z: Math.round(post.z) }, t, 'base');
+      // A refusal for lack of stock keeps the stage open, so the next decision
+      // runs a supply trip and then arms the position.
+      this.baseStage = built || !this.benchSupplyDue ? 3 : 2;
+      return;
+    }
+    this.baseStage = 3;
+    this.transition(this.role === 'support' ? 'DEFEND' : 'GRABFLAG', t, 10);
+  }
+
+  /** Where the base engineer fortifies: a level spot just off the enemy-facing
+   *  side of the stand, with a clear lane toward the midfield and far enough
+   *  out that the flag itself stays reachable. */
+  private chooseBasePost(ctx: BotContext): Position {
+    const home = this.team === 'blue' ? BLUE_FLAG_POS : RED_FLAG_POS;
+    const enemy = this.team === 'blue' ? RED_FLAG_POS : BLUE_FLAG_POS;
+    const towardEnemy = enemy.z > home.z ? 1 : -1;
+    const approach = { x: home.x, y: GROUND_LEVEL + 1.6, z: home.z + towardEnemy * 60 };
+    let best: Position | null = null;
+    let bestScore = -Infinity;
+    for (const dz of [10, 13, 16, 19]) {
+      for (const dx of [-14, -9, -4, 0, 4, 9, 14]) {
+        const x = Math.round(home.x + dx + this.laneSeed * 4);
+        const z = Math.round(home.z + towardEnemy * dz);
+        if (isWorkshopProtectedCell(x, z)) continue;
+        const neighbors = [[-1, 0], [1, 0], [0, -1], [0, 1], [-1, -1], [1, 1], [-1, 1], [1, -1]]
+          .map(([ox, oz]) => ctx.world.getGroundHeight(x + ox, z + oz));
+        const spread = Math.max(...neighbors) - Math.min(...neighbors);
+        if (spread > 2) continue;
+        const y = ctx.world.getGroundHeight(x, z);
+        // Cover is only worth building where it can shoot the approach.
+        const seesApproach = ctx.canSee({ x: x + 0.5, y: y + 1.6, z: z + 0.5 }, approach);
+        const score =
+          (seesApproach ? 4 : 0) +
+          (spread === 0 ? 2 : spread === 1 ? 1 : 0) -
+          Math.abs(dz - 14) * 0.2;
+        if (score > bestScore) {
+          bestScore = score;
+          best = { x, y, z };
+        }
+      }
+    }
+    // Nothing level enough nearby: pick the standard stand-off anyway; the
+    // structure planner still refuses ground it cannot wall.
+    return best ?? {
+      x: Math.round(home.x + this.laneSeed * 8),
+      y: GROUND_LEVEL,
+      z: Math.round(home.z + towardEnemy * 14),
+    };
+  }
+
+  /**
    * Emplace a gun for the team, angled at the enemy base. Bots have no bench,
    * so the server charges the build to the team stock and judges the spot with
    * the same rules a player's ghost gets; candidates walk outward from the
    * firebase because rough ground is the usual refusal.
    */
-  tryGunBuild(ctx: BotContext, center: { x: number; z: number }, t: number): boolean {
+  tryGunBuild(
+    ctx: BotContext,
+    center: { x: number; z: number },
+    t: number,
+    purpose: 'front' | 'base' = 'front',
+  ): boolean {
     if (!ctx.placeEmplacement || !this.engineer) return false;
     if (t - this.lastGunAt < GUN_BUILD_COOLDOWN) return false;
-    const kind = this.chooseEmplacementKind(ctx);
-    if (!kind) return false;
+    const kind = this.chooseEmplacementKind(ctx, purpose);
+    if (!kind) {
+      // A base engineer that cannot afford a gun has a job to do: mine the
+      // bench's stockpile instead of standing at an unarmed position. Mining
+      // buys stock, not slots, so a nest the team is already at its limit for
+      // is not a supply job.
+      if (purpose === 'base' && this.baseEngineer && ctx.teamStock) {
+        const nestSlot = ctx.emplacementSlotFree ? ctx.emplacementSlotFree(this, 'mgNest') : true;
+        this.benchSupplyDue = nestSlot && ctx.teamStock() < EMPLACEMENTS.mgNest.cost;
+      }
+      return false;
+    }
     this.lastGunAt = t;
 
     const enemyFlag = this.team === 'blue' ? RED_FLAG_POS : BLUE_FLAG_POS;
@@ -1590,16 +1794,27 @@ export class ServerBot extends ServerPlayer {
    * is considered, and a kind the team has none of yet is preferred, so a
    * squad actually fields every blueprint instead of stacking nests.
    */
-  private chooseEmplacementKind(ctx: BotContext): string | null {
+  private chooseEmplacementKind(ctx: BotContext, purpose: 'front' | 'base' = 'front'): string | null {
     const options = ctx.availableEmplacements?.(this);
     // No server feed (standalone bots / unit contexts): the classic nest.
     if (!options) return 'mgNest';
     if (options.length === 0) return null;
-    // Support engineers hold a fixed post, so they favour what keeps it alive;
-    // forward engineers pushing a firebase favour the heavy guns.
-    const weights: Record<string, number> = this.role === 'support'
-      ? { mgNest: 2.4, cannon: 1.2, mortar: 1.1, spottingPost: 1.1, supplyCrate: 0.9 }
-      : { mgNest: 1.2, cannon: 1.5, mortar: 1.4, spottingPost: 0.7, supplyCrate: 0.8 };
+    // Base work is a garrison: a belt-fed nest is what a defending position
+    // needs, with a spotting post for early warning. Take the nest whenever the
+    // team can pay for one and has a slot, instead of rolling the catalogue
+    // into a mortar at a position that enemies walk up to. While the nest is
+    // unaffordable, hold out for the supply run rather than spending the little
+    // stock there is on something else (measured: a poor bench bought two
+    // supply crates at the stand and never armed it).
+    if (purpose === 'base') {
+      if (options.some((option) => option.kind === 'mgNest')) return 'mgNest';
+      if (ctx.teamStock && ctx.teamStock() < EMPLACEMENTS.mgNest.cost) return null;
+    }
+    const weights: Record<string, number> = purpose === 'base'
+      ? { mgNest: 4, spottingPost: 1.8, cannon: 1, mortar: 0.5, supplyCrate: 0.7 }
+      : this.role === 'support'
+        ? { mgNest: 2.4, cannon: 1.2, mortar: 1.1, spottingPost: 1.1, supplyCrate: 0.9 }
+        : { mgNest: 1.2, cannon: 1.5, mortar: 1.4, spottingPost: 0.7, supplyCrate: 0.8 };
     let total = 0;
     const scored = options.map((option) => {
       const base = weights[option.kind] ?? 1;
@@ -1628,9 +1843,10 @@ export class ServerBot extends ServerPlayer {
     center: { x: number; z: number },
     towardEnemy: number,
     forced?: StructureKind,
+    preferred?: StructureKind[],
   ): { kind: StructureKind; cells: TrenchCell[]; dig: TrenchCell[] } | null {
     const budget = this.remainingBlocks;
-    const kinds = forced ? [forced] : ServerBot.STRUCTURE_KINDS;
+    const kinds = forced ? [forced] : preferred ?? ServerBot.STRUCTURE_KINDS;
     const options: Array<{ kind: StructureKind; cells: TrenchCell[]; dig: TrenchCell[] }> = [];
     for (const kind of kinds) {
       const cells = this.planStructure(ctx, kind, center, towardEnemy);
@@ -1643,6 +1859,9 @@ export class ServerBot extends ServerPlayer {
       options.push({ kind, cells, dig });
     }
     if (options.length === 0) return null;
+    // An ordered preference (base work) takes the strongest cover the ground
+    // supports; the generic pool stays random so a squad fields variety.
+    if (preferred && !forced) return options[0];
     return options[Math.floor(Math.random() * options.length)];
   }
 
@@ -2044,6 +2263,14 @@ export class ServerBot extends ServerPlayer {
     this.digPlan = null;
     this.trenchCenter = null;
     const enemyFlag = this.team === 'blue' ? RED_FLAG_POS : BLUE_FLAG_POS;
+
+    // The base plan continues on its own: a finished position gets its second
+    // firing cell or its gun instead of the generic post flow. A started
+    // structure leaves the bot in TRENCH, so stop before the annex logic.
+    if (this.baseEngineer && this.baseStage > 0 && this.baseStage < 3) {
+      this.startBaseWork(ctx, t);
+      if (this.botState === 'TRENCH') return;
+    }
 
     // A support engineer's job is a position, not a single wall. When the
     // first structure is finished and the site is quiet, add an annex 10m to

@@ -180,3 +180,301 @@ test('structuresStarted counts plans from startStructure and doBuild', () => {
   assert.strictEqual(bot.structuresStarted.trench, 2, 'both paths should count the trench');
   assert.strictEqual(bot.lastStructureKind, 'trench');
 });
+
+// ---------------- Base engineer ----------------
+// One of each team's two engineers likes engineering for its own base: it
+// fortifies the home approach with real cover and a gun before it moves out,
+// and it mines stock for the bench when the gun is unaffordable.
+
+test('one of each team\'s engineers pins the base job', () => {
+  const game = new ServerGame();
+  for (const team of ['blue', 'red']) {
+    const engineers = [...game.players.values()].filter(
+      (p) => p.isBotFlag && p.team === team && p.isEngineer,
+    );
+    assert.strictEqual(engineers.length, 2, `${team} keeps two engineers`);
+    assert.strictEqual(
+      engineers.filter((p) => p.isBaseEngineer).length,
+      1,
+      `${team} should pin exactly one base engineer`,
+    );
+    assert.strictEqual(engineers[0].isBaseEngineer, true, 'the first engineer digs the home position');
+    assert.strictEqual(engineers[1].isBaseEngineer, false, 'the second keeps the forward job');
+  }
+});
+
+test('a base engineer builds cover on the home approach before it attacks', () => {
+  const home = types.BLUE_FLAG_POS;
+  const bot = new ServerBot(
+    'base-work-test', { x: home.x, y: GROUND, z: home.z + 10 },
+    'blue', 'Garrison', true, false, 'assault', true,
+  );
+  bot.lastTrenchAt = -100;
+  const ctx = mockCtx();
+  let t = 0;
+  for (let i = 0; i < 600 && totalStarts(bot) === 0; i++) {
+    t += 1 / 20;
+    ctx.serverTime = t;
+    bot.botUpdate(1 / 20, ctx);
+  }
+
+  assert.strictEqual(totalStarts(bot), 1, 'the base job starts a structure');
+  assert.strictEqual(bot.botState, 'TRENCH', 'and stands in it while it goes up');
+  assert.ok(bot.lastStructure, 'a structure kind is recorded');
+  assert.ok(
+    ['bunker-ports', 'bunker', 'l-trench', 'trench'].includes(bot.lastStructure),
+    `defensive cover, not a shed (${bot.lastStructure})`,
+  );
+  assert.ok(bot.basePost, 'the base post is remembered for the gun');
+  assert.ok(bot.basePost.z > home.z, 'the position faces the enemy side of the stand');
+  assert.ok(
+    Math.hypot(bot.basePost.x - home.x, bot.basePost.z - home.z) >= 9,
+    'far enough out that the flag itself stays reachable',
+  );
+});
+
+test('base work prefers the strongest cover the ground supports', () => {
+  const bot = botAt(0, 0, true);
+  const ctx = mockCtx();
+  bot.startStructure(ctx, undefined, { x: 0, z: 0 }, ['bunker-ports', 'bunker', 'l-trench', 'trench']);
+  assert.strictEqual(bot.lastStructureKind, 'bunker-ports', 'flat ground takes the firing-port bunker');
+});
+
+test('an unpayable gun sends the base engineer for bench stock', () => {
+  const game = new ServerGame();
+  const bot = [...game.players.values()].find((p) => p.team === 'blue' && p.isBaseEngineer);
+  assert.ok(bot, 'a base engineer is on the roster');
+
+  const ctx = {
+    world: game.world,
+    serverTime: 100,
+    targets: [],
+    friendlyDroppedFlagPos: null,
+    canSee: () => true,
+    fireWeapon: () => {},
+    buildBlock: () => {},
+    placeEmplacement: () => false,
+    availableEmplacements: () => [],
+    teamStock: () => 10,
+  };
+  assert.strictEqual(bot.tryGunBuild(ctx, { x: 0, z: 0 }, 100, 'base'), false, 'no gun is placed');
+  assert.strictEqual(bot.wantsBenchSupply, true, 'the position asks for a supply trip');
+
+  // A stocked bench is not a reason to walk off and mine.
+  ctx.teamStock = () => 200;
+  bot.noteBenchSupplyDelivered();
+  assert.strictEqual(bot.tryGunBuild(ctx, { x: 0, z: 0 }, 200, 'base'), false);
+  assert.strictEqual(bot.wantsBenchSupply, false, 'a stocked bench clears the request');
+});
+
+test('the supply trip hands the base engineer to the workshop task', () => {
+  const game = new ServerGame();
+  game.workshopIncomeRate = 0;
+  for (const id of [...game.players.keys()]) game.removeBot(id);
+  const engineerId = game.addBot('blue', 'Garrison');
+  const engineer = game.players.get(engineerId);
+  assert.ok(engineer.isEngineer && engineer.isBaseEngineer, 'the first bot is the base engineer');
+
+  game.workshopStock.blue = 0;
+  engineer.benchSupplyDue = true;
+  const workshop = types.WORKSHOP_CENTERS.blue;
+  engineer.position = {
+    x: workshop.x,
+    y: game.world.getGroundHeight(workshop.x, workshop.z),
+    z: workshop.z + 9,
+  };
+  game.update(0.05);
+  assert.ok(game.botLogisticsTasks.has(engineerId), 'the engineer is given the mining task');
+
+  for (let i = 0; i < 2400 && game.botLogisticsTasks.has(engineerId); i++) game.update(0.05);
+  assert.ok(game.workshopStock.blue > 0, 'mined blocks are deposited at the workshop');
+  assert.strictEqual(game.botLogisticsTasks.has(engineerId), false, 'the trip finishes');
+  assert.strictEqual(engineer.benchSupplyDue, false, 'and the request is cleared');
+  assert.strictEqual(engineer.benchSupplies, 1, 'the trip is counted for the match report');
+});
+
+test('a supply trip that never reaches the bench is not counted', () => {
+  const game = new ServerGame();
+  game.workshopIncomeRate = 0;
+  for (const id of [...game.players.keys()]) game.removeBot(id);
+  const engineerId = game.addBot('blue', 'Garrison');
+  const engineer = game.players.get(engineerId);
+  game.workshopStock.blue = 0;
+  engineer.benchSupplyDue = true;
+  const workshop = types.WORKSHOP_CENTERS.blue;
+  engineer.position = {
+    x: workshop.x,
+    y: game.world.getGroundHeight(workshop.x, workshop.z),
+    z: workshop.z + 9,
+  };
+  game.update(0.05);
+  assert.ok(game.botLogisticsTasks.has(engineerId), 'the engineer takes a supply task');
+
+  // The stock recovers before the trip delivers: the task is retired, but it
+  // was not a delivery and must not be reported as one.
+  game.workshopStock.blue = 200;
+  game.update(0.05);
+  assert.strictEqual(game.botLogisticsTasks.has(engineerId), false, 'the task ends');
+  assert.strictEqual(engineer.benchSupplies, 0, 'a cancelled trip is not a delivery');
+  assert.strictEqual(game.workshopStock.blue, 200, 'and nothing was deposited');
+});
+
+test('a gun blocked only by its team limit does not send the engineer mining', () => {
+  const bot = new ServerBot(
+    'limit-test', { x: 0, y: GROUND, z: 0 }, 'blue', 'Sapper', true, false, 'assault', true,
+  );
+  const ctx = {
+    ...mockCtx(),
+    placeEmplacement: () => false,
+    availableEmplacements: () => [],
+    teamStock: () => 10,
+    emplacementSlotFree: () => false,
+  };
+  assert.strictEqual(bot.tryGunBuild(ctx, { x: 0, z: 0 }, 100, 'base'), false, 'no gun is placed');
+  assert.strictEqual(bot.wantsBenchSupply, false, 'mining cannot free a slot, so no trip is asked for');
+
+  // The same poor stock with a nest slot free is a real supply job.
+  ctx.emplacementSlotFree = () => true;
+  bot.tryGunBuild(ctx, { x: 0, z: 0 }, 200, 'base');
+  assert.strictEqual(bot.wantsBenchSupply, true, 'a stock-limited nest still asks for the trip');
+});
+
+test('an idle base engineer in TRENCH still takes the supply trip', () => {
+  const bot = new ServerBot(
+    'trench-supply', { x: 0, y: GROUND, z: types.BLUE_FLAG_POS.z + 12 },
+    'blue', 'Sapper', true, false, 'assault', true,
+  );
+  bot.benchSupplyDue = true;
+  bot.botState = 'TRENCH';
+  assert.strictEqual(bot.wantsBenchSupply, true, 'the dig is finished, so the trip may start');
+  bot.trenchPlan = [{ x: 0, y: GROUND, z: 0, type: 4 }];
+  assert.strictEqual(bot.wantsBenchSupply, false, 'mid-dig it finishes the wall first');
+});
+
+test('the server hands the trip to a base engineer standing in TRENCH', () => {
+  const game = new ServerGame();
+  game.workshopIncomeRate = 0;
+  for (const id of [...game.players.keys()]) game.removeBot(id);
+  const engineerId = game.addBot('blue', 'Garrison');
+  const engineer = game.players.get(engineerId);
+  game.workshopStock.blue = 0;
+  engineer.benchSupplyDue = true;
+  engineer.botState = 'TRENCH';
+  const workshop = types.WORKSHOP_CENTERS.blue;
+  engineer.position = {
+    x: workshop.x,
+    y: game.world.getGroundHeight(workshop.x, workshop.z),
+    z: workshop.z + 9,
+  };
+  game.update(0.05);
+  assert.ok(game.botLogisticsTasks.has(engineerId), 'the idle digger is given the supply task');
+});
+
+test('the base engineer is not pinned to the garrison role', () => {
+  const game = new ServerGame();
+  for (const id of [...game.players.keys()]) game.removeBot(id);
+  const roles = [];
+  for (let i = 0; i < 20; i++) {
+    const id = game.addBot('blue', `Sapper ${i}`);
+    const bot = game.players.get(id);
+    assert.ok(bot.isBaseEngineer, 'the first engineer of a team is the base engineer');
+    roles.push(bot.roleName);
+    game.removeBot(id);
+  }
+  assert.ok(roles.includes('assault'), 'a base engineer can roll assault and join the wave');
+});
+
+test('an assault base engineer moves out once its position is built', () => {
+  const world = new ServerWorld();
+  const ctx = ctxFor(world);
+  const home = types.BLUE_FLAG_POS;
+  const bot = new ServerBot(
+    'base-wave-test', { x: home.x, y: GROUND, z: home.z + 12 },
+    'blue', 'Sapper', true, false, 'assault', true,
+  );
+  bot.baseStage = 3;
+  bot.basePost = { x: home.x, y: GROUND, z: home.z + 14 };
+  bot.botUpdate(0.05, ctx);
+  assert.strictEqual(bot.botState, 'GRABFLAG', 'the built position hands it back to its role');
+
+  const startZ = bot.position.z;
+  for (let i = 0; i < 240; i++) {
+    ctx.serverTime += 0.05;
+    bot.botUpdate(0.05, ctx);
+  }
+  assert.ok(
+    bot.position.z > startZ + 3,
+    `and it closes on the enemy stand instead of holding home (z ${bot.position.z.toFixed(1)})`,
+  );
+});
+
+test("a dedicated miner's delivery is not counted as the engineer's trip", () => {
+  const game = new ServerGame();
+  game.workshopIncomeRate = 0;
+  for (const id of [...game.players.keys()]) game.removeBot(id);
+  game.addBot('blue', 'Garrison');
+  game.addBot('blue', 'Garrison two');
+  const minerId = game.addBot('blue', 'Logistics');
+  const miner = game.players.get(minerId);
+  assert.ok(miner.isLogistics && !miner.isEngineer, 'the third bot is a dedicated miner');
+
+  game.workshopStock.blue = 0;
+  const workshop = types.WORKSHOP_CENTERS.blue;
+  miner.position = {
+    x: workshop.x,
+    y: game.world.getGroundHeight(workshop.x, workshop.z),
+    z: workshop.z + 9,
+  };
+  for (let i = 0; i < 2400 && game.workshopStock.blue === 0; i++) game.update(0.05);
+  assert.ok(game.workshopStock.blue > 0, 'the miner delivers its blocks');
+  assert.strictEqual(miner.benchSupplies, 0, 'the miner run is not a bench trip');
+});
+
+test('a base engineer walks home instead of pushing the enemy flag', () => {
+  const world = new ServerWorld();
+  const ctx = ctxFor(world);
+  const home = types.BLUE_FLAG_POS;
+  // Start on the enemy side of our own stand: walking home means decreasing z,
+  // while the generic advance would keep pushing toward the enemy flag.
+  const bot = new ServerBot(
+    'walk-home-test', { x: home.x, y: GROUND, z: home.z + 120 },
+    'blue', 'Garrison', true, false, 'assault', true,
+  );
+  bot.chooseObjective(ctx, 5, types.RED_FLAG_POS);
+  assert.strictEqual(bot.stateName, 'ADVANCE', 'it heads for the site');
+  const startZ = bot.position.z;
+  for (let t = 5.05; t < 9; t += 0.05) {
+    ctx.serverTime = t;
+    bot.botUpdate(0.05, ctx);
+  }
+  assert.ok(bot.position.z < startZ - 2, `it closes on its own stand (z ${startZ.toFixed(1)} -> ${bot.position.z.toFixed(1)})`);
+});
+
+test('the base position arms itself with a nest, not a random heavy gun', () => {
+  const game = new ServerGame();
+  const bot = [...game.players.values()].find((p) => p.team === 'blue' && p.isBaseEngineer);
+  const options = [
+    { kind: 'mortar', standing: 0 },
+    { kind: 'cannon', standing: 0 },
+    { kind: 'mgNest', standing: 1 },
+  ];
+  const ctx = { availableEmplacements: () => options, teamStock: () => 200 };
+  for (let i = 0; i < 20; i++) {
+    assert.strictEqual(bot.chooseEmplacementKind(ctx, 'base'), 'mgNest', 'the garrison takes the belt-fed nest');
+  }
+});
+
+test('a poor bench buys no crate at the base position', () => {
+  const game = new ServerGame();
+  const bot = [...game.players.values()].find((p) => p.team === 'blue' && p.isBaseEngineer);
+  const ctx = {
+    availableEmplacements: () => [{ kind: 'supplyCrate', standing: 0 }],
+    teamStock: () => 20,
+  };
+  assert.strictEqual(bot.chooseEmplacementKind(ctx, 'base'), null, 'hold the stock for the nest');
+  ctx.teamStock = () => 200;
+  assert.strictEqual(
+    bot.chooseEmplacementKind(ctx, 'base'), 'supplyCrate',
+    'a nest already at its limit still allows a support gun',
+  );
+});

@@ -250,7 +250,33 @@ makes the first two bots on each team engineers, and gives a newly spawned bot t
 engineer flag whenever its team has fewer than two. Only those engineers start the
 assault/support firebases (panic cover remains universal), so the squad still
 fights while the engineers prepare cover. Standalone/test bots fall back to a
-deterministic id hash when no engineer flag is supplied.
+deterministic id hash when no engineer flag is supplied. Of the two engineers,
+the second is pinned to `support` — the garrison that keeps a defend post for
+the forward gun — while the base engineer uses the ordinary role hash, so it can
+roll `assault` and join the wave when its position is finished.
+
+**One engineer per team is the base engineer.** The first engineer a team gets
+(`engineerCount === 0` in `addBot`, not a random draw) fortifies its own stand
+before it joins the wave, so a match sometimes has a bot that would rather
+engineer than attack. Its work is a staged job (`baseStage`): a firing-port
+bunker on the enemy-facing side of the home flag, a second position ~9m to the
+side, then an MG nest (or spotting post) behind the walls; only then does it
+return to its role (assault → `GRABFLAG`, support → `DEFEND`). `chooseBasePost`
+scores spots 10–19m out by flatness, clear line of sight to the midfield
+approach and stand-off distance, and `startBaseWork` passes an ordered
+preference (`bunker-ports`, `bunker`, `l-trench`, `trench`) so the ground gets
+the strongest cover it supports instead of a random plan. `doAdvance` walks it
+home while `baseStage < 3` (the generic advance would otherwise retarget it at
+the enemy stand). Base guns take the defensive pick — a nest whenever the team
+can pay for one and has a slot, otherwise the base weights (mgNest 4, spotting
+post 1.8, cannon 1, mortar 0.5, crate 0.7). When
+`tryGunBuild(..., 'base')` finds nothing affordable and the bench is short of
+an MG nest, the bot raises `benchSupplyDue`; the next
+`assignBotLogisticsTasks` pass hands it the mining task ahead of the dedicated
+miners. A dig with blocks left to place is finished first, and a nest the team
+is already at its limit for is not a supply job (mining buys stock, not slots).
+Only a trip that actually deposits stock clears the flag and counts
+(`benchSupplies`); a cancelled run leaves the request standing.
 
 Bots build the whole hardware catalogue, not just the MG nest. `BotContext`
 carries `availableEmplacements` — the kinds the team can still pay for and is
@@ -288,7 +314,8 @@ unchanged, so treat the arrival gain as modest evidence, not proof).
 - **`ENGAGE`** — strafe & shoot visible enemies (LOS raycast checks, aim error, combat reaction throttle). Kites while reloading (`breakContact()`) and drops panic cover below 60% HP under fire.
 - **`FLANK`** — swing wide around the enemy line before pushing in.
 - **`CAMP`** — hold a spot, crouch, pre-aim common lanes, snipe on sight.
-- **`ADVANCE`** — push toward the enemy half along lane offsets.
+- **`ADVANCE`** — push toward the enemy half along lane offsets; a base engineer
+  with `baseStage < 3` walks its own stand instead of the enemy flag.
 - **`GRABFLAG`** — navigate to the enemy flag and take it (server validates pickup at radius 7.0).
 - **`RETURN`** — carry the flag home: jinks every `CARRIER_JINK_SECONDS` toward a
   waypoint scored by terrain cover from the nearest threat, and walls off
@@ -299,13 +326,15 @@ unchanged, so treat the arrival gain as modest evidence, not proof).
   is the one place a chaser never is. Carriers jink and screen on a ~1.7s beat,
   fire back to 45m on the move, and never drop cover in their own lane.
 - **`DEFEND`** — support holds its post, faces the approach, and chases a carrier
-  heading for our flag; an engineer builds the post's main structure and annex.
+  heading for our flag; an engineer builds the post's main structure and annex,
+  and a base engineer's post gun takes the defensive pick.
 - **`BUILD`** — bastion + ramp near the enemy base (respects `canBuild()` + entity clearance).
 - **`TRENCH`** — dig one structure from the defensive pool **between the bot
   and the enemy** (one cell every other tick). An assault engineer may dig one
   forward firebase 40-95m short of the stand; a support engineer digs its main
-  position, then a side annex 10m away when the site is quiet. Non-engineers
-  keep attacking or holding the post.
+  position, then a side annex 10m away when the site is quiet. The base engineer
+  digs its own staged home position instead (see above). Non-engineers keep
+  attacking or holding the post.
 - **`RETREAT`** — fall back on low HP or a close-range beating. A dry magazine is
   **not** a retreat: bots reload and keep moving.
 

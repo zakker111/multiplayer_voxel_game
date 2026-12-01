@@ -6,6 +6,21 @@ export interface AudioSettings {
 
 const AUDIO_SETTINGS_KEY = 'voxel-fps.audio-settings';
 
+/** A wreck coming down carries much further than a rifle shot, but not across
+ *  the whole map: the boom is linear-faded to nothing at this range. */
+const COLLAPSE_AUDIBLE_DISTANCE = 150;
+
+/** The abandoned jeep's fuse only has to reach someone close enough to walk
+ *  back and save it. */
+const SCUTTLE_HISS_AUDIBLE_DISTANCE = 60;
+
+/** Linear falloff shared by world-positioned sounds: full volume at the
+ *  listener, silent at and past `maxDistance`. Gunshots already fade this way. */
+export function distanceGain(distance: number, maxDistance: number): number {
+  if (!Number.isFinite(distance) || !(maxDistance > 0)) return 0;
+  return Math.max(0, 1 - Math.max(0, distance) / maxDistance);
+}
+
 function clampVolume(value: number): number {
   if (!Number.isFinite(value)) return 1;
   return Math.min(1, Math.max(0, value));
@@ -139,14 +154,29 @@ export class SoundManager {
     this.enabled = enabled;
   }
 
-  private playTone(frequency: number, duration: number, volume: number = 0.3, type: OscillatorType = 'sine') {
+  /** Route a one-shot into the master gain, panned when a world position put it
+   *  off to one side. Panning is skipped at the centre so the common case stays
+   *  a single extra node. */
+  private connectOutput(node: AudioNode, pan: number): void {
+    if (!this.audioContext || !this.masterGain) return;
+    if (pan === 0) {
+      node.connect(this.masterGain);
+      return;
+    }
+    const panner = this.audioContext.createStereoPanner();
+    panner.pan.value = Math.max(-1, Math.min(1, pan));
+    node.connect(panner);
+    panner.connect(this.masterGain);
+  }
+
+  private playTone(frequency: number, duration: number, volume: number = 0.3, type: OscillatorType = 'sine', pan: number = 0) {
     if (!this.enabled || !this.audioContext) return;
 
     const oscillator = this.audioContext.createOscillator();
     const gainNode = this.audioContext.createGain();
 
     oscillator.connect(gainNode);
-    gainNode.connect(this.masterGain!);
+    this.connectOutput(gainNode, pan);
 
     oscillator.frequency.value = frequency;
     oscillator.type = type;
@@ -158,7 +188,7 @@ export class SoundManager {
     oscillator.stop(this.audioContext.currentTime + duration);
   }
 
-  private playNoise(duration: number, volume: number = 0.3) {
+  private playNoise(duration: number, volume: number = 0.3, pan: number = 0) {
     if (!this.enabled || !this.audioContext) return;
 
     const bufferSize = this.audioContext.sampleRate * duration;
@@ -174,7 +204,39 @@ export class SoundManager {
 
     source.buffer = buffer;
     source.connect(gainNode);
-    gainNode.connect(this.masterGain!);
+    this.connectOutput(gainNode, pan);
+
+    gainNode.gain.setValueAtTime(volume, this.audioContext.currentTime);
+    gainNode.gain.exponentialRampToValueAtTime(0.01, this.audioContext.currentTime + duration);
+
+    source.start();
+  }
+
+  /** A dry, low hiss: noise through a lowpass, so an abandoned jeep's fuse reads
+   *  as escaping pressure rather than a high-frequency spray. */
+  private playHiss(duration: number, volume: number, pan: number) {
+    if (!this.enabled || !this.audioContext) return;
+
+    const bufferSize = Math.max(1, Math.floor(this.audioContext.sampleRate * duration));
+    const buffer = this.audioContext.createBuffer(1, bufferSize, this.audioContext.sampleRate);
+    const data = buffer.getChannelData(0);
+
+    for (let i = 0; i < bufferSize; i++) {
+      data[i] = Math.random() * 2 - 1;
+    }
+
+    const source = this.audioContext.createBufferSource();
+    const filter = this.audioContext.createBiquadFilter();
+    const gainNode = this.audioContext.createGain();
+
+    filter.type = 'lowpass';
+    filter.frequency.value = 620;
+    filter.Q.value = 0.7;
+
+    source.buffer = buffer;
+    source.connect(filter);
+    filter.connect(gainNode);
+    this.connectOutput(gainNode, pan);
 
     gainNode.gain.setValueAtTime(volume, this.audioContext.currentTime);
     gainNode.gain.exponentialRampToValueAtTime(0.01, this.audioContext.currentTime + duration);
@@ -224,6 +286,27 @@ export class SoundManager {
   collapse() {
     this.playNoise(0.5, 0.4);
     this.playTone(100, 0.3, 0.3, 'sawtooth');
+  }
+
+  /** The same collapse heard from a distance: the volume falls off with the
+   *  listener's range, so a scuttle across the map is a distant thud instead of
+   *  a full-volume blast in your ear. */
+  collapseAt(distance: number, pan: number = 0) {
+    const gain = distanceGain(distance, COLLAPSE_AUDIBLE_DISTANCE);
+    if (gain < 0.05) return;
+    this.playNoise(0.5, 0.4 * gain, pan);
+    this.playTone(100, 0.3, 0.3 * gain, 'sawtooth', pan);
+  }
+
+  /** One beat of the scuttle warning: `urgency` runs 0 (the warning just
+   *  started) to 1 (about to blow), raising both the pitch and the level. */
+  scuttleHiss(distance: number, pan: number, urgency: number) {
+    const gain = distanceGain(distance, SCUTTLE_HISS_AUDIBLE_DISTANCE);
+    if (gain < 0.05) return;
+    const clamped = Math.max(0, Math.min(1, urgency));
+    const level = gain * (0.12 + 0.24 * clamped);
+    this.playHiss(0.18 + 0.12 * clamped, level, pan);
+    this.playTone(95 + 55 * clamped, 0.05, level * 0.5, 'square', pan);
   }
 
   jump() {

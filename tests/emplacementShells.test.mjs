@@ -9,7 +9,8 @@ const { ServerGame } = require('../dist/tests/serverGame.cjs');
 const { ServerBot } = require('../dist/tests/serverBot.cjs');
 const {
   emplacementSpec, EMPLACEMENT_SHELL_GRAVITY, CANNON_BLAST_RADIUS, CANNON_BLAST_DAMAGE,
-  MORTAR_BLAST_RADIUS, MANNED_EMPLACEMENTS, EMPLACEMENT_MG_SPREAD, emplacedShotDirection,
+  MORTAR_BLAST_RADIUS, MANNED_EMPLACEMENTS, EMPLACEMENT_MG_SPREAD, EMPLACEMENT_MG_SPREAD_MAX,
+  EMPLACEMENT_ROUND_DAMAGE, emplacementMgSpread, emplacedShotDirection,
   WEAPONS, vehicleSpec, VOXEL_STONE, VOXEL_SHOT_DAMAGE, VOXEL_MAX_DURABILITY,
 } = require('../dist/tests/sharedTypes.cjs');
 const {
@@ -70,7 +71,9 @@ const LANE_ORIGINS = [{ forward: 0.9, up: 1.15 }, { forward: 2.08, up: 1.23 }];
 const laneOpen = (game, spot, target, yaw, range) => {
   const dir = { x: -Math.sin(yaw), z: -Math.cos(yaw) };
   const side = { x: -dir.z, z: dir.x };
-  const edge = Math.tan(EMPLACEMENT_MG_SPREAD) * range;
+  // The widest the cone gets at this range, since the live probe can pick that
+  // half-angle when nothing is nearer than the target.
+  const edge = Math.tan(emplacementMgSpread(range)) * range;
   const samples = [
     { x: target.x, y: target.y + 1.0, z: target.z },
     { x: target.x, y: target.y + 1.55, z: target.z },
@@ -405,8 +408,86 @@ test('a held MG nest trigger fans its rounds instead of drilling one line', () =
   const lanes = new Set(shots.map((shot) => shot.direction.x.toFixed(3)));
   assert.ok(lanes.size > 5, 'the burst covers several lanes');
   for (const shot of shots) {
-    assert.ok(Math.acos(Math.min(1, -shot.direction.z)) < EMPLACEMENT_MG_SPREAD * 1.5, 'every round is inside the cone');
+    assert.ok(Math.acos(Math.min(1, -shot.direction.z)) < EMPLACEMENT_MG_SPREAD_MAX * 1.5, 'every round is inside the cone');
   }
+});
+
+test('the nest cone opens with the distance the burst has to cover', () => {
+  assert.equal(emplacementMgSpread(0), EMPLACEMENT_MG_SPREAD, 'at the muzzle the gun is tight');
+  assert.equal(emplacementMgSpread(110), EMPLACEMENT_MG_SPREAD_MAX, 'at the band edge it is widest');
+  assert.ok(emplacementMgSpread(500) === EMPLACEMENT_MG_SPREAD_MAX, 'past the band it stays clamped');
+  assert.ok(emplacementMgSpread(80) > emplacementMgSpread(20), 'and grows on the way out');
+
+  // The live server has to use the shared curve, not just the muzzle value: aim
+  // the same nest at a body 8m away and at one 88m away and compare the spread
+  // of the tracers the clients actually see.
+  const game = new ServerGame();
+  const lane = findLongLane(game, 88);
+  assert.ok(lane, 'the map has an 88m lane between flat spots');
+  const frames = [];
+  const gunner = join(game, 'blue', frames);
+  const target = join(game, 'red');
+  game.workshopStock.blue = 400;
+  game.handleMessage(gunner.id, { type: 'craftBlueprint', kind: 'mgNest', slot: 0 });
+  game.handleMessage(gunner.id, {
+    type: 'placeEmplacement', kind: 'mgNest', position: { x: lane.x, y: lane.y, z: lane.z }, yaw: lane.yaw, slot: 0,
+  });
+  const gun = [...game.emplacements.values()][0];
+  assert.ok(gun, 'the nest was placed on the lane');
+  gunner.player.position = { ...gun.position };
+  game.handleMessage(gunner.id, { type: 'mountEmplacement', emplacementId: gun.id });
+  game.spawnProtectedUntil.delete(gunner.id);
+  game.spawnProtectedUntil.delete(target.id);
+  gun.yaw = lane.yaw;
+  gun.baseYaw = lane.yaw;
+
+  const forward = { x: -Math.sin(lane.yaw), z: -Math.cos(lane.yaw) };
+  const burstAngle = (range) => {
+    const ground = groundTop(game, gun.position.x + forward.x * range, gun.position.z + forward.z * range);
+    target.player.position = {
+      x: gun.position.x + forward.x * range,
+      y: ground ?? gun.position.y,
+      z: gun.position.z + forward.z * range,
+    };
+    // Never let the sample die mid-burst: a dead body drops out of the probe
+    // and the remaining rounds would be measured against the backstop instead.
+    target.player.hp = 1e6;
+    target.player.maxHp = 1e6;
+    target.player.isDead = false;
+    gun.ammo = emplacementSpec('mgNest').ammo;
+    game.emplacementFireAt.clear();
+    const pitch = Math.atan2(target.player.position.y + 1.0 - (gun.position.y + 1.15), range);
+    gunner.player.rotation = { yaw: lane.yaw, pitch };
+    // Measured from the aim line, whichever way the lane happens to run.
+    const cosPitch = Math.cos(pitch);
+    const aimDir = {
+      x: -Math.sin(lane.yaw) * cosPitch,
+      y: Math.sin(pitch),
+      z: -Math.cos(lane.yaw) * cosPitch,
+    };
+    gunner.frames.length = 0;
+    const originalRandom = Math.random;
+    try {
+      Math.random = mulberry32(0x0bee5 + range);
+      for (let i = 0; i < 30; i++) {
+        game.handleMessage(gunner.id, { type: 'fireEmplacement' });
+        game.world.updateTime(0.1);
+      }
+    } finally {
+      Math.random = originalRandom;
+    }
+    const shots = gunner.frames.filter((f) => f.type === 'playerShot' && f.weapon === 'mgNest');
+    assert.equal(shots.length, 30, 'the gunner hears every round');
+    return Math.max(...shots.map((shot) => Math.acos(Math.min(1,
+      shot.direction.x * aimDir.x + shot.direction.y * aimDir.y + shot.direction.z * aimDir.z,
+    ))));
+  };
+
+  const near = burstAngle(8);
+  const far = burstAngle(88);
+  assert.ok(near < EMPLACEMENT_MG_SPREAD * 1.5, `an 8m burst stays tight (${near.toFixed(4)} rad)`);
+  assert.ok(far > near * 1.4, `an 88m burst opens up (${near.toFixed(4)} -> ${far.toFixed(4)} rad)`);
+  assert.ok(far < EMPLACEMENT_MG_SPREAD_MAX * 1.5, 'but never leaves the widest cone');
 });
 
 test('an 88m burst still kills a 130 HP bot inside the 200-round belt', () => {
@@ -437,7 +518,7 @@ test('an 88m burst still kills a 130 HP bot inside the 200-round belt', () => {
   const belt = emplacementSpec('mgNest').ammo;
   assert.equal(belt, 200, 'a nest belt holds 200 rounds');
   assert.ok(
-    EMPLACEMENT_MG_SPREAD > WEAPONS.rifle.spread * 5,
+    emplacementMgSpread(88) > WEAPONS.rifle.spread * 5,
     'the belt still sprays much wider than a rifle',
   );
 

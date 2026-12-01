@@ -482,6 +482,29 @@ test('a parked jeep nobody has touched explodes after five idle minutes, then it
   assert.equal(game.jeeps.size, 0, 'the wreck is towed away once its time is up');
 });
 
+test('every jeep snapshot carries the idle clock the client warns and hisses from', () => {
+  const { game, id, player, jeep, frames } = parkedJeep();
+  const latest = () => {
+    for (let i = frames.length - 1; i >= 0; i--) {
+      if (frames[i].type !== 'jeepsUpdated') continue;
+      const found = frames[i].jeeps.find(j => j.id === jeep.id);
+      if (found) return found;
+    }
+    return undefined;
+  };
+  game.update(1);
+  assert.equal(latest().idleRemaining, JEEP_IDLE_LIFETIME_SECONDS - 1, 'a parked jeep reports its fuse');
+
+  player.position = { x: jeep.position.x - 3, y: jeep.position.y, z: jeep.position.z };
+  game.handleMessage(id, { type: 'enterJeep', vehicleId: jeep.id });
+  game.update(1);
+  assert.equal(latest().idleRemaining, null, 'a crewed jeep has no fuse');
+
+  game.handleMessage(id, { type: 'exitJeep' });
+  game.update(1);
+  assert.equal(latest().idleRemaining, JEEP_IDLE_LIFETIME_SECONDS - 1, 'the clock restarts from the last occupant');
+});
+
 test('the idle clock starts when the last occupant leaves, and a crewed jeep never explodes', () => {
   const { game, id, player, jeep } = parkedJeep();
   player.position = { x: jeep.position.x - 3, y: jeep.position.y, z: jeep.position.z };

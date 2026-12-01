@@ -130,6 +130,7 @@ import {
   EMPLACEMENT_DISMANTLE_HOLD_GRACE,
   emplacementTeamLimit, AMMO_CACHE_RADIUS, EMPLACEMENT_LABELS,
   EMPLACEMENT_FIRE_INTERVAL, EMPLACEMENT_ROUND_DAMAGE, EMPLACEMENT_MAX_PITCH, emplacedShotDirection,
+  emplacementMgSpread, roundStrikesBody,
   EMPLACEMENT_SHELL_GRAVITY, CANNON_BLAST_RADIUS, CANNON_BLAST_DAMAGE, MORTAR_BLAST_RADIUS, MORTAR_BLAST_DAMAGE,
   type Footprint, type EmplacementSpec, type EmplacementSnapshot, type BlueprintSlots, type BlueprintCounts, type SpotContact,
 } from '../shared/types';
@@ -339,8 +340,15 @@ export class ServerGame {
   readonly botJeepStats = { built: 0, entered: 0, arrived: 0, damagedExits: 0, recoveries: 0, abandoned: 0, humanYields: 0, passengerRides: 0 };
 
   private jeepSnapshots(): JeepSnapshot[] {
-    return [...this.jeeps.values()].map(({ id, kind, team, position, yaw, speed, hp, driverId, passengerId, wreck }) =>
-      ({ id, kind, team, position: { ...position }, yaw, speed, hp, driverId, passengerId, wreck }));
+    return [...this.jeeps.values()].map(({ id, kind, team, position, yaw, speed, hp, driverId, passengerId, wreck, idleSince }) =>
+      ({
+        id, kind, team, position: { ...position }, yaw, speed, hp, driverId, passengerId, wreck,
+        // The idle clock rides along so a client can warn before the scuttle;
+        // it only runs while both seats are empty.
+        idleRemaining: wreck || driverId || passengerId
+          ? null
+          : Math.max(0, JEEP_IDLE_LIFETIME_SECONDS - (this.world.serverTime - idleSince)),
+      }));
   }
 
   private broadcastJeeps(): void {
@@ -657,14 +665,29 @@ export class ServerGame {
       // Bots already carry their ammo; the cache is a human support build.
       if (kind === 'ammoCache') continue;
       if (this.workshopStock[team] < spec.cost) continue;
-      let standing = 0;
-      for (const emplacement of this.emplacements.values()) {
-        if (!emplacement.wreck && emplacement.team === team && emplacement.kind === kind) standing++;
-      }
+      const standing = this.botEmplacementStanding(team, kind);
       if (standing >= emplacementTeamLimit(kind, this.betaDev)) continue;
       options.push({ kind, standing });
     }
     return options;
+  }
+
+  private botEmplacementStanding(team: 'red' | 'blue', kind: EmplacementKind): number {
+    let standing = 0;
+    for (const emplacement of this.emplacements.values()) {
+      if (!emplacement.wreck && emplacement.team === team && emplacement.kind === kind) standing++;
+    }
+    return standing;
+  }
+
+  /** Slot check that ignores stock: mining raises the stock but cannot free a
+   *  team-limit slot, so a base engineer needs to tell the two stalls apart. */
+  private botEmplacementSlotFree(team: 'red' | 'blue', kind: string): boolean {
+    // Bots already carry their ammo; the cache is a human support build.
+    if (kind === 'ammoCache' || !emplacementSpec(kind)) return false;
+    const emplacementKind = kind as EmplacementKind;
+    return this.botEmplacementStanding(team, emplacementKind) <
+      emplacementTeamLimit(emplacementKind, this.betaDev);
   }
 
   /** Bots skip the bench but not the bill: a bot build pays the team stock
@@ -945,6 +968,31 @@ export class ServerGame {
     void pitch; // pitch is read at fire time from the gunner's rotation
   }
 
+  /** Distance an unspread nest round would cover before it meets something: an
+   *  enemy body, a hostile jeep or build, or the ground. The round's cone is
+   *  scaled by it, so a burst aimed across a valley sprays wider than one on a
+   *  target at the muzzle. */
+  private nestEngagementRange(
+    origin: Position,
+    direction: { x: number; y: number; z: number },
+    maxRange: number,
+    emplacement: { position: Position; team: 'red' | 'blue'; gunnerId: string | null },
+  ): number {
+    let range = maxRange;
+    const vehicle = this.hitJeep(origin, direction, range, emplacement.team);
+    if (vehicle) range = vehicle.distance;
+    const structure = this.hitEmplacement(origin, direction, range, emplacement.team);
+    if (structure) range = Math.min(range, structure.distance);
+    for (const [id, target] of this.players) {
+      if (id === emplacement.gunnerId || target.isDead || target.isSpectating || target.team === emplacement.team) continue;
+      const hit = roundStrikesBody(origin, direction, target.position, range);
+      if (hit) range = Math.min(range, hit.distance);
+    }
+    const terrain = this.world.raycast(origin, direction, range);
+    if (terrain) range = Math.min(range, terrain.distance);
+    return range;
+  }
+
   /** Fire one round from the manned nest. Direction comes from the nest's own
    *  yaw and the gunner's pitch, never from the client's ray. */
   private fireEmplacement(playerId: string, target?: unknown): void {
@@ -985,9 +1033,18 @@ export class ServerGame {
     emplacement.ammo -= 1;
     const yaw = emplacement.yaw;
 
-    // Every round walks off the aim line inside the nest's spread cone, so a
-    // held trigger hoses an area instead of drilling one point.
-    const direction = emplacedShotDirection(yaw, pitch);
+    // The cone opens with the distance the burst has to cover: probe the aim
+    // line (no spread) for the nearest thing it would meet, then spray around
+    // that line by the matching half-angle. A held trigger hoses an area
+    // instead of drilling one point, and a close burst stays tight.
+    const aim = emplacedShotDirection(yaw, pitch, 0);
+    const probeOrigin = {
+      x: emplacement.position.x + aim.x * 0.9,
+      y: emplacement.position.y + 1.15,
+      z: emplacement.position.z + aim.z * 0.9,
+    };
+    const engagement = this.nestEngagementRange(probeOrigin, aim, spec.maxRange, emplacement);
+    const direction = emplacedShotDirection(yaw, pitch, emplacementMgSpread(engagement, spec.maxRange));
     const origin = {
       x: emplacement.position.x + direction.x * 0.9,
       y: emplacement.position.y + 1.15,
@@ -1021,21 +1078,9 @@ export class ServerGame {
     let best: { id: string; distance: number; headshot: boolean } | null = null;
     for (const [id, target] of this.players) {
       if (id === playerId || target.isDead || target.isSpectating || target.team === emplacement.team) continue;
-      for (const [height, headshot] of [[1.55, true], [1.0, false]] as const) {
-        const to = {
-          x: target.position.x - origin.x,
-          y: target.position.y + height - origin.y,
-          z: target.position.z - origin.z,
-        };
-        const along = to.x * direction.x + to.y * direction.y + to.z * direction.z;
-        if (along <= 0 || along > limit) continue;
-        const perp = Math.hypot(
-          to.x - direction.x * along,
-          to.y - direction.y * along,
-          to.z - direction.z * along,
-        );
-        if (perp > (headshot ? 0.35 : 0.6)) continue;
-        if (!best || along < best.distance) best = { id, distance: along, headshot };
+      const hit = roundStrikesBody(origin, direction, target.position, limit);
+      if (hit && (!best || hit.distance < best.distance)) {
+        best = { id, distance: hit.distance, headshot: hit.headshot };
       }
     }
 
@@ -2007,15 +2052,22 @@ export class ServerGame {
     // (measured: the workshop sat near empty under a 12v12 roster). Small
     // rosters keep one, so a four-bot team still has a line bot to ride a jeep.
     // Keep logistics assignment separate from the two firebase engineers.
-    // Roles are otherwise hashed per bot (~60% assault), which could give a team
-    // two assault engineers: tryGunBuild only runs from a defend post, so such a
-    // team could go a whole match without an emplacement (measured: bimodal, 0 or
-    // 6+ builds in five minutes). Pin the first engineer to the defensive role.
+    // Roles are otherwise hashed per bot (~60% assault). The base engineer is
+    // left to that hash on purpose: once its position is built it joins the wave
+    // like any other assault bot. The garrison engineer (the second one, which
+    // keeps the old firebase job) is pinned to support: tryGunBuild only runs
+    // from a defend post, and a team with two assault engineers went whole
+    // matches without a forward emplacement (measured: bimodal, 0 or 6+ builds
+    // in five minutes).
     const bot = new ServerBot(
       botId, spawnPos, team, name,
       engineerCount < 2,
       engineerCount >= 2 && logisticsCount < (teamBots.length >= 6 ? 2 : 1),
-      engineerCount === 0 ? 'support' : undefined,
+      engineerCount === 1 ? 'support' : undefined,
+      // The first engineer is the base engineer: it digs the home position
+      // before it moves out. The second keeps the forward/defend job, so every
+      // team has both a garrison and a wave.
+      engineerCount === 0,
     );
     this.players.set(botId, bot);
     this.inventories.set(botId, 0);
@@ -2153,6 +2205,7 @@ export class ServerGame {
       friendlyDroppedFlagPos: null, // filled per-bot below via closure default
       enemyFlagDropPos: null, // filled per-bot in updateBots
       availableEmplacements: (bot) => this.botEmplacementOptions(bot.team),
+      emplacementSlotFree: (bot, kind) => this.botEmplacementSlotFree(bot.team, kind),
       canSee: (from, to) => this.hasLineOfSight(from, to),
       fireWeapon: (bot, target, aimDir, eyeY) => {
         const origin = { x: bot.position.x, y: bot.position.y + eyeY, z: bot.position.z };
@@ -2936,13 +2989,31 @@ export class ServerGame {
     for (const team of ['blue', 'red'] as const) {
       const active = [...this.botLogisticsTasks.keys()].filter(id => this.players.get(id)?.team === team).length;
       if (active >= BOT_LOGISTICS_PER_TEAM || this.workshopStock[team] >= BOT_LOGISTICS_MIN_STOCK) continue;
-      const candidate = [...this.players.values()].find((p): p is ServerBot =>
-        p instanceof ServerBot && p.team === team && p.isLogistics && !p.isDead && !p.isSpectating &&
+      // A dig with blocks left to place must not be pulled off, but a bot
+      // standing in TRENCH/BUILD with no plan left is free: the base engineer
+      // used to idle there until the state timer ran out instead of starting
+      // the supply trip it had just asked for.
+      const free = (p: ServerPlayer) =>
+        p instanceof ServerBot && !p.isDead && !p.isSpectating &&
         !p.carryingFlag && !this.botJeepTasks.has(p.id) && !this.botLogisticsTasks.has(p.id) && !this.jeepOf(p.id) &&
-        !p.stateName.match(/^(TRENCH|BUILD|RETURN|RETREAT|ESCORT)$/),
-      );
+        !((p.stateName === 'TRENCH' || p.stateName === 'BUILD') && p.hasPendingWork) &&
+        !p.stateName.match(/^(RETURN|RETREAT|ESCORT)$/);
+      const teamBots = [...this.players.values()].filter(p => p.team === team);
+      // A base engineer whose gun the bench could not pay for supplies the
+      // stockpile itself, so the trip it asked for happens now instead of
+      // waiting on the dedicated miners' general trickle.
+      const candidate = teamBots.find((p): p is ServerBot => free(p) && (p as ServerBot).wantsBenchSupply)
+        ?? teamBots.find((p): p is ServerBot => free(p) && (p as ServerBot).isLogistics);
       if (candidate) this.botLogisticsTasks.set(candidate.id, { target: null, phase: 'gather', nextMineAt: 0 });
     }
+  }
+
+  /** Close a supply task. Only a run that actually handed stock to the workshop
+   *  counts as a delivery; a cancelled trip leaves the request standing so the
+   *  base engineer can be sent out again. */
+  private endBotLogisticsTask(bot: ServerBot, delivered = false): void {
+    this.botLogisticsTasks.delete(bot.id);
+    if (delivered) bot.noteBenchSupplyDelivered();
   }
 
   private updateBotLogisticsTask(bot: ServerBot, ctx: BotContext): boolean {
@@ -2954,16 +3025,16 @@ export class ServerGame {
     const enemies = ctx.targets.filter(target => !target.isDead && target.team !== bot.team);
     const threat = enemies.some(enemy => Math.hypot(enemy.position.x - bot.position.x, enemy.position.z - bot.position.z) < 18);
     if (this.roundPhase !== 'live' || bot.carryingFlag || threat) {
-      this.botLogisticsTasks.delete(bot.id);
+      this.endBotLogisticsTask(bot);
       return false;
     }
     if (stock >= BOT_LOGISTICS_MIN_STOCK && carried === 0) {
-      this.botLogisticsTasks.delete(bot.id);
+      this.endBotLogisticsTask(bot);
       return false;
     }
     if (carried >= BOT_LOGISTICS_CAPACITY || stock >= BOT_LOGISTICS_MIN_STOCK) task.phase = 'return';
     if (stock >= WORKSHOP_CAPACITY) {
-      this.botLogisticsTasks.delete(bot.id);
+      this.endBotLogisticsTask(bot);
       return false;
     }
     if (task.phase === 'return' && !task.target) task.target = { ...workshop };
@@ -2989,7 +3060,7 @@ export class ServerGame {
           if (distance < bestDistance) { best = { x, y, z }; bestDistance = distance; }
         }
       }
-      if (!best) { this.botLogisticsTasks.delete(bot.id); return false; }
+      if (!best) { this.endBotLogisticsTask(bot); return false; }
       task.target = best;
     }
     const target = task.target;
@@ -3010,15 +3081,16 @@ export class ServerGame {
         return true;
       }
       this.depositableBlocks.set(bot.id, carried);
+      let deposited = 0;
       if (carried > 0) {
-        const deposited = Math.min(carried, WORKSHOP_CAPACITY - this.workshopStock[bot.team]);
+        deposited = Math.min(carried, WORKSHOP_CAPACITY - this.workshopStock[bot.team]);
         if (deposited > 0) {
           this.depositableBlocks.set(bot.id, carried - deposited);
           this.workshopStock[bot.team] += deposited;
           this.broadcastWorkshops();
         }
       }
-      this.botLogisticsTasks.delete(bot.id);
+      this.endBotLogisticsTask(bot, deposited > 0);
       return false;
     }
     if (this.world.serverTime >= task.nextMineAt) {
@@ -3062,6 +3134,9 @@ export class ServerGame {
       const enemyTeam = player.team === 'blue' ? 'red' : 'blue';
       const enemyDrop = this.droppedFlags.find((f) => f.team === enemyTeam);
       ctx.enemyFlagDropPos = enemyDrop ? enemyDrop.position : null;
+      // Per-bot stock view: a base engineer checks whether the bench can pay
+      // for its next gun before it asks for a mining trip.
+      ctx.teamStock = () => this.workshopStock[player.team];
       player.botUpdate(this.tickDt, ctx);
       // Direct movements (strafe, break-contact) bypass the probe list; keep a
       // walking bot from ending a tick inside a vehicle's body.

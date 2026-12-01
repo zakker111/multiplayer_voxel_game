@@ -188,6 +188,11 @@ export interface JeepSnapshot {
   /** Second seat: rides along, cannot steer, and leaves with the jeep. */
   passengerId: string | null;
   wreck: boolean;
+  /** Seconds left before an abandoned jeep scuttles itself. The server computes
+   *  it into every broadcast and the offline client fills the same field, so a
+   *  warning (and its hiss) reads from one place. Null or absent while the clock
+   *  is off: a crewed or wrecked jeep has no fuse. */
+  idleRemaining?: number | null;
 }
 
 /** Blueprints a team holds in slots, by kind. Every one of them will take a
@@ -345,6 +350,11 @@ export const WRECK_LIFETIME_SECONDS = 180;
  *  an unmanned nest is a defensive build, not litter. */
 export const JEEP_IDLE_LIFETIME_SECONDS = 300;
 
+/** How long before it scuttles an abandoned jeep starts warning: its hiss and
+ *  tick run through this last stretch, so whoever left it has time to walk back
+ *  and save it. */
+export const JEEP_SCUTTLE_WARNING_SECONDS = 20;
+
 /** The blueprint bench sits inside the workshop's protected cells (clear of the
  *  jeep pad at x+11), so a bench can never be dug out or built over. */
 export const BENCH_OFFSET = { x: -3, z: 5 } as const;
@@ -429,9 +439,10 @@ export interface EmplacementSpec extends Footprint {
 
 export const EMPLACEMENTS: Record<EmplacementKind, EmplacementSpec> = {
   // Was 90 m. The nest is the belt-fed hose, so it reaches further than it did
-  // while the cannon keeps the longer direct shot: measured with
-  // scripts/measure-mg-nest.mjs, a 130 HP bot drops in ~2 s at 75 m, ~2.6 s at
-  // 100 m and ~4.2 s at this 110 m edge.
+  // while the cannon keeps the longer direct shot. Measured with
+  // scripts/measure-mg-nest.mjs (130 HP bot, cone opening 0.012 -> 0.022 rad):
+  // a burst drops it in ~2.8 s at 75 m, ~3.6 s at 88 m and ~7 s at this 110 m
+  // edge, where the wide cone makes the nest a sustained hose, not a sniper.
   mgNest: { kind: 'mgNest', cost: 70, maxHp: 300, teamLimit: 2, halfWidth: 1.1, halfLength: 1.1, height: 1.6, arc: Math.PI, fireInterval: 0.09, ammo: 200, minRange: 0, maxRange: 110 },
   cannon: { kind: 'cannon', cost: 90, maxHp: 350, teamLimit: 1, halfWidth: 1.2, halfLength: 1.6, height: 1.5, arc: Math.PI / 3, fireInterval: 2.5, ammo: 10, minRange: 8, maxRange: 120 },
   // The mortar out-ranges the cannon on purpose: it is the lobbed area-fire
@@ -585,12 +596,54 @@ export const MORTAR_BLAST_DAMAGE = 90;
 export const EMPLACEMENT_ROUND_DAMAGE = 30;
 /** How far up or down the gunner may tilt the nest, in radians. */
 export const EMPLACEMENT_MAX_PITCH = 0.6;
-/** Half-angle a belt-fed nest walks each round off the aim line. A nest hoses
- *  an area; it is not a precision rifle, so a burst visibly sprays. Measured
- *  through the real fire path at 30/45/60/75/88m (scripts/measure-mg-nest.mjs):
- *  a 0.035 cone spent most of a 200-round belt without a kill past 60m, while
- *  this keeps the hose readable and drops a 130 HP bot in ~2.5s at 88m. */
-export const EMPLACEMENT_MG_SPREAD = 0.016;
+/** Half-angle a belt-fed nest walks each round off the aim line at the muzzle.
+ *  A nest hoses an area; it is not a precision rifle, so a burst visibly
+ *  sprays. */
+export const EMPLACEMENT_MG_SPREAD = 0.012;
+/** The same half-angle at the far end of the nest's band. A burst committed to
+ *  a long shot opens up, so a target across the valley is hosed instead of
+ *  drilled, while a close burst stays tight enough to drop what it is pointed
+ *  at. Measured through the real fire path (scripts/measure-mg-nest.mjs) at
+ *  30/45/60/75/88/110m: at 88 m a 130 HP bot drops in ~3.6 s, at 110 m in ~7 s
+ *  (a full belt still kills there), while 30-45 m is as lethal as before. */
+export const EMPLACEMENT_MG_SPREAD_MAX = 0.022;
+
+/** The cone's half-angle for a round aimed `distance` metres out, capped at the
+ *  nest's band. The spread is the cost of range, not weaker bullets: a round
+ *  that still lands does full EMPLACEMENT_ROUND_DAMAGE. */
+export function emplacementMgSpread(
+  distance: number,
+  maxRange: number = EMPLACEMENTS.mgNest.maxRange,
+): number {
+  const t = Math.max(0, Math.min(1, distance / Math.max(1, maxRange)));
+  return EMPLACEMENT_MG_SPREAD + (EMPLACEMENT_MG_SPREAD_MAX - EMPLACEMENT_MG_SPREAD) * t;
+}
+
+/** Where a straight round first strikes a standing body, or null. Torso (1.0m)
+ *  and head (1.55m) are sampled with a tighter head radius, so a round that
+ *  clips the head counts once. Shared by the live round and by the range probe
+ *  that scales a nest's cone: both must agree on what the round is aimed at. */
+export function roundStrikesBody(
+  origin: { x: number; y: number; z: number },
+  direction: { x: number; y: number; z: number },
+  body: { x: number; y: number; z: number },
+  limit: number,
+): { distance: number; headshot: boolean } | null {
+  let best: { distance: number; headshot: boolean } | null = null;
+  for (const [height, headshot] of [[1.55, true], [1.0, false]] as const) {
+    const to = { x: body.x - origin.x, y: body.y + height - origin.y, z: body.z - origin.z };
+    const along = to.x * direction.x + to.y * direction.y + to.z * direction.z;
+    if (along <= 0 || along > limit) continue;
+    const perp = Math.hypot(
+      to.x - direction.x * along,
+      to.y - direction.y * along,
+      to.z - direction.z * along,
+    );
+    if (perp > (headshot ? 0.35 : 0.6)) continue;
+    if (!best || along < best.distance) best = { distance: along, headshot };
+  }
+  return best;
+}
 
 /** One MG nest round's direction: the aimed line plus a random cone offset.
  *  Shared so a server-run nest sprays exactly like the offline one. */

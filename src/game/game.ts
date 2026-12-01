@@ -27,13 +27,14 @@ import {
   WORKSHOP_REACH, JEEP_ENTER_REACH, BENCH_REACH, benchPosition,
   WORKSHOP_CENTERS, WORKSHOP_CAPACITY, WORKSHOP_TRICKLE_PER_SECOND, CAPTURE_BLOCK_REWARD,
   CAPTURE_ESCAPE_SECONDS,
-  WORLD_HALF, vehicleSpec, WRECK_LIFETIME_SECONDS, JEEP_IDLE_LIFETIME_SECONDS,
+  WORLD_HALF, vehicleSpec, WRECK_LIFETIME_SECONDS, JEEP_IDLE_LIFETIME_SECONDS, JEEP_SCUTTLE_WARNING_SECONDS,
   VOXEL_AIR, VOXEL_DIRT, VOXEL_GRASS, GROUND_LEVEL, WORLD_FLOOR_Y,
   VOXEL_MAX_DURABILITY, VOXEL_SHOT_DAMAGE,
   emplacementSpec, emplacementDismantleRefund, EMPLACEMENTS, EMPLACEMENT_DISMANTLE_SECONDS, type EmplacementKind, type BlueprintSlots, type BlueprintCounts, type EmplacementSnapshot,
   MANNED_EMPLACEMENTS, EMPLACEMENT_MOUNT_REACH, EMPLACEMENT_SHELL_GRAVITY,
   emplacementTeamLimit, emplacementAmmoCap, AMMO_CACHE_RADIUS, EMPLACEMENT_LABELS,
   EMPLACEMENT_USE_REACH, EMPLACEMENT_MAX_PITCH, emplacedShotDirection,
+  emplacementMgSpread, roundStrikesBody,
   CANNON_BLAST_RADIUS, MORTAR_BLAST_RADIUS, CANNON_BLAST_DAMAGE, MORTAR_BLAST_DAMAGE,
   SUPPLY_CRATE_CAPACITY, SUPPLY_CRATE_DRAW, SPOTTING_POST_RADIUS,
   type EmplacementSpec, type Footprint, type SpotContact,
@@ -601,6 +602,9 @@ export class Game {
   private localJeepIdleAt = new Map<string, number>();
   /** Rising smoke over every wreck currently on the map. */
   private wreckSmoke = new Map<string, WreckSmoke>();
+  /** Next beat of each abandoned jeep's pre-scuttle hiss, on the browser clock.
+   *  Keyed by jeep id, so a rescue or a wreck stops the fuse sound at once. */
+  private scuttleHissDue = new Map<string, number>();
   private localJeepSeq = 0;
   private localJeepSync = 0;
   /** Offline Beta builds and their shells, owned by the client like the jeeps. */
@@ -1285,6 +1289,39 @@ export class Game {
     this.wreckSmoke.delete(key);
   }
 
+  /** Where a world event sits relative to the player's ears: the same
+   *  yaw-relative pan the gunshots use, and the distance the volume falls off
+   *  with. */
+  private soundsAt(position: Position): { distance: number; pan: number } {
+    const dx = position.x - this.player.position.x;
+    const dz = position.z - this.player.position.z;
+    return { distance: Math.hypot(dx, dz), pan: Math.sin(Math.atan2(dx, dz) - this.player.yaw) };
+  }
+
+  /** The audible half of the idle rule: through its last seconds an abandoned
+   *  jeep hisses and ticks, faster as the fuse burns down, so a player near it
+   *  can tell it is about to blow. The server sends the remaining clock with
+   *  every jeep snapshot and the offline loop fills the same field, so both
+   *  modes warn from one path. */
+  private updateScuttleWarnings(): void {
+    const now = performance.now() / 1000;
+    const armed = new Set<string>();
+    for (const { state } of this.jeeps.values()) {
+      const remaining = state.idleRemaining;
+      if (state.wreck || remaining === null || remaining === undefined) continue;
+      if (remaining <= 0 || remaining > JEEP_SCUTTLE_WARNING_SECONDS) continue;
+      armed.add(state.id);
+      const due = this.scuttleHissDue.get(state.id);
+      if (due !== undefined && now < due) continue;
+      const urgency = 1 - Math.min(1, remaining / JEEP_SCUTTLE_WARNING_SECONDS);
+      const { distance, pan } = this.soundsAt(state.position);
+      this.sounds.scuttleHiss(distance, pan, urgency);
+      // The beat tightens from about a second to a third as the clock runs out.
+      this.scuttleHissDue.set(state.id, now + 1.1 - 0.7 * urgency);
+    }
+    for (const id of this.scuttleHissDue.keys()) if (!armed.has(id)) this.scuttleHissDue.delete(id);
+  }
+
   private nearestJeep(): JeepSnapshot | null {
     let closest: JeepSnapshot | null = null;
     let distance = JEEP_ENTER_REACH;
@@ -1377,6 +1414,9 @@ export class Game {
     const jeep: JeepSnapshot = {
       id: `local_jeep_${++this.localJeepSeq}`,
       kind: 'jeep', team, position: { x, y, z }, yaw, speed: 0, hp: spec.maxHp, driverId: null, passengerId: null, wreck: false,
+      // Parked empty from the start, so its idle clock runs exactly as the
+      // server broadcasts one.
+      idleRemaining: JEEP_IDLE_LIFETIME_SECONDS,
     };
     this.localJeeps.push(jeep);
     this.applyJeeps(this.localJeeps);
@@ -1522,19 +1562,32 @@ export class Game {
     // defensive build, not litter.
     let idleRemoved = false;
     for (const jeep of [...this.localJeeps]) {
-      if (jeep.wreck) continue;
-      if (jeep.driverId || jeep.passengerId) { this.localJeepIdleAt.set(jeep.id, this.localTime); continue; }
+      if (jeep.wreck) { jeep.idleRemaining = null; continue; }
+      if (jeep.driverId || jeep.passengerId) {
+        this.localJeepIdleAt.set(jeep.id, this.localTime);
+        jeep.idleRemaining = null;
+        continue;
+      }
       const idleAt = this.localJeepIdleAt.get(jeep.id);
-      if (idleAt === undefined) { this.localJeepIdleAt.set(jeep.id, this.localTime); continue; }
+      if (idleAt === undefined) {
+        this.localJeepIdleAt.set(jeep.id, this.localTime);
+        jeep.idleRemaining = JEEP_IDLE_LIFETIME_SECONDS;
+        continue;
+      }
+      // The client mirrors the clock the server broadcasts, so the pre-scuttle
+      // warning and its hiss work offline from the same field.
+      jeep.idleRemaining = Math.max(0, JEEP_IDLE_LIFETIME_SECONDS - (this.localTime - idleAt));
       if (this.localTime - idleAt < JEEP_IDLE_LIFETIME_SECONDS) continue;
       // Online parity: the leftovers explode in place and burn as a wreck; the
       // wreck timer above tows the husk away once its time is up.
       jeep.wreck = true;
       jeep.speed = 0;
+      jeep.idleRemaining = null;
       this.markLocalJeepWreck(jeep);
       this.localJeepIdleAt.delete(jeep.id);
       this.spawnBlast(jeep.position, JEEP_SCUTTLE_BLAST_RADIUS);
-      this.sounds.collapse();
+      const { distance, pan } = this.soundsAt(jeep.position);
+      this.sounds.collapseAt(distance, pan);
       idleRemoved = true;
     }
     if (wreckRemoved || idleRemoved) this.applyJeeps(this.localJeeps);
@@ -2297,8 +2350,18 @@ export class Game {
     }
 
     // A belt-fed nest hoses an area: every round walks off the aim line, so a
-    // burst reads as a spray of tracers and impacts instead of one laser.
-    const direction = emplacedShotDirection(emplacement.yaw, pitch);
+    // burst reads as a spray of tracers and impacts instead of one laser. The
+    // cone opens with the distance the burst has to cover, matched to the same
+    // probe the server uses so an offline nest sprays like an online one.
+    const aim = emplacedShotDirection(emplacement.yaw, pitch, 0);
+    const probeOrigin = new THREE.Vector3(
+      emplacement.position.x + aim.x * 0.9,
+      emplacement.position.y + 1.2,
+      emplacement.position.z + aim.z * 0.9,
+    );
+    const probeDirection = new THREE.Vector3(aim.x, aim.y, aim.z);
+    const engagement = this.nestEngagementRange(probeOrigin, probeDirection, spec.maxRange, emplacement.team);
+    const direction = emplacedShotDirection(emplacement.yaw, pitch, emplacementMgSpread(engagement, spec.maxRange));
     const origin = {
       x: emplacement.position.x + direction.x * 0.9,
       y: emplacement.position.y + 1.2,
@@ -2399,6 +2462,48 @@ export class Game {
     } else {
       this.damageLocalPlayerFromNest(emplacement, damage, best.headshot);
     }
+  }
+
+  /** Distance an unspread nest round would cover before it meets something:
+   *  an enemy body, a hostile jeep or build, or the ground. Mirrors the
+   *  server's probe so the offline cone opens with the same range. */
+  private nestEngagementRange(
+    origin: THREE.Vector3,
+    direction: THREE.Vector3,
+    maxRange: number,
+    team: 'red' | 'blue',
+  ): number {
+    let range = maxRange;
+    const probeBody = (body: { x: number; y: number; z: number }) => {
+      const hit = roundStrikesBody(origin, direction, body, range);
+      if (hit) range = hit.distance;
+    };
+    for (const bot of this.bots) {
+      if (bot.isDead || bot.team === team) continue;
+      probeBody(bot.position);
+    }
+    if (this.playerTeam !== team && !this.player.isDead && !this.isSpectating) probeBody(this.player.position);
+    for (const jeep of this.localJeeps) {
+      if (jeep.wreck || jeep.team === team) continue;
+      const to = {
+        x: jeep.position.x - origin.x,
+        y: jeep.position.y + 1 - origin.y,
+        z: jeep.position.z - origin.z,
+      };
+      const along = to.x * direction.x + to.y * direction.y + to.z * direction.z;
+      if (along <= 0 || along > range) continue;
+      const perp = Math.hypot(
+        to.x - direction.x * along,
+        to.y - direction.y * along,
+        to.z - direction.z * along,
+      );
+      if (perp <= 1.6) range = along;
+    }
+    const build = rayCastBuilds(origin, direction, range, team, this.localEmplacements);
+    if (build) range = Math.min(range, build.distance);
+    const terrain = this.world.raycast(origin, direction, range);
+    if (terrain) range = Math.min(range, terrain.distance);
+    return range;
   }
 
   /** Cannon rounds fly flat and fast; mortar rounds are solved onto `aim` so
@@ -4760,7 +4865,10 @@ export class Game {
     this.networkClient.onMessage('jeepExploded', (msg: any) => {
       if (!msg.position) return;
       this.spawnBlast(msg.position, JEEP_SCUTTLE_BLAST_RADIUS);
-      this.sounds.collapse();
+      // Heard from where the player stands: a scuttle on the far side of the
+      // map is a distant thud, not a blast in their ear.
+      const { distance, pan } = this.soundsAt(msg.position);
+      this.sounds.collapseAt(distance, pan);
     });
     this.networkClient.onMessage('emplacementMessage', (msg: any) => {
       if (typeof msg.message === 'string') this.showBenchMessage(msg.message);
@@ -7357,6 +7465,8 @@ export class Game {
     // Fog ends at 400: anything past it is drawn entirely in fog colour.
     this.world.cull(this.player.camera.position.x, this.player.camera.position.z, WORLD_RENDER_RADIUS);
     for (const smoke of this.wreckSmoke.values()) smoke.update(dt);
+    // An abandoned jeep in its last seconds hisses a warning before it blows.
+    this.updateScuttleWarnings();
 
     // Continuous fire for SMG and tools while holding the LEFT mouse button.
     // Rifle fires exactly once per click (no burst). Right-click never fires —
@@ -9583,6 +9693,7 @@ export class Game {
     this.clearGhost();
     for (const smoke of this.wreckSmoke.values()) smoke.dispose();
     this.wreckSmoke.clear();
+    this.scuttleHissDue.clear();
     if (this.networkClient) {
       this.networkClient.disconnect();
     }

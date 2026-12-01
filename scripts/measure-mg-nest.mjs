@@ -5,10 +5,13 @@ const require = createRequire(import.meta.url);
 process.env.SERVER_BOT_COUNT = '0';
 
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
-const { EMPLACEMENT_MG_SPREAD, emplacementSpec, SPAWN_PROTECTION_SECONDS } = require('../dist/tests/sharedTypes.cjs');
+const { emplacementMgSpread, emplacementSpec, SPAWN_PROTECTION_SECONDS } = require('../dist/tests/sharedTypes.cjs');
 
 const RANGES = (process.env.RANGES || '30,45,60,75,88').split(',').map(Number);
 const TRIALS = Number(process.env.TRIALS || 60);
+// A gunner can hold the trigger until the belt is dry; the default window is
+// shorter than that so the numbers read like a firefight, not a belt dump.
+const MAX_SECONDS = Number(process.env.MAX_SECONDS || 12);
 // Beta bots spawn at 130 HP (players have 100), so the bots are the harder case.
 const TARGET_HP = Number(process.env.TARGET_HP || 130);
 
@@ -66,7 +69,7 @@ const LANE_ORIGINS = [{ forward: 0.9, up: 1.15 }, { forward: 2.08, up: 1.23 }];
 const laneOpen = (nest, target, yaw, range) => {
   const dir = dirAt(yaw);
   const side = { x: -dir.z, z: dir.x };
-  const edge = Math.tan(EMPLACEMENT_MG_SPREAD) * range;
+  const edge = Math.tan(emplacementMgSpread(range)) * range;
   const samples = [
     { x: target.x, y: target.y + 1.0, z: target.z },
     { x: target.x, y: target.y + 1.55, z: target.z },
@@ -106,7 +109,8 @@ for (const allowance of [1.5, 3, 6, 10]) {
   if (laneYaw !== null) break;
 }
 if (laneYaw === null) throw new Error('no clear lane from the nest');
-console.log('lane yaw', laneYaw.toFixed(3), 'spread', EMPLACEMENT_MG_SPREAD, 'targetHp', TARGET_HP);
+console.log('lane yaw', laneYaw.toFixed(3), 'targetHp', TARGET_HP,
+  'spread', RANGES.map((r) => `${r}m:${emplacementMgSpread(r).toFixed(3)}`).join(' '));
 
 gunner.player.position = { ...gun.position };
 game.handleMessage(gunner.id, { type: 'mountEmplacement', emplacementId: gun.id });
@@ -135,7 +139,7 @@ function trial(range) {
 
   let t = 0;
   let killed = false;
-  while (t < 12) {
+  while (t < MAX_SECONDS) {
     // 50 Hz client-ish cadence; the server clamps to the nest's interval.
     game.handleMessage(gunner.id, { type: 'fireEmplacement' });
     if (target.player.isDead) { killed = true; break; }
