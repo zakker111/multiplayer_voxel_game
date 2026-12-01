@@ -184,6 +184,11 @@ prints the shutdown summary.
     (`SERVER_PRIVATE=1`, `MAX_PLAYERS=6`, 10-minute rounds) of exactly what the
     button runs offline, so a fix verified in one is verified in the other.
 
+    The one rule switch that differs is `SERVER_BETA=1` in the dev unit: it turns
+    on the beta rules (four structures per team, the ammo cache, bots with 50
+    blocks), which Dev Mode does not have. Drop that line and restart the unit if
+    you want the two to be identical in rules as well as in code.
+
 For a server that must survive logouts and reboots, use Option 4 (VPS +
 PM2/Nginx); the PM2 boot hook needs root, which is why this option stops at a
 terminal that stays open.
