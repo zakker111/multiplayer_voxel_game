@@ -18,8 +18,13 @@
  * a quiet journal. A failing commit is retried after 15 minutes rather than
  * every minute.
  *
+ * The private dev server runs the same script from its own checkout
+ * (~/voxel-fps-src-dev) against its own runtime (~/voxel-fps-dev), listening on
+ * 3355, so `main` cannot drift between the two servers.
+ *
  * Usage: node scripts/deploy.mjs [--force]
- *   env DEPLOY_SRC, DEPLOY_RUNTIME, DEPLOY_SERVICE, DEPLOY_DASHBOARD
+ *   env DEPLOY_SRC, DEPLOY_RUNTIME, DEPLOY_SERVICE, DEPLOY_DASHBOARD,
+ *       DEPLOY_PORT (health-check port, default 3333), DEPLOY_HEALTH_URL
  */
 
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -33,7 +38,13 @@ const RUNTIME = process.env.DEPLOY_RUNTIME || path.join(HOME, 'voxel-fps');
 const NODE = process.env.DEPLOY_NODE || path.join(RUNTIME, 'runtime', 'node');
 const GIT = process.env.DEPLOY_GIT || 'git';
 const SERVICE = process.env.DEPLOY_SERVICE || 'voxel-fps.service';
-const DASHBOARD = process.env.DEPLOY_DASHBOARD || 'voxel-dashboard.service';
+// An explicitly empty DEPLOY_DASHBOARD means "this runtime has no dashboard",
+// which is how the private dev server is deployed beside the public one.
+const DASHBOARD = 'DEPLOY_DASHBOARD' in process.env
+  ? process.env.DEPLOY_DASHBOARD
+  : 'voxel-dashboard.service';
+const PORT = process.env.DEPLOY_PORT || '3333';
+const HEALTH_URL = process.env.DEPLOY_HEALTH_URL || `http://127.0.0.1:${PORT}/api/health`;
 const STATE = path.join(RUNTIME, 'logs', 'deploy-state.json');
 const BACKOFF_MS = 15 * 60 * 1000;
 const HEALTH_TIMEOUT_MS = 40 * 1000;
@@ -116,7 +127,7 @@ async function healthy(timeoutMs) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
-      const res = await fetch('http://127.0.0.1:3333/api/health', { signal: AbortSignal.timeout(3000) });
+      const res = await fetch(HEALTH_URL, { signal: AbortSignal.timeout(3000) });
       if (res.ok) return true;
     } catch {
       // not up yet
@@ -190,7 +201,7 @@ async function main() {
     if (!(await healthy(HEALTH_TIMEOUT_MS))) {
       throw new Error(`service did not answer /api/health within ${HEALTH_TIMEOUT_MS / 1000}s`);
     }
-    systemctl('restart', DASHBOARD); // pick up any dashboard.mjs change
+    if (DASHBOARD) systemctl('restart', DASHBOARD); // pick up any dashboard.mjs change
 
     writeState({ commit: remote, subject, deployedAt: stamp(), failedCommit: null, failedAt: null });
     log(`${stamp()} deployed ${short} — healthy`);
