@@ -228,6 +228,173 @@ test('an intentional disconnect stays silent and never revives a session', () =>
 });
 
 /**
+ * Booting the arena blocks the main thread for ~50s, so connect()'s 10s
+ * fallback timer runs late with the WebSocket handshake still CONNECTING. The
+ * stream it used to open there registered a second server player beside the
+ * socket that connected a moment later: the roster counted one human twice and
+ * the HUD could read "HTTP SSE" while the socket was carrying the session.
+ * A handshake in progress is not a dead socket.
+ */
+test('a WebSocket still handshaking never opens the SSE fallback', (t) => {
+  let streams = 0;
+
+  class SlowWebSocket {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    constructor(url) {
+      this.url = url;
+      this.readyState = SlowWebSocket.CONNECTING;
+      SlowWebSocket.instance = this;
+    }
+    send() {}
+    close() { this.readyState = 3; }
+  }
+
+  globalThis.window = {
+    location: { protocol: 'http:', host: 'localhost:3000' },
+    setTimeout,
+    clearTimeout,
+  };
+  globalThis.WebSocket = SlowWebSocket;
+  globalThis.EventSource = class {
+    constructor() { streams++; }
+    close() {}
+  };
+  globalThis.fetch = () => Promise.resolve({ ok: true });
+
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const client = new NetworkClient('ws://127.0.0.1:9', 'blue', 'Boot');
+  void client.connect();
+
+  // 10s, 20s, 30s of a handshake that has not finished: still no stream.
+  t.mock.timers.tick(10000);
+  t.mock.timers.tick(10000);
+  t.mock.timers.tick(10000);
+  assert.equal(streams, 0, 'a CONNECTING socket must not be treated as down');
+
+  const socket = SlowWebSocket.instance;
+  socket.readyState = SlowWebSocket.OPEN;
+  socket.onopen?.();
+  socket.onmessage({ data: JSON.stringify({ type: 'init', playerId: 'p1', sessionToken: 'tok-1' }) });
+  assert.equal(client.getTransport(), 'WebSocket');
+  assert.equal(client.isConnected(), true);
+  assert.equal(streams, 0, 'the socket owns the session and needs no fallback');
+
+  client.disconnect();
+  t.mock.timers.reset();
+});
+
+/**
+ * A handshake that never completes must still end in the fallback, or a
+ * restrictive network would leave the client waiting forever. The socket is
+ * closed first, so the stream cannot become a second session beside it.
+ */
+test('a handshake that never completes is closed before the fallback opens', (t) => {
+  let streams = 0;
+
+  class StuckWebSocket {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    constructor() {
+      this.readyState = StuckWebSocket.CONNECTING;
+      StuckWebSocket.instance = this;
+    }
+    send() {}
+    close() { this.readyState = 3; }
+  }
+
+  globalThis.window = {
+    location: { protocol: 'http:', host: 'localhost:3000' },
+    setTimeout,
+    clearTimeout,
+  };
+  globalThis.WebSocket = StuckWebSocket;
+  globalThis.EventSource = class {
+    constructor() { streams++; }
+    close() {}
+  };
+  globalThis.fetch = () => Promise.resolve({ ok: true });
+
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const client = new NetworkClient('ws://127.0.0.1:9', 'blue', 'Stuck');
+  void client.connect();
+
+  for (let i = 0; i < 3; i++) t.mock.timers.tick(10000);
+  assert.equal(streams, 0, 'three polls of a pending handshake are still not a failure');
+
+  t.mock.timers.tick(10000);
+  assert.equal(StuckWebSocket.instance.readyState, 3, 'the dead handshake is closed, not left open');
+  assert.equal(streams, 1, 'the fallback stream takes over once the socket is down');
+
+  client.disconnect();
+  t.mock.timers.reset();
+});
+
+/**
+ * The server counts one player per stream. A stream the socket supersedes must
+ * be closed, or the same human holds two roster slots.
+ */
+test('a socket that takes over closes the fallback stream', () => {
+  let closedStreams = 0;
+  let socketUp = false;
+  const socketSent = [];
+
+  class FlakyWebSocket {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    constructor(url) {
+      if (!socketUp) throw new Error('simulated: no WebSocket server');
+      this.url = url;
+      this.readyState = FlakyWebSocket.OPEN;
+      FlakyWebSocket.instance = this;
+    }
+    send(data) { socketSent.push(JSON.parse(data)); }
+    close() { this.readyState = 3; }
+  }
+
+  class FakeEventSource {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 1;
+      FakeEventSource.instance = this;
+    }
+    close() { closedStreams++; this.readyState = 2; }
+  }
+
+  globalThis.window = {
+    location: { protocol: 'http:', host: 'localhost:3000' },
+    setTimeout,
+    clearTimeout,
+  };
+  globalThis.WebSocket = FlakyWebSocket;
+  globalThis.EventSource = FakeEventSource;
+  globalThis.fetch = () => Promise.resolve({ ok: true });
+
+  const client = new NetworkClient('ws://127.0.0.1:9', 'blue', 'Tester');
+  void client.connect();
+
+  const stream = FakeEventSource.instance;
+  assert.ok(stream, 'with no socket at all the fallback stream opens');
+  stream.onopen();
+  stream.onmessage({ data: JSON.stringify({ type: 'init', playerId: 'sse-1', sessionToken: 'tok-sse' }) });
+  assert.equal(client.getTransport(), 'HTTP SSE');
+
+  // The socket comes back, which is the reconnect path sse.onerror uses.
+  socketUp = true;
+  void client.connect();
+  const socket = FlakyWebSocket.instance;
+  socket.onopen();
+  socket.onmessage({ data: JSON.stringify({ type: 'init', playerId: 'ws-1', sessionToken: 'tok-ws' }) });
+
+  assert.equal(closedStreams, 1, 'the superseded stream is closed, not left beside the socket');
+  assert.equal(client.getTransport(), 'WebSocket', 'the HUD reports the socket');
+  assert.equal(client.isConnected(), true);
+  assert.equal(socketSent.filter((message) => message.type === 'join').length, 1, 'the socket session joins once');
+
+  client.disconnect();
+});
+
+/**
  * When neither transport opens, connect() settles on the local mesh after
  * 3.5s. Leaving before then must cancel that timer too, otherwise the game is
  * told it connected after the player already quit.

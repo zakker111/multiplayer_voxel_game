@@ -224,6 +224,40 @@ export class NetworkClient {
     return this.serverUrl.replace(/^ws/i, 'http').replace(/\/+$/, '');
   }
 
+  /** True while the socket can still carry this session (open or handshaking).
+   *
+   *  A handshake that has not finished is not a dead socket: while the arena
+   *  boots the main thread is blocked ~50s (measured: 21s WebGL context, 28s
+   *  first frame), so the upgrade sits CONNECTING in the browser's network
+   *  service long past a fallback timer's deadline. Falling back then opened an
+   *  SSE stream that registered a SECOND server player beside a socket that
+   *  connected a moment later — two roster entries, one human. */
+  private socketPending(): boolean {
+    const socket = this.ws;
+    // No socket at all is not a pending one: the fallback is the only transport.
+    if (!socket) return false;
+    return socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING;
+  }
+
+  /** Drop a fallback stream that a live socket has superseded.
+   *
+   *  The server registers one player per stream, so a stream left open beside a
+   *  healthy socket was a duplicate session for the same human. Only a
+   *  supersession closes a stream this way: a stream that is *lost* still
+   *  reports its disconnect through sse.onerror. */
+  private closeSseStream(): void {
+    this.sseConnected = false;
+    // Inputs queued for a stream that will never carry them are stale by the
+    // time they could be posted, and the socket is sending live ones.
+    this.queuedMessages = [];
+    if (!this.sse) return;
+    this.sse.onopen = null;
+    this.sse.onmessage = null;
+    this.sse.onerror = null;
+    try { this.sse.close(); } catch { /* already closed */ }
+    this.sse = null;
+  }
+
   getTransport(): string {
     if (this.wsConnected) return 'WebSocket';
     if (this.sseConnected) return 'HTTP SSE';
@@ -252,8 +286,14 @@ export class NetworkClient {
         // whole session: state streamed in while the loading screen told the
         // player the server never answered and the match gave up on them.
         const wasConnected = this.isConnected();
-        if (transportType === 'websocket') this.wsConnected = true;
-        else this.sseConnected = true;
+        if (transportType === 'websocket') {
+          this.wsConnected = true;
+          // The socket owns the session now: a stream opened while it was
+          // handshaking must not stay open as a second server player.
+          if (this.sse || this.sseConnected) this.closeSseStream();
+        } else {
+          this.sseConnected = true;
+        }
         if (!wasConnected) {
           // First real transport of this connect(): it owns the session. A
           // transport that replaces an ended one is a fresh server session and
@@ -290,14 +330,40 @@ export class NetworkClient {
         // brand-new player, and the game looped connect -> join -> leave forever
         // while looking "connected". Only fall back once the socket is really
         // unusable, and give the init frame time to arrive.
-        const wsTimeout = setTimeout(() => {
-          if (this.closedByUser) return;
-          if (this.wsConnected || this.sseConnected) return;
-          // Still open: the 8s init timeout below is what decides a silent socket.
-          if (this.ws && this.ws.readyState === WebSocket.OPEN) return;
-          this.connectSSE(finishConnect);
-        }, 10000);
-        this.connectTimers.push(wsTimeout);
+        // A handshake still in progress is not a failure either. Poll it a
+        // bounded number of times instead of falling back onto it, because
+        // opening the stream beside a CONNECTING socket is what minted the
+        // duplicate session above. A handshake that never completes after those
+        // polls is treated as dead: its handlers are detached, it is closed, and
+        // only then does the fallback stream open.
+        const WS_HANDSHAKE_POLLS = 3;
+        let handshakePolls = 0;
+        let wsTimeout: ReturnType<typeof setTimeout> | null = null;
+        const armWsTimeout = (): void => {
+          wsTimeout = setTimeout(() => {
+            if (this.closedByUser) return;
+            if (this.wsConnected || this.sseConnected) return;
+            // Still open: the 8s init timeout below is what decides a silent socket.
+            if (this.ws && this.ws.readyState === WebSocket.OPEN) return;
+            if (this.ws && this.ws.readyState === WebSocket.CONNECTING) {
+              if (handshakePolls < WS_HANDSHAKE_POLLS) {
+                handshakePolls++;
+                armWsTimeout();
+                return;
+              }
+              const stuck = this.ws;
+              stuck.onopen = null;
+              stuck.onmessage = null;
+              stuck.onclose = null;
+              stuck.onerror = null;
+              try { stuck.close(); } catch { /* already closed */ }
+              this.ws = null;
+            }
+            this.connectSSE(finishConnect);
+          }, 10000);
+          this.connectTimers.push(wsTimeout);
+        };
+        armWsTimeout();
 
         // An accepted upgrade is not a working session: a proxy or a half-open
         // socket can complete the handshake and never deliver the `init` frame.
@@ -315,7 +381,7 @@ export class NetworkClient {
         };
 
         this.ws.onopen = () => {
-          clearTimeout(wsTimeout);
+          if (wsTimeout) clearTimeout(wsTimeout);
           initTimeout = setTimeout(() => failSilentSocket('delivered no init within 8s'), 8000);
           this.connectTimers.push(initTimeout);
         };
@@ -375,12 +441,21 @@ export class NetworkClient {
     // left; it must not revive a session that was deliberately ended.
     if (this.closedByUser) return;
     if (this.sse || this.sseConnected || typeof window === 'undefined') return;
+    // Never open a second session beside a socket that is open or handshaking;
+    // its own close/error handlers call back in once it is really down.
+    if (this.socketPending()) return;
 
     try {
       const sseUrl = `${this.httpBaseUrl()}/api/game/events`;
       this.sse = new EventSource(sseUrl);
 
       this.sse.onopen = () => {
+        // A socket that took the session while this stream was handshaking
+        // outranks it: close the stream instead of keeping two server sessions.
+        if (this.wsConnected) {
+          this.closeSseStream();
+          return;
+        }
         this.sseConnected = true;
         this.disconnectNotified = false;
         this.transport = 'sse';
