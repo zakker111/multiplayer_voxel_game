@@ -12,7 +12,7 @@ import { WebSocketServer, WebSocket } from 'ws';
 // image) would crash before serving anything.
 import { ServerGame, GameConnection } from './src/server/serverGame';
 import { normalizeIp } from './src/server/banStore';
-import { ConnectionLimiter, SessionRateLimiter, TokenBucket } from './src/server/limits';
+import { ConnectionLimiter, ConnectionRateWindow, SessionRateLimiter, TokenBucket } from './src/server/limits';
 import { isOriginAllowed, normalizeAllowedOrigins } from './src/server/originGuard';
 import { TickClock } from './src/server/tickClock';
 import { GAME_VERSION, type ClientMessage } from './src/shared/types';
@@ -66,25 +66,9 @@ async function startServer() {
   const loopHealth = new LoopHealth();
   for (const warning of settingsWarnings) log.warn(warning);
 
+  // Nothing a client needs, and it names the framework for free.
+  app.disable('x-powered-by');
   app.use(express.json());
-
-  // The client is commonly served from a static host (GitHub Pages) while the
-  // game server runs somewhere else, so every /api route must answer CORS — not
-  // just the SSE stream. Without this a browser refuses the join/input/build
-  // POSTs, so the page looked connected while every action was dropped.
-  app.use('/api', (req, res, next) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept');
-    res.setHeader('Access-Control-Max-Age', '600');
-    if (req.method === 'OPTIONS') {
-      res.sendStatus(204);
-      return;
-    }
-    next();
-  });
-
-  const server = http.createServer(app);
 
   // Cross-origin session guard. /api/game/events hands out a session token on
   // open and /api/game/message or the socket then drives the match, so a page on
@@ -97,18 +81,41 @@ async function startServer() {
       ? `origin policy: same-origin + ${ALLOWED_ORIGINS.join(', ')}`
       : 'origin policy: same-origin only (set ALLOWED_ORIGINS for a client on another host)',
   );
+  const originAllowedFor = (req: express.Request): boolean => isOriginAllowed(
+    { origin: req.headers.origin, secFetchSite: req.headers['sec-fetch-site'] },
+    req.headers.host,
+    ALLOWED_ORIGINS,
+  );
   const refuseForeignOrigin = (req: express.Request, res: express.Response): boolean => {
-    const allowed = isOriginAllowed(
-      { origin: req.headers.origin, secFetchSite: req.headers['sec-fetch-site'] },
-      req.headers.host,
-      ALLOWED_ORIGINS,
-    );
-    if (allowed) return false;
+    if (originAllowedFor(req)) return false;
     const seen = req.headers.origin ?? req.headers['sec-fetch-site'] ?? 'unknown';
     log.warn(`cross-origin request refused origin=${seen} path=${req.path}`);
     res.status(403).json({ error: 'Cross-origin game requests are not allowed' });
     return true;
   };
+
+  // CORS is answered per caller rather than with a wildcard. A static client
+  // (the GitHub Pages build) is served from another host, and that host has to be
+  // in ALLOWED_ORIGINS; a third-party page gets no CORS header at all, so it can
+  // neither read /api/status nor post a game message. Requests without an Origin
+  // (scripts, the CLI) are unaffected either way.
+  app.use('/api', (req, res, next) => {
+    const origin = req.headers.origin;
+    if (typeof origin === 'string' && originAllowedFor(req)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept');
+      res.setHeader('Access-Control-Max-Age', '600');
+    }
+    if (req.method === 'OPTIONS') {
+      res.sendStatus(204);
+      return;
+    }
+    next();
+  });
+
+  const server = http.createServer(app);
 
   // Create game instance & WebSocket server
   const game = new ServerGame();
@@ -260,6 +267,12 @@ async function startServer() {
   // Bound the sessions and make teardown run exactly once per session.
   const SSE_MAX_SESSIONS = Number(process.env.SSE_MAX_SESSIONS) || 32;
   const SSE_MAX_PER_IP = Number(process.env.SSE_MAX_PER_IP) || 16;
+  // The caps above bound how many connections stand open at once, not how fast
+  // they are opened and closed. Both transports spend one shared window, so
+  // alternating between them is not a way around the limit.
+  const CONNECT_RATE_MAX = Number(process.env.CONNECT_RATE_MAX) || 10;
+  const CONNECT_RATE_WINDOW_MS = Number(process.env.CONNECT_RATE_WINDOW_MS) || 10_000;
+  const connectRate = new ConnectionRateWindow(CONNECT_RATE_MAX, CONNECT_RATE_WINDOW_MS);
   const sseSessions = new Map<string, { ip: string; res: express.Response }>();
   let lastSseRejectLog = 0;
 
@@ -300,6 +313,14 @@ async function startServer() {
       res.status(403).json({ error: 'Banned' });
       return;
     }
+    // Connection churn: EventSource retries on its own, so a refused stream is
+    // answered with 429 and the client backs off instead of spinning.
+    if (!connectRate.tryAdd(ip)) {
+      log.warn(`SSE rejected ip=${ip} (${CONNECT_RATE_MAX} new streams per ${CONNECT_RATE_WINDOW_MS}ms)`);
+      res.setHeader('Retry-After', String(Math.ceil(CONNECT_RATE_WINDOW_MS / 1000)));
+      res.status(429).json({ error: 'Too many connection attempts — wait a moment' });
+      return;
+    }
 
     let ipSessions = 0;
     for (const session of sseSessions.values()) if (session.ip === ip) ipSessions++;
@@ -318,7 +339,8 @@ async function startServer() {
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
-    res.setHeader('Access-Control-Allow-Origin', '*');
+    // The /api middleware already answered CORS for the callers it accepts; a
+    // wildcard here would have undone that for the stream itself.
     res.flushHeaders?.();
 
     // Send initial keepalive comment to open the stream
@@ -534,6 +556,13 @@ async function startServer() {
       rejectUpgrade(
         '503 Service Unavailable',
         `sockets ${wsLimiter.total}/${WS_MAX_CLIENTS}, this ip ${wsLimiter.countFor(upgradeIp)}/${WS_MAX_PER_IP}`,
+      );
+      return;
+    }
+    if (!connectRate.tryAdd(upgradeIp)) {
+      rejectUpgrade(
+        '429 Too Many Requests',
+        `${CONNECT_RATE_MAX} upgrades per ${CONNECT_RATE_WINDOW_MS}ms, this ip ${connectRate.countFor(upgradeIp)}`,
       );
       return;
     }

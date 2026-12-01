@@ -35,6 +35,7 @@ How to get the game live for developers and playtesters. **Render is the primary
 | `LOG_DEATHS` | `0` | One audit line per death |
 | `BAN_FILE` | `bans.json` | Persistent ban store path |
 | `WS_MAX_CLIENTS` / `WS_MAX_PER_IP` | `64` / `32` | Socket caps (global / per IP) |
+| `CONNECT_RATE_MAX` / `CONNECT_RATE_WINDOW_MS` | `10` / `10000` | New connections per IP inside a sliding window, shared by WS upgrades and SSE streams; stops open/close churn the concurrent caps alone allow |
 | `WS_MSG_RATE` / `WS_MSG_BURST` | `60` / `120` | Message budget: per socket on WebSocket, per session on the HTTP fallback |
 | `SSE_MAX_SESSIONS` / `SSE_MAX_PER_IP` | `32` / `16` | HTTP/SSE fallback caps |
 

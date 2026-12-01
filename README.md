@@ -282,6 +282,7 @@ host's environment (Render/dashboard, `docker compose`, or `export`); a local
 | `WS_MAX_CLIENTS` / `WS_MAX_PER_IP` | `64` / `32` | Global / per-IP WebSocket caps |
 | `WS_MSG_RATE` / `WS_MSG_BURST` | `60` / `120` | Message budget (sustained / burst): per socket on WebSocket, per session on the HTTP fallback |
 | `SSE_MAX_SESSIONS` / `SSE_MAX_PER_IP` | `32` / `16` | HTTP/SSE fallback stream caps |
+| `CONNECT_RATE_MAX` / `CONNECT_RATE_WINDOW_MS` | `10` / `10000` | New connections allowed per IP inside a sliding window (WS upgrades and SSE streams share one window), on top of the concurrent caps |
 | `BAN_FILE` | `bans.json` | Where persistent bans are written |
 | `LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error` |
 | `ADMIN_TOKEN` | *(empty)* | Required for remote kick/ban CLI access; empty = localhost-only admin API |

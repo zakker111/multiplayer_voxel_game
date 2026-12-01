@@ -80,6 +80,53 @@ export class SessionRateLimiter {
 }
 
 /**
+ * New connections per key (client IP) inside a sliding window.
+ *
+ * `ConnectionLimiter` bounds the connections that are *open* at once, but a
+ * client can open and close them in a loop: every handshake costs a player
+ * registration, a seat check and log lines. This bounds the churn itself, and
+ * both transports share one window so switching between them is not a way out.
+ * Old per-key timestamps are dropped as they age out of the window, so a quiet
+ * client costs nothing.
+ */
+export class ConnectionRateWindow {
+  private readonly hits = new Map<string, number[]>();
+
+  constructor(
+    private readonly maxAttempts: number,
+    private readonly windowMs: number,
+  ) {}
+
+  /** Record one attempt; false when this key already used its window up. */
+  tryAdd(key: string, nowMs: number = Date.now()): boolean {
+    const recent = (this.hits.get(key) ?? []).filter((t) => nowMs - t < this.windowMs);
+    if (recent.length >= this.maxAttempts) {
+      this.hits.set(key, recent);
+      return false;
+    }
+    recent.push(nowMs);
+    this.hits.set(key, recent);
+    // A refused attempt is not recorded, so a hammering client never grows the
+    // list past the cap; pruning keeps the map from collecting quiet keys.
+    if (this.hits.size > 512) this.prune(nowMs);
+    return true;
+  }
+
+  /** Attempts this key made inside the current window. */
+  countFor(key: string, nowMs: number = Date.now()): number {
+    return (this.hits.get(key) ?? []).filter((t) => nowMs - t < this.windowMs).length;
+  }
+
+  private prune(nowMs: number): void {
+    for (const [key, times] of this.hits) {
+      const recent = times.filter((t) => nowMs - t < this.windowMs);
+      if (recent.length) this.hits.set(key, recent);
+      else this.hits.delete(key);
+    }
+  }
+}
+
+/**
  * Counts live connections per key (client IP) with a global ceiling as well, so
  * one client cannot open thousands of sockets and starve everyone else.
  *

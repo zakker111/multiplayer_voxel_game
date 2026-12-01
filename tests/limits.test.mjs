@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import assert from 'node:assert';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
-const { TokenBucket, ConnectionLimiter, SessionRateLimiter } = require('../dist/tests/limits.cjs');
+const { TokenBucket, ConnectionLimiter, ConnectionRateWindow, SessionRateLimiter } = require('../dist/tests/limits.cjs');
 
 test('a burst is allowed, then the sustained rate applies', () => {
   const bucket = new TokenBucket(10, 5, 0); // 10/s, burst 5
@@ -143,4 +143,33 @@ test('a closed connection frees exactly one slot', () => {
   limiter.remove('ip');
   limiter.remove('ip'); // double release after close+error must not go negative
   assert.strictEqual(limiter.total, 0);
+});
+
+// The concurrent caps do not stop a client from opening and closing
+// connections in a loop, so new connections are also bounded inside a window.
+test('a rate window allows its quota and then refuses, per IP', () => {
+  const window = new ConnectionRateWindow(3, 1000);
+  for (let i = 0; i < 3; i++) assert.ok(window.tryAdd('a', 0), `attempt ${i}`);
+  assert.strictEqual(window.tryAdd('a', 0), false, 'the fourth attempt inside the window is refused');
+  assert.strictEqual(window.countFor('a', 0), 3);
+  assert.ok(window.tryAdd('b', 0), 'another IP has its own window');
+  assert.strictEqual(window.countFor('b', 0), 1);
+});
+
+test('the window slides: old attempts stop counting', () => {
+  const window = new ConnectionRateWindow(2, 1000);
+  assert.ok(window.tryAdd('a', 0));
+  assert.ok(window.tryAdd('a', 500));
+  assert.strictEqual(window.tryAdd('a', 900), false);
+  // 1000 ms after the first attempt only the second one is still inside.
+  assert.strictEqual(window.countFor('a', 1000), 1);
+  assert.ok(window.tryAdd('a', 1000), 'the window slides, so a reconnect is allowed again');
+});
+
+test('a refused attempt is not recorded, so a hammering client cannot grow the list', () => {
+  const window = new ConnectionRateWindow(2, 1000);
+  assert.ok(window.tryAdd('a', 0));
+  assert.ok(window.tryAdd('a', 0));
+  for (let i = 0; i < 50; i++) window.tryAdd('a', 0);
+  assert.strictEqual(window.countFor('a', 0), 2);
 });

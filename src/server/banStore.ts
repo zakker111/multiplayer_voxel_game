@@ -69,7 +69,11 @@ export class BanStore {
       const dir = path.dirname(this.filePath);
       if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
       const entries = [...this.bans.values()];
-      fs.writeFileSync(this.filePath, JSON.stringify({ bans: entries }, null, 2));
+      fs.writeFileSync(this.filePath, JSON.stringify({ bans: entries }, null, 2), { mode: 0o600 });
+      // An existing file keeps its old mode through a write, and it may have been
+      // created 644 by an older build or by hand: the list names who was banned
+      // and from where, so it stays owner-only.
+      fs.chmodSync(this.filePath, 0o600);
       this.lastMtimeMs = fs.statSync(this.filePath).mtimeMs;
     } catch (err) {
       log.error(`Failed to save ban file: ${(err as Error).message}`);
