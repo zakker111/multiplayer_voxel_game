@@ -2,7 +2,7 @@
 // bot roster and round clock are read from the environment when their modules
 // load, so the file must be applied before anything else runs.
 import { activeSettings, settingsWarnings } from './src/server/settingsBoot';
-import express from 'express';
+import express, { type Request, type Response } from 'express';
 import http from 'http';
 import path from 'path';
 import { WebSocketServer, WebSocket } from 'ws';
@@ -18,10 +18,11 @@ import { GAME_VERSION, type ClientMessage } from './src/shared/types';
 import { createLogger } from './src/server/logger';
 import { openInBrowser, serverBanner } from './src/server/banner';
 import type { ConsoleContext } from './src/server/consoleCommands';
-import { attachConsole } from './src/server/consoleCommands';
-import { createShutdown } from './src/server/shutdown';
+import { attachConsole, DEFAULT_STOP_NOTICE_SECONDS } from './src/server/consoleCommands';
+import { createGracefulStop, createShutdown } from './src/server/shutdown';
 import { LoopHealth } from './src/server/loopHealth';
 import { cacheControlFor } from './src/server/staticCache';
+import { encodedStatic } from './src/server/compression';
 
 const log = createLogger('server');
 /** Host-facing record; joins/kicks/bans land in the same file as the game log. */
@@ -356,10 +357,16 @@ async function startServer() {
       const extWs = ws as AliveWebSocket;
       if (extWs.isAlive === false) {
         // A hidden or throttled browser tab pauses its frame loop, so it can
-        // miss one window while perfectly healthy. Hanging up on the first miss
-        // put idle players into a reconnect loop; require a second.
+        // miss a window while perfectly healthy. The same is true of a tab that
+        // is still booting: the client joins immediately, then blocks its main
+        // thread building the arena, so it answers nothing until the first
+        // frame lands. Measured on an Intel HD 4600 through ANGLE: 21s to create
+        // the WebGL context, 28s to render the first frame. Two misses (50s)
+        // hung up on players whose join had already reached the server, which
+        // the client shows as "cannot connect". Six misses (150s) covers a slow
+        // boot and still reaps sockets that are really gone.
         extWs.missedPings = (extWs.missedPings ?? 0) + 1;
-        if (extWs.missedPings >= 2) {
+        if (extWs.missedPings >= 6) {
           log.warn(`terminating inactive ws ip=${extWs.clientIp || 'client'}`);
           return ws.terminate();
         }
@@ -566,6 +573,46 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.join(process.cwd(), 'dist');
+    const shellPath = path.join(distPath, 'index.html');
+    /** Serve a compressed copy of a text asset, or answer false when this
+     *  request has nothing to compress (the caller then falls through to the
+     *  plain static handler). */
+    const sendCompressed = (req: Request, res: Response, filePath: string): boolean => {
+      const encoded = encodedStatic(filePath, String(req.headers['accept-encoding'] ?? ''));
+      if (!encoded) return false;
+      res.setHeader('Content-Type', encoded.type);
+      res.setHeader('Content-Encoding', encoded.encoding);
+      res.setHeader('Vary', 'Accept-Encoding');
+      res.setHeader('Cache-Control', cacheControlFor(filePath));
+      res.setHeader('ETag', encoded.etag);
+      if (req.headers['if-none-match'] === encoded.etag) {
+        res.status(304).end();
+        return true;
+      }
+      res.setHeader('Content-Length', encoded.body.length);
+      res.end(req.method === 'HEAD' ? undefined : encoded.body);
+      return true;
+    };
+    // The built client is ~1.8 MB of unminified JS and the wire was most of a
+    // measured 12.2 s cold load, so every text asset goes out compressed (see
+    // compression.ts) and a source map is never served at all.
+    app.use((req, res, next) => {
+      if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+      if (req.path.endsWith('.map')) return res.status(404).end();
+      let filePath: string;
+      try {
+        // `/` is the SPA shell: a directory has no bytes of its own, so without
+        // this the shell was the one asset sent uncompressed.
+        filePath = req.path === '/' ? shellPath : path.join(distPath, decodeURIComponent(req.path));
+      } catch {
+        return next(); // malformed escape: let the static handler answer it
+      }
+      // Anything outside dist (".." after decoding) falls through to the
+      // static handler, which applies its own containment rules.
+      if (!filePath.startsWith(distPath + path.sep)) return next();
+      if (sendCompressed(req, res, filePath)) return;
+      next();
+    });
     // Fingerprinted assets are immutable and the shell revalidates; that rule
     // lives in cacheControlFor() so tests/staticCache.test.mjs can pin it.
     app.use(
@@ -582,6 +629,8 @@ async function startServer() {
     app.get('/{*splat}', (req, res, next) => {
       // Unknown API paths stay real 404s instead of returning HTML.
       if (req.path.startsWith('/api/')) return next();
+      // A deep link is the same shell: send its compressed copy too.
+      if (sendCompressed(req, res, shellPath)) return;
       // Root-relative on purpose: res.sendFile() with an absolute path applies
       // its dotfile rule to the whole path, so an install under a dotted folder
       // (~/.local/app, this repo's .freebuff worktree) answered 404 for every
@@ -649,6 +698,25 @@ async function startServer() {
       log.error(`shutdown step failed: ${step}`, (error as Error)?.stack ?? String(error)),
   });
 
+  /** Warn every player, then run the ordered exit after the notice. */
+  const announce = (message: string): number => {
+    game.announce(message);
+    return game.listPlayers().length;
+  };
+  /**
+   * A console `stop` (and Ctrl+C) closes politely: players get a notice they can
+   * read before their sockets go. SIGTERM stays immediate below — systemd,
+   * docker and redeploys are restarting us on their own clock, and a minute of
+   * waiting would just get the process killed at the unit's stop timeout.
+   */
+  const gracefulStop = createGracefulStop({
+    announce,
+    shutdown,
+    seconds: Number(process.env.SHUTDOWN_NOTICE_SECONDS ?? DEFAULT_STOP_NOTICE_SECONDS),
+    onAnnounced: (players, seconds) =>
+      log.info(`shutdown announced to ${players} player(s); closing in ${seconds}s`),
+  });
+
   // Exit code 0 on both: a requested stop is a clean stop, whatever signalled it.
   // A repeat signal is ignored by the run-once plan rather than killing mid-drain.
   for (const signal of ['SIGTERM', 'SIGINT'] as const) {
@@ -697,7 +765,8 @@ async function startServer() {
       banFile: game.bans.filePath,
       logFile: activeSettings.logFile,
     }),
-    stop: shutdown,
+    announce,
+    stop: (seconds) => gracefulStop(seconds),
   };
 
   server.listen(PORT, HOST, () => {

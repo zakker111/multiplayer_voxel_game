@@ -11,7 +11,7 @@ Welcome to the **Voxel FPS** codebase. This guide provides artificial intelligen
 - **Frontend Tech Stack**: React 18, Three.js (`^0.186.0`), Tailwind CSS v4, Lucide React icons, Vite.
 - **Backend Tech Stack**: Node.js, Express (`^5.2.1`), `ws` (`^8.21.3`), `esbuild`, `tsx`.
 - **Target Runtime**: Node.js 24+ (`engines` in `package.json`; CI and the Dockerfile pin 26, the tested target) binding host `0.0.0.0`, port from **environment > `server-settings.json` > default** (`3000`; Render injects its own `PORT`).
-- **Game Balance**: Server maintains a full `SERVER_BOT_COUNT` (default 10) roster per team at all times — humans retiring bots on join, bot backfills spawning on leave/kick/disconnect.
+- **Game Balance**: Server maintains a full `SERVER_BOT_COUNT` (default 12) roster per team at all times — humans retiring bots on join, bot backfills spawning on leave/kick/disconnect.
 - **Authority Model**: The server is authoritative for damage, deaths, respawns, inventories, voxel edits, and all CTF events. Clients render state; they never decide it.
 
 ---
@@ -79,6 +79,12 @@ Welcome to the **Voxel FPS** codebase. This guide provides artificial intelligen
 
 ## 3. Game Modes & Lobby
 
+The landing page is a single screen with one **Multiplayer (Choose Server & Team)**
+button, which opens the lobby modal. There are no Beta, Bot Match or Sandbox menu
+buttons. The other start modes still exist as URL launch parameters (`?mode=bots`,
+`?mode=spectator`, `?mode=sandbox`, `?mode=beta`), which is how automated harnesses
+start them; the menu's Multiplayer button is the only start path a player sees.
+
 1. **🌐 Online Multiplayer (`'online'` client mode)**:
    - Interactive lobby: a **probed server list** (this page's own origin, entries in `public/servers.json`, servers joined before) plus an address field for anything else, custom callsign, team pick (Blue/Red). Invite links via `?mode=online&team=red`.
      A probe that returns `blocked` (an http origin while the page is https) is not an
@@ -87,7 +93,7 @@ Welcome to the **Voxel FPS** codebase. This guide provides artificial intelligen
      (`copyServerAddress`, 2.5 s `Copied` state) because the row itself is disabled and
      cannot be clicked. The address opens that server directly in its own tab; the https
      address of the same server can be selected normally.
-   - Server synchronizes players, positions, equipment, flag states, voxel modifications, and match scores at 20Hz. Teams are kept at 10v10 by retiring a bot when a human joins that team and backfilling a bot when a human leaves/is kicked/disconnects.
+   - Server synchronizes players, positions, equipment, flag states, voxel modifications, and match scores at 20Hz. Teams are kept at a full `SERVER_BOT_COUNT` per side (12v12 by default) by retiring a bot when a human joins that team and backfilling a bot when a human leaves/is kicked/disconnects.
    - Legacy client-side bots are DISABLED in online mode (server owns all bots) to prevent duplicates.
 2. **🤖 Bot Match (`'multiplayer'` client mode)**:
    - Offline local simulation with client-side tactical AI bots on Red and Blue teams across the 640m arena (only used when NOT connected to a server).
@@ -96,7 +102,7 @@ Welcome to the **Voxel FPS** codebase. This guide provides artificial intelligen
 3. **🧪 Free Sandbox (`'singleplayer'` client mode)**:
    - No bots or enemies; used for free building, terrain destruction testing, and weapon mechanics.
 4. **🧪 Beta Development Mode (`'beta'` client mode)**:
-   - A separate menu entry and `?mode=beta` URL; the HUD shows a Beta badge.
+   - Launched with the `?mode=beta` URL — there is no Beta menu entry since the landing page was reduced to the Multiplayer button; the HUD shows a Beta badge.
    - The beta feature set is the standard game now: bot matches and online play both run workshops, blueprints, emplacements, jeeps and shells. Beta remains an entry point for testing the next unreleased change; `Game.fieldSystems` (mode, not a beta flag) decides whether the workshop/vehicle systems run.
    - `Game.betaDev` (the start mode, kept beside the folded `gameMode`) marks unreleased behaviour. Today that is the jeep passenger (the second seat gets a cockpit camera with the ridden hull hidden from its own view, and the weapon keys stay live while riding) plus the beta rules below. A bot driver picking up a nearby teammate is server behaviour and applies in every mode.
    - **Beta rules** (`Game.betaDev` on the client, `SERVER_BETA=1` / `"beta": true` on the server; both default off):
@@ -141,7 +147,8 @@ Because browser iframe sandboxes often restrict the HTML5 Pointer Lock API:
   - `C`: Toggles between **Action Combat Cam** (auto-orbits active firefights and flag carriers) and **Free-Fly Drone Cam** (WASD + Space/Shift to fly).
 
 ### Boot & Loading Screen (`src/App.tsx`)
-Starting any mode (`handleStart`) sets `gameMode`; while `!started && gameMode` a
+Starting a mode sets `gameMode` (the lobby's `handleDeployMultiplayer` for
+Multiplayer, the `?mode=` launch effect for URL modes); while `!started && gameMode` a
 full-screen deployment overlay shows the mode's `MODE_LOADING` name, blurb and
 three field tips plus an indeterminate bar (`.loading-bar-indeterminate`,
 `@keyframes loading-bar-slide` in `src/index.css`). There are no simulated
@@ -176,7 +183,7 @@ percentages and no staged timers: the overlay clears only after
 
 ### Arena Dimensions & Spawn Positioning
 - **World Dimensions**: Arena size `WORLD_SIZE = 640` meters (`-320` to `+320` along X and Z; chunk-aligned at 40x40 chunks of 16m).
-- **Underground**: terrain is solid from the surface (`GROUND_LEVEL = 8`) down to the bedrock layer `WORLD_FLOOR_Y = -32`; `MAX_DIG_DOWN = 40` reaches it, and the floor layer itself cannot be mined (`canDig`). `VOID_KILL_Y = -48` sits under the floor. The server generates the whole underground at startup; the client generates the top three layers and fills the rest of each column lazily around the player (`VoxelWorld.prepareDeepAt`), so the bigger map loads cheaper than the old shallow one.
+- **Underground**: terrain is solid from the surface (`GROUND_LEVEL = 8`) down to the bedrock layer `WORLD_FLOOR_Y = -32`; `MAX_DIG_DOWN = 40` reaches it, and the floor layer itself cannot be mined (`canDig`). `VOID_KILL_Y = -48` sits under the floor. The server generates the whole underground at startup; the client generates the top three layers and fills the rest of each column lazily around the player (`VoxelWorld.prepareDeepAt`), so the bigger map loads cheaper than the old shallow one. **Any removal fills the 3x3 columns around it** (`setVoxel` → `ensureColumn`): meshing only draws a face where the neighbour is not solid, so a pit dug or blown outside the player's prepared columns used to have no floor and no side walls and rendered as sky. The fill is cached in `fullColumns`, costs a Set lookup per column after the first dig in an area (~3.8 ms for the first removal in fresh ground, ~1.9 ms after, node-measured) and matches the server's terrain.
 - **Flag Positions** (`BLUE_FLAG_POS` / `RED_FLAG_POS` in `src/shared/types.ts`):
   - Blue Flag: `(0, y, -175)`
   - Red Flag: `(0, y, +175)` — 350m apart, so a flag run covers most of the 640m arena
@@ -204,8 +211,8 @@ percentages and no staged timers: the overlay clears only after
 - Voxel size is `VOXEL_SIZE = 1.0` meter.
 - Types: `0 = AIR`, `1 = DIRT`, `2 = STONE`, `3 = GRASS`, `4 = BUILT` (player-placed).
 - **Falling-voxel debris** (`src/game/voxelDebris.ts`, client only): when a solid cell becomes air (`VoxelWorld.onVoxelDestroyed`, fired from `setVoxel`), a chunk is thrown out of the blast — up and away from `Game.debrisOrigin` (a shell's own crater; anything else uses the camera), with a wide lateral spread, two bounces, and a landing height sampled from the ground under wherever the chip ends up. It is a **visual system only** — one `InstancedMesh` pool of 160, outside the voxel world, so debris blocks no bullets, players and bots walk through it, and nothing can stand on it. Blocks within 45 m of the player spawn debris and rest 2 s before shrinking out; an idle frame costs one `activeCount` check, and a chip the player cannot see is skipped by the 90 m cap. **Tools draw no debris at all**: pickaxe/spade swings (yours, a teammate's or a bot's) set `Game.debrisMode = 'none'` around the removal on the client, and a `VoxelChange` carrying `by` is silent on the echo, so a dig leaves nothing behind. Tools never collapse neighbours either — `damageVoxel(..., false)` on the client, no `collapseDisconnected` in `handleUseTool` — so a tunnel keeps its walls; gunfire and shells always collapse. One look, not a mode: `spawn(x, y, z, type, groundTop, from)` + `update(dt, view, groundAt)`.
-- **Frame budget:** the render loop's per-frame CPU is the thing to watch, not FPS alone (the browser tab can be vsync-throttled). Cost lives in `Game.animate`: the HUD state is pushed into React at 10 Hz (`stateEmitTimer`), chunk meshes are distance-culled against the fog far plane (`VoxelWorld.cull`, `WORLD_RENDER_RADIUS = 400`) because a fully fogged chunk is pure waste to draw, and a dirty chunk rewrites its existing `InstancedMesh` in place (`Chunk.capacity`) instead of allocating new buffers per edit. Rebuilds are budgeted at 4 dirty chunks per frame. **Chunk meshing draws faces, not cubes**: `VoxelWorld.rebuildChunk` instances one `PlaneGeometry` quad per side that touches air (rotations in `VoxelWorld.faceQuats`), so a surface block is 2 triangles instead of 12; `voxelIndices` maps a voxel to its face instances so `updateVoxelColor` still recolours on damage. This is the single biggest win on an integrated GPU (a 2013 Intel HD 4600 is vertex-bound long before it is fill-bound) — do not go back to per-voxel cubes for convenience. Measured in `?mode=singleplayer` on that GPU: 29.3 -> 60 fps (the refresh cap), p95 frame 46.6 -> 19.5 ms, triangles 3.9M -> 0.35M, draw calls 653 -> 315, and 8 ms of frame CPU with digging held at 60 fps (p95 23.9 ms). Cutting fog/draw distance is *not* the fix: the far terrain has to stay visible, which is why faces are culled instead.
-- **Chunk rebuilds must stay cheap.** A rebuild scans every voxel in the chunk and its six neighbours, and used to build an `"x,y,z"` string per lookup (~11 ms per rebuilt chunk, a visible hitch on every dig). `rebuildChunk` now packs the chunk's own cells into integer keys once (`Set<number>`, `solidAt`) and does the six neighbour tests once per voxel, reusing the results for the buried test and the face mask; a rebuild is 4-6 ms. Two things were measured and rejected on the HD 4600, do not redo them blind: `CHUNK_SIZE 32` (rebuilds 11-15 ms, draw calls 313 -> 100, **no** fps gain, so 16 stays) and disabling shadows (no measurable gain). At the panel's 431x800 the game holds 60 fps with ~313 draws and ~345k triangles; a full 1920x1080 window is fill-rate bound at ~47 fps on that iGPU, which is hardware, not code.
+- **Frame budget:** the render loop's per-frame CPU is the thing to watch, not FPS alone (the browser tab can be vsync-throttled). Cost lives in `Game.animate`: the HUD state is pushed into React at 10 Hz (`stateEmitTimer`), terrain regions are distance-culled against the fog far plane (`VoxelWorld.cull`, `WORLD_RENDER_RADIUS = 400`) because a fully fogged region is pure waste to draw, and a dirty chunk rewrites its own slots of its region's `InstancedMesh` in place (`Chunk.slot.capacity`) instead of allocating new buffers per edit. The terrain is batched into 36 regional `InstancedMesh`es (8×8 chunks = 128 m, one static bounding sphere each, `VoxelWorld.getBatch`): 1600 per-chunk meshes cost ~60 ms/frame in draw-call overhead on this GPU, while one map-wide mesh submitted ~1M faces even when the far half was behind the camera. Measured 1891 → 293 draw calls when the single-mesh batching landed; the regions then let the frustum drop what the single mesh had to draw. Rebuilds are budgeted at 4 dirty chunks per frame. **Chunk meshing draws faces, not cubes**: `VoxelWorld.rebuildChunk` instances one `PlaneGeometry` quad per side that touches air (rotations in `VoxelWorld.faceQuats`), so a surface block is 2 triangles instead of 12; `voxelIndices` maps a voxel to its face instances so `updateVoxelColor` still recolours on damage. This is the single biggest win on an integrated GPU (a 2013 Intel HD 4600 is vertex-bound long before it is fill-bound) — do not go back to per-voxel cubes for convenience. Measured in `?mode=singleplayer` on that GPU: 29.3 -> 60 fps (the refresh cap), p95 frame 46.6 -> 19.5 ms, triangles 3.9M -> 0.35M, draw calls 653 -> 315, and 8 ms of frame CPU with digging held at 60 fps (p95 23.9 ms). Cutting fog/draw distance is *not* the fix: the far terrain has to stay visible, which is why faces are culled instead.
+- **Chunk rebuilds must stay cheap.** A rebuild scans every voxel in the chunk and its six neighbours, and used to build an `"x,y,z"` string per lookup (~11 ms per rebuilt chunk, a visible hitch on every dig). `rebuildChunk` now packs the chunk's own cells into integer keys once (`Set<number>`, `solidAt`) and does the six neighbour tests once per voxel, reusing the results for the buried test and the face mask; a rebuild is 4-6 ms. That Set is kept on the chunk and refilled (`Chunk.packed`) instead of reallocated, and `voxelIndices` stores one packed number per voxel (`first * 8 + count - 1`; a voxel's faces are emitted contiguously) rather than a `number[]`: the per-voxel arrays were most of the garbage from a full remesh. Measured on the 640 map (node, 1600 chunks, 948k faces): heap churn per five remeshes 562-600 MB -> 110-121 MB, GC pause 398-539 ms -> 260-281 ms, full remesh 1313 ms -> ~1225 ms. Two things were measured and rejected on the HD 4600, do not redo them blind: `CHUNK_SIZE 32` (rebuilds 11-15 ms, draw calls 313 -> 100, **no** fps gain, so 16 stays) and disabling shadows (no measurable gain). At the panel's 431x800 the game holds 60 fps with ~313 draws and ~345k triangles; a full 1920x1080 window is fill-rate bound at ~47 fps on that iGPU, which is hardware, not code.
 - **Raycasting Coordinate Alignment**: Because voxels are centered at `(x, y, z)` with boundaries at `(x ± 0.5, y ± 0.5, z ± 0.5)`, voxel raycasting algorithms (`world.raycast` and `serverWorld.raycast`) offset the ray origin by `+0.5` (`sx = origin.x + 0.5`, etc.). This maps the voxel cubes cleanly onto the standard integer grid cells `[voxel, voxel + 1]`, guaranteeing that bullets and tools hit the exact voxel and surface boundary without offset drift.
 
 ### Entity Clearance Check (`doesVoxelIntersectAnyEntity` & `canPlaceBlock`)
@@ -235,7 +242,7 @@ Located in `src/game/game.ts`:
 
 ## 6. Server-Side Bot AI (`src/server/serverBot.ts`)
 
-Bots are authoritative server entities running a finite-state machine. Defaults: **10 per team** (`SERVER_BOT_COUNT`), **130 HP** (`SERVER_BOT_HP`), **36-block** build budget (`SERVER_BOT_BLOCKS`), 4s respawn (same as humans).
+Bots are authoritative server entities running a finite-state machine. Defaults: **12 per team** (`SERVER_BOT_COUNT`), **130 HP** (`SERVER_BOT_HP`), **36-block** build budget (`SERVER_BOT_BLOCKS`), 4s respawn (same as humans).
 
 ### Roles
 Every bot gets a role for life, derived deterministically from its id (no RNG draw):
@@ -271,7 +278,11 @@ the enemy stand). Base guns take the defensive pick — a nest whenever the team
 can pay for one and has a slot, otherwise the base weights (mgNest 4, spotting
 post 1.8, cannon 1, mortar 0.5, crate 0.7). The base dig skips the generic
 post-dig gun (`doTrench`'s `tryGunBuild`) so that front gun cannot spend the
-shared 20 s cooldown before the nest is placed. When
+shared 20 s cooldown before the nest is placed. If the ground will not take a
+nest, the stage retries three times at spots along the wall pulled back toward
+the stand — each wait outlasting the gun cooldown (21/25/30 s) — and finishes
+unarmed only then.
+When
 `tryGunBuild(..., 'base')` finds nothing affordable and the bench is short of
 an MG nest, the bot raises `benchSupplyDue`; the next
 `assignBotLogisticsTasks` pass hands it the mining task ahead of the dedicated
@@ -543,7 +554,7 @@ The single source of truth is `ClientMessage` in `src/shared/types.ts`.
 ```bash
 npm install
 npm run lint        # tsc --noEmit (client + server)
-npm test            # node --test tests/ — 414 regression tests (voxel rules, bots, rounds,
+npm test            # node --test tests/ — 452 regression tests (voxel rules, bots, rounds,
                     # workshop/jeep/logistics, spawn shield/regen, feedback, integrity,
                     # CTF telemetry, and a two-client WebSocket smoke test)
                     # (pretest bundles src/server/* and server.ts into dist/tests/ — the smoke
@@ -565,6 +576,13 @@ npm run build:prod  # minified release build; Dockerfile, Render, CI and Pages u
 npm start           # runs whatever dist/ holds (port from env > server-settings.json > default)
 npm run admin -- status|players|kick|ban|unban|bans [--url ... --token ...]
 ```
+
+The production static server (`NODE_ENV=production`, i.e. `npm start`) serves every
+text asset gzip/brotli-compressed through `src/server/compression.ts` — one pass
+per file per process, with a per-encoding ETag so the no-cache shell still gets a
+304 — and answers `.map` requests with 404. `scripts/deploy.mjs` also deletes the
+source maps the development build emits before syncing `dist/`, so the public
+tree carries neither the maps nor the bytes they cost.
 
 The one-click entry points (`start-server.bat` / `start-server.sh`, also
 `npm run serve`) wrap `node scripts/start-local.mjs`; the decisions behind them
@@ -620,9 +638,10 @@ single reader: `src/server/serverSettings.ts`.
 ### Host console (`src/server/consoleCommands.ts`)
 
 The terminal that runs the server accepts `players`, `status`,
-`kick <name|id> [reason]`, `ban <ip|name> [reason]` (drops matching live
-sessions), `unban <ip|name>`, `bans`, `stop` (also `quit` / `exit`) and `help`
-(also `?`). `runConsoleCommand()` is pure over a supplied `ConsoleContext`, so
+`announce <text>` (broadcast to every connected player; `/announcement` works
+too), `kick <name|id> [reason]`, `ban <ip|name> [reason]` (drops matching live
+sessions), `unban <ip|name>`, `bans`, `stop [seconds]` (warns players first;
+default 60s, `0` closes at once; also `quit` / `exit`) and `help` (also `?`). `runConsoleCommand()` is pure over a supplied `ConsoleContext`, so
 every command is unit-testable; `attachConsole()` binds stdin only when it is a
 TTY (Docker/systemd get no prompt and no closed-stdin spin), and Ctrl+C stops the
 server. The `[audit]` log lines record joins (name + IP), leaves, round
@@ -631,7 +650,12 @@ start/end, captures, kicks and bans; `logDeaths` adds one line per death.
 ### Shutdown (`src/server/shutdown.ts`)
 
 `SIGTERM` (`docker stop`, Render, systemd), `SIGINT` and the console's `stop` all
-run one ordered, run-once shutdown: stop the tick loop, heartbeat and console →
+run one ordered, run-once shutdown. The console's `stop` and Ctrl+C first go
+through `createGracefulStop()`: every player gets an `announcement` message
+("Server shutting down in 60 seconds", then "…now") and the exit waits that
+long (`SHUTDOWN_NOTICE_SECONDS`, `stop <seconds>` overrides). SIGTERM skips the
+notice — a platform restart must not wait out a minute:
+ stop the tick loop, heartbeat and console →
 close WebSocket clients with **1001 "going away"** and end SSE streams (their
 players leave) → close the listener and drop idle HTTP keepalives → exit 0,
 draining stdout/stderr first so a piped `docker logs` keeps the last lines. A

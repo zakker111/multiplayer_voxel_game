@@ -30,18 +30,48 @@ export interface VoxelData {
   z: number;
 }
 
+/** One region of the map drawn by a single InstancedMesh: 8x8 chunks (128 m).
+ *  Small enough for the camera frustum to drop the half of the terrain behind
+ *  the player, big enough that the whole map stays a couple of dozen draws. */
+interface RegionBatch {
+  mesh: THREE.InstancedMesh;
+  capacity: number;
+  /** First slot never handed out here: everything below is live or freed. */
+  end: number;
+  /** Ranges a chunk gave up when it needed more slots, reused first fit. */
+  freeSlots: Array<{ first: number; capacity: number }>;
+  /** Region centre and the static sphere the frustum test uses. */
+  center: THREE.Vector3;
+  radius: number;
+}
+
+/** This chunk's own range of instances in its region batch. */
+interface ChunkSlot {
+  first: number;
+  capacity: number;
+  batch: RegionBatch;
+}
+
 interface Chunk {
   voxels: Map<string, VoxelData>; // Local voxel storage for this chunk
-  mesh: THREE.InstancedMesh | null;
   dirty: boolean;
   minX: number;
   maxX: number;
   minZ: number;
   maxZ: number;
-  /** Voxel key -> the face instances drawn for it (one per exposed side). */
-  voxelIndices: Map<string, number[]>;
-  /** Instance slots allocated on the mesh, so an edit can rewrite it in place. */
-  capacity?: number;
+  /** Occupancy for one rebuild, kept per chunk so a remesh refills the same
+   *  hash table instead of allocating another 10k-entry Set. */
+  packed?: Set<number>;
+  /** Voxel key -> its face instances, packed as `first * 8 + (count - 1)`. A
+   *  voxel's faces are emitted back to back, so one number is enough: the old
+   *  `number[]` per voxel allocated ~950k little arrays on a full remesh (most
+   *  of its ~600 MB of garbage), and nothing but a damage recolour reads it. */
+  voxelIndices: Map<string, number>;
+  /** Where this chunk's faces live in the world batch, so an edit rewrites only
+   *  its own slots instead of the whole terrain. */
+  slot?: ChunkSlot;
+  /** Which regional batch this chunk belongs to (fixed by its coordinates). */
+  batch: number;
 }
 
 export class VoxelWorld {
@@ -57,6 +87,20 @@ export class VoxelWorld {
   /** One rotation per face, mapping the plane's +Z normal to +X, -X, +Y, -Y,
    *  +Z, -Z (in that order, matching FACE_OFFSETS). */
   private static faceQuats: THREE.Quaternion[] | null = null;
+  /** The terrain is batched per region instead of per chunk: 1600 chunk meshes
+   *  were ~60 ms/frame of draw-call overhead on this GPU, and one mesh over the
+   *  whole map submitted ~1M quads every frame even with the far half behind the
+   *  camera. Regions keep the draw count in the dozens and give the frustum
+   *  something to cull again. */
+  private readonly batches: Array<RegionBatch | undefined> = [];
+  /** 8 chunks = 128 m: ~30k faces per region, so one draw per visible region. */
+  private static readonly CHUNKS_PER_BATCH = 8;
+  /** Chunk coords run -20..20, so six 8-chunk squares cover the map and its rim. */
+  private static readonly BATCHES_PER_EDGE = 6;
+  /** Spare slots a chunk keeps, so a rebuild can grow a little in place. */
+  private static readonly SLOT_SLACK = 64;
+  /** First size of a region's instance buffer; growth starts from here. */
+  private static readonly INITIAL_CAPACITY = 8192;
 
   constructor() {
     this.mesh = new THREE.Group();
@@ -108,39 +152,36 @@ export class VoxelWorld {
       const chunkZ = Math.floor(z / CHUNK_SIZE);
       chunk = {
         voxels: new Map(),
-        mesh: null,
         dirty: true,
         minX: chunkX * CHUNK_SIZE,
         maxX: (chunkX + 1) * CHUNK_SIZE - 1,
         minZ: chunkZ * CHUNK_SIZE,
         maxZ: (chunkZ + 1) * CHUNK_SIZE - 1,
         voxelIndices: new Map(),
+        batch: VoxelWorld.batchIndex(chunkX, chunkZ),
       };
       this.chunks.set(key, chunk);
     }
     return chunk;
   }
 
-  private initializeChunks(): void {
-    const half = WORLD_SIZE / 2;
-    const minChunkX = Math.floor(-half / CHUNK_SIZE);
-    const maxChunkX = Math.floor(half / CHUNK_SIZE);
-    const minChunkZ = Math.floor(-half / CHUNK_SIZE);
-    const maxChunkZ = Math.floor(half / CHUNK_SIZE);
+  /** Which region square a chunk coordinate belongs to. */
+  private static batchIndex(chunkX: number, chunkZ: number): number {
+    const edge = VoxelWorld.BATCHES_PER_EDGE;
+    const per = VoxelWorld.CHUNKS_PER_BATCH;
+    const half = WORLD_SIZE / 2 / CHUNK_SIZE;
+    const bx = Math.min(edge - 1, Math.max(0, Math.floor((chunkX + half) / per)));
+    const bz = Math.min(edge - 1, Math.max(0, Math.floor((chunkZ + half) / per)));
+    return bz * edge + bx;
+  }
 
-    for (let cx = minChunkX; cx <= maxChunkX; cx++) {
-      for (let cz = minChunkZ; cz <= maxChunkZ; cz++) {
-        const key = `${cx},${cz}`;
-        this.chunks.set(key, {
-          voxels: new Map(),
-          mesh: null,
-          dirty: true,
-          minX: cx * CHUNK_SIZE,
-          maxX: (cx + 1) * CHUNK_SIZE - 1,
-          minZ: cz * CHUNK_SIZE,
-          maxZ: (cz + 1) * CHUNK_SIZE - 1,
-          voxelIndices: new Map(),
-        });
+  private initializeChunks(): void {
+    // Chunk coordinates run -20..20 (WORLD_SIZE/2/CHUNK_SIZE): the rim chunk at
+    // +320 stays empty until something builds past the edge.
+    const edge = Math.floor(WORLD_SIZE / 2 / CHUNK_SIZE);
+    for (let cx = -edge; cx <= edge; cx++) {
+      for (let cz = -edge; cz <= edge; cz++) {
+        this.getOrCreateChunk(cx * CHUNK_SIZE, cz * CHUNK_SIZE);
       }
     }
   }
@@ -246,6 +287,20 @@ export class VoxelWorld {
     }
     
     chunk.dirty = true;
+
+    // Mining anywhere must not open a window onto the sky. Only the top three
+    // layers are generated up front (the rest is filled on demand around the
+    // player), so a hole dug or blown outside those columns would have nothing
+    // under it and nothing in its side walls: the face culling then draws no
+    // floor and no walls, and the pit reads as sky. Filling the 3x3 columns
+    // around a removal before the chunk rebuild reads them keeps every hole
+    // solid, and matches the server's terrain. Cached in `fullColumns`, so a
+    // dig inside already-prepared ground costs a Set lookup per column.
+    if (type === VOXEL_AIR && !this.generatingColumn && !this.resetting) {
+      for (let dx = -1; dx <= 1; dx++) {
+        for (let dz = -1; dz <= 1; dz++) this.ensureColumn(x + dx, z + dz);
+      }
+    }
     
     // Mark neighboring chunks dirty if on edge
     const localX = x - chunk.minX;
@@ -554,16 +609,22 @@ export class VoxelWorld {
   // Fast color update using instance colors
   updateVoxelColor(x: number, y: number, z: number, type: number, durability: number): void {
     const chunk = this.chunks.get(this.getChunkKey(x, z));
-    if (!chunk || !chunk.mesh) return;
+    const mesh = chunk?.slot?.batch.mesh;
+    if (!chunk || !mesh) return;
 
     const key = this.key(x, y, z);
-    const indices = chunk.voxelIndices.get(key);
-    if (!indices) return;
+    const packed = chunk.voxelIndices.get(key);
+    if (packed === undefined) return;
 
     const color = this.getColorWithDurability(type, durability);
-    for (const index of indices) chunk.mesh.setColorAt(index, color);
-    if (chunk.mesh.instanceColor) {
-      chunk.mesh.instanceColor.needsUpdate = true;
+    const first = Math.floor(packed / 8);
+    const count = (packed % 8) + 1;
+    for (let i = 0; i < count; i++) mesh.setColorAt(first + i, color);
+    const colors = mesh.instanceColor;
+    if (colors) {
+      // Only the chipped block's faces are re-sent, not the whole buffer.
+      colors.addUpdateRange(first * 3, count * 3);
+      colors.needsUpdate = true;
     }
   }
 
@@ -585,7 +646,8 @@ export class VoxelWorld {
     // Set lookups; only cells on the chunk border fall back to the world.
     const width = chunk.maxX - chunk.minX + 1;
     const depth = chunk.maxZ - chunk.minZ + 1;
-    const packed = new Set<number>();
+    const packed = chunk.packed ?? (chunk.packed = new Set<number>());
+    packed.clear();
     for (const v of chunk.voxels.values()) {
       packed.add(((v.x - chunk.minX) * depth + (v.z - chunk.minZ)) * 512 + (v.y + 128));
     }
@@ -615,52 +677,31 @@ export class VoxelWorld {
 
       const type = v.type;
       const durability = v.durability;
+      const first = faces.length;
       if (!solidPX) faces.push({ x, y, z, face: 0, type, durability, key: voxelKey });
       if (!solidNX) faces.push({ x, y, z, face: 1, type, durability, key: voxelKey });
       if (!solidPY) faces.push({ x, y, z, face: 2, type, durability, key: voxelKey });
       if (!solidNY) faces.push({ x, y, z, face: 3, type, durability, key: voxelKey });
       if (!solidPZ) faces.push({ x, y, z, face: 4, type, durability, key: voxelKey });
       if (!solidNZ) faces.push({ x, y, z, face: 5, type, durability, key: voxelKey });
+      // One number per voxel instead of an array: the faces it just pushed are
+      // contiguous, so the recolour path needs only a start and a count.
+      if (faces.length > first) {
+        chunk.voxelIndices.set(voxelKey, first * 8 + (faces.length - first - 1));
+      }
     }
 
     if (faces.length === 0) {
-      if (chunk.mesh) {
-        this.mesh.remove(chunk.mesh);
-        chunk.mesh.dispose();
-        chunk.mesh = null;
-        chunk.capacity = 0;
-      }
+      this.releaseSlots(chunk);
       return;
     }
 
-    // Reuse this chunk's instance buffers across edits. Re-creating an
-    // InstancedMesh for every broken block allocated and uploaded fresh
-    // buffers, which read as a hitch on each dig; the mesh is only replaced
-    // when it has to grow, and even then with some slack.
-    let mesh = chunk.mesh;
-    if (mesh && (chunk.capacity ?? 0) < faces.length) {
-      this.mesh.remove(mesh);
-      mesh.dispose();
-      mesh = null;
-      chunk.mesh = null;
-    }
-    if (!mesh) {
-      const capacity = faces.length + 64;
-      mesh = new THREE.InstancedMesh(
-        VoxelWorld.sharedGeometry!,
-        VoxelWorld.sharedMaterial!,
-        capacity,
-      );
-      mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-      mesh.castShadow = false;
-      mesh.receiveShadow = true;
-      // A chunk never moves: skip the per-frame world-matrix rebuild for it.
-      mesh.matrixAutoUpdate = false;
-      chunk.capacity = capacity;
-      chunk.mesh = mesh;
-      this.mesh.add(mesh);
-    }
-    mesh.count = faces.length;
+    // The chunk keeps its own range of the world batch across edits: a rebuild
+    // that still fits is written in place and uploaded as one ranged
+    // bufferSubData, so a dig never re-sends the whole instance buffer.
+    const slot = this.reserveSlots(chunk, faces.length);
+    const mesh = slot.batch.mesh;
+    const offset = slot.first;
 
     const quats = VoxelWorld.faceQuats!;
     const matrix = new THREE.Matrix4();
@@ -678,7 +719,7 @@ export class VoxelWorld {
         f.z + (f.face === 4 ? 0.5 : f.face === 5 ? -0.5 : 0),
       );
       matrix.compose(position, quats[f.face], unit);
-      mesh.setMatrixAt(i, matrix);
+      mesh.setMatrixAt(offset + i, matrix);
 
       // Durability darkens the block; computed inline to keep a rebuild free of
       // one Color allocation per voxel.
@@ -689,17 +730,177 @@ export class VoxelWorld {
         ((base >> 8) & 0xFF) / 255 * factor,
         (base & 0xFF) / 255 * factor,
       );
-      mesh.setColorAt(i, color);
-
-      const list = chunk.voxelIndices.get(f.key);
-      if (list) list.push(i);
-      else chunk.voxelIndices.set(f.key, [i]);
+      mesh.setColorAt(offset + i, color);
     }
 
+    // A rebuild often has fewer faces than the last one; collapse the spare
+    // slots so nothing of the old shape is still drawn from them.
+    const spare = slot.capacity - faces.length;
+    if (spare > 0) {
+      matrix.makeScale(0, 0, 0);
+      for (let i = 0; i < spare; i++) mesh.setMatrixAt(offset + faces.length + i, matrix);
+    }
+
+    // Face indices were packed chunk-local because the slot was not known until
+    // the face count was; move them onto the batch's numbering.
+    for (const [voxelKey, packed] of chunk.voxelIndices) {
+      chunk.voxelIndices.set(voxelKey, packed + offset * 8);
+    }
+
+    this.uploadSlot(slot);
+  }
+
+  /** Give a chunk the instance range its faces need, in its region batch. A
+   *  chunk that still fits keeps its range and is rewritten in place, which is
+   *  what keeps a dig cheap: one ranged upload for ~700 matrices instead of a
+   *  new mesh and a full re-upload. */
+  private reserveSlots(chunk: Chunk, needed: number): ChunkSlot {
+    const batch = this.getBatch(chunk.batch);
+    let slot = chunk.slot;
+    if (slot && slot.capacity >= needed) return slot;
+    if (slot) {
+      this.hideSlots(slot);
+      batch.freeSlots.push({ first: slot.first, capacity: slot.capacity });
+      chunk.slot = undefined;
+      slot = undefined;
+    }
+    const reusable = batch.freeSlots.findIndex((free) => free.capacity >= needed);
+    let first: number;
+    let capacity: number;
+    if (reusable >= 0) {
+      const free = batch.freeSlots.splice(reusable, 1)[0];
+      first = free.first;
+      capacity = free.capacity;
+    } else {
+      first = batch.end;
+      capacity = needed + VoxelWorld.SLOT_SLACK;
+      batch.end += capacity;
+      // The new range has to exist in the buffer before it can be written. 1.5x
+      // steps: doubling a ~2 MB attribute buffer to make room for a few hundred
+      // slots would double the region's memory for nothing. Compaction can
+      // leave a region smaller than INITIAL_CAPACITY, so growth starts there.
+      if (batch.capacity < batch.end) {
+        let grown = Math.max(batch.capacity, VoxelWorld.INITIAL_CAPACITY);
+        while (grown < batch.end) grown = Math.ceil(grown * 1.5);
+        this.resizeBatch(batch, grown);
+      }
+    }
+    slot = { first, capacity, batch };
+    chunk.slot = slot;
+    return slot;
+  }
+
+  /** Drop a chunk's range back into its region's pool once it has no faces. */
+  private releaseSlots(chunk: Chunk): void {
+    const slot = chunk.slot;
+    if (!slot) return;
+    this.hideSlots(slot);
+    slot.batch.freeSlots.push({ first: slot.first, capacity: slot.capacity });
+    chunk.slot = undefined;
+  }
+
+  /** Collapse a range's instances to nothing and upload just that range. */
+  private hideSlots(slot: ChunkSlot): void {
+    const mesh = slot.batch.mesh;
+    const matrix = new THREE.Matrix4().makeScale(0, 0, 0);
+    for (let i = 0; i < slot.capacity; i++) mesh.setMatrixAt(slot.first + i, matrix);
+    this.uploadSlot(slot);
+  }
+
+  /** Upload one chunk's slots. Ranged updates keep a dig from re-sending a whole
+   *  region's instance buffer. */
+  private uploadSlot(slot: ChunkSlot): void {
+    const mesh = slot.batch.mesh;
+    mesh.count = slot.batch.end;
+    mesh.instanceMatrix.addUpdateRange(slot.first * 16, slot.capacity * 16);
     mesh.instanceMatrix.needsUpdate = true;
-    if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
-    // Frustum culling uses the instance extents, so they must follow the edit.
-    mesh.computeBoundingSphere();
+    const colors = mesh.instanceColor;
+    if (colors) {
+      colors.addUpdateRange(slot.first * 3, slot.capacity * 3);
+      colors.needsUpdate = true;
+    }
+  }
+
+  /** The region batch for a chunk square, created on first use. */
+  private getBatch(id: number): RegionBatch {
+    const existing = this.batches[id];
+    if (existing) return existing;
+    const edge = VoxelWorld.BATCHES_PER_EDGE;
+    const per = VoxelWorld.CHUNKS_PER_BATCH;
+    const halfChunks = WORLD_SIZE / 2 / CHUNK_SIZE;
+    // Centre of the square in world metres. The radius covers a chunk's
+    // half-voxel face offset and the full dig/build height, so the frustum can
+    // test a region with one static sphere instead of recomputing a sphere over
+    // ~30k instances after every edit (which is what made the single-map batch
+    // switch culling off).
+    const center = new THREE.Vector3(
+      (id % edge) * per * CHUNK_SIZE - halfChunks * CHUNK_SIZE + (per / 2) * CHUNK_SIZE,
+      0,
+      Math.floor(id / edge) * per * CHUNK_SIZE - halfChunks * CHUNK_SIZE + (per / 2) * CHUNK_SIZE,
+    );
+    const radius = Math.hypot((per * CHUNK_SIZE) / 2, (per * CHUNK_SIZE) / 2, 40) + 1;
+    // 8192 faces: a full region grows past this once, and a square nobody ever
+    // meshes never allocates anything.
+    const mesh = this.createBatchMesh(VoxelWorld.INITIAL_CAPACITY, center, radius);
+    this.mesh.add(mesh);
+    const batch: RegionBatch = {
+      mesh,
+      capacity: VoxelWorld.INITIAL_CAPACITY,
+      end: 0,
+      freeSlots: [],
+      center,
+      radius,
+    };
+    this.batches[id] = batch;
+    return batch;
+  }
+
+  /** A region's instanced mesh, with dynamic attributes and its static sphere. */
+  private createBatchMesh(capacity: number, center: THREE.Vector3, radius: number): THREE.InstancedMesh {
+    const mesh = new THREE.InstancedMesh(
+      VoxelWorld.sharedGeometry!,
+      VoxelWorld.sharedMaterial!,
+      capacity,
+    );
+    mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    mesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(capacity * 3).fill(1), 3);
+    mesh.instanceColor.setUsage(THREE.DynamicDrawUsage);
+    mesh.castShadow = false;
+    mesh.receiveShadow = true;
+    // Chunks never move, so the mesh's own matrix is built once and the
+    // instances carry all the geometry.
+    mesh.matrixAutoUpdate = false;
+    // Constant per region: the frustum test costs one sphere, not a pass over
+    // every instance in the batch.
+    mesh.boundingSphere = new THREE.Sphere(center, radius);
+    return mesh;
+  }
+
+  /** Rebuild one region at `capacity`, keeping every slot number intact. */
+  private resizeBatch(batch: RegionBatch, capacity: number): void {
+    const current = batch.mesh;
+    const mesh = this.createBatchMesh(capacity, batch.center, batch.radius);
+    const used = Math.min(batch.end, batch.capacity);
+    (mesh.instanceMatrix.array as Float32Array).set(
+      (current.instanceMatrix.array as Float32Array).subarray(0, used * 16),
+    );
+    (mesh.instanceColor!.array as Float32Array).set(
+      (current.instanceColor!.array as Float32Array).subarray(0, used * 3),
+    );
+    mesh.instanceMatrix.needsUpdate = true;
+    mesh.instanceColor!.needsUpdate = true;
+    mesh.count = batch.end;
+    this.mesh.remove(current);
+    current.dispose();
+    batch.mesh = mesh;
+    batch.capacity = capacity;
+    this.mesh.add(mesh);
+  }
+
+  /** The region mesh holding a world position's faces (inspection and tests). */
+  batchMeshFor(x: number, z: number): THREE.InstancedMesh | null {
+    const id = VoxelWorld.batchIndex(Math.floor(x / CHUNK_SIZE), Math.floor(z / CHUNK_SIZE));
+    return this.batches[id]?.mesh ?? null;
   }
 
   private rebuildAllChunks(): void {
@@ -707,20 +908,22 @@ export class VoxelWorld {
       this.rebuildChunk(key);
       chunk.dirty = false;
     }
+    // The growth steps leave up to a third of the buffer unused; a full remesh
+    // is the one moment copying the used range pays for itself.
+    for (const batch of this.batches) {
+      if (batch && batch.capacity > batch.end) this.resizeBatch(batch, Math.max(batch.end, 1));
+    }
   }
 
-  /** Draw only the chunks inside the fog: past its far plane a chunk is drawn
-   *  entirely in fog colour, so the draw is pure waste. Hundreds of chunk meshes
-   *  and millions of triangles used to be submitted every frame from one end of
-   *  the map to the other. One distance test per chunk, centre to camera. */
+  /** Hide a region that lies wholly past the fog. The frustum already drops
+   *  what is off screen; this drops the far side of the map even when it is in
+   *  view, because at 400 m it is drawn in fog colour anyway. */
   cull(x: number, z: number, radius: number): void {
-    const r2 = radius * radius;
-    for (const chunk of this.chunks.values()) {
-      const mesh = chunk.mesh;
-      if (!mesh) continue;
-      const dx = (chunk.minX + chunk.maxX) / 2 - x;
-      const dz = (chunk.minZ + chunk.maxZ) / 2 - z;
-      mesh.visible = dx * dx + dz * dz <= r2;
+    for (const batch of this.batches) {
+      if (!batch) continue;
+      batch.mesh.visible =
+        batch.end > 0 &&
+        Math.hypot(batch.center.x - x, batch.center.z - z) <= radius + batch.radius;
     }
   }
 

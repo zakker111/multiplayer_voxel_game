@@ -25,6 +25,45 @@ export interface ShutdownPlan {
   onError?: (step: string, error: unknown) => void;
 }
 
+export interface GracefulStopPlan {
+  /** Warn every connected player; returns how many sessions heard it. */
+  announce: (message: string) => number;
+  /** The ordered exit, run once the notice has expired. */
+  shutdown: () => void;
+  /** Default notice length in seconds; 0 shuts down immediately. */
+  seconds?: number;
+  /** Injected so tests need no real clock. */
+  schedule?: (run: () => void, ms: number) => unknown;
+  /** Reported once, with the number of players warned. */
+  onAnnounced?: (players: number, seconds: number) => void;
+}
+
+/**
+ * Warn players before an operator-requested shutdown: the console's `stop` and
+ * Ctrl+C announce "shutting down in N seconds", wait, then run the ordered
+ * exit. The first request wins, so a repeated command cannot stack notices.
+ * Platform signals (SIGTERM from docker stop, a redeploy or systemd) bypass
+ * this: they are restarts on someone else's clock, not a decision to close.
+ */
+export function createGracefulStop(plan: GracefulStopPlan): (seconds?: number) => void {
+  let started = false;
+  return (seconds = plan.seconds ?? 0) => {
+    if (started) return;
+    started = true;
+    if (!(seconds > 0)) {
+      plan.shutdown();
+      return;
+    }
+    const players = plan.announce(`Server shutting down in ${seconds} seconds`);
+    plan.onAnnounced?.(players, seconds);
+    const schedule = plan.schedule ?? ((run: () => void, ms: number) => setTimeout(run, ms));
+    schedule(() => {
+      plan.announce('Server shutting down now');
+      plan.shutdown();
+    }, seconds * 1000);
+  };
+}
+
 export function createShutdown(plan: ShutdownPlan): () => void {
   let started = false;
   let exited = false;

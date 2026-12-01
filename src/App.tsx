@@ -36,6 +36,30 @@ function wsAddressOf(raw: string): string {
   return httpOriginOf(raw).replace(/^http/i, 'ws');
 }
 
+/** Port the private dev server listens on beside the game server. */
+const DEV_SERVER_PORT = '3355';
+
+/** The port an origin listens on, with the scheme default filled in. */
+function portOf(origin: string): string {
+  try {
+    return new URL(origin).port || (origin.startsWith('https:') ? '443' : '80');
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * The private dev server next to this page: the same host on its own port.
+ * Empty from a public hostname, where no dev server exists — loopback and the
+ * three private IPv4 ranges are the only places one can answer.
+ */
+function devServerOrigin(): string {
+  const { hostname } = window.location;
+  return /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(hostname)
+    ? httpOriginOf(`${hostname}:${DEV_SERVER_PORT}`)
+    : '';
+}
+
 const CUSTOM_SERVERS_KEY = 'voxel-fps.custom-servers';
 const MAX_SAVED_SERVERS = 5;
 
@@ -255,6 +279,9 @@ function App() {
   const [playerName, setPlayerName] = useState(() => 'Soldier_' + Math.floor(100 + Math.random() * 900));
   /** Only sent to the server on join; never put in an invite link. */
   const [serverPassword, setServerPassword] = useState('');
+  /** Why the last join was refused, shown in the lobby so the player retries
+   *  with the right password instead of waiting on a match that will not start. */
+  const [lobbyError, setLobbyError] = useState('');
   const [modalTeam, setModalTeam] = useState<'blue' | 'red'>('blue');
   const [serverUrl, setServerUrl] = useState<string | undefined>(undefined);
   const [copiedInvite, setCopiedInvite] = useState(false);
@@ -309,8 +336,9 @@ function App() {
     return () => document.removeEventListener('pointerlockchange', handleLockChange);
   }, []);
 
-  // Server discovery: list this origin, every entry in public/servers.json and
-  // every server this player joined before, then ask each one's /api/status
+  // Server discovery: list this origin, the dev server beside it on the LAN,
+  // every entry in public/servers.json and every server this player joined
+  // before, then ask each one's /api/status
   // whether it is up. The probe is a CORS-enabled GET the server already
   // exposes, so a dead host shows as an offline row instead of a failed join.
   useEffect(() => {
@@ -361,10 +389,16 @@ function App() {
     };
 
     const discover = async () => {
+      const devOrigin = devServerOrigin();
+      // Named by role and port, because "This server" and "Private dev server"
+      // are indistinguishable when both rows point at the same host. A page
+      // served by the dev server itself is that private server, not a public one.
+      const hereIsDev = devOrigin !== '' && devOrigin === here;
       const candidates = [
-        { name: 'This server', origin: here },
+        { name: hereIsDev ? `Private dev server (${portOf(here)})` : `Public server (${portOf(here)})`, origin: here },
+        ...(devOrigin && !hereIsDev ? [{ name: `Private dev server (${DEV_SERVER_PORT})`, origin: devOrigin }] : []),
         ...(await listed()),
-        ...readSavedServers().map((origin) => ({ name: 'Saved server', origin })),
+        ...readSavedServers().map((origin) => ({ name: `Saved server (${portOf(origin)})`, origin })),
       ];
       const seen = new Set<string>();
       const unique = candidates.filter((candidate) => {
@@ -417,6 +451,18 @@ function App() {
 
         const game = new Game(canvas, gameMode, selectedTeam, serverUrl, playerName, serverPassword);
         game.onStateChange = (state) => setGameState(state);
+        // A refused join (wrong password, ban) ends the connection for good, so
+        // waiting for it here would hold the player on DEPLOYING forever. Drop
+        // back to the lobby with the reason and the selected server intact.
+        game.onKicked = (reason) => {
+          setGameMode(null);
+          setStarted(false);
+          setLoadError('');
+          setLoadNotice('');
+          setServerPassword('');
+          setLobbyError(reason);
+          setShowMultiplayerModal(true);
+        };
         gameRef.current = game;
         // start() renders the first frame synchronously, so readiness is tied
         // to the actual first frame rather than a simulated percentage.
@@ -480,18 +526,14 @@ function App() {
     };
   }, [gameMode, selectedTeam, serverUrl, playerName, serverPassword, bootAttempt]);
 
-  const handleStart = (mode: StartMode, team: 'red' | 'blue' = 'blue', targetServer?: string, spectate = false, password = '') => {
-    pendingSpectatorRef.current = spectate;
-    setSelectedTeam(team);
-    setServerUrl(targetServer);
-    setServerPassword(password);
-    setGameMode(mode);
-  };
-
   const handleDeployMultiplayer = () => {
     const target = customServerUrl.trim() || undefined;
     if (target) rememberServer(target);
-    handleStart('online', modalTeam, target, false, serverPassword.trim());
+    setLobbyError('');
+    setSelectedTeam(modalTeam);
+    setServerUrl(target);
+    setServerPassword(serverPassword.trim());
+    setGameMode('online');
     setShowMultiplayerModal(false);
   };
 
@@ -590,35 +632,10 @@ function App() {
               >
                 <Globe className="w-5 h-5" /> <span>Multiplayer (Choose Server & Team)</span>
               </button>
-              <button
-                onClick={() => handleStart('beta', 'blue')}
-                className="px-6 py-3.5 bg-amber-600 text-white font-bold text-lg rounded-xl hover:bg-amber-500 transition-colors shadow-lg cursor-pointer"
-                title="Development build for testing changes before they land in the standard game"
-              >
-                🧪 Beta Development Mode
-              </button>
-              <button
-                onClick={() => handleStart('multiplayer', 'blue')}
-                className="px-6 py-3.5 bg-[#00ff88] text-black font-bold text-lg rounded-xl hover:bg-[#00cc66] transition-colors shadow-lg cursor-pointer"
-              >
-                🤖 Play vs Bots
-              </button>
-              <button
-                onClick={() => handleStart('multiplayer', 'blue', undefined, true)}
-                className="px-6 py-3.5 bg-indigo-600 text-white font-bold text-lg rounded-xl hover:bg-indigo-500 transition-colors shadow-lg cursor-pointer flex items-center gap-2"
-              >
-                <span>🎥</span> AI Spectator
-              </button>
-              <button
-                onClick={() => handleStart('singleplayer')}
-                className="px-5 py-3.5 bg-gray-700 text-gray-200 font-bold text-base rounded-xl hover:bg-gray-600 transition-colors shadow-lg cursor-pointer"
-              >
-                🧪 Free Sandbox
-              </button>
             </div>
             
             <p className="text-xs text-emerald-300/80 mb-2">
-              💡 <b>Workshop, blueprints, jeeps and emplacements are the standard game now</b> — in bot matches and online alike. <b>Beta Development Mode</b> stays for testing what comes next.
+              💡 <b>Workshop, blueprints, jeeps and emplacements are the standard game now</b> — in bot matches and online alike.
             </p>
             <div className="mt-6 bg-gray-900/60 rounded-xl p-5 text-left max-w-xl mx-auto text-sm">
               <div className="grid grid-cols-2 gap-4">
@@ -750,7 +767,7 @@ function App() {
               </div>
               <button
                 type="button"
-                onClick={() => setShowMultiplayerModal(false)}
+                onClick={() => { setShowMultiplayerModal(false); setLobbyError(''); }}
                 aria-label="Close"
                 className="rounded-lg p-1.5 text-gray-500 transition-colors hover:bg-gray-800 hover:text-white cursor-pointer"
               >
@@ -760,7 +777,13 @@ function App() {
 
             {isGitHubPages && (
               <p className="mb-3 rounded-lg border border-amber-900/40 bg-amber-950/30 px-3 py-2 text-[11px] leading-relaxed text-amber-300/90">
-                Static client: enter a server address to play online, or use Play vs Bots.
+                Static client: enter a server address to play online.
+              </p>
+            )}
+
+            {lobbyError && (
+              <p className="mb-3 rounded-lg border border-red-900/50 bg-red-950/40 px-3 py-2 text-[11px] leading-relaxed text-red-300">
+                {lobbyError}
               </p>
             )}
 

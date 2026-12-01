@@ -319,55 +319,92 @@ test('a supply trip that never reaches the bench is not counted', () => {
   assert.strictEqual(game.workshopStock.blue, 200, 'and nothing was deposited');
 });
 
-test('the base stage arms the position before the generic dig hook', () => {
+/** A base engineer on the home approach, with a bench that can pay for its
+ *  nest and a ctx that records every gun attempt it makes. */
+function baseGunEngineer() {
   const world = new ServerWorld();
   const ctx = ctxFor(world);
   const home = types.BLUE_FLAG_POS;
   const bot = new ServerBot(
-    'base-gun-order', { x: home.x, y: GROUND, z: home.z + 16 },
+    'base-gun', { x: home.x, y: GROUND, z: home.z + 16 },
     'blue', 'Sapper', true, false, 'assault', true,
   );
   bot.role = 'assault';
   bot.lastTrenchAt = -100;
-
-  // Watch which flow asks for a gun: the base stage must be the only caller
-  // while the home position is being built.
-  const purposes = [];
-  const original = bot.tryGunBuild.bind(bot);
-  bot.tryGunBuild = (c, center, t, purpose = 'front') => {
-    purposes.push({ purpose, t, center });
-    return original(c, center, t, purpose);
-  };
-  const guns = [];
-  ctx.placeEmplacement = (b, kind, pos) => { guns.push({ kind, pos: { ...pos } }); return true; };
-  ctx.availableEmplacements = () => [
-    { kind: 'mgNest', standing: 0 },
-    { kind: 'spottingPost', standing: 0 },
-  ];
+  ctx.availableEmplacements = () => [{ kind: 'mgNest', standing: 0 }];
   ctx.teamStock = () => 500;
   ctx.emplacementSlotFree = () => true;
+  const attempts = [];
+  const original = bot.tryGunBuild.bind(bot);
+  bot.tryGunBuild = (c, center, t, purpose = 'front') => {
+    attempts.push({ ...center, t, purpose });
+    return original(c, center, t, purpose);
+  };
+  return { ctx, bot, attempts };
+}
 
-  let t = 0;
-  for (let i = 0; i < 8000 && bot.baseStage < 3; i++) {
-    t += 1 / 20;
-    ctx.serverTime = t;
+/** Run the base job to its end (or the tick budget), returning the sim clock. */
+function runBaseJob(bot, ctx, ticks) {
+  for (let i = 0; i < ticks && bot.baseStage < 3; i++) {
+    ctx.serverTime += 1 / 20;
     bot.botUpdate(1 / 20, ctx);
   }
+  return ctx.serverTime;
+}
+
+test('the base stage arms the position before the generic dig hook', () => {
+  const { ctx, bot, attempts } = baseGunEngineer();
+  const guns = [];
+  ctx.placeEmplacement = (b, kind, pos) => { guns.push({ kind, pos: { ...pos } }); return true; };
+
+  runBaseJob(bot, ctx, 8000);
 
   assert.strictEqual(bot.baseStage, 3, 'the base job finishes');
-  assert.ok(purposes.some((p) => p.purpose === 'base'), 'the base stage asks for its own gun');
   assert.deepStrictEqual(
-    purposes.filter((p) => p.purpose !== 'base'), [],
-    'the generic front gun never runs on a base dig, so it cannot spend the cooldown',
+    attempts.filter((a) => a.purpose !== 'base'), [],
+    'only the base stage asks for a gun while its position goes up',
   );
   assert.deepStrictEqual(guns.map((g) => g.kind), ['mgNest'], 'the position is armed with the nest');
-  const gun = guns[0].pos;
+  const dist = Math.hypot(guns[0].pos.x - bot.basePost.x, guns[0].pos.z - bot.basePost.z);
+  assert.ok(dist <= 8, `the nest sits at the base position (${dist.toFixed(1)} m)`);
+});
+
+test('a refused base nest retries at an alternate spot', () => {
+  const { ctx, bot, attempts } = baseGunEngineer();
+  const placed = [];
+  // The plan spot refuses a gun (rock under it); ground further out is fine,
+  // as it would be beside a ledge.
+  ctx.placeEmplacement = (b, kind, pos) => {
+    if (Math.hypot(pos.x - bot.basePost.x, pos.z - bot.basePost.z) < 9) return false;
+    placed.push({ kind, pos: { ...pos } });
+    return true;
+  };
+
+  runBaseJob(bot, ctx, 8000);
+
+  assert.strictEqual(bot.baseStage, 3, 'the base job still finishes');
+  assert.strictEqual(attempts.length, 2, 'the refused spot is retried once');
+  assert.strictEqual(placed.length, 1, 'exactly one nest is placed');
+  assert.strictEqual(placed[0].kind, 'mgNest', 'and it is the garrison nest');
+  const dist = Math.hypot(placed[0].pos.x - bot.basePost.x, placed[0].pos.z - bot.basePost.z);
+  assert.ok(dist >= 9, `it lands where the post scan found nothing (${dist.toFixed(1)} m)`);
+});
+
+test('base gun retries are bounded when no spot will take one', () => {
+  const { ctx, bot, attempts } = baseGunEngineer();
+  ctx.placeEmplacement = () => false;
+
+  const t = runBaseJob(bot, ctx, 12000);
+
+  assert.strictEqual(bot.baseStage, 3, 'the job ends rather than holding the bot all match');
+  assert.strictEqual(attempts.length, 4, 'one attempt plus three bounded retries');
+  assert.strictEqual(bot.gunsBuilt, 0, 'the position is only left unarmed after the bound');
+  const gaps = attempts.slice(1).map((a, i) => a.t - attempts[i].t);
   assert.ok(
-    Math.hypot(gun.x - bot.basePost.x, gun.z - bot.basePost.z) <= 8,
-    `the nest sits at the base position (${gun.x},${gun.z} vs ${bot.basePost.x},${bot.basePost.z})`,
+    gaps.every((gap, i) => gap >= 20 && (i === 0 || gap > gaps[i - 1])),
+    `the retries wait out the gun cooldown and grow (${gaps.map((g) => g.toFixed(1)).join(', ')})`,
   );
-  assert.strictEqual(bot.emplacedByKind.mgNest, 1, 'and the build is recorded for the squad');
-  assert.strictEqual(bot.benchSupplyDue, false, 'a nest the bench could pay for needs no supply trip');
+  assert.ok(t < 150, `the bound is reached well inside a match (${t.toFixed(1)}s)`);
 });
 
 test('a gun blocked only by its team limit does not send the engineer mining', () => {

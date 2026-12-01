@@ -65,6 +65,25 @@ function git(...args) {
   return execFileSync(GIT, args, { cwd: SRC, encoding: 'utf8', env: env(), stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 }
 
+/** Delete the source maps this build leaves in dist: the runtime tree is served
+ *  to players, and a .map file there hands out the game's source (and ~1.1 MB of
+ *  transfer nobody asked for). */
+function stripSourceMaps() {
+  let removed = 0;
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.name.endsWith('.map')) {
+        fs.unlinkSync(full);
+        removed++;
+      }
+    }
+  };
+  walk(path.join(SRC, 'dist'));
+  return removed;
+}
+
 /** Quiet runner: captured output, replayed only on failure. */
 function run(label, command) {
   const r = spawnSync('bash', ['-c', command], { cwd: SRC, env: env(), encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
@@ -147,6 +166,10 @@ async function main() {
     const pkg = JSON.parse(fs.readFileSync(path.join(SRC, 'package.json'), 'utf8'));
     log('building…');
     run('build', pkg.scripts.build);
+    // The project's `build` is the development build (unminified, with source
+    // maps); the public tree must not carry the maps.
+    const maps = stripSourceMaps();
+    if (maps > 0) log(`stripped ${maps} source maps from dist`);
     log('typecheck…');
     run('typecheck', 'tsc --noEmit');
     log('tests…');

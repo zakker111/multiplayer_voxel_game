@@ -13,7 +13,7 @@ const ROSTER = [
 ];
 
 function fakeGame(players = ROSTER) {
-  const calls = { kicked: [], banned: [], unbanned: [], stopped: false };
+  const calls = { kicked: [], banned: [], unbanned: [], stopped: null, announced: [] };
   const bans = [];
   const ctx = {
     players: () => players,
@@ -32,8 +32,12 @@ function fakeGame(players = ROSTER) {
     },
     bans: () => bans,
     status: () => ({ port: 3000, humans: players.length, bots: 0 }),
-    stop: () => {
-      calls.stopped = true;
+    announce: (message) => {
+      calls.announced.push(message);
+      return players.length;
+    },
+    stop: (seconds) => {
+      calls.stopped = seconds ?? 'default';
     },
   };
   return { ctx, calls, bans };
@@ -43,7 +47,7 @@ test('help lists every command', () => {
   const { ctx } = fakeGame();
   const result = runConsoleCommand('help', ctx);
   assert.equal(result.ok, true);
-  for (const command of ['players', 'status', 'kick', 'ban', 'unban', 'bans', 'stop']) {
+  for (const command of ['players', 'status', 'announce', 'kick', 'ban', 'unban', 'bans', 'stop']) {
     assert.match(result.message, new RegExp(`${command} `));
   }
 });
@@ -126,10 +130,39 @@ test('bans lists entries, or says there are none', () => {
   assert.match(runConsoleCommand('bans', ctx).message, /ip\s+10\.0\.0\.9\s+spam/);
 });
 
-test('stop asks the server to shut down', () => {
+test('announce reaches every player and reports the count', () => {
+  const { ctx, calls } = fakeGame();
+  const result = runConsoleCommand('announce server restart in 2 minutes', ctx);
+  assert.equal(result.ok, true);
+  assert.deepEqual(calls.announced, ['server restart in 2 minutes']);
+  assert.match(result.message, /announced to 3 player/);
+  assert.match(result.message, /server restart in 2 minutes/);
+});
+
+test('announce accepts the /announcement spelling', () => {
+  const { ctx, calls } = fakeGame();
+  assert.equal(runConsoleCommand('/announcement hi there', ctx).ok, true);
+  assert.deepEqual(calls.announced, ['hi there']);
+});
+
+test('announce needs text', () => {
+  const { ctx, calls } = fakeGame();
+  const result = runConsoleCommand('announce', ctx);
+  assert.equal(result.ok, false);
+  assert.match(result.message, /usage: announce/);
+  assert.equal(calls.announced.length, 0, 'an empty announcement is not broadcast');
+});
+
+test('stop warns players a minute ahead unless told otherwise', () => {
   const { ctx, calls } = fakeGame();
   assert.equal(runConsoleCommand('stop', ctx).ok, true);
-  assert.equal(calls.stopped, true);
+  assert.equal(calls.stopped, 60, 'the default notice is a minute');
+  runConsoleCommand('stop 15', ctx);
+  assert.equal(calls.stopped, 15, 'an explicit notice is used as given');
+  runConsoleCommand('stop 0', ctx);
+  assert.equal(calls.stopped, 0, 'zero closes at once');
+  assert.match(runConsoleCommand('stop soon', ctx).message, /usage: stop/);
+  assert.equal(calls.stopped, 0, 'a bad length never changes the shutdown');
 });
 
 test('unknown and empty input never guess', () => {

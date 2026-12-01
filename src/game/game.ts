@@ -542,6 +542,67 @@ const TEAM_COLORS: Record<Team, { body: number; accent: number; legs: number; la
   blue: { body: 0x2244cc, accent: 0x4488ff, legs: 0x112266, label: 'BLUE' },
 };
 
+/**
+ * Every bot part draws through this one material. Piece colours live in the
+ * merged geometry's vertex colours, so a full 24-bot match binds one material
+ * instead of the ~400 `MeshLambertMaterial`s the old builder created (one per
+ * part, per bot). Nothing recolours a live bot, so sharing cannot leak between
+ * players.
+ */
+const BOT_BODY_MATERIAL = new THREE.MeshLambertMaterial({ color: 0xffffff, vertexColors: true });
+
+/** One piece of a bot part, in the part's own space. */
+interface BotPartPiece {
+  geometry: THREE.BufferGeometry;
+  /** Placement baked into the merged geometry, so the part keeps its own pivot
+   *  and the animation can still rotate it as a whole. */
+  matrix?: THREE.Matrix4;
+  color: number;
+}
+
+/**
+ * Merge a part's boxes and cylinders into one geometry. A bot used to be a mesh
+ * per piece (torso, goggles, brim, stock, barrel, sight, …), which cost 416 draw
+ * calls for 24 bots; everything that moves together is now one draw.
+ */
+function mergeBotPart(pieces: BotPartPiece[]): THREE.BufferGeometry {
+  const positions: number[] = [];
+  const normals: number[] = [];
+  const colors: number[] = [];
+  const vertex = new THREE.Vector3();
+  const normal = new THREE.Vector3();
+  const normalMatrix = new THREE.Matrix3();
+  const color = new THREE.Color();
+  for (const piece of pieces) {
+    const source = piece.geometry.index ? piece.geometry.toNonIndexed() : piece.geometry;
+    const position = source.getAttribute('position');
+    const sourceNormal = source.getAttribute('normal');
+    if (piece.matrix) normalMatrix.getNormalMatrix(piece.matrix);
+    color.setHex(piece.color);
+    for (let i = 0; i < position.count; i++) {
+      vertex.fromBufferAttribute(position, i);
+      normal.fromBufferAttribute(sourceNormal, i);
+      if (piece.matrix) {
+        vertex.applyMatrix4(piece.matrix);
+        normal.applyMatrix3(normalMatrix).normalize();
+      }
+      positions.push(vertex.x, vertex.y, vertex.z);
+      normals.push(normal.x, normal.y, normal.z);
+      colors.push(color.r, color.g, color.b);
+    }
+  }
+  const merged = new THREE.BufferGeometry();
+  merged.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  merged.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+  merged.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  return merged;
+}
+
+/** A piece placement with no rotation: just where it sits in its part. */
+function placed(x: number, y: number, z: number): THREE.Matrix4 {
+  return new THREE.Matrix4().makeTranslation(x, y, z);
+}
+
 /** One offline bot's vehicle errand: walk to the workshop, build or collect a
  *  jeep, drive it at the enemy base, then hand the field back to the AI. */
 interface BotJeepMission {
@@ -734,6 +795,9 @@ export class Game {
   buildMode: boolean = false;
   clock: THREE.Clock;
   onStateChange: ((state: GameState) => void) | null = null;
+  /** The server refused this client (wrong password, ban). The lobby owns the
+   *  retry, so it gets the reason and puts the player back in front of it. */
+  onKicked: ((reason: string) => void) | null = null;
   canvas: HTMLCanvasElement;
   playerTeam: Team = 'blue';
   sounds: SoundManager;
@@ -3918,210 +3982,117 @@ export class Game {
     }
   }
 
-  private createBotMesh(team: Team, weaponType: 'rifle' | 'smg' = 'rifle'): {
+    private createBotMesh(team: Team, weaponType: 'rifle' | 'smg' = 'rifle'): {
     group: THREE.Group;
     parts: NonNullable<Bot['bodyParts']>;
   } {
     const colors = TEAM_COLORS[team];
     const group = new THREE.Group();
+    /** One merged part, positioned so its rotation pivot stays where it was. */
+    const part = (geometry: THREE.BufferGeometry, x: number, y: number): THREE.Mesh => {
+      const mesh = new THREE.Mesh(geometry, BOT_BODY_MATERIAL);
+      mesh.position.set(x, y, 0);
+      return mesh;
+    };
 
     // Body (torso)
-    const body = new THREE.Mesh(
-      new THREE.BoxGeometry(0.6, 0.8, 0.4),
-      new THREE.MeshLambertMaterial({ color: colors.body })
-    );
-    body.position.y = 1.1;
+    const body = part(mergeBotPart([
+      { geometry: new THREE.BoxGeometry(0.6, 0.8, 0.4), color: colors.body },
+    ]), 0, 1.1);
     group.add(body);
 
-    // Head
-    const head = new THREE.Mesh(
-      new THREE.BoxGeometry(0.4, 0.4, 0.4),
-      new THREE.MeshLambertMaterial({ color: 0xffdbac })
-    );
-    head.position.y = 1.8;
+    // Head: the goggles ride in its geometry, so they still turn with it.
+    const head = part(mergeBotPart([
+      { geometry: new THREE.BoxGeometry(0.4, 0.4, 0.4), color: 0xffdbac },
+      { geometry: new THREE.BoxGeometry(0.08, 0.05, 0.03), matrix: placed(-0.09, 0.03, -0.205), color: 0x111111 },
+      { geometry: new THREE.BoxGeometry(0.08, 0.05, 0.03), matrix: placed(0.09, 0.03, -0.205), color: 0x111111 },
+    ]), 0, 1.8);
     group.add(head);
 
-    // Tactical Eyes / Goggles facing forward along -Z
-    const eyeGeo = new THREE.BoxGeometry(0.08, 0.05, 0.03);
-    const eyeMat = new THREE.MeshLambertMaterial({ color: 0x111111 });
-    const leftEye = new THREE.Mesh(eyeGeo, eyeMat);
-    leftEye.position.set(-0.09, 0.03, -0.205);
-    head.add(leftEye);
-    const rightEye = new THREE.Mesh(eyeGeo, eyeMat);
-    rightEye.position.set(0.09, 0.03, -0.205);
-    head.add(rightEye);
-
-    // Helmet with forward visor brim extending along -Z
-    const helmet = new THREE.Mesh(
-      new THREE.BoxGeometry(0.46, 0.2, 0.46),
-      new THREE.MeshLambertMaterial({ color: colors.accent })
-    );
-    helmet.position.y = 2.05;
+    // Helmet with its forward visor brim, likewise one piece.
+    const helmet = part(mergeBotPart([
+      { geometry: new THREE.BoxGeometry(0.46, 0.2, 0.46), color: colors.accent },
+      { geometry: new THREE.BoxGeometry(0.46, 0.04, 0.1), matrix: placed(0, -0.07, -0.26), color: colors.accent },
+    ]), 0, 2.05);
     group.add(helmet);
 
-    const brim = new THREE.Mesh(
-      new THREE.BoxGeometry(0.46, 0.04, 0.1),
-      new THREE.MeshLambertMaterial({ color: colors.accent })
-    );
-    brim.position.set(0, -0.07, -0.26);
-    helmet.add(brim);
+    // Limbs keep their own pivots: the animation swings each one separately.
+    const leftArm = part(mergeBotPart([
+      { geometry: new THREE.BoxGeometry(0.18, 0.6, 0.2), color: colors.body },
+    ]), -0.4, 1.1);
+    const rightArm = part(mergeBotPart([
+      { geometry: new THREE.BoxGeometry(0.18, 0.6, 0.2), color: colors.body },
+    ]), 0.4, 1.1);
+    const leftLeg = part(mergeBotPart([
+      { geometry: new THREE.BoxGeometry(0.2, 0.6, 0.25), color: colors.legs },
+    ]), -0.15, 0.3);
+    const rightLeg = part(mergeBotPart([
+      { geometry: new THREE.BoxGeometry(0.2, 0.6, 0.25), color: colors.legs },
+    ]), 0.15, 0.3);
+    group.add(leftArm, rightArm, leftLeg, rightLeg);
 
-    // Left arm
-    const leftArm = new THREE.Mesh(
-      new THREE.BoxGeometry(0.18, 0.6, 0.2),
-      new THREE.MeshLambertMaterial({ color: colors.body })
-    );
-    leftArm.position.set(-0.4, 1.1, 0);
-    group.add(leftArm);
-
-    // Right arm
-    const rightArm = new THREE.Mesh(
-      new THREE.BoxGeometry(0.18, 0.6, 0.2),
-      new THREE.MeshLambertMaterial({ color: colors.body })
-    );
-    rightArm.position.set(0.4, 1.1, 0);
-    group.add(rightArm);
-
-    // Left leg
-    const leftLeg = new THREE.Mesh(
-      new THREE.BoxGeometry(0.2, 0.6, 0.25),
-      new THREE.MeshLambertMaterial({ color: colors.legs })
-    );
-    leftLeg.position.set(-0.15, 0.3, 0);
-    group.add(leftLeg);
-
-    // Right leg
-    const rightLeg = new THREE.Mesh(
-      new THREE.BoxGeometry(0.2, 0.6, 0.25),
-      new THREE.MeshLambertMaterial({ color: colors.legs })
-    );
-    rightLeg.position.set(0.15, 0.3, 0);
-    group.add(rightLeg);
-
-    // Weapon group (Rifle or SMG)
+    // Weapon group (Rifle or SMG): every solid piece is one mesh. The muzzle and
+    // ejection locators stay separate objects because effects anchor to them.
     const weaponGroup = new THREE.Group();
+    const muzzle = new THREE.Object3D();
+    muzzle.name = 'barrelMuzzle';
+    const ejection = new THREE.Object3D();
+    ejection.name = 'ejectionPort';
     if (weaponType === 'rifle') {
-      // Long wooden rifle stock
-      const stock = new THREE.Mesh(
-        new THREE.BoxGeometry(0.07, 0.12, 0.38),
-        new THREE.MeshLambertMaterial({ color: 0x7a4b28 })
-      );
-      stock.position.set(0, 0, 0.12);
-      weaponGroup.add(stock);
-
-      // Dark metal receiver
-      const receiver = new THREE.Mesh(
-        new THREE.BoxGeometry(0.075, 0.08, 0.26),
-        new THREE.MeshLambertMaterial({ color: 0x2e2e2e })
-      );
-      receiver.position.set(0, 0.02, -0.15);
-      weaponGroup.add(receiver);
-
-      // Long cylindrical rifle barrel
-      const barrel = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.018, 0.018, 0.52, 8),
-        new THREE.MeshLambertMaterial({ color: 0x161616 })
-      );
-      barrel.rotation.x = Math.PI / 2;
-      barrel.position.set(0, 0.03, -0.45);
-      weaponGroup.add(barrel);
-
-      // Front iron sight
-      const sight = new THREE.Mesh(
-        new THREE.BoxGeometry(0.015, 0.03, 0.02),
-        new THREE.MeshLambertMaterial({ color: 0x111111 })
-      );
-      sight.position.set(0, 0.06, -0.65);
-      weaponGroup.add(sight);
-
-      // Bot rifle barrel muzzle locator
-      const botMuzzle = new THREE.Object3D();
-      botMuzzle.name = 'barrelMuzzle';
-      botMuzzle.position.set(0, 0.03, -0.72);
-      weaponGroup.add(botMuzzle);
-
-      // Bot rifle receiver ejection port locator
-      const botEjection = new THREE.Object3D();
-      botEjection.name = 'ejectionPort';
-      botEjection.position.set(0.045, 0.03, -0.15);
-      weaponGroup.add(botEjection);
+      const barrel = placed(0, 0.03, -0.45).multiply(new THREE.Matrix4().makeRotationX(Math.PI / 2));
+      weaponGroup.add(new THREE.Mesh(mergeBotPart([
+        // Long wooden rifle stock
+        { geometry: new THREE.BoxGeometry(0.07, 0.12, 0.38), matrix: placed(0, 0, 0.12), color: 0x7a4b28 },
+        // Dark metal receiver
+        { geometry: new THREE.BoxGeometry(0.075, 0.08, 0.26), matrix: placed(0, 0.02, -0.15), color: 0x2e2e2e },
+        // Long cylindrical rifle barrel
+        { geometry: new THREE.CylinderGeometry(0.018, 0.018, 0.52, 8), matrix: barrel, color: 0x161616 },
+        // Front iron sight
+        { geometry: new THREE.BoxGeometry(0.015, 0.03, 0.02), matrix: placed(0, 0.06, -0.65), color: 0x111111 },
+      ]), BOT_BODY_MATERIAL));
+      muzzle.position.set(0, 0.03, -0.72);
+      ejection.position.set(0.045, 0.03, -0.15);
     } else {
-      // SMG: Compact receiver
-      const bodySmg = new THREE.Mesh(
-        new THREE.BoxGeometry(0.08, 0.1, 0.32),
-        new THREE.MeshLambertMaterial({ color: 0x252525 })
-      );
-      bodySmg.position.set(0, 0, -0.08);
-      weaponGroup.add(bodySmg);
-
-      // Distinctive drum magazine
-      const drum = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.075, 0.075, 0.08, 12),
-        new THREE.MeshLambertMaterial({ color: 0x141414 })
-      );
-      drum.position.set(0, -0.09, -0.06);
-      weaponGroup.add(drum);
-
-      // Tactical front foregrip
-      const grip = new THREE.Mesh(
-        new THREE.BoxGeometry(0.035, 0.11, 0.035),
-        new THREE.MeshLambertMaterial({ color: 0x181818 })
-      );
-      grip.position.set(0, -0.08, -0.22);
-      weaponGroup.add(grip);
-
-      // Short barrel shroud
-      const barrel = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.028, 0.028, 0.22, 8),
-        new THREE.MeshLambertMaterial({ color: 0x111111 })
-      );
-      barrel.rotation.x = Math.PI / 2;
-      barrel.position.set(0, 0.02, -0.32);
-      weaponGroup.add(barrel);
-
-      // Bot SMG barrel muzzle locator
-      const botMuzzle = new THREE.Object3D();
-      botMuzzle.name = 'barrelMuzzle';
-      botMuzzle.position.set(0, 0.02, -0.44);
-      weaponGroup.add(botMuzzle);
-
-      // Bot SMG receiver ejection port locator
-      const botEjection = new THREE.Object3D();
-      botEjection.name = 'ejectionPort';
-      botEjection.position.set(0.048, 0.02, -0.08);
-      weaponGroup.add(botEjection);
+      const barrel = placed(0, 0.02, -0.32).multiply(new THREE.Matrix4().makeRotationX(Math.PI / 2));
+      weaponGroup.add(new THREE.Mesh(mergeBotPart([
+        // SMG: Compact receiver
+        { geometry: new THREE.BoxGeometry(0.08, 0.1, 0.32), matrix: placed(0, 0, -0.08), color: 0x252525 },
+        // Distinctive drum magazine
+        { geometry: new THREE.CylinderGeometry(0.075, 0.075, 0.08, 12), matrix: placed(0, -0.09, -0.06), color: 0x141414 },
+        // Tactical front foregrip
+        { geometry: new THREE.BoxGeometry(0.035, 0.11, 0.035), matrix: placed(0, -0.08, -0.22), color: 0x181818 },
+        // Short barrel shroud
+        { geometry: new THREE.CylinderGeometry(0.028, 0.028, 0.22, 8), matrix: barrel, color: 0x111111 },
+      ]), BOT_BODY_MATERIAL));
+      muzzle.position.set(0, 0.02, -0.44);
+      ejection.position.set(0.048, 0.02, -0.08);
     }
-
+    weaponGroup.add(muzzle, ejection);
     weaponGroup.position.set(0.38, 1.1, -0.25);
     group.add(weaponGroup);
 
-    // Spade tool (shown during trench digging)
+    // Spade tool (shown during trench digging): handle and blade are one mesh.
     const spadeGroup = new THREE.Group();
-    const spadeHandle = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.02, 0.02, 0.65, 8),
-      new THREE.MeshLambertMaterial({ color: 0x8b5a2b })
-    );
-    spadeHandle.rotation.x = Math.PI / 3;
-    spadeGroup.add(spadeHandle);
-
-    const spadeBlade = new THREE.Mesh(
-      new THREE.BoxGeometry(0.18, 0.02, 0.22),
-      new THREE.MeshLambertMaterial({ color: 0x888888 })
-    );
-    spadeBlade.position.set(0, -0.25, -0.22);
-    spadeGroup.add(spadeBlade);
+    spadeGroup.add(new THREE.Mesh(mergeBotPart([
+      {
+        geometry: new THREE.CylinderGeometry(0.02, 0.02, 0.65, 8),
+        matrix: new THREE.Matrix4().makeRotationX(Math.PI / 3),
+        color: 0x8b5a2b,
+      },
+      { geometry: new THREE.BoxGeometry(0.18, 0.02, 0.22), matrix: placed(0, -0.25, -0.22), color: 0x888888 },
+    ]), BOT_BODY_MATERIAL));
     spadeGroup.position.set(0.4, 1.1, -0.1);
     spadeGroup.visible = false;
     group.add(spadeGroup);
 
     // Block mesh (shown during cover building)
     const blockGroup = new THREE.Group();
-    const miniBlock = new THREE.Mesh(
-      new THREE.BoxGeometry(0.24, 0.24, 0.24),
-      new THREE.MeshLambertMaterial({ color: 0x4a7c59 })
-    );
-    miniBlock.position.set(0, 0, -0.2);
-    blockGroup.add(miniBlock);
+    blockGroup.add(new THREE.Mesh(
+      mergeBotPart([
+        { geometry: new THREE.BoxGeometry(0.24, 0.24, 0.24), matrix: placed(0, 0, -0.2), color: 0x4a7c59 },
+      ]),
+      BOT_BODY_MATERIAL,
+    ));
     blockGroup.position.set(0.4, 1.1, -0.1);
     blockGroup.visible = false;
     group.add(blockGroup);
@@ -4137,6 +4108,7 @@ export class Game {
       spadeGroup,
       blockGroup,
     };
+
 
     return { group, parts };
   }
@@ -4892,6 +4864,11 @@ export class Game {
     this.networkClient.onMessage('jeepMessage', (msg: any) => {
       if (typeof msg.message === 'string') this.showMessage(msg.message);
     });
+    // Host announcements (shutdown warnings, admin messages) share the feedback
+    // line but linger long enough to read and act on.
+    this.networkClient.onMessage('announcement', (msg: any) => {
+      if (typeof msg.message === 'string') this.showMessage(msg.message, 10);
+    });
 
     // Handle flag pickup
     this.networkClient.onMessage('flagPickedUp', (msg: any) => {
@@ -5048,11 +5025,13 @@ export class Game {
       this.sounds.playFootstepRemote(msg.volume, msg.pitch, pan);
     });
 
-    // Server kicked/banned this client — show a clear message and stop reconnecting.
+    // Server kicked/banned this client — hand the reason to the lobby and stop
+    // reconnecting. The server will not answer again this session, so staying
+    // here would only leave the player waiting on a join that cannot happen.
     this.networkClient.onMessage('kicked', (msg: any) => {
       const reason = msg.reason || 'no reason given';
       console.warn(`Kicked from server: ${reason} (banned=${msg.banned})`);
-      this.showMessage(msg.banned ? `⛔ You have been BANNED: ${reason}` : `👢 You have been kicked: ${reason}`);
+      this.onKicked?.(msg.banned ? `You are banned from this server: ${reason}` : reason);
       try {
         this.networkClient?.disconnect();
       } catch {
@@ -7315,9 +7294,9 @@ export class Game {
     });
   }
 
-  private showMessage(msg: string): void {
+  private showMessage(msg: string, seconds = 2): void {
     this.message = msg;
-    this.messageTimer = 2;
+    this.messageTimer = seconds;
   }
 
 
