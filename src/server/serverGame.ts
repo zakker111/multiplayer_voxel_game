@@ -2019,14 +2019,6 @@ export class ServerGame {
 
   // ---------------- AI Bots ----------------
 
-  /** Names for every bot the server spawns itself: the opening roster, the
-   *  backfill for a vacated seat, and the stand-in for a spectating human. */
-  private static readonly BOT_NAMES = [
-    'Rook', 'Vex', 'Milo', 'Dana', 'Cinder', 'Flint', 'Echo', 'Wren',
-    'Bishop', 'Kite', 'Onyx', 'Pike', 'Quill', 'Riven', 'Sable', 'Talon',
-    'Umbra', 'Volt', 'Wisp', 'Zephyr', 'Ash', 'Bramble', 'Cobalt', 'Dusk',
-  ];
-
   /** Bot that took a spectating human's slot, keyed by the human's id. */
   private spectatorReplacements = new Map<string, string>();
 
@@ -2046,13 +2038,17 @@ export class ServerGame {
   /** Latency the client last reported with a shot, in milliseconds. */
   private reportedLatency = new Map<string, number>();
 
-  /** A spawn-name no live bot is using, so the scoreboard stays readable. */
+  /** Names for every bot the server spawns itself — the opening roster, the
+   *  backfill for a vacated seat, and the stand-in for a spectating human.
+   *  Numbered (`bot1`, `bot2`, …) rather than themed: the lowest free number
+   *  keeps names unique while bots come and go, and nobody mistaking a bot for
+   *  a human player on the scoreboard. */
   private nextBotName(): string {
     const taken = new Set([...this.players.values()].map((p) => p.name ?? ''));
-    for (const name of ServerGame.BOT_NAMES) {
-      if (!taken.has(`🤖 ${name}`)) return `🤖 ${name}`;
+    for (let n = 1; n < 10000; n++) {
+      if (!taken.has(`bot${n}`)) return `bot${n}`;
     }
-    return `🤖 ${ServerGame.BOT_NAMES[Math.floor(Math.random() * ServerGame.BOT_NAMES.length)]}`;
+    return `bot${taken.size + 1}`;
   }
 
   /** Keep the last second of every body's positions, so a shot can be tested
@@ -2103,11 +2099,9 @@ export class ServerGame {
   /** Spawn a balanced set of AI bots (flank / camp / build / trench behaviors).
    *  Default fills the match to 12v12; humans replacing bots via makeRoomForHuman(). */
   spawnDefaultBots(countPerTeam: number = Number(process.env.SERVER_BOT_COUNT ?? 12)): void {
-    let i = 0;
     for (const team of ['blue', 'red'] as const) {
       for (let n = 0; n < countPerTeam; n++) {
-        this.addBot(team, `🤖 ${ServerGame.BOT_NAMES[i % ServerGame.BOT_NAMES.length]}`);
-        i++;
+        this.addBot(team, this.nextBotName());
       }
     }
   }

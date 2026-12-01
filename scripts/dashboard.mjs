@@ -52,7 +52,10 @@ async function getJson(url, headers = {}) {
   return res.json();
 }
 
-const isBot = (p) => String(p.id || '').startsWith('bot_') || String(p.name || '').startsWith('🤖');
+const isBot = (p) =>
+  String(p.id || '').startsWith('bot_') ||
+  String(p.name || '').startsWith('🤖') ||
+  /^bot\d+$/.test(String(p.name || ''));
 
 // ---------- public link ----------
 

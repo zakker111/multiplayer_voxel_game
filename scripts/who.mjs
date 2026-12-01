@@ -63,7 +63,10 @@ const humanUp = (seconds) => {
 const clockAt = (ms) =>
   new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
 
-const isBot = (p) => String(p.id || '').startsWith('bot_') || String(p.name || '').startsWith('🤖');
+const isBot = (p) =>
+  String(p.id || '').startsWith('bot_') ||
+  String(p.name || '').startsWith('🤖') ||
+  /^bot\d+$/.test(String(p.name || ''));
 
 try {
   const status = await getJson('/api/status');
