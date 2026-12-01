@@ -398,8 +398,13 @@ export class ServerWorld {
     while (queueHead < queue.length) {
       const current = queue[queueHead++];
 
+      // Terrain at or below the surface plane is ground. A player-built block
+      // is not: one standing at GROUND_LEVEL over a blasted-out hole used to
+      // count as ground itself, so everything built on top of it hung in the
+      // air instead of falling when the terrain underneath was destroyed.
       if (current.y <= GROUND_LEVEL) {
-        return true;
+        const here = this.getVoxel(current.x, current.y, current.z);
+        if (here && here.type !== VOXEL_BUILT) return true;
       }
 
       if (current.dist >= maxDistance) {

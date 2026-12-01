@@ -454,9 +454,12 @@ export class VoxelWorld {
     while (queue.length > 0) {
       const current = queue.shift()!;
       
-      // If we reached ground level, we have support
+      // Terrain at or below the surface plane is ground; a player-built block
+      // is not (see the server's copy of this rule — a built block standing at
+      // GROUND_LEVEL over a hole must not hold up what is stacked on it).
       if (current.y <= GROUND_LEVEL) {
-        return true;
+        const here = this.getVoxel(current.x, current.y, current.z);
+        if (here && here.type !== VOXEL_BUILT) return true;
       }
       
       // If we exceeded max distance, no support
