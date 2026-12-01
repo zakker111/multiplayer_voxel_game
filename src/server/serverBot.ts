@@ -2246,8 +2246,14 @@ export class ServerBot extends ServerPlayer {
         if (this.structureBlocksPlaced > 0 && this.lastStructureKind) {
           this.structuresCompleted[this.lastStructureKind]++;
         }
-        // The dug position is a firebase: put a gun behind its parapet.
-        if (this.trenchCenter) {
+        // The dug position is a firebase: put a gun behind its parapet. A base
+        // engineer's staged dig is the exception — its own job arms the
+        // position with the garrison nest (purpose 'base'). Letting this
+        // generic front gun run first spent the shared 20 s cooldown, so the
+        // nest was never placed (measured in a 10-minute 12v12 match: a
+        // spotting post, or nothing at all).
+        const baseDig = this.baseEngineer && this.baseStage > 0 && this.baseStage < 3;
+        if (this.trenchCenter && !baseDig) {
           this.tryGunBuild(ctx, { x: Math.round(this.trenchCenter.x), z: Math.round(this.trenchCenter.z) }, t);
         }
       }

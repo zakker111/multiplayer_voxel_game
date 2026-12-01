@@ -319,6 +319,57 @@ test('a supply trip that never reaches the bench is not counted', () => {
   assert.strictEqual(game.workshopStock.blue, 200, 'and nothing was deposited');
 });
 
+test('the base stage arms the position before the generic dig hook', () => {
+  const world = new ServerWorld();
+  const ctx = ctxFor(world);
+  const home = types.BLUE_FLAG_POS;
+  const bot = new ServerBot(
+    'base-gun-order', { x: home.x, y: GROUND, z: home.z + 16 },
+    'blue', 'Sapper', true, false, 'assault', true,
+  );
+  bot.role = 'assault';
+  bot.lastTrenchAt = -100;
+
+  // Watch which flow asks for a gun: the base stage must be the only caller
+  // while the home position is being built.
+  const purposes = [];
+  const original = bot.tryGunBuild.bind(bot);
+  bot.tryGunBuild = (c, center, t, purpose = 'front') => {
+    purposes.push({ purpose, t, center });
+    return original(c, center, t, purpose);
+  };
+  const guns = [];
+  ctx.placeEmplacement = (b, kind, pos) => { guns.push({ kind, pos: { ...pos } }); return true; };
+  ctx.availableEmplacements = () => [
+    { kind: 'mgNest', standing: 0 },
+    { kind: 'spottingPost', standing: 0 },
+  ];
+  ctx.teamStock = () => 500;
+  ctx.emplacementSlotFree = () => true;
+
+  let t = 0;
+  for (let i = 0; i < 8000 && bot.baseStage < 3; i++) {
+    t += 1 / 20;
+    ctx.serverTime = t;
+    bot.botUpdate(1 / 20, ctx);
+  }
+
+  assert.strictEqual(bot.baseStage, 3, 'the base job finishes');
+  assert.ok(purposes.some((p) => p.purpose === 'base'), 'the base stage asks for its own gun');
+  assert.deepStrictEqual(
+    purposes.filter((p) => p.purpose !== 'base'), [],
+    'the generic front gun never runs on a base dig, so it cannot spend the cooldown',
+  );
+  assert.deepStrictEqual(guns.map((g) => g.kind), ['mgNest'], 'the position is armed with the nest');
+  const gun = guns[0].pos;
+  assert.ok(
+    Math.hypot(gun.x - bot.basePost.x, gun.z - bot.basePost.z) <= 8,
+    `the nest sits at the base position (${gun.x},${gun.z} vs ${bot.basePost.x},${bot.basePost.z})`,
+  );
+  assert.strictEqual(bot.emplacedByKind.mgNest, 1, 'and the build is recorded for the squad');
+  assert.strictEqual(bot.benchSupplyDue, false, 'a nest the bench could pay for needs no supply trip');
+});
+
 test('a gun blocked only by its team limit does not send the engineer mining', () => {
   const bot = new ServerBot(
     'limit-test', { x: 0, y: GROUND, z: 0 }, 'blue', 'Sapper', true, false, 'assault', true,

@@ -269,7 +269,9 @@ the strongest cover it supports instead of a random plan. `doAdvance` walks it
 home while `baseStage < 3` (the generic advance would otherwise retarget it at
 the enemy stand). Base guns take the defensive pick — a nest whenever the team
 can pay for one and has a slot, otherwise the base weights (mgNest 4, spotting
-post 1.8, cannon 1, mortar 0.5, crate 0.7). When
+post 1.8, cannon 1, mortar 0.5, crate 0.7). The base dig skips the generic
+post-dig gun (`doTrench`'s `tryGunBuild`) so that front gun cannot spend the
+shared 20 s cooldown before the nest is placed. When
 `tryGunBuild(..., 'base')` finds nothing affordable and the bench is short of
 an MG nest, the bot raises `benchSupplyDue`; the next
 `assignBotLogisticsTasks` pass hands it the mining task ahead of the dedicated
