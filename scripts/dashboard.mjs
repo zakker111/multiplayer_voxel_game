@@ -8,9 +8,18 @@
  * binds to 127.0.0.1 by default: the admin player list and the log are not
  * meant for the internet. Set HOST=0.0.0.0 deliberately if the LAN needs it.
  *
+ * It also watches the public link: the line's current public IP, the
+ * http://<ip>:<port> address players are given, and whether an outside host can
+ * open that port. The outside check is the same one scripts/port-check.mjs runs
+ * by hand (check-host.net vantage points), cached and repeated every
+ * PUBLIC_CHECK_MS so a dropped port-forward or a changed public IP is visible
+ * at a glance instead of only when someone fails to connect.
+ *
  * Usage: node scripts/dashboard.mjs
  *   env  PORT (3334), HOST (127.0.0.1), GAME_URL, LOG_FILE, ADMIN_TOKEN
  *        LOG_LINES (how many lines the page asks for, default 250)
+ *        PUBLIC_CHECK_MS (outside re-check interval, default 180000)
+ *        GAME_PORT (public port to test, default the port in GAME_URL)
  */
 
 import fs from 'node:fs';
@@ -24,6 +33,11 @@ const LOG_FILE = process.env.LOG_FILE || path.join(process.cwd(), 'logs', 'syste
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN || '';
 const DEFAULT_LINES = Math.max(10, Math.min(1000, Number(process.env.LOG_LINES || 250)));
 const REFRESH_MS = 5000;
+const GAME_PORT = Number(process.env.GAME_PORT || new URL(GAME_URL).port || 3333);
+// check-host.net asks players' networks for a TCP connection; once every three
+// minutes is often enough to notice a break and gentle enough not to be throttled.
+const PUBLIC_CHECK_MS = Math.max(60_000, Number(process.env.PUBLIC_CHECK_MS || 180_000));
+const OUTSIDE_NODES = 4;
 
 async function getJson(url, headers = {}) {
   const res = await fetch(url, {
@@ -40,8 +54,109 @@ async function getJson(url, headers = {}) {
 
 const isBot = (p) => String(p.id || '').startsWith('bot_') || String(p.name || '').startsWith('🤖');
 
+// ---------- public link ----------
+
+/** Latest verdict, filled in by the background poller and served as-is. */
+const publicLink = {
+  ip: null,
+  url: null,
+  status: 'checking', // checking | open | closed | unknown
+  open: 0,
+  closed: 0,
+  nodes: [],
+  checkedAt: null,
+  error: null,
+  previousIp: null,
+  changedAt: null,
+};
+let publicBusy = false;
+
+async function publicIp() {
+  for (const url of ['https://api.ipify.org', 'https://ifconfig.me/ip']) {
+    try {
+      const res = await fetch(url, { signal: AbortSignal.timeout(6000) });
+      if (!res.ok) continue;
+      const text = (await res.text()).trim();
+      if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(text)) return text;
+    } catch {
+      // try the next echo service
+    }
+  }
+  return null;
+}
+
+/** Ask check-host.net to open host:port from a few countries. */
+async function checkOutside(host, port) {
+  const headers = { accept: 'application/json', 'user-agent': 'voxel-fps-dashboard' };
+  const submit = await fetch(
+    `https://check-host.net/check-tcp?host=${encodeURIComponent(`${host}:${port}`)}&max_nodes=${OUTSIDE_NODES}`,
+    { headers, signal: AbortSignal.timeout(10_000) },
+  );
+  if (!submit.ok) throw new Error(`check-host submit HTTP ${submit.status}`);
+  const { request_id: id } = await submit.json();
+  if (!id) throw new Error('check-host returned no request id');
+
+  for (let attempt = 0; attempt < 12; attempt++) {
+    await new Promise((r) => setTimeout(r, 5000));
+    const res = await fetch(`https://check-host.net/check-result/${id}`, {
+      headers,
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) throw new Error(`check-host result HTTP ${res.status}`);
+    const results = await res.json();
+    if (Object.values(results).some((v) => v === null)) continue; // still dialling
+    return Object.entries(results).map(([node, entries]) => {
+      const first = Array.isArray(entries) ? entries[0] : entries;
+      const name = node.replace('.node.check-host.net', '');
+      if (!first) return { name, ok: null, detail: 'no result' };
+      if (first.error) return { name, ok: false, detail: String(first.error) };
+      return { name, ok: true, detail: `connected in ${first.time}s` };
+    });
+  }
+  throw new Error('check-host did not answer in time');
+}
+
+async function pollPublicLink() {
+  if (publicBusy) return;
+  publicBusy = true;
+  try {
+    const ip = await publicIp();
+    if (!ip) {
+      publicLink.error = 'could not read the public IP';
+      if (!publicLink.checkedAt) publicLink.status = 'unknown';
+      return;
+    }
+    if (publicLink.ip && publicLink.ip !== ip) {
+      publicLink.previousIp = publicLink.ip;
+      publicLink.changedAt = Date.now();
+    }
+    publicLink.ip = ip;
+    publicLink.url = `http://${ip}:${GAME_PORT}`;
+
+    const nodes = await checkOutside(ip, GAME_PORT);
+    const open = nodes.filter((n) => n.ok === true).length;
+    const closed = nodes.filter((n) => n.ok === false).length;
+    publicLink.nodes = nodes;
+    publicLink.open = open;
+    publicLink.closed = closed;
+    publicLink.checkedAt = Date.now();
+    publicLink.error = null;
+    publicLink.status = open > 0 ? 'open' : closed > 0 ? 'closed' : 'unknown';
+  } catch (err) {
+    // Keep the last verdict: one failed check is not proof the link broke.
+    publicLink.error = err.name === 'TimeoutError' ? 'the outside check timed out' : String(err.message || err);
+    if (!publicLink.checkedAt) publicLink.status = 'unknown';
+  } finally {
+    publicBusy = false;
+  }
+}
+
+function publicSnapshot() {
+  return { ...publicLink, intervalMs: PUBLIC_CHECK_MS };
+}
+
 async function summary() {
-  const out = { fetchedAt: Date.now(), gameUrl: GAME_URL, online: false, error: null };
+  const out = { fetchedAt: Date.now(), gameUrl: GAME_URL, online: false, error: null, publicLink: publicSnapshot() };
   let status;
   try {
     status = await getJson(`${GAME_URL}/api/status`);
@@ -148,6 +263,15 @@ const page = `<!doctype html>
   .alert { display: none; margin: 14px 0 0; padding: 10px 13px; border-radius: 9px;
     border: 1px solid #4a2222; background: #2a1616; color: #ffb4b0; font-size: 13px; }
   .alert.show { display: block; }
+  .pubbar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .puburl { font: 650 17px/1.25 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    color: var(--blue); text-decoration: none; word-break: break-all; }
+  .puburl:hover { text-decoration: underline; }
+  .nodes { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 9px; }
+  .node { font-size: 11px; padding: 1px 8px; border-radius: 999px;
+    border: 1px solid var(--line); color: var(--muted); font-variant-numeric: tabular-nums; }
+  .node.ok { color: var(--green); border-color: #1e4027; }
+  .node.bad { color: var(--red); border-color: #4a2222; }
   section { margin-top: 16px; }
   table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
   th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--line); font-size: 13px; }
@@ -196,6 +320,17 @@ const page = `<!doctype html>
   </div>
 
   <div class="alert" id="alert"></div>
+  <div class="alert" id="pubbanner"></div>
+
+  <section class="card">
+    <h2>Public link</h2>
+    <div class="pubbar">
+      <a id="puburl" class="puburl" rel="noreferrer" target="_blank">—</a>
+      <span id="pubpill" class="pill">checking…</span>
+    </div>
+    <div class="sub" id="pubsub">asking check-host.net from outside vantage points…</div>
+    <div class="nodes" id="pubnodes"></div>
+  </section>
 
   <section class="card">
     <h2>Online now</h2>
@@ -227,8 +362,55 @@ const clock = (ms) => new Date(ms).toLocaleTimeString([], { hour: '2-digit', min
 const mmss = (s) => { const t = Math.max(0, Math.round(s)); return Math.floor(t / 60) + ':' + String(t % 60).padStart(2, '0'); };
 const up = (s) => { s = Math.max(0, Math.round(s)); const d = Math.floor(s/86400), h = Math.floor(s%86400/3600), m = Math.floor(s%3600/60);
   return d ? d + 'd ' + h + 'h' : h ? h + 'h ' + String(m).padStart(2,'0') + 'm' : m ? m + 'm ' + String(s%60).padStart(2,'0') + 's' : s + 's'; };
+const ago = (s) => { s = Math.max(0, Math.round(s));
+  return s < 60 ? s + 's' : s < 3600 ? Math.round(s / 60) + ' min' : Math.round(s / 3600) + ' h'; };
+
+function renderPublic(p) {
+  if (!p) return;
+  const url = $('puburl');
+  if (p.url) { url.textContent = p.url; url.href = p.url; }
+  else { url.textContent = '—'; url.removeAttribute('href'); }
+
+  const pill = $('pubpill'), sub = $('pubsub'), banner = $('pubbanner'), nodes = $('pubnodes');
+  const total = p.open + p.closed;
+  const since = p.checkedAt ? 'checked ' + ago((Date.now() - p.checkedAt) / 1000) + ' ago' : '';
+  const every = 're-checked every ' + Math.round((p.intervalMs || 180000) / 60000) + ' min';
+
+  nodes.innerHTML = (p.nodes || []).map((n) => {
+    const cls = n.ok === true ? 'ok' : n.ok === false ? 'bad' : '';
+    const mark = n.ok === true ? '✓' : n.ok === false ? '✗' : '·';
+    return '<span class="node ' + cls + '" title="' + esc(n.detail || '') + '">' + esc(n.name) + ' ' + mark + '</span>';
+  }).join('');
+
+  if (p.status === 'open') {
+    pill.textContent = 'reachable'; pill.className = 'pill on';
+    banner.classList.remove('show');
+    sub.textContent = 'OPEN from ' + p.open + '/' + total + ' outside nodes · ' + [since, every].filter(Boolean).join(' · ');
+  } else if (p.status === 'closed') {
+    pill.textContent = 'not reachable'; pill.className = 'pill off';
+    sub.textContent = 'no outside node could connect · ' + [since, every].filter(Boolean).join(' · ');
+    banner.textContent = 'Public link broken — nobody outside can reach ' + (p.url || 'this server') +
+      '. The router port forward may be off, or the line got a new public IP. Local and LAN play still work.';
+    banner.classList.add('show');
+  } else if (p.status === 'checking') {
+    pill.textContent = 'checking…'; pill.className = 'pill';
+    sub.textContent = 'asking check-host.net from outside vantage points…';
+    banner.classList.remove('show');
+  } else {
+    pill.textContent = 'check failed'; pill.className = 'pill';
+    sub.textContent = 'no verdict yet' + (p.error ? ' — ' + p.error : '') + ' · retrying every ' +
+      Math.round((p.intervalMs || 180000) / 60000) + ' min';
+    banner.classList.remove('show');
+  }
+
+  if (p.error && p.checkedAt) sub.textContent += ' · last check error: ' + p.error;
+  if (p.previousIp && p.changedAt && Date.now() - p.changedAt < 30 * 60000) {
+    sub.textContent += ' · public IP changed from ' + p.previousIp;
+  }
+}
 
 function renderSummary(d) {
+  renderPublic(d.publicLink);
   const conn = $('conn');
   if (!d.online) {
     conn.textContent = 'server offline'; conn.className = 'pill off';
@@ -375,6 +557,8 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(PORT, HOST, () => {
   console.log(`voxel dashboard on http://${HOST}:${PORT} (game ${GAME_URL}, log ${LOG_FILE})`);
+  pollPublicLink();
+  setInterval(pollPublicLink, PUBLIC_CHECK_MS).unref();
   if (HOST !== '127.0.0.1' && HOST !== 'localhost' && HOST !== '::1') {
     console.log('WARNING: bound beyond loopback — the admin player list and server log are reachable on the network.');
   }

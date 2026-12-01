@@ -135,6 +135,14 @@ prints the shutdown summary.
    `voxel-dashboard.service` keeps it running. It binds to loopback on purpose:
    the admin player list and the log are not for the internet, so set
    `HOST=0.0.0.0` only when the LAN genuinely needs it.
+
+   The same page has a **Public link** card: the line's current public IP, the
+   `http://<ip>:3333` address to share, and whether outside hosts can actually
+   open that port. It re-tests every three minutes with the same check-host.net
+   vantage points as `npm run port-check`, turns the card red and raises a banner
+   when nobody can connect (dropped port forward or a new public IP), and notes
+   when the IP has changed. Override the interval with `PUBLIC_CHECK_MS` (ms) and
+   the tested port with `GAME_PORT`.
 10. **Deploy by pushing.** `voxel-deploy.timer` checks `origin/main` every minute
     from a dedicated checkout (`~/voxel-fps-src`) and, when it has moved past the
     last deployed commit, builds, runs `tsc --noEmit` and the test suite, swaps
