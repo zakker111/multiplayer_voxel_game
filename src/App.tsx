@@ -40,31 +40,15 @@ function wsAddressOf(raw: string): string {
 const DEV_SERVER_PORT = '3355';
 
 /**
- * Addresses a LAN dev server can answer on: loopback and the three private
- * ranges. A public hostname is somebody's deployed game with no dev server
- * beside it, so the lobby must not advertise one there.
- */
-function isLocalNetworkHost(hostname: string): boolean {
-  const host = hostname.toLowerCase();
-  if (host === 'localhost' || host.endsWith('.localhost')) return true;
-  if (host === '[::1]' || host === '::1') return true;
-  const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-  if (!ipv4) return false;
-  const a = Number(ipv4[1]);
-  const b = Number(ipv4[2]);
-  return a === 127 || a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31);
-}
-
-/**
- * The private dev server next to this page: same host, its own port. Empty when
- * the page is itself the dev server, or is not being viewed from the LAN or
- * this machine, where no dev server can exist.
+ * The private dev server next to this page: the same host on its own port.
+ * Empty from a public hostname, where no dev server exists — loopback and the
+ * three private IPv4 ranges are the only places one can answer.
  */
 function devServerOrigin(): string {
-  if (typeof window === 'undefined') return '';
-  const { hostname, port } = window.location;
-  if (port === DEV_SERVER_PORT || !hostname || !isLocalNetworkHost(hostname)) return '';
-  return httpOriginOf(`${hostname}:${DEV_SERVER_PORT}`);
+  const { hostname } = window.location;
+  return /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(hostname)
+    ? httpOriginOf(`${hostname}:${DEV_SERVER_PORT}`)
+    : '';
 }
 
 const CUSTOM_SERVERS_KEY = 'voxel-fps.custom-servers';
@@ -286,6 +270,9 @@ function App() {
   const [playerName, setPlayerName] = useState(() => 'Soldier_' + Math.floor(100 + Math.random() * 900));
   /** Only sent to the server on join; never put in an invite link. */
   const [serverPassword, setServerPassword] = useState('');
+  /** Why the last join was refused, shown in the lobby so the player retries
+   *  with the right password instead of waiting on a match that will not start. */
+  const [lobbyError, setLobbyError] = useState('');
   const [modalTeam, setModalTeam] = useState<'blue' | 'red'>('blue');
   const [serverUrl, setServerUrl] = useState<string | undefined>(undefined);
   const [copiedInvite, setCopiedInvite] = useState(false);
@@ -340,8 +327,9 @@ function App() {
     return () => document.removeEventListener('pointerlockchange', handleLockChange);
   }, []);
 
-  // Server discovery: list this origin, every entry in public/servers.json and
-  // every server this player joined before, then ask each one's /api/status
+  // Server discovery: list this origin, the dev server beside it on the LAN,
+  // every entry in public/servers.json and every server this player joined
+  // before, then ask each one's /api/status
   // whether it is up. The probe is a CORS-enabled GET the server already
   // exposes, so a dead host shows as an offline row instead of a failed join.
   useEffect(() => {
@@ -450,6 +438,18 @@ function App() {
 
         const game = new Game(canvas, gameMode, selectedTeam, serverUrl, playerName, serverPassword);
         game.onStateChange = (state) => setGameState(state);
+        // A refused join (wrong password, ban) ends the connection for good, so
+        // waiting for it here would hold the player on DEPLOYING forever. Drop
+        // back to the lobby with the reason and the selected server intact.
+        game.onKicked = (reason) => {
+          setGameMode(null);
+          setStarted(false);
+          setLoadError('');
+          setLoadNotice('');
+          setServerPassword('');
+          setLobbyError(reason);
+          setShowMultiplayerModal(true);
+        };
         gameRef.current = game;
         // start() renders the first frame synchronously, so readiness is tied
         // to the actual first frame rather than a simulated percentage.
@@ -513,18 +513,14 @@ function App() {
     };
   }, [gameMode, selectedTeam, serverUrl, playerName, serverPassword, bootAttempt]);
 
-  const handleStart = (mode: StartMode, team: 'red' | 'blue' = 'blue', targetServer?: string, spectate = false, password = '') => {
-    pendingSpectatorRef.current = spectate;
-    setSelectedTeam(team);
-    setServerUrl(targetServer);
-    setServerPassword(password);
-    setGameMode(mode);
-  };
-
   const handleDeployMultiplayer = () => {
     const target = customServerUrl.trim() || undefined;
     if (target) rememberServer(target);
-    handleStart('online', modalTeam, target, false, serverPassword.trim());
+    setLobbyError('');
+    setSelectedTeam(modalTeam);
+    setServerUrl(target);
+    setServerPassword(serverPassword.trim());
+    setGameMode('online');
     setShowMultiplayerModal(false);
   };
 
@@ -758,7 +754,7 @@ function App() {
               </div>
               <button
                 type="button"
-                onClick={() => setShowMultiplayerModal(false)}
+                onClick={() => { setShowMultiplayerModal(false); setLobbyError(''); }}
                 aria-label="Close"
                 className="rounded-lg p-1.5 text-gray-500 transition-colors hover:bg-gray-800 hover:text-white cursor-pointer"
               >
@@ -769,6 +765,12 @@ function App() {
             {isGitHubPages && (
               <p className="mb-3 rounded-lg border border-amber-900/40 bg-amber-950/30 px-3 py-2 text-[11px] leading-relaxed text-amber-300/90">
                 Static client: enter a server address to play online.
+              </p>
+            )}
+
+            {lobbyError && (
+              <p className="mb-3 rounded-lg border border-red-900/50 bg-red-950/40 px-3 py-2 text-[11px] leading-relaxed text-red-300">
+                {lobbyError}
               </p>
             )}
 

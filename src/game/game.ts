@@ -734,6 +734,9 @@ export class Game {
   buildMode: boolean = false;
   clock: THREE.Clock;
   onStateChange: ((state: GameState) => void) | null = null;
+  /** The server refused this client (wrong password, ban). The lobby owns the
+   *  retry, so it gets the reason and puts the player back in front of it. */
+  onKicked: ((reason: string) => void) | null = null;
   canvas: HTMLCanvasElement;
   playerTeam: Team = 'blue';
   sounds: SoundManager;
@@ -5053,11 +5056,13 @@ export class Game {
       this.sounds.playFootstepRemote(msg.volume, msg.pitch, pan);
     });
 
-    // Server kicked/banned this client — show a clear message and stop reconnecting.
+    // Server kicked/banned this client — hand the reason to the lobby and stop
+    // reconnecting. The server will not answer again this session, so staying
+    // here would only leave the player waiting on a join that cannot happen.
     this.networkClient.onMessage('kicked', (msg: any) => {
       const reason = msg.reason || 'no reason given';
       console.warn(`Kicked from server: ${reason} (banned=${msg.banned})`);
-      this.showMessage(msg.banned ? `⛔ You have been BANNED: ${reason}` : `👢 You have been kicked: ${reason}`);
+      this.onKicked?.(msg.banned ? `You are banned from this server: ${reason}` : reason);
       try {
         this.networkClient?.disconnect();
       } catch {
