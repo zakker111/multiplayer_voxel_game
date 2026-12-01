@@ -36,6 +36,37 @@ function wsAddressOf(raw: string): string {
   return httpOriginOf(raw).replace(/^http/i, 'ws');
 }
 
+/** Port the private dev server listens on beside the game server. */
+const DEV_SERVER_PORT = '3355';
+
+/**
+ * Addresses a LAN dev server can answer on: loopback and the three private
+ * ranges. A public hostname is somebody's deployed game with no dev server
+ * beside it, so the lobby must not advertise one there.
+ */
+function isLocalNetworkHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  if (host === 'localhost' || host.endsWith('.localhost')) return true;
+  if (host === '[::1]' || host === '::1') return true;
+  const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!ipv4) return false;
+  const a = Number(ipv4[1]);
+  const b = Number(ipv4[2]);
+  return a === 127 || a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31);
+}
+
+/**
+ * The private dev server next to this page: same host, its own port. Empty when
+ * the page is itself the dev server, or is not being viewed from the LAN or
+ * this machine, where no dev server can exist.
+ */
+function devServerOrigin(): string {
+  if (typeof window === 'undefined') return '';
+  const { hostname, port } = window.location;
+  if (port === DEV_SERVER_PORT || !hostname || !isLocalNetworkHost(hostname)) return '';
+  return httpOriginOf(`${hostname}:${DEV_SERVER_PORT}`);
+}
+
 const CUSTOM_SERVERS_KEY = 'voxel-fps.custom-servers';
 const MAX_SAVED_SERVERS = 5;
 
@@ -361,8 +392,10 @@ function App() {
     };
 
     const discover = async () => {
+      const devOrigin = devServerOrigin();
       const candidates = [
         { name: 'This server', origin: here },
+        ...(devOrigin ? [{ name: 'Private dev server', origin: devOrigin }] : []),
         ...(await listed()),
         ...readSavedServers().map((origin) => ({ name: 'Saved server', origin })),
       ];
@@ -590,35 +623,10 @@ function App() {
               >
                 <Globe className="w-5 h-5" /> <span>Multiplayer (Choose Server & Team)</span>
               </button>
-              <button
-                onClick={() => handleStart('beta', 'blue')}
-                className="px-6 py-3.5 bg-amber-600 text-white font-bold text-lg rounded-xl hover:bg-amber-500 transition-colors shadow-lg cursor-pointer"
-                title="Development build for testing changes before they land in the standard game"
-              >
-                🧪 Beta Development Mode
-              </button>
-              <button
-                onClick={() => handleStart('multiplayer', 'blue')}
-                className="px-6 py-3.5 bg-[#00ff88] text-black font-bold text-lg rounded-xl hover:bg-[#00cc66] transition-colors shadow-lg cursor-pointer"
-              >
-                🤖 Play vs Bots
-              </button>
-              <button
-                onClick={() => handleStart('multiplayer', 'blue', undefined, true)}
-                className="px-6 py-3.5 bg-indigo-600 text-white font-bold text-lg rounded-xl hover:bg-indigo-500 transition-colors shadow-lg cursor-pointer flex items-center gap-2"
-              >
-                <span>🎥</span> AI Spectator
-              </button>
-              <button
-                onClick={() => handleStart('singleplayer')}
-                className="px-5 py-3.5 bg-gray-700 text-gray-200 font-bold text-base rounded-xl hover:bg-gray-600 transition-colors shadow-lg cursor-pointer"
-              >
-                🧪 Free Sandbox
-              </button>
             </div>
             
             <p className="text-xs text-emerald-300/80 mb-2">
-              💡 <b>Workshop, blueprints, jeeps and emplacements are the standard game now</b> — in bot matches and online alike. <b>Beta Development Mode</b> stays for testing what comes next.
+              💡 <b>Workshop, blueprints, jeeps and emplacements are the standard game now</b> — in bot matches and online alike.
             </p>
             <div className="mt-6 bg-gray-900/60 rounded-xl p-5 text-left max-w-xl mx-auto text-sm">
               <div className="grid grid-cols-2 gap-4">
@@ -760,7 +768,7 @@ function App() {
 
             {isGitHubPages && (
               <p className="mb-3 rounded-lg border border-amber-900/40 bg-amber-950/30 px-3 py-2 text-[11px] leading-relaxed text-amber-300/90">
-                Static client: enter a server address to play online, or use Play vs Bots.
+                Static client: enter a server address to play online.
               </p>
             )}
 

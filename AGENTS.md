@@ -271,7 +271,11 @@ the enemy stand). Base guns take the defensive pick — a nest whenever the team
 can pay for one and has a slot, otherwise the base weights (mgNest 4, spotting
 post 1.8, cannon 1, mortar 0.5, crate 0.7). The base dig skips the generic
 post-dig gun (`doTrench`'s `tryGunBuild`) so that front gun cannot spend the
-shared 20 s cooldown before the nest is placed. When
+shared 20 s cooldown before the nest is placed. If the ground will not take a
+nest, the stage retries three times at spots along the wall pulled back toward
+the stand — each wait outlasting the gun cooldown (21/25/30 s) — and finishes
+unarmed only then.
+When
 `tryGunBuild(..., 'base')` finds nothing affordable and the bench is short of
 an MG nest, the bot raises `benchSupplyDue`; the next
 `assignBotLogisticsTasks` pass hands it the mining task ahead of the dedicated
@@ -620,9 +624,10 @@ single reader: `src/server/serverSettings.ts`.
 ### Host console (`src/server/consoleCommands.ts`)
 
 The terminal that runs the server accepts `players`, `status`,
-`kick <name|id> [reason]`, `ban <ip|name> [reason]` (drops matching live
-sessions), `unban <ip|name>`, `bans`, `stop` (also `quit` / `exit`) and `help`
-(also `?`). `runConsoleCommand()` is pure over a supplied `ConsoleContext`, so
+`announce <text>` (broadcast to every connected player; `/announcement` works
+too), `kick <name|id> [reason]`, `ban <ip|name> [reason]` (drops matching live
+sessions), `unban <ip|name>`, `bans`, `stop [seconds]` (warns players first;
+default 60s, `0` closes at once; also `quit` / `exit`) and `help` (also `?`). `runConsoleCommand()` is pure over a supplied `ConsoleContext`, so
 every command is unit-testable; `attachConsole()` binds stdin only when it is a
 TTY (Docker/systemd get no prompt and no closed-stdin spin), and Ctrl+C stops the
 server. The `[audit]` log lines record joins (name + IP), leaves, round
@@ -631,7 +636,12 @@ start/end, captures, kicks and bans; `logDeaths` adds one line per death.
 ### Shutdown (`src/server/shutdown.ts`)
 
 `SIGTERM` (`docker stop`, Render, systemd), `SIGINT` and the console's `stop` all
-run one ordered, run-once shutdown: stop the tick loop, heartbeat and console →
+run one ordered, run-once shutdown. The console's `stop` and Ctrl+C first go
+through `createGracefulStop()`: every player gets an `announcement` message
+("Server shutting down in 60 seconds", then "…now") and the exit waits that
+long (`SHUTDOWN_NOTICE_SECONDS`, `stop <seconds>` overrides). SIGTERM skips the
+notice — a platform restart must not wait out a minute:
+ stop the tick loop, heartbeat and console →
 close WebSocket clients with **1001 "going away"** and end SSE streams (their
 players leave) → close the listener and drop idle HTTP keepalives → exit 0,
 draining stdout/stderr first so a piped `docker logs` keeps the last lines. A

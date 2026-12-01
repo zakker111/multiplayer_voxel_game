@@ -3407,6 +3407,12 @@ export class ServerGame {
   }
 
   /** Snapshot of connected (non-bot) players for logs / status endpoint / CLI. */
+  /** Host announcement to every connected player (console `announce` and the
+   *  shutdown warning). Bots have no connection, so only humans hear it. */
+  announce(message: string): void {
+    this.broadcast({ type: 'announcement', message });
+  }
+
   listPlayers(): Array<{ id: string; name: string; team: string; ip: string; hp: number; isDead: boolean; isSpectating: boolean }> {
     const out: Array<{ id: string; name: string; team: string; ip: string; hp: number; isDead: boolean; isSpectating: boolean }> = [];
     for (const [id, p] of this.players) {

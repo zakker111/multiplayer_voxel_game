@@ -153,6 +153,17 @@ const GUN_BUILD_COOLDOWN = 20;
 // A base engineer walks back to the stand from further than this before it
 // starts fortifying, so the position is built where it belongs.
 const BASE_ENGINEER_HOME_RANGE = 34;
+// The base gun's spots, relative to the position: the post itself, then
+// alternating along the wall and pulled back toward the stand. A refused gun
+// gets each next spot after a growing wait longer than the shared gun cooldown
+// (a failed attempt still stamps it), and after the last one the position stays
+// unarmed rather than holding the bot all match.
+const BASE_GUN_ATTEMPTS = [
+  { dx: 0, back: 0, wait: 0 },
+  { dx: -4, back: 2, wait: GUN_BUILD_COOLDOWN + 1 },
+  { dx: 4, back: 4, wait: GUN_BUILD_COOLDOWN + 5 },
+  { dx: -8, back: 6, wait: GUN_BUILD_COOLDOWN + 10 },
+] as const;
 // Bots work the guns engineers leave behind: a defender walks to a free nest
 // within this radius, then shoots what it sees until the belt runs dry or it
 // has stared at an empty approach for a while.
@@ -299,6 +310,10 @@ export class ServerBot extends ServerPlayer {
   private basePost: Position | null = null;
   /** The bench could not pay for the position's gun: a mining trip is due. */
   private benchSupplyDue: boolean = false;
+  /** Index into BASE_GUN_ATTEMPTS: how many base-gun spots have been refused. */
+  private baseGunTries = 0;
+  /** No base-gun retry before this time (bounded backoff). */
+  private baseGunRetryAt = 0;
   /** Last structure this bot started (for tests / diagnostics). */
   private lastStructureKind: StructureKind | null = null;
   // Stuck detection: sampled once per second, needs two strikes to act.
@@ -1679,10 +1694,31 @@ export class ServerBot extends ServerPlayer {
       }
     }
     if (this.baseStage === 2) {
-      const built = this.tryGunBuild(ctx, { x: Math.round(post.x), z: Math.round(post.z) }, t, 'base');
-      // A refusal for lack of stock keeps the stage open, so the next decision
-      // runs a supply trip and then arms the position.
-      this.baseStage = built || !this.benchSupplyDue ? 3 : 2;
+      if (t < this.baseGunRetryAt) {
+        // Backoff before the next spot. The stage stays open; the first
+        // decision after the wait tries again.
+        this.transition('ADVANCE', t, this.baseGunRetryAt - t);
+        return;
+      }
+      const built = this.tryGunBuild(
+        ctx, this.baseGunSpot(post, BASE_GUN_ATTEMPTS[this.baseGunTries]), t, 'base');
+      if (built) {
+        this.baseStage = 3;
+        return;
+      }
+      // No stock is a supply job, not a refused spot: the trip keeps the stage
+      // open and the gun is tried again once the bench can pay for it.
+      if (this.benchSupplyDue) return;
+      this.baseGunTries += 1;
+      const next = BASE_GUN_ATTEMPTS[this.baseGunTries];
+      if (!next) {
+        // Bounded: the ground here will not take a gun and the engineer has a
+        // war to fight, so only now does the position finish unarmed.
+        this.baseStage = 3;
+        return;
+      }
+      this.baseGunRetryAt = t + next.wait;
+      this.transition('ADVANCE', t, next.wait);
       return;
     }
     this.baseStage = 3;
@@ -1727,6 +1763,20 @@ export class ServerBot extends ServerPlayer {
       x: Math.round(home.x + this.laneSeed * 8),
       y: GROUND_LEVEL,
       z: Math.round(home.z + towardEnemy * 14),
+    };
+  }
+
+  /** A base-gun attempt's search centre: the post, or a spot along the wall
+   *  pulled back toward the stand so a refused scan gets different ground. */
+  private baseGunSpot(
+    post: Position,
+    spot: { dx: number; back: number },
+  ): { x: number; z: number } {
+    const home = this.team === 'blue' ? BLUE_FLAG_POS : RED_FLAG_POS;
+    const towardHome = Math.sign(home.z - post.z) || 1;
+    return {
+      x: Math.round(post.x + spot.dx),
+      z: Math.round(post.z + towardHome * spot.back),
     };
   }
 

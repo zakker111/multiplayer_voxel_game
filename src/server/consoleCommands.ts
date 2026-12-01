@@ -2,8 +2,8 @@
  * Host console: the person running the server types commands in the same
  * terminal the server logs to.
  *
- *   players · status · kick <name|id> [reason] · ban <ip|name> [reason]
- *   unban <ip|name> · bans · stop · help
+ *   players · status · announce <text> · kick <name|id> [reason]
+ *   ban <ip|name> [reason] · unban <ip|name> · bans · stop [seconds] · help
  *
  * `runConsoleCommand` is pure apart from the context it is handed, so every
  * command is unit-testable without a TTY. `attachConsole` only binds stdin when
@@ -39,9 +39,15 @@ export interface ConsoleContext {
   bans(): ConsoleBan[];
   /** Free-form server snapshot for the `status` command. */
   status(): Record<string, unknown>;
-  /** Graceful shutdown; the caller owns closing sockets and timers. */
-  stop(): void;
+  /** Broadcast a host announcement; returns how many players heard it. */
+  announce(message: string): number;
+  /** Graceful shutdown after a player notice (0 = at once); the caller owns
+   *  closing sockets and timers. */
+  stop(noticeSeconds?: number): void;
 }
+
+/** A console `stop` warns players this long before the server closes. */
+export const DEFAULT_STOP_NOTICE_SECONDS = 60;
 
 export interface ConsoleResult {
   ok: boolean;
@@ -56,7 +62,8 @@ const HELP = [
   '  ban <ip|name> [reason]       block an address or name (drops live sessions)',
   '  unban <ip|name>              remove a ban',
   '  bans                         list active bans',
-  '  stop                         shut the server down cleanly',
+  '  announce <text>              broadcast a message to every player',
+  `  stop [seconds]               warn players, then shut down (default ${DEFAULT_STOP_NOTICE_SECONDS}s)`,
 ].join('\n');
 
 /** An address is an IPv4 literal or anything with a colon (IPv6). */
@@ -82,7 +89,9 @@ export function runConsoleCommand(line: string, ctx: ConsoleContext): ConsoleRes
   const trimmed = line.trim();
   if (!trimmed) return { ok: false, message: 'type "help" for commands' };
   const [command, ...args] = trimmed.split(/\s+/);
-  const verb = command.toLowerCase();
+  // A leading slash is accepted so `/announcement` works the way an admin who
+  // is used to chat commands expects.
+  const verb = command.toLowerCase().replace(/^\//, '');
 
   switch (verb) {
     case 'help':
@@ -144,7 +153,25 @@ export function runConsoleCommand(line: string, ctx: ConsoleContext): ConsoleRes
     case 'bans':
       return { ok: true, message: formatBans(ctx.bans()) };
 
-    case 'stop':
+    case 'announce':
+    case 'announcement': {
+      const text = args.join(' ');
+      if (!text) return { ok: false, message: 'usage: announce <text>' };
+      return { ok: true, message: `announced to ${ctx.announce(text)} player(s): "${text}"` };
+    }
+
+    case 'stop': {
+      const seconds = args[0] === undefined ? DEFAULT_STOP_NOTICE_SECONDS : Number(args[0]);
+      if (!Number.isFinite(seconds) || seconds < 0) return { ok: false, message: 'usage: stop [seconds]' };
+      ctx.stop(seconds);
+      return {
+        ok: true,
+        message: seconds > 0
+          ? `stopping the server — players warned, closing in ${seconds}s`
+          : 'stopping the server now…',
+      };
+    }
+
     case 'quit':
     case 'exit':
       ctx.stop();

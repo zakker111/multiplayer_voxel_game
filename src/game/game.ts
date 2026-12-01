@@ -4892,6 +4892,11 @@ export class Game {
     this.networkClient.onMessage('jeepMessage', (msg: any) => {
       if (typeof msg.message === 'string') this.showMessage(msg.message);
     });
+    // Host announcements (shutdown warnings, admin messages) share the feedback
+    // line but linger long enough to read and act on.
+    this.networkClient.onMessage('announcement', (msg: any) => {
+      if (typeof msg.message === 'string') this.showMessage(msg.message, 10);
+    });
 
     // Handle flag pickup
     this.networkClient.onMessage('flagPickedUp', (msg: any) => {
@@ -7315,9 +7320,9 @@ export class Game {
     });
   }
 
-  private showMessage(msg: string): void {
+  private showMessage(msg: string, seconds = 2): void {
     this.message = msg;
-    this.messageTimer = 2;
+    this.messageTimer = seconds;
   }
 
 

@@ -155,7 +155,9 @@ kick <name|id> [reason]      disconnect one player
 ban <ip|name> [reason]       block an address or name and drop live sessions
 unban <ip|name>              remove a ban
 bans                         list active bans
-stop                         shut the server down cleanly (aliases: quit, exit)
+announce <text>              broadcast a message to every player (/announcement works too)
+stop [seconds]               warn players, then shut down (default 60s; 0 = now;
+                             aliases: quit, exit)
 ```
 
 The audit lines in the log (`[audit]`) record each join with the player's
@@ -377,7 +379,7 @@ Banned IPs/names are rejected at the WebSocket upgrade stage with a clear messag
 │   │   ├── banStore.ts        # Persistent bans.json store (IP/name)
 │   │   ├── serverSettings.ts  # server-settings.json: defaults, validation, env > file > default
 │   │   ├── settingsBoot.ts    # Imported first: resolves settings into process.env
-│   │   ├── consoleCommands.ts # Host console (players/status/kick/ban/unban/bans/stop)
+│   │   ├── consoleCommands.ts # Host console (players/status/announce/kick/ban/unban/bans/stop)
 │   │   ├── banner.ts          # Startup banner (port, LAN addresses) + optional browser open
 │   │   └── README.md          # Server-component reference
 │   ├── shared/types.ts        # Network protocol, shared game types, GAME_VERSION

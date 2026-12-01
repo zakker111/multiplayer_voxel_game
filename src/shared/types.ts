@@ -232,6 +232,8 @@ export type ServerMessage =
   | { type: 'emplacementPreview'; ok: boolean; reason?: string; position?: Position; yaw?: number }
   | { type: 'emplacementMessage'; message: string }
   | { type: 'ammoMessage'; message: string }
+  /** Host announcement for everyone (shutdown warnings, admin messages). */
+  | { type: 'announcement'; message: string }
   | { type: 'emplacementMounted'; emplacementId: string; kind?: EmplacementKind; position: Position; yaw: number }
   | { type: 'shellFired'; id: string; kind: EmplacementKind; position: Position; velocity: Position }
   | { type: 'shellImpact'; id: string; kind: EmplacementKind; position: Position; radius: number }

@@ -18,8 +18,8 @@ import { GAME_VERSION, type ClientMessage } from './src/shared/types';
 import { createLogger } from './src/server/logger';
 import { openInBrowser, serverBanner } from './src/server/banner';
 import type { ConsoleContext } from './src/server/consoleCommands';
-import { attachConsole } from './src/server/consoleCommands';
-import { createShutdown } from './src/server/shutdown';
+import { attachConsole, DEFAULT_STOP_NOTICE_SECONDS } from './src/server/consoleCommands';
+import { createGracefulStop, createShutdown } from './src/server/shutdown';
 import { LoopHealth } from './src/server/loopHealth';
 import { cacheControlFor } from './src/server/staticCache';
 
@@ -649,6 +649,25 @@ async function startServer() {
       log.error(`shutdown step failed: ${step}`, (error as Error)?.stack ?? String(error)),
   });
 
+  /** Warn every player, then run the ordered exit after the notice. */
+  const announce = (message: string): number => {
+    game.announce(message);
+    return game.listPlayers().length;
+  };
+  /**
+   * A console `stop` (and Ctrl+C) closes politely: players get a notice they can
+   * read before their sockets go. SIGTERM stays immediate below — systemd,
+   * docker and redeploys are restarting us on their own clock, and a minute of
+   * waiting would just get the process killed at the unit's stop timeout.
+   */
+  const gracefulStop = createGracefulStop({
+    announce,
+    shutdown,
+    seconds: Number(process.env.SHUTDOWN_NOTICE_SECONDS ?? DEFAULT_STOP_NOTICE_SECONDS),
+    onAnnounced: (players, seconds) =>
+      log.info(`shutdown announced to ${players} player(s); closing in ${seconds}s`),
+  });
+
   // Exit code 0 on both: a requested stop is a clean stop, whatever signalled it.
   // A repeat signal is ignored by the run-once plan rather than killing mid-drain.
   for (const signal of ['SIGTERM', 'SIGINT'] as const) {
@@ -697,7 +716,8 @@ async function startServer() {
       banFile: game.bans.filePath,
       logFile: activeSettings.logFile,
     }),
-    stop: shutdown,
+    announce,
+    stop: (seconds) => gracefulStop(seconds),
   };
 
   server.listen(PORT, HOST, () => {
