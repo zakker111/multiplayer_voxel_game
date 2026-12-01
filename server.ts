@@ -356,10 +356,16 @@ async function startServer() {
       const extWs = ws as AliveWebSocket;
       if (extWs.isAlive === false) {
         // A hidden or throttled browser tab pauses its frame loop, so it can
-        // miss one window while perfectly healthy. Hanging up on the first miss
-        // put idle players into a reconnect loop; require a second.
+        // miss a window while perfectly healthy. The same is true of a tab that
+        // is still booting: the client joins immediately, then blocks its main
+        // thread building the arena, so it answers nothing until the first
+        // frame lands. Measured on an Intel HD 4600 through ANGLE: 21s to create
+        // the WebGL context, 28s to render the first frame. Two misses (50s)
+        // hung up on players whose join had already reached the server, which
+        // the client shows as "cannot connect". Six misses (150s) covers a slow
+        // boot and still reaps sockets that are really gone.
         extWs.missedPings = (extWs.missedPings ?? 0) + 1;
-        if (extWs.missedPings >= 2) {
+        if (extWs.missedPings >= 6) {
           log.warn(`terminating inactive ws ip=${extWs.clientIp || 'client'}`);
           return ws.terminate();
         }
