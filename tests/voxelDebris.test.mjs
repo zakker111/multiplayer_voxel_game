@@ -37,7 +37,7 @@ test('a destroyed block is thrown, lands, rests a couple of seconds, then disapp
   assert.equal(debris.landed, false, 'still in the air right after the throw');
   assert.notEqual(debris.y, 8.5, 'it was thrown, not frozen at the spawn point');
 
-  // A throw of up to 9 m/s comes back down and bounces twice inside ~1.4 s.
+  // A throw of up to 10 m/s comes back down and bounces inside ~1.7 s.
   runOn(system, 1.8);
   assert.equal(debris.landed, true, 'it comes down');
 
@@ -58,6 +58,6 @@ test('the debris pool is bounded and reuses its oldest slot', () => {
   for (let i = 0; i < 400; i++) system.spawn(i % 20, 8, Math.floor(i / 20), 2, 8, { x: 0, z: 0 });
   const active = system.items.filter((item) => item.active).length;
   assert.equal(active, system.items.length, 'every slot is live');
-  assert.equal(system.items.length, 160, 'a fixed pool, not one mesh per block');
+  assert.equal(system.items.length, 240, 'a fixed pool, not one mesh per block');
   assert.equal(system.mesh.isInstancedMesh, true, 'one instanced draw call for all debris');
 });

@@ -2237,6 +2237,7 @@ export class Game {
       x, y, z, type,
       this.world.getGroundHeight(x + 0.5, z + 0.5),
       this.debrisOrigin ?? this.player.camera.position,
+      this.debrisOrigin !== null,
     );
   }
 

@@ -7,8 +7,10 @@ import { VOXEL_BUILT, VOXEL_DIRT, VOXEL_GRASS, VOXEL_STONE } from '../shared/typ
  * The server's removal is the truth: this system never writes to the voxel
  * world, so debris block nothing — not bullets, not players, not bots — and
  * nothing can stand on it. A destroyed block is thrown up and away from the
- * explosion, tumbles with simple gravity, bounces twice, rests on the ground
- * for a couple of seconds and then shrinks away.
+ * explosion with a lot of energy, tumbles with simple gravity, bounces off the
+ * ground a few times, rests there for a couple of seconds and then shrinks
+ * away. Chips come in different sizes, so a blast throws big chunks among the
+ * gravel instead of a tidy cloud of identical cubes.
  *
  * Cost control: one InstancedMesh with a fixed pool (no per-block mesh, no
  * geometry per spawn, no raycasts), and an idle frame costs a single counter
@@ -23,15 +25,19 @@ const COLORS: Record<number, number> = {
   [VOXEL_BUILT]: 0xc4a35a,
 };
 
-const MAX_DEBRIS = 160;
+const MAX_DEBRIS = 240;
 const GRAVITY = -22;
 const REST_SECONDS = 2;
 const FADE_SECONDS = 0.45;
 const VIEW_DISTANCE = 90;
-/** Two bounces before a chip settles, so the throw reads as energy. */
-const BOUNCES = 2;
-const BOUNCE_RESTITUTION = 0.42;
-const BOUNCE_DRAG = 0.65;
+/** Three bounces before a chip settles, so the throw reads as energy. */
+const BOUNCES = 3;
+const BOUNCE_RESTITUTION = 0.5;
+const BOUNCE_DRAG = 0.7;
+/** Tumble slows in the air instead of spinning at full speed to the ground. */
+const SPIN_DRAG = 0.7;
+/** Half the chip's edge at scale 1, for resting on the ground. */
+const HALF_EDGE = 0.41;
 
 interface Debris {
   active: boolean;
@@ -47,6 +53,8 @@ interface Debris {
   spinX: number;
   spinY: number;
   spinZ: number;
+  /** Visual scale: a blast throws a few big chunks among the small ones. */
+  size: number;
   restY: number;
   landed: boolean;
   restAge: number;
@@ -81,7 +89,7 @@ export class VoxelDebrisSystem {
       this.mesh.setColorAt(i, this.color);
       this.items.push({
         active: false, x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0,
-        pitch: 0, yaw: 0, roll: 0, spinX: 0, spinY: 0, spinZ: 0,
+        pitch: 0, yaw: 0, roll: 0, spinX: 0, spinY: 0, spinZ: 0, size: 1,
         restY: 0, landed: false, restAge: 0, bounces: 0,
       });
     }
@@ -93,10 +101,11 @@ export class VoxelDebrisSystem {
    *  broken underground only drops into its own cell. `from` is the blast
    *  origin (a shell's crater, or the camera for anything else): the chip is
    *  thrown up and out from it, so it leaves the hole instead of sliding down
-   *  the wall. */
+   *  the wall. `blast` marks a shell crater: a blast hurls its blocks metres
+   *  away with a hard spin, while a block cut out with a pickaxe only hops. */
   spawn(
     x: number, y: number, z: number, type: number, groundTop: number,
-    from: { x: number; z: number },
+    from: { x: number; z: number }, blast = false,
   ): void {
     const index = this.next;
     const item = this.items[index];
@@ -106,24 +115,31 @@ export class VoxelDebrisSystem {
     item.x = x + 0.5;
     item.y = y + 0.5;
     item.z = z + 0.5;
+    item.size = blast ? 0.55 + Math.random() * 0.65 : 0.45 + Math.random() * 0.5;
 
     const bx = item.x - from.x;
     const bz = item.z - from.z;
     const spread = Math.hypot(bx, bz) || 1;
-    const away = 4.5 + Math.random() * 5;
-    item.vx = (bx / spread) * away + (Math.random() - 0.5) * 1.6;
-    item.vz = (bz / spread) * away + (Math.random() - 0.5) * 1.6;
-    item.vy = 4.5 + Math.random() * 4.5;
+    // A shell crater throws its blocks out and up hard, with enough scatter that
+    // the wall of chips is ragged rather than a neat ring; a dug block just
+    // hops out of its own cell.
+    const away = blast ? 5.5 + Math.random() * 6.5 : 2.6 + Math.random() * 2.6;
+    const scatter = blast ? 2.4 : 1.1;
+    item.vx = (bx / spread) * away + (Math.random() - 0.5) * scatter;
+    item.vz = (bz / spread) * away + (Math.random() - 0.5) * scatter;
+    item.vy = blast ? 5.5 + Math.random() * 4.5 : 3 + Math.random() * 2.2;
 
     item.pitch = Math.random() * Math.PI;
     item.yaw = Math.random() * Math.PI;
     item.roll = Math.random() * Math.PI;
-    item.spinX = (Math.random() - 0.5) * 18;
-    item.spinY = (Math.random() - 0.5) * 18;
-    item.spinZ = (Math.random() - 0.5) * 18;
+    const spin = blast ? 26 : 14;
+    item.spinX = (Math.random() - 0.5) * spin;
+    item.spinY = (Math.random() - 0.5) * spin;
+    item.spinZ = (Math.random() - 0.5) * spin;
     // Blocks above the ground fall to it; a block broken underground rests in
     // its own cell instead of popping up through the ceiling above it.
-    item.restY = Math.min(y + 0.42, groundTop + 0.42);
+    const half = HALF_EDGE * item.size;
+    item.restY = Math.min(y + half, groundTop + half);
     item.landed = false;
     item.restAge = 0;
     item.bounces = 0;
@@ -160,12 +176,16 @@ export class VoxelDebrisSystem {
         // they are now, not on their spawn column. Only while above it: a chip
         // still inside a wall keeps its own cell.
         const ground = groundAt(item.x, item.z);
-        if (item.y > ground) item.restY = ground + 0.42;
+        if (item.y > ground) item.restY = ground + HALF_EDGE * item.size;
 
         item.vy += GRAVITY * step;
         item.x += item.vx * step;
         item.y += item.vy * step;
         item.z += item.vz * step;
+        const spinDrag = Math.max(0, 1 - SPIN_DRAG * step);
+        item.spinX *= spinDrag;
+        item.spinY *= spinDrag;
+        item.spinZ *= spinDrag;
         item.pitch += item.spinX * step;
         item.yaw += item.spinY * step;
         item.roll += item.spinZ * step;
@@ -218,7 +238,7 @@ export class VoxelDebrisSystem {
     this.quat.setFromEuler(this.euler);
     // Sink into the ground as it fades out.
     this.pos.set(item.x, item.y - (1 - shrink) * 0.25, item.z);
-    this.scale.setScalar(shrink);
+    this.scale.setScalar(item.size * shrink);
     this.matrix.compose(this.pos, this.quat, this.scale);
     this.mesh.setMatrixAt(index, this.matrix);
     this.dirty = true;
