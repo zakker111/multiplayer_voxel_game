@@ -25,7 +25,7 @@ import {
   DEFAULT_ROUND_MINUTES,
   INTERMISSION_SECONDS,
   relativeBearingDegrees,
-  WORKSHOP_REACH, JEEP_ENTER_REACH, BENCH_REACH, benchPosition,
+  WORKSHOP_REACH, JEEP_ENTER_REACH, BENCH_REACH, BENCH_OFFSET, benchPosition,
   WORKSHOP_CENTERS, WORKSHOP_CAPACITY, WORKSHOP_TRICKLE_PER_SECOND, CAPTURE_BLOCK_REWARD,
   CAPTURE_ESCAPE_SECONDS,
   WORLD_HALF, vehicleSpec, WRECK_LIFETIME_SECONDS, JEEP_IDLE_LIFETIME_SECONDS, JEEP_SCUTTLE_WARNING_SECONDS,
@@ -1146,7 +1146,10 @@ export class Game {
       box(8, 0.55, 8, 0, 3.7, 0, 0x333c49);
       box(5, 0.8, 0.3, 0, 3, 3.7, 0xf0ca48);
       box(8, 0.18, 8, 11, 0, 0, 0x777c80);
-      box(2.3, 1.1, 1.3, 0, 0.7, 0, 0xa27140);
+      // The bench crate is drawn where BENCH_REACH is measured from, not at the
+      // pad centre: a marker 5.8 m away from the interaction point is what made
+      // pressing B beside the visible bench say "stand at your blueprint bench".
+      box(2.3, 1.1, 1.3, BENCH_OFFSET.x, 0.7, BENCH_OFFSET.z, 0xa27140);
       this.scene.add(group);
       this.workshopMeshes.push(group);
     }

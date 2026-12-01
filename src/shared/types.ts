@@ -358,9 +358,14 @@ export const JEEP_IDLE_LIFETIME_SECONDS = 300;
 export const JEEP_SCUTTLE_WARNING_SECONDS = 20;
 
 /** The blueprint bench sits inside the workshop's protected cells (clear of the
- *  jeep pad at x+11), so a bench can never be dug out or built over. */
-export const BENCH_OFFSET = { x: -3, z: 5 } as const;
-export const BENCH_REACH = 6;
+ *  jeep pad at x+11), so a bench can never be dug out or built over. It is kept
+ *  near the pad centre on purpose: the pad is 8x8, so a bench shoved into one
+ *  corner leaves the opposite corner out of reach of a press of B. */
+export const BENCH_OFFSET = { x: -1, z: 1 } as const;
+/** Reach from the bench point. It has to cover the whole 8x8 workshop pad (its
+ *  corners are 5.7 m from the centre) plus a step off it, or "stand at your
+ *  blueprint bench" refuses on the very pad the bench stands on. */
+export const BENCH_REACH = 8;
 
 export function benchPosition(workshop: Position): Position {
   return { x: workshop.x + BENCH_OFFSET.x, y: workshop.y, z: workshop.z + BENCH_OFFSET.z };

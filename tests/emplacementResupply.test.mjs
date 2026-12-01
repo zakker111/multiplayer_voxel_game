@@ -12,8 +12,12 @@ const { ServerGame } = require('../dist/tests/serverGame.cjs');
 const {
   SHELL_PACK_COST, SHELL_PACK_LIMIT, SHELL_PACK_ROUNDS, EMPLACEMENT_USE_REACH,
   emplacementAmmoCap, emplacementDismantleRefund, emplacementSpec,
-  benchPosition, WORKSHOP_CAPACITY,
+  benchPosition, BENCH_REACH, WORKSHOP_CAPACITY,
 } = require('../dist/tests/sharedTypes.cjs');
+
+/** The workshop pad is 8x8, so its corners sit 5.7 m from the pad centre and the
+ *  bench point is 5.8 m off that centre: this is the whole usable floor. */
+const PAD_CORNERS = [[4, 4], [4, -4], [-4, 4], [-4, -4]];
 
 /** Join at the bench with a full team stock and every message recorded. */
 function benchSetup(stock = 200) {
@@ -301,4 +305,35 @@ test('an empty gun costs more to rebuild than its refund, closing the free reloa
   // Purchased rounds above the starting belt are not refunded for profit.
   assert.equal(emplacementDismantleRefund(cannon, cannon.ammo + 5, 0), cannon.cost);
   assert.ok(WORKSHOP_CAPACITY > cannon.cost, 'the workshop can hold a full refund');
+});
+
+test('the bench can be used from anywhere on the workshop pad', () => {
+  const { game, id, player, frames } = benchSetup(200);
+  const shop = game.getWorkshops().blue.position;
+  const bench = benchPosition(shop);
+
+  // The pad is 8x8 and the bench point sits 5.8 m off its centre, so the corners
+  // are the far end of "standing at the bench". A 6 m reach missed them, which
+  // is why pressing B on the pad answered "stand at your blueprint bench".
+  for (const [dx, dz] of PAD_CORNERS) {
+    const corner = { x: shop.x + dx, y: shop.y, z: shop.z + dz };
+    assert.ok(
+      Math.hypot(corner.x - bench.x, corner.y - bench.y, corner.z - bench.z) <= BENCH_REACH,
+      `pad corner ${dx},${dz} is out of bench reach`,
+    );
+  }
+
+  // Craft from each corner in turn: a refusal leaves the slot empty and the
+  // stock untouched, so both are checked. supplyCrate's limit is three, so the
+  // fourth corner may be refused for the limit — never for reach.
+  for (const [slot, [dx, dz]] of PAD_CORNERS.entries()) {
+    player.position = { x: shop.x + dx, y: shop.y, z: shop.z + dz };
+    frames.length = 0;
+    game.handleMessage(id, { type: 'craftBlueprint', kind: 'supplyCrate', slot });
+    assert.ok(
+      !message(frames, /Stand at your blueprint bench/),
+      `crafting from pad corner ${dx},${dz} was refused for reach`,
+    );
+  }
+  assert.equal(game.workshopStock.blue, 200 - 20 * 3, 'three corners crafted, the fourth hit the team limit');
 });
