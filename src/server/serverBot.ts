@@ -21,6 +21,10 @@
 //   SERVER_BOT_HP     max HP for bots (default 130 — beefier than players)
 import { ServerPlayer } from './serverPlayer';
 import type { ServerWorld } from './serverWorld';
+import {
+  BOT_BUILD_SIGHT_RANGE, BOT_EYE_HEIGHT, GUN_IDLE_SECONDS, GUN_RECRUIT_RANGE,
+  botShouldAbandonIdleGun, botShouldLeaveGun,
+} from '../shared/botBrain';
 
 import {
   Position,
@@ -138,7 +142,6 @@ export interface BotContext {
   guns?: BotGunContext;
 }
 
-const EYE_HEIGHT = 1.6;
 const AIM_TOLERANCE_RAD = 0.14; // ~8 degrees
 // Human reaction beat when a bot switches to a different target (seconds).
 const TARGET_ACQUISITION_MIN = 0.25;
@@ -164,13 +167,8 @@ const BASE_GUN_ATTEMPTS = [
   { dx: 4, back: 4, wait: GUN_BUILD_COOLDOWN + 5 },
   { dx: -8, back: 6, wait: GUN_BUILD_COOLDOWN + 10 },
 ] as const;
-// Bots work the guns engineers leave behind: a defender walks to a free nest
-// within this radius, then shoots what it sees until the belt runs dry or it
-// has stared at an empty approach for a while.
-const GUN_RECRUIT_RANGE = 16;
-const GUN_IDLE_SECONDS = 12;
-// Leave the seat at this fraction of max HP instead of dying in it.
-const GUN_LEAVE_HP = 0.35;
+// Bots work the guns engineers leave behind, on the recruit radius, idle limit
+// and low-HP exit both hosts share (`src/shared/botBrain.ts`).
 // Withdrawal: how long a bot falls back before rejoining the fight, and how
 // long it waits before it is willing to fall back again.
 const RETREAT_MAX_SECONDS = 6;
@@ -214,9 +212,9 @@ const ESCORT_COVER_RANGE = 60;
 // never walks into a manned nest's footprint or its muzzle.
 const EMPLACEMENT_STANDOFF_RANGE = 12;
 // A manned nest outguns a rifle inside 90m, so a bot that only "sees" targets at
-// 75m walked blind into its kill zone. Builds are sighted this far out instead,
-// letting the rifle (140m full range) answer the gun from beyond its reach.
-const EMPLACEMENT_SIGHT_RANGE = 130;
+// 75m walked blind into its kill zone. Builds are sighted further out instead
+// (`BOT_BUILD_SIGHT_RANGE`), letting the rifle (140m full range) answer the gun
+// from beyond its reach.
 // How long a bot plinks at a manned gun from outside its range before giving up
 // on the standoff and committing. Without a cap, a squad could stall at 100m
 // forever trading misses with a 300 HP build.
@@ -532,7 +530,7 @@ export class ServerBot extends ServerPlayer {
         cand.position.y - this.position.y,
         cand.position.z - this.position.z,
       );
-      if (d > (cand.emplacement ? EMPLACEMENT_SIGHT_RANGE : VISIBLE_RANGE)) continue;
+      if (d > (cand.emplacement ? BOT_BUILD_SIGHT_RANGE : VISIBLE_RANGE)) continue;
       if (!ctx.canSee(this.eyePos(), cand.position)) continue;
       // Smart targeting: flag carriers are priority; recent attackers get a
       // distance discount so bots "hunt back" toward whoever hurt them.
@@ -1454,7 +1452,7 @@ export class ServerBot extends ServerPlayer {
     }
     // A dry belt, a wrecked nest or a losing fight sends the bot back to its
     // post; the seat stays ready for the next defender.
-    if (seat.ammo <= 0 || this.hp <= GUN_LEAVE_HP * this.maxHp) {
+    if (botShouldLeaveGun({ ammo: seat.ammo, hp: this.hp, maxHp: this.maxHp })) {
       if (seated) guns.leave(this);
       this.gunCooldownUntil = t + 10;
       this.transition(this.role === 'support' ? 'DEFEND' : 'ADVANCE', t, 8);
@@ -1486,7 +1484,7 @@ export class ServerBot extends ServerPlayer {
     if (bears) this.gunIdleAt = t;
     if (!enemy || !bears) {
       // Nothing this gun can shoot at for a long stretch: go back to the post.
-      if (t - this.gunIdleAt > GUN_IDLE_SECONDS) {
+      if (botShouldAbandonIdleGun(t - this.gunIdleAt)) {
         guns.leave(this);
         this.gunCooldownUntil = t + 10;
         this.transition(this.role === 'support' ? 'DEFEND' : 'ADVANCE', t, 8);
@@ -2376,7 +2374,7 @@ export class ServerBot extends ServerPlayer {
   // ---------------- Movement / aiming primitives ----------------
 
   private eyePos(): Position {
-    return { x: this.position.x, y: this.position.y + EYE_HEIGHT, z: this.position.z };
+    return { x: this.position.x, y: this.position.y + BOT_EYE_HEIGHT, z: this.position.z };
   }
 
   /**
@@ -2650,9 +2648,9 @@ export class ServerBot extends ServerPlayer {
         this.lastShotAt = t;
         this.isShooting = true;
         if (enemy.emplacement && ctx.fireAtEmplacement) {
-          ctx.fireAtEmplacement(this, enemy.id, aimDir, EYE_HEIGHT);
+          ctx.fireAtEmplacement(this, enemy.id, aimDir, BOT_EYE_HEIGHT);
         } else {
-          ctx.fireWeapon(this, enemy, aimDir, EYE_HEIGHT);
+          ctx.fireWeapon(this, enemy, aimDir, BOT_EYE_HEIGHT);
         }
       } else {
         this.startReloadIfNeeded();
@@ -2664,9 +2662,9 @@ export class ServerBot extends ServerPlayer {
       this.lastShotAt = t;
       this.isShooting = true;
       if (enemy.emplacement && ctx.fireAtEmplacement) {
-        ctx.fireAtEmplacement(this, enemy.id, aimDir, EYE_HEIGHT);
+        ctx.fireAtEmplacement(this, enemy.id, aimDir, BOT_EYE_HEIGHT);
       } else {
-        ctx.fireWeapon(this, enemy, aimDir, EYE_HEIGHT);
+        ctx.fireWeapon(this, enemy, aimDir, BOT_EYE_HEIGHT);
       }
     } else {
       this.startReloadIfNeeded();
@@ -2758,7 +2756,7 @@ export class ServerBot extends ServerPlayer {
         if (ctx.world.isSolid(cx, Math.round(cy + 0.8), cz)) continue;
         const hasWallBehind =
           ctx.world.isSolid(cx + Math.round(Math.cos(ang)), Math.round(cy + 0.8), cz + Math.round(Math.sin(ang)));
-        const seesThreat = ctx.canSee({ x: cx, y: cy + EYE_HEIGHT, z: cz }, threat);
+        const seesThreat = ctx.canSee({ x: cx, y: cy + BOT_EYE_HEIGHT, z: cz }, threat);
         if (!seesThreat) continue;
         const score = (hasWallBehind ? 2 : 0) + Math.random();
         if (score > bestScore) {

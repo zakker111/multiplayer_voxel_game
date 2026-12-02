@@ -52,6 +52,10 @@ import {
 } from '../shared/ballistics';
 import { SHELL_STEP, stepOfflineShells } from './localShells';
 import {
+  BOT_BUILD_SIGHT_RANGE, BOT_EYE_HEIGHT, GUN_RECRUIT_RANGE,
+  botCanSee, botShouldAbandonIdleGun, botShouldLeaveGun,
+} from '../shared/botBrain';
+import {
   botRoundRecipient, buildBlocksStep, mannedNestEngageTarget,
   MANNED_NEST_ENGAGE_RANGE, nearestBuildTarget, rayCastBuilds, shooterDamage,
 } from './localCombat';
@@ -133,15 +137,6 @@ type BotTarget = {
   emplacement?: EmplacementSnapshot;
 };
 
-/** The server's bots engage a structure out to `EMPLACEMENT_SIGHT_RANGE`
- *  (serverBot.ts), well past the 140m they use for a body. */
-const BOT_BUILD_SIGHT_RANGE = 130;
-
-/** The server's bots acquire a candidate only through `canSee`, a terrain ray
- *  from an eye 1.6m up with the same 0.1m tolerance. Range and FOV alone let an
- *  offline bot track and shoot a body through a hill, which no online bot can. */
-const BOT_EYE_HEIGHT = 1.6;
-const BOT_LOS_TOLERANCE = 0.1;
 
 /** Offline Beta runs one bot jeep errand per team at a time, like the server. */
 const BOT_JEEP_MAX_DRIVERS_PER_TEAM = 1;
@@ -2208,7 +2203,12 @@ export class Game {
     const nest = this.botNest(bot);
     if (nest) {
       const spec = emplacementSpec(nest.kind);
-      if (!spec || nest.ammo <= 0) { this.releaseBotNest(bot, true); return false; }
+      // Dry belt, wrecked nest or a gunner about to die in the seat: the same
+      // exit the server's bots take (botBrain.ts).
+      if (!spec || botShouldLeaveGun({ ammo: nest.ammo, hp: bot.hp, maxHp: bot.maxHp })) {
+        this.releaseBotNest(bot, true);
+        return false;
+      }
       // The seat pins the body: no walking, no cover, no voxel building.
       bot.position.set(nest.position.x, nest.position.y, nest.position.z);
       bot.lastPos.copy(bot.position);
@@ -2239,7 +2239,7 @@ export class Game {
       } else {
         // Nothing in the arc: hold the seat a while, then go back to the fight.
         bot.nestIdleTimer += dt;
-        if (bot.nestIdleTimer > 20) { this.releaseBotNest(bot, true); return false; }
+        if (botShouldAbandonIdleGun(bot.nestIdleTimer)) { this.releaseBotNest(bot, true); return false; }
       }
       return true;
     }
@@ -2249,7 +2249,7 @@ export class Game {
     // A free friendly nest within a few strides is worth climbing into.
     const free = this.localEmplacements.find(e => !e.wreck && e.kind === 'mgNest' && e.team === bot.team && !e.gunnerId && e.ammo > 0
       && Math.abs(e.position.y - bot.position.y) < 2
-      && Math.hypot(e.position.x - bot.position.x, e.position.z - bot.position.z) < 10);
+      && Math.hypot(e.position.x - bot.position.x, e.position.z - bot.position.z) < GUN_RECRUIT_RANGE);
     if (free) { this.mountBotNest(bot, free); return true; }
 
     // Otherwise a forward bot sets one up on quiet ground. One nest per lane:
@@ -8086,15 +8086,18 @@ export class Game {
   };
 
   /** Terrain line of sight from a bot's eyes to a target point: the ray the
-   *  server applies to every perception candidate before a bot may acquire it. */
+   *  server applies to every perception candidate before a bot may acquire it,
+   *  from the same eye height and with the same tolerance (botBrain.ts). */
   private botCanSee(bot: Bot, target: THREE.Vector3): boolean {
     const eye = bot.position.clone().add(new THREE.Vector3(0, BOT_EYE_HEIGHT, 0));
-    const to = target.clone().sub(eye);
-    const dist = to.length();
-    if (dist < 0.5) return true;
-    to.multiplyScalar(1 / dist);
-    const hit = this.world.raycast(eye, to, dist);
-    return !hit || hit.distance >= dist - BOT_LOS_TOLERANCE;
+    return botCanSee(eye, target, (from, to) => {
+      const dir = to.clone().sub(from);
+      const dist = dir.length();
+      if (dist < 1e-6) return null;
+      dir.multiplyScalar(1 / dist);
+      const hit = this.world.raycast(from, dir, dist);
+      return hit ? hit.distance : null;
+    });
   }
 
   private findNearestEnemy(bot: Bot): BotTarget | null {

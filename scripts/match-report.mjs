@@ -38,7 +38,7 @@ const usage = `Live-match report for the voxel server.
   --host <addr>        server host (default 127.0.0.1)
   --out <path>         keep the recording here (default /tmp/voxel-match-<time>.jsonl)
   --json               print the summary as JSON instead of a text report
-  --check-constants    compare the report's bot-AI thresholds with serverBot.ts
+  --check-constants    compare the report's bot-AI thresholds with the shared bot rules
   -h, --help           this text
 
 Examples
@@ -61,7 +61,8 @@ if (has('help') || args.includes('-h') || args.length === 0) {
 
 /** Re-read the bot thresholds from the source and report any drift. */
 const compareConstants = () => {
-  const source = readFileSync(new URL('../src/server/serverBot.ts', import.meta.url), 'utf8');
+  // Both bot hosts read these from one module, so that is the source of truth.
+  const source = readFileSync(new URL('../src/shared/botBrain.ts', import.meta.url), 'utf8');
   const sourceValues = {
     recruitRange: Number(/GUN_RECRUIT_RANGE = ([\d.]+)/.exec(source)?.[1]),
     idleSeconds: Number(/GUN_IDLE_SECONDS = ([\d.]+)/.exec(source)?.[1]),
@@ -72,7 +73,7 @@ const compareConstants = () => {
     const same = value === GATES[key];
     return `  ${key}: report ${GATES[key]} · source ${Number.isFinite(value) ? value : 'not found'} ${same ? '✓' : '✗'}`;
   });
-  console.log(`bot-AI thresholds vs src/server/serverBot.ts:\n${rows.join('\n')}`);
+  console.log(`bot-AI thresholds vs src/shared/botBrain.ts:\n${rows.join('\n')}`);
   return Object.entries(sourceValues).every(([key, value]) => value === GATES[key]);
 };
 

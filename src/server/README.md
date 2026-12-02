@@ -100,6 +100,12 @@ timings) live in `src/shared/types.ts` — do not re-declare them here.
 
 ## Bot AI (`serverBot.ts`)
 
+The perception and gun-crew rules are not defined here: they live in
+`src/shared/botBrain.ts`, which the offline match in `src/game/game.ts` imports
+too, so a bot sees at one eye height, one line-of-sight tolerance, one build
+sight range and leaves a gun seat on one set of thresholds online and offline.
+The decision model (this FSM) stays server-side.
+
 Assault bots can request and drive team jeeps; one bot per team is assigned at a time, leaving engineers and defenders on foot. Separately, one **workshop logistics** bot per team mines natural terrain and deposits blocks into its team's workshop (12-block carries, departs below a 30-block stock, mines terrain near its own team's base), keeping the jeep supply flowing without touching the two firebase engineers. Nearby humans get garage priority. Drivers evaluate reachable steering arcs against vehicle collision and ground checks, reverse and detour when blocked, and abandon after bounded retries. Movement collision uses the jeep's exact oriented rectangle — the same footprint bullets raycast — rather than a circumscribed circle. Across nine consecutive 10-minute bot matches there were no stuck abandonments; remaining exits were damage exits from enemy fire. Browser playtesting is still pending.
 
 States: `ENGAGE`, `FLANK`, `CAMP`, `ADVANCE`, `GRABFLAG`, `RETURN`, `ESCORT`,

@@ -62,6 +62,7 @@ Welcome to the **Voxel FPS** codebase. This guide provides artificial intelligen
     │   ├── serverGame.ts     # Authoritative 20Hz tick loop, CTF state machines, respawn timers,
     │   │                     # ghost-input rejection, join/leave bot rebalancing, kick/ban hooks
     │   ├── serverBot.ts      # Server FSM bots (roles + ENGAGE/FLANK/CAMP/ADVANCE/GRABFLAG/RETURN/ESCORT/DEFEND/BUILD/TRENCH/RETREAT)
+    │   │                     #   shares perception + gun-crew rules via src/shared/botBrain.ts
     │   ├── serverPlayer.ts   # Server player state, throttled footsteps, inventories
     │   ├── serverWorld.ts    # Server voxel storage, delta sync, unified canBuild() flood-fill
     │   ├── logger.ts         # Structured timestamped [INFO]/[WARN] logging with subsystem tags
@@ -252,7 +253,14 @@ Located in `src/game/game.ts`:
 
 ## 6. Server-Side Bot AI (`src/server/serverBot.ts`)
 
-Bots are authoritative server entities running a finite-state machine. Defaults: **12 per team** (`SERVER_BOT_COUNT`), **130 HP** (`SERVER_BOT_HP`), **36-block** build budget (`SERVER_BOT_BLOCKS`), 4s respawn (same as humans).
+Bots are authoritative server entities running a finite-state machine. The
+rules they share with the offline (Dev Mode) bots — eye height, the terrain
+line-of-sight ray and its tolerance, the build sight range, and the gun-crew
+recruit radius / idle limit / low-HP exit — live in `src/shared/botBrain.ts`,
+and both hosts import them; do not re-declare one here or in `game.ts`. The
+decision models stay separate on purpose: this FSM with personality weights
+online, attacker/defender/flanker tactics offline. Body sight range is still
+per host (75 m here, 140 m offline) and belongs with that model split. Defaults: **12 per team** (`SERVER_BOT_COUNT`), **130 HP** (`SERVER_BOT_HP`), **36-block** build budget (`SERVER_BOT_BLOCKS`), 4s respawn (same as humans).
 
 ### Roles
 Every bot gets a role for life, derived deterministically from its id (no RNG draw):
