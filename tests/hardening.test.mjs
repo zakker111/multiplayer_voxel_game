@@ -1,7 +1,9 @@
 // The small hardening items from the port-3333 audit, checked against a real
 // server: no framework banner, CORS answered per caller instead of `*`, a
-// private ban file, and new connections bounded per IP inside a window (the
-// concurrent caps alone let a client open and close sockets in a loop).
+// private ban file, a relayed loopback request that is remote for the caps and
+// bans as well as for admin auth, and new connections bounded per IP inside a
+// window (the concurrent caps alone let a client open and close sockets in a
+// loop).
 //
 // `npm run pretest` bundles dist/tests/server.cjs for this file.
 import { test, before, after } from 'node:test';
@@ -107,8 +109,12 @@ async function openSession(origin) {
   return { status: res.status, headers: res.headers, init, close: () => controller.abort() };
 }
 
-function upgrade(origin) {
-  const socket = new WebSocket(`ws://127.0.0.1:${new URL(base).port}/ws`, origin ? { headers: { Origin: origin } } : undefined);
+function upgrade(origin, extraHeaders) {
+  const headers = { ...(origin ? { Origin: origin } : {}), ...extraHeaders };
+  const socket = new WebSocket(
+    `ws://127.0.0.1:${new URL(base).port}/ws`,
+    Object.keys(headers).length ? { headers } : undefined,
+  );
   return new Promise((resolve) => {
     const done = (result, established = false) => {
       socket.removeAllListeners();
@@ -203,6 +209,39 @@ test('the ban file is written owner-only', async () => {
   const mode = statSync(banFile).mode & 0o777;
   assert.equal(mode.toString(8), '600', `bans.json mode is ${mode.toString(8)}`);
   assert.match(readFileSync(banFile, 'utf8'), /griefer/);
+});
+
+test('a relayed loopback request is remote for the client IP too, not only for admin auth', async () => {
+  // The supported front ends stamp different headers: cloudflared sends
+  // cf-connecting-ip, the nginx option in DEPLOYMENT.md sends X-Real-IP and
+  // X-Forwarded-For. The table above already makes any one of them "relayed"
+  // for admin auth. The caps, IP bans and the join audit have to resolve the
+  // same caller to the same address, or the nginx path is remote for kick/ban
+  // and still one 127.0.0.1 client for everything the players touch.
+  const clientIp = '198.51.100.44';
+  const banned = await fetch(`${base}/api/admin/ban`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ kind: 'ip', value: clientIp, reason: 'client-ip agreement test' }),
+  });
+  assert.equal(banned.status, 200, await banned.text());
+
+  for (const name of ['cf-connecting-ip', 'x-real-ip', 'x-forwarded-for']) {
+    // The HTTP fallback stream: refused as the banned client, not admitted as a
+    // loopback session.
+    const stream = await fetch(`${base}/api/game/events`, {
+      headers: { Accept: 'text/event-stream', [name]: clientIp },
+    });
+    if (stream.ok) await stream.body?.cancel?.().catch(() => {});
+    assert.equal(stream.status, 403, `${name} must resolve the caller to ${clientIp} on the stream`);
+    const body = await stream.json().catch(() => ({}));
+    assert.equal(body.error, 'Banned', `${name} must be refused by the ban check, not by a cap`);
+
+    // The socket transport: same address, same refusal, before the handshake.
+    const socket = await upgrade(null, { [name]: clientIp });
+    assert.equal(socket.opened, false, `${name} must not open a socket as ${clientIp}`);
+    assert.equal(socket.status, 403, `${name} must be refused at the upgrade (got ${socket.status})`);
+  }
 });
 
 test('new connections are bounded per IP inside a window, across both transports', async () => {

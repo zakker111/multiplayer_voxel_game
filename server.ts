@@ -195,11 +195,29 @@ async function startServer() {
   // X-Forwarded-For, and dropping either pair fails open — the server would
   // treat the internet's requests as local.
   const PROXY_HEADERS = ['cf-connecting-ip', 'cf-ray', 'x-forwarded-for', 'x-real-ip'];
+  // The subset of those headers that carries the client's address (cf-ray is a
+  // presence-only marker). The caps, IP bans and the join audit read the same
+  // list the admin path calls "relayed", so one caller cannot be remote for
+  // kick/ban and still 127.0.0.1 for everything the players touch: cloudflared
+  // stamps cf-connecting-ip and the nginx option in DEPLOYMENT.md stamps
+  // X-Real-IP and X-Forwarded-For, and all three resolve the same way.
+  const CLIENT_IP_HEADERS = ['cf-connecting-ip', 'x-real-ip', 'x-forwarded-for'];
   const LOOPBACK_IPS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
   const socketIpOf = (req: { socket: { remoteAddress?: string } }): string =>
     normalizeIp(req.socket.remoteAddress);
   const relayed = (req: { headers: http.IncomingHttpHeaders }): boolean =>
     PROXY_HEADERS.some((name) => req.headers[name] !== undefined);
+  /** The client address a front end stamped on the request, or null if no header
+   *  carries one (a bare cf-ray marks it relayed but names nobody). */
+  const relayedClientIp = (req: { headers: http.IncomingHttpHeaders }): string | null => {
+    for (const name of CLIENT_IP_HEADERS) {
+      const value = req.headers[name];
+      const raw = Array.isArray(value) ? value[0] : value;
+      if (typeof raw !== 'string' || !raw.trim()) continue;
+      return normalizeIp(raw.split(',')[0].trim());
+    }
+    return null;
+  };
   const clientIpOf = (req: {
     headers: http.IncomingHttpHeaders;
     socket: { remoteAddress?: string };
@@ -212,17 +230,14 @@ async function startServer() {
     }
     const peer = socketIpOf(req);
     // A loopback peer that stamped a client address is our own tunnel: trust
-    // that one header, so per-IP caps and bans see the real player instead of
-    // treating everyone behind the tunnel as 127.0.0.1. That is a local trust
+    // that header, so per-IP caps and bans see the real player instead of
+    // treating everyone behind the tunnel as 127.0.0.1. Every address header a
+    // supported front end sends counts, not just Cloudflare's, or the nginx
+    // path would be remote for admin and loopback here. That is a local trust
     // decision, not authentication: a process already on this machine can pick
     // its own client IP for caps, bans and the join audit — and can already
     // reach the admin API without a token — so it gains no reach it lacked.
-    if (LOOPBACK_IPS.has(peer)) {
-      const tunneled = req.headers['cf-connecting-ip'];
-      if (typeof tunneled === 'string' && tunneled.trim()) {
-        return normalizeIp(tunneled.split(',')[0].trim());
-      }
-    }
+    if (LOOPBACK_IPS.has(peer)) return relayedClientIp(req) ?? peer;
     return peer;
   };
 
