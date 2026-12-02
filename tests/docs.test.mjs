@@ -21,6 +21,7 @@ const require = createRequire(import.meta.url);
 const { DEV_MODE_BOTS_PER_TEAM, DEFAULT_ROUND_MINUTES } = require('../dist/tests/sharedTypes.cjs');
 const { DEFAULT_SETTINGS } = require('../dist/tests/serverSettings.cjs');
 const { isOriginAllowed, normalizeAllowedOrigins } = require('../dist/tests/originGuard.cjs');
+const { transportCaps, connectRateMax } = require('../dist/tests/limits.cjs');
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const read = (name) => fs.readFileSync(path.join(root, name), 'utf8');
@@ -101,6 +102,67 @@ test('the docs quote the Dev Mode roster from the code, not from memory', () => 
   assert.deepEqual([Number(online[1]), Number(online[2])],
     [DEFAULT_SETTINGS.bots.perTeam, DEFAULT_SETTINGS.bots.perTeam],
     `the lobby says ${online[1]}v${online[2]}, but the server boots ${DEFAULT_SETTINGS.bots.perTeam} a side`);
+});
+
+test('the transport numbers the docs quote are resolved by transportCaps(), not copied by hand', () => {
+  // The claims are about the sizing rule's defaults, so they are compared with an
+  // empty environment: a deploy's own SSE_MAX_*/WS_MAX_* overrides are what
+  // /api/status reports, not what the docs promise a 12-seat server will read.
+  const capsAt = (seats) => transportCaps(seats, {});
+  const quadAt = (seats) => {
+    const caps = capsAt(seats);
+    return [caps.sseTotal, caps.ssePerIp, caps.wsTotal, caps.wsPerIp].join(' / ');
+  };
+
+  // README's environment table quotes one transport's pair per row:
+  //   | `WS_MAX_CLIENTS` / `WS_MAX_PER_IP` | `14` / `13` at 12 seats | Global / …
+  const FIELD_OF_ENV = {
+    SSE_MAX_SESSIONS: 'sseTotal',
+    SSE_MAX_PER_IP: 'ssePerIp',
+    WS_MAX_CLIENTS: 'wsTotal',
+    WS_MAX_PER_IP: 'wsPerIp',
+  };
+  const envRowsSeen = new Set();
+  for (const row of docs['README.md'].matchAll(
+    /^\|\s*`([A-Z_]+)`\s*\/\s*`([A-Z_]+)`\s*\|\s*`?(\d+)`?\s*\/\s*`?(\d+)`?\s+at\s+(\d+)\s+seats?/gm,
+  )) {
+    const [, leftEnv, rightEnv, leftRaw, rightRaw, seatsRaw] = row;
+    const seats = Number(seatsRaw);
+    const caps = capsAt(seats);
+    for (const [env, claimed] of [[leftEnv, Number(leftRaw)], [rightEnv, Number(rightRaw)]]) {
+      const field = FIELD_OF_ENV[env];
+      assert.ok(field, `README quotes a cap for ${env}, which transportCaps() does not size`);
+      assert.equal(claimed, caps[field],
+        `README says ${env} is ${claimed} at ${seats} seats, but transportCaps(${seats}).${field} is ${caps[field]}`);
+      envRowsSeen.add(env);
+    }
+  }
+  for (const env of Object.keys(FIELD_OF_ENV)) {
+    assert.ok(envRowsSeen.has(env), `README should quote ${env} with its resolved number`);
+  }
+
+  // DEPLOYMENT quotes the whole block for the two seat counts that ship: the
+  // 12-seat public server and the 6-seat dev server. Order is the field order of
+  // the `transport` object in /api/status.
+  const quads = [...docs['DEPLOYMENT.md'].matchAll(
+    /(\d+)-seat\b[^`]{0,80}`(\d+)\s*\/\s*(\d+)\s*\/\s*(\d+)\s*\/\s*(\d+)`/g,
+  )];
+  const seatCounts = new Set(quads.map((row) => Number(row[1])));
+  for (const seats of [12, 6]) {
+    assert.ok(seatCounts.has(seats), `DEPLOYMENT.md should quote the transport block for ${seats} seats`);
+  }
+  for (const [, seatsRaw, sseTotal, ssePerIp, wsTotal, wsPerIp] of quads) {
+    const seats = Number(seatsRaw);
+    const claimed = [sseTotal, ssePerIp, wsTotal, wsPerIp].join(' / ');
+    assert.equal(claimed, quadAt(seats),
+      `DEPLOYMENT.md says a ${seats}-seat server reads ${claimed}, but transportCaps(${seats}) is ${quadAt(seats)}`);
+  }
+
+  // The connection window in the same README table is sized from the seats too.
+  const connect = /`MAX_PLAYERS \+ 2` \((\d+) at (\d+) seats\)/.exec(docs['README.md']);
+  assert.ok(connect, 'README should quote CONNECT_RATE_MAX in terms of MAX_PLAYERS');
+  assert.equal(Number(connect[1]), connectRateMax(Number(connect[2])),
+    `README says CONNECT_RATE_MAX is ${connect[1]} at ${connect[2]} seats, but connectRateMax() is ${connectRateMax(Number(connect[2]))}`);
 });
 
 test('the dev server unit runs the same roster and rules the docs claim', { skip: !unit('voxel-fps-dev.service') && 'no systemd user unit on this machine' }, () => {
