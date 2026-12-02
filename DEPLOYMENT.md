@@ -200,6 +200,37 @@ prints the shutdown summary.
     `SERVER_STARTING_BLOCKS=200` saves the tester the first mining run. Set those
     back to the defaults (or drop the lines) for a byte-for-byte dev-mode match.
 
+#### TLS for the static client (Cloudflare quick tunnel)
+
+The GitHub Pages build is served over `https:`, so it cannot open the plain
+`http://` game server: the browser blocks it as mixed content. A Cloudflare
+*quick* tunnel puts a real certificate in front of the server, on a hostname, with
+no ports to forward, no account and no certificate to renew.
+
+`voxel-tunnel.service` (a systemd **user** unit) keeps one running on the Ubuntu
+machine:
+
+```bash
+systemctl --user enable --now voxel-tunnel.service
+systemctl --user status voxel-tunnel.service      # active (running)
+grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' ~/voxel-fps/logs/tunnel.log | tail -1
+```
+
+That hostname is the client's server address: enter it (bare, no scheme) in the
+lobby's address field on the Pages build, or share
+`https://<name>.trycloudflare.com` directly. Past the tunnel the game server still
+speaks plain HTTP/WS on `127.0.0.1:3333`; Cloudflare terminates TLS at its edge.
+`ALLOWED_ORIGINS` still has to list the page's origin (`https://<user>.github.io`),
+or the origin guard refuses the session at the tunnel's far end.
+
+**A quick tunnel is not a permanent address:** the hostname is generated per
+start, so it changes on every restart or reboot, and Cloudflare rate-limits quick
+tunnels and offers no uptime promise. For a stable name, run a *named* tunnel
+(`cloudflared tunnel login`, then a tunnel + DNS route on a domain in your
+Cloudflare account), or put Caddy on the machine with a DuckDNS name — that one
+needs ports 80/443 forwarded to the machine and the privilege to bind them, plus
+the DuckDNS token in `~/.config/voxel-fps/ddns.env`.
+
 For a server that must survive logouts and reboots, use Option 4 (VPS +
 PM2/Nginx); the PM2 boot hook needs root, which is why this option stops at a
 terminal that stays open.
