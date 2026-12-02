@@ -619,6 +619,17 @@ npm start           # runs whatever dist/ holds (port from env > server-settings
 npm run admin -- status|players|kick|ban|unban|bans [--url ... --token ...]
 ```
 
+The client ships as five hashed chunks (`index` / `game` / `three` / `react` /
+`icons`); a chunk that fails to arrive (a 503 from a CDN or tunnel) leaves the
+entry module unevaluated and the page blank, which reads as a broken build. The
+inline boot guard in `index.html` therefore runs ahead of the module graph: it
+catches a failed `<script>`/`<link>` load, a rejected dynamic import and Vite's
+`vite:preloadError`, and — if `main.tsx` has still not called
+`window.__voxelBootOk()` ten seconds after load — shows a small "A game file did
+not load" card with a Reload button (and the failing file name) instead of an
+empty screen. Keep it inline and dependency-free: the chunk that failed may be
+the one that would have drawn the message.
+
 The production static server (`NODE_ENV=production`, i.e. `npm start`) serves every
 text asset gzip/brotli-compressed through `src/server/compression.ts` — one pass
 per file per process, with a per-encoding ETag so the no-cache shell still gets a

@@ -116,6 +116,134 @@
         });
       })();
     </script>
+    <script>
+      /*
+       * Chunk-load guard.
+       *
+       * The game is split into hashed chunks (index / game / three / react /
+       * icons). If any of them fails to arrive, the entry module never finishes
+       * evaluating and the page is simply blank — a 503 from a CDN or a flaky
+       * tunnel looks identical to a broken build. Catch the failure (a resource
+       * error on the script/link, a rejected dynamic import, Vite's preload
+       * error, or an app that never mounted) and offer a reload instead of an
+       * empty screen. It lives inline, ahead of the module graph, so it still
+       * runs when the chunk that failed is the one that would have drawn it.
+       */
+      (function () {
+        var overlayId = 'boot-load-error';
+
+        function assetFile(url) {
+          var match = /\/assets\/([^/?#]+\.(?:js|css))(?:[?#]|$)/.exec(String(url || ''));
+          return match ? match[1] : '';
+        }
+
+        function show(file) {
+          if (document.getElementById(overlayId)) return;
+          var host = document.body || document.documentElement;
+          if (!host) return;
+          var overlay = document.createElement('div');
+          overlay.id = overlayId;
+          overlay.setAttribute('role', 'alert');
+          overlay.style.cssText = [
+            'position:fixed', 'inset:0', 'z-index:2147483647',
+            'display:flex', 'align-items:center', 'justify-content:center',
+            'background:rgba(10,12,16,0.86)', 'font-family:system-ui,-apple-system,Segoe UI,sans-serif',
+          ].join(';');
+          var card = document.createElement('div');
+          card.style.cssText = [
+            'max-width:420px', 'margin:16px', 'padding:24px 26px', 'border-radius:14px',
+            'background:#171a21', 'color:#e8ecf3', 'border:1px solid #2c323d',
+            'box-shadow:0 18px 50px rgba(0,0,0,0.55)', 'line-height:1.5',
+          ].join(';');
+          var title = document.createElement('div');
+          title.textContent = 'A game file did not load';
+          title.style.cssText = 'font-size:18px;font-weight:700;margin-bottom:8px';
+          var body = document.createElement('div');
+          body.textContent =
+            'The browser could not fetch part of the game. That is usually a momentary ' +
+            'network or server hiccup, not a broken build — reloading fetches it again.';
+          body.style.cssText = 'font-size:14px;color:#b9c2d0;margin-bottom:16px';
+          card.appendChild(title);
+          card.appendChild(body);
+          if (file) {
+            var detail = document.createElement('div');
+            detail.textContent = 'Failed to load ' + file;
+            detail.style.cssText =
+              'font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;' +
+              'color:#8b94a4;margin:-6px 0 16px;word-break:break-all';
+            card.appendChild(detail);
+          }
+          var button = document.createElement('button');
+          button.type = 'button';
+          button.textContent = 'Reload';
+          button.style.cssText = [
+            'appearance:none', 'border:0', 'border-radius:9px', 'padding:10px 18px',
+            'font-size:14px', 'font-weight:600', 'color:#0b0e13', 'background:#7cc4ff',
+            'cursor:pointer',
+          ].join(';');
+          button.addEventListener('click', function () {
+            location.reload();
+          });
+          card.appendChild(button);
+          overlay.appendChild(card);
+          host.appendChild(overlay);
+          window.__voxelLoadError = file || 'unknown chunk';
+          if (button.focus) button.focus();
+        }
+
+        function showFrom(reason) {
+          var file = assetFile(reason) || assetFile(window.__voxelLastAsset);
+          show(file);
+        }
+
+        // A <script>/<link> that failed to load fires an error in the capture
+        // phase, with the element as the target.
+        window.addEventListener('error', function (event) {
+          var el = event && event.target;
+          if (!el || el === window || !el.tagName) return;
+          if (el.tagName !== 'SCRIPT' && el.tagName !== 'LINK') return;
+          var url = el.src || el.href || '';
+          if (!assetFile(url)) return;
+          window.__voxelLastAsset = url;
+          show(assetFile(url));
+        }, true);
+
+        // Dynamic imports reject with a message naming the chunk, or Vite raises
+        // `vite:preloadError` for a failed modulepreload.
+        window.addEventListener('unhandledrejection', function (event) {
+          var reason = event && event.reason;
+          var text = String((reason && (reason.message || reason)) || '');
+          if (/dynamically imported module|Importing a module script failed|module script failed/i.test(text)) {
+            showFrom(text);
+          }
+        });
+        window.addEventListener('vite:preloadError', function (event) {
+          var payload = event && event.payload;
+          if (event && event.preventDefault) event.preventDefault();
+          showFrom(String((payload && (payload.message || payload)) || ''));
+        });
+
+        // The entry itself may fail with nothing observable (a hung request, a
+        // 503 on index-<hash>.js). The app marks itself mounted from main.tsx;
+        // if that has not happened a while after load, say so rather than sit
+        // on a blank screen.
+        window.__voxelBootOk = function () {
+          window.__voxelAppMounted = true;
+          var overlay = document.getElementById(overlayId);
+          if (overlay && overlay.parentNode) overlay.parentNode.removeChild(overlay);
+        };
+        setTimeout(function () {
+          if (window.__voxelAppMounted) return;
+          if (document.readyState !== 'complete') {
+            window.addEventListener('load', function () {
+              setTimeout(show, 0);
+            }, { once: true });
+            return;
+          }
+          show(assetFile(window.__voxelLastAsset));
+        }, 10000);
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>
