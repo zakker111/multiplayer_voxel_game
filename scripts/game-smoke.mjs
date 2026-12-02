@@ -196,6 +196,16 @@ async function main() {
     check('the roster shows the joined human', (roster.body?.roster?.humans ?? 0) >= 1 && (roster.body?.connectedPlayers ?? 0) >= 2,
       `humans ${roster.body?.roster?.humans}, sockets ${roster.body?.connectedPlayers}`);
 
+    // Monitoring reads the resolved ceilings from /api/status, so the endpoint
+    // has to carry them: this server runs 2 seats, and every cap must exist and
+    // stay inside its own total.
+    const caps = roster.body?.transport;
+    const capsOk = !!caps && caps.seats === 2 &&
+      [caps.sseMaxSessions, caps.sseMaxPerIp, caps.wsMaxClients, caps.wsMaxPerIp].every((n) => Number.isFinite(n) && n > 0) &&
+      caps.sseMaxPerIp <= caps.sseMaxSessions && caps.wsMaxPerIp <= caps.wsMaxClients;
+    check('/api/status reports the resolved transport caps', capsOk,
+      caps ? JSON.stringify(caps) : 'no "transport" field');
+
     // ---------- craft at the bench ----------
     // Stand on the workshop pad the server itself reports, not on a coordinate
     // copied from the client: the check is that a player where the bench is drawn

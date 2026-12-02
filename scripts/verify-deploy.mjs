@@ -277,6 +277,26 @@ async function checkBackend(target) {
         fail('roster exposed', `no usable "roster" field in /api/status: ${JSON.stringify(roster)}`);
       }
 
+      // The transport caps are resolved from the seats; monitoring reads them
+      // here rather than from the startup log, so a drift fails the deploy check.
+      const transport = status.transport;
+      const transportFields = ['seats', 'sseMaxSessions', 'sseMaxPerIp', 'wsMaxClients', 'wsMaxPerIp'];
+      if (!transport || typeof transport !== 'object' || !transportFields.every((key) => Number.isFinite(transport[key]))) {
+        fail('transport caps exposed', `no usable "transport" field in /api/status: ${JSON.stringify(transport)}`);
+      } else {
+        pass('transport caps exposed', `seats ${transport.seats} · SSE ${transport.sseMaxSessions} (${transport.sseMaxPerIp}/ip) · WS ${transport.wsMaxClients} (${transport.wsMaxPerIp}/ip)`);
+        if (transport.seats === status.maxPlayers) pass('transport seats match maxPlayers', `${transport.seats}`);
+        else fail('transport seats match maxPlayers', `seats ${transport.seats} vs maxPlayers ${status.maxPlayers}`);
+
+        if (transport.sseMaxSessions >= transport.seats && transport.wsMaxClients >= transport.seats) {
+          pass('transport totals cover every seat', `${transport.sseMaxSessions} SSE, ${transport.wsMaxClients} WS`);
+        } else fail('transport totals cover every seat', JSON.stringify(transport));
+
+        if (transport.sseMaxPerIp <= transport.sseMaxSessions && transport.wsMaxPerIp <= transport.wsMaxClients) {
+          pass('transport per-IP caps fit inside their totals', `${transport.sseMaxPerIp} of ${transport.sseMaxSessions}, ${transport.wsMaxPerIp} of ${transport.wsMaxClients}`);
+        } else fail('transport per-IP caps fit inside their totals', JSON.stringify(transport));
+      }
+
       const round = status.round;
       if (!round || typeof round !== 'object') {
         fail('round snapshot present', 'no "round" field in /api/status');

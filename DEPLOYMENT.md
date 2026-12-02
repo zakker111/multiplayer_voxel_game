@@ -457,6 +457,13 @@ curl https://<your-url>.onrender.com/api/status
   "maxPlayers": 12,
   "private": false,
   "requiresPassword": false,
+  "transport": {
+    "seats": 12,
+    "sseMaxSessions": 14,
+    "sseMaxPerIp": 13,
+    "wsMaxClients": 14,
+    "wsMaxPerIp": 13
+  },
   "round": {
     "round": 1,
     "phase": "live",
@@ -475,7 +482,16 @@ The `round` block is the authoritative round state: `captures` is the score, and
 
 `roster` is the live head-count from the server's player map, bots included — the number the in-game scoreboard shows. `red`/`blue` are per-team counts, `total` is both teams, and `humans`/`bots` split that total by who is driving. With the `SERVER_BOT_COUNT=12` from `render.yaml` a healthy idle server reads `{ "red": 12, "blue": 12, "total": 24, "humans": 0, "bots": 24 }`; a human joining retires one same-team bot, so the per-team counts and `total` stay at 12/12/24 while `humans`/`bots` shift to `1`/`23`. If `total` sits below `SERVER_BOT_COUNT × 2`, the bot backfill is failing — check the `[game]` retire/backfill lines.
 
-`connectedPlayers` is a different number: it counts open WebSocket sockets, so a freshly deployed server reports `0` even though the 24 bots are already playing, and it counts `1` per connected browser (a sleeping-tab reconnect or a spectator adds another). Use `roster` for "is the match alive?" and `connectedPlayers` for "did my client actually connect?".
+`transport` is the resolved transport budget — `seats` (the `MAX_PLAYERS` the
+caps came from) and the four ceilings after env overrides:
+`{ seats, sseMaxSessions, sseMaxPerIp, wsMaxClients, wsMaxPerIp }`. It is here
+so monitoring can see what a deploy is actually running under without reading
+its startup log; the numbers and their sizing rule are in the environment table
+above (`transportCaps()` in `src/server/limits.ts`). A 12-seat server reads
+`14 / 13 / 14 / 13`; a 6-seat dev server reads `8 / 7 / 8 / 7`.
+
+`connectedPlayers` is a different number: it counts open WebSocket sockets, so a
+freshly deployed server reports `0` even though the 24 bots are already playing, and it counts `1` per connected browser (a sleeping-tab reconnect or a spectator adds another). Use `roster` for "is the match alive?" and `connectedPlayers` for "did my client actually connect?".
 
 Before opening the game, confirm `/api/status` answers 200 with `"status":"online"`, `"tickRate":20`, a `roster` whose `total` matches your configured `SERVER_BOT_COUNT × 2`, and all four counter pairs under `round`.
 

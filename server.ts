@@ -62,6 +62,17 @@ async function startServer() {
   // container through their own proxy, so the default stays public.
   const HOST = process.env.HOST || '0.0.0.0';
   const startedAt = Date.now();
+  // Resolved before any route, not down by the transport code: /api/status
+  // reports these numbers, and it has to answer with the limits this process is
+  // actually running under (env overrides applied), not a second guess.
+  const caps = transportCaps(activeSettings.maxPlayers);
+  const transportLimits = {
+    seats: caps.seats,
+    sseMaxSessions: caps.sseTotal,
+    sseMaxPerIp: caps.ssePerIp,
+    wsMaxClients: caps.wsTotal,
+    wsMaxPerIp: caps.wsPerIp,
+  };
   // Answers /api/health; boot counts as its first beat (see loopHealth.ts).
   const loopHealth = new LoopHealth();
   for (const warning of settingsWarnings) log.warn(warning);
@@ -153,6 +164,9 @@ async function startServer() {
       // Host policy: the lobby asks for a password only when this says so, and
       // the server row can show the seat cap.
       maxPlayers: activeSettings.maxPlayers,
+      // The resolved transport ceilings, so monitoring can see a deploy's real
+      // limits instead of reading the startup log line.
+      transport: transportLimits,
       private: activeSettings.private,
       requiresPassword: activeSettings.private && !!activeSettings.password,
       // Round clock: lets ops see which round is live without opening the game.
@@ -289,8 +303,8 @@ async function startServer() {
   // Bound the sessions and make teardown run exactly once per session.
   // Sized from the seats this server offers (see transportCaps): a full lobby on
   // one transport, plus the reconnect overlaps a reload creates, with the per-IP
-  // cap holding a whole NAT/hairpin lobby. Env overrides still win.
-  const caps = transportCaps(activeSettings.maxPlayers);
+  // cap holding a whole NAT/hairpin lobby. Env overrides still win. The numbers
+  // are resolved at the top of startServer, because /api/status reports them.
   log.info(
     `transport caps: ${caps.seats} seats → SSE ${caps.sseTotal} (${caps.ssePerIp}/ip), WS ${caps.wsTotal} (${caps.wsPerIp}/ip)`,
   );

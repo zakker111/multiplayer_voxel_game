@@ -227,7 +227,10 @@ Pages build against the real server, put an **https** address in that field — 
 the Cloudflare tunnel section of `DEPLOYMENT.md`, which puts a certificate in
 front of both the public and the dev server without opening any port.
 The probe is a `GET /api/status`, which also returns `{ status, connectedPlayers,
-roster, maxPlayers, private, requiresPassword, round, version }` for scripts;
+roster, maxPlayers, private, requiresPassword, transport, round, version }` for
+scripts — `transport` is `{ seats, sseMaxSessions, sseMaxPerIp, wsMaxClients,
+wsMaxPerIp }`, the ceilings this process resolved, so monitoring can see a
+deploy's real limits without reading its startup log;
 `GET /api/health` is the liveness probe: it answers 200 only while the 20 Hz
 game loop is advancing, and 503 once no frame has completed for 5 s — so a loop
 that is wedged or throwing every frame is caught by Docker's `HEALTHCHECK` and
