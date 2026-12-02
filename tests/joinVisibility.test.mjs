@@ -1,0 +1,92 @@
+// A connection that has not joined is a session, not a body: it must not be
+// listed for ops, shipped in another client's init roster, or streamed as a
+// playerUpdated, and the HUD's "Live: N Players" must not see it either.
+process.env.SERVER_BOT_COUNT = '2';
+delete process.env.MAX_PLAYERS;
+
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+const require = createRequire(import.meta.url);
+const { ServerGame } = require('../dist/tests/serverGame.cjs');
+
+const conn = (frames) => ({
+  send: (data) => frames.push(typeof data === 'string' ? JSON.parse(data) : data),
+  isOpen: () => true,
+  close: () => {},
+});
+
+test('an unjoined connection is invisible until it takes a seat', () => {
+  const game = new ServerGame();
+  const seatedFrames = [];
+  const seated = game.addPlayer(conn(seatedFrames), '10.1.0.2');
+  game.handleMessage(seated, { type: 'join', team: 'blue', name: 'Seated' });
+  assert.equal(game.listPlayers().length, 1, 'only the seated human is listed');
+  seatedFrames.length = 0; // everything below is about what the idle tab causes
+
+  // A browser tab that connects but never sends join.
+  const idleFrames = [];
+  const idle = game.addPlayer(conn(idleFrames), '10.1.0.1');
+  const idleInit = idleFrames.find((frame) => frame.type === 'init');
+  assert.ok(idleInit, 'the idle tab still gets its init');
+  assert.ok(
+    idleInit.players.some((p) => p.id === seated),
+    'the idle tab sees the bodies that are actually in the match',
+  );
+
+  // Ops must not see an 'unnamed' body, and the roster (which already counted
+  // seated humans only) must stay unchanged.
+  assert.deepEqual(game.listPlayers().map((p) => p.id), [seated], '/api/admin/players lists no ghost');
+  assert.equal(game.getRosterCounts().humans, 1);
+  assert.equal(game.getRosterCounts().total, game.getRosterCounts().bots + 1, 'roster count is the seated body');
+});
+
+test('the per-tick state stream never carries an unjoined body', () => {
+  const game = new ServerGame();
+  const seatedFrames = [];
+  const seated = game.addPlayer(conn(seatedFrames), '10.2.0.2');
+  game.handleMessage(seated, { type: 'join', team: 'blue', name: 'Seated' });
+  seatedFrames.length = 0;
+
+  const idleFrames = [];
+  const idle = game.addPlayer(conn(idleFrames), '10.2.0.1');
+  game.broadcastState();
+  assert.equal(
+    seatedFrames.filter((f) => f.type === 'playerUpdated' && f.playerId === idle).length,
+    0,
+    'a client already in the match is never told about the idle body',
+  );
+
+  // Positive control: the same stream does carry the body once it joins.
+  game.handleMessage(idle, { type: 'join', team: 'red', name: 'Late' });
+  assert.ok(
+    seatedFrames.some((f) => f.type === 'playerJoined' && f.playerId === idle),
+    'joining announces the body',
+  );
+  seatedFrames.length = 0;
+  game.broadcastState();
+  assert.ok(
+    seatedFrames.some((f) => f.type === 'playerUpdated' && f.playerId === idle),
+    'once seated the body streams like any other',
+  );
+  assert.deepEqual(game.listPlayers().map((p) => p.name).sort(), ['Late', 'Seated']);
+});
+
+test('a later joiner is not handed an idle body from the init snapshot', () => {
+  const game = new ServerGame();
+  const idleFrames = [];
+  const idle = game.addPlayer(conn(idleFrames), '10.3.0.1');
+
+  const lateFrames = [];
+  game.addPlayer(conn(lateFrames), '10.3.0.2');
+  const lateInit = lateFrames.find((frame) => frame.type === 'init');
+  assert.ok(lateInit, 'the late connection gets its init');
+  assert.ok(
+    !lateInit.players.some((p) => p.id === idle),
+    'an unjoined connection is not in another client\'s init roster',
+  );
+
+  // The idle tab is still connected, so it keeps receiving the world; it just
+  // is not part of anyone's roster.
+  assert.equal(game.listPlayers().length, 0);
+});

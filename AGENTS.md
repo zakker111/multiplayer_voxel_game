@@ -552,7 +552,13 @@ The single source of truth is `ClientMessage` in `src/shared/types.ts`.
 - `init`: assigned `playerId`, the HTTP transport `sessionToken`, own `state`, all
   `players`, `scores`, `captures`, `stats`, `inventory`, modified `voxelChanges`,
   full `flags` snapshot and the current `round` — so a late joiner is immediately
-  in sync.
+  in sync. `players` lists **bodies**, not connections: a browser tab that has
+  opened a stream but not sent `join` is a lobby session (it holds its token and
+  car seat, and gets its init), and `isRosterBody` keeps it out of this list, out
+  of `broadcastState()`'s `playerUpdated` stream and out of `listPlayers()` — so
+  `/api/admin/players` no longer lists it as an 'unnamed' body and the HUD's
+  "Live: N Players" (`remotePlayers.size + 1`) matches the roster, which already
+  counted seated humans only.
 - `playerJoined` / `playerUpdated` / `playerLeft`: roster and per-player state
   (positions, rotation, HP, equipment, magazine + pouch ammo, `carryingFlag`,
   `spawnProtected`, `isBot`). Reloads draw from `reserveAmmo`, which only bench

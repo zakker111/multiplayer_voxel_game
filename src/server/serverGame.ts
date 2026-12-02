@@ -3316,9 +3316,13 @@ export class ServerGame {
     this.inventories.set(playerId, ServerGame.startingBlocks());
     this.depositableBlocks.set(playerId, 0);
     
-    // Send full init state to the new player
+    // Send full init state to the new player. A connection that has not joined
+    // is not a body yet: shipping it here is how an idle tab showed up on
+    // everyone's screen (and in the HUD's "Live: N Players") as an unnamed
+    // player standing at blue spawn.
     const existingPlayersList: Array<{ id: string; state: PlayerState }> = [];
     for (const [id, p] of this.players) {
+      if (!this.isRosterBody(id, p)) continue;
       existingPlayersList.push({ id, state: p.getState() });
     }
 
@@ -3515,6 +3519,17 @@ export class ServerGame {
     return { red, blue, total: red + blue, humans, bots };
   }
 
+  /** Whether other clients may see this body at all.
+   *
+   *  Every bot is a body. A human connection is one only once it has taken a
+   *  seat: until `join` lands it is a session waiting in the lobby, and giving
+   *  it a body made an abandoned tab appear as an unnamed player to everyone
+   *  else and inflated the HUD's "Live: N Players" past the real roster (which
+   *  already counted only seated humans). */
+  private isRosterBody(playerId: string, player: ServerPlayer): boolean {
+    return player instanceof ServerBot || this.joinedPlayers.has(playerId);
+  }
+
   /** Human seats in use and the host's cap (0 = no cap). Bots never count. */
   private humanSeats(): { taken: number; maxPlayers: number } {
     const configured = Number(process.env.MAX_PLAYERS ?? 0);
@@ -3550,6 +3565,9 @@ export class ServerGame {
     const out: Array<{ id: string; name: string; team: string; ip: string; hp: number; isDead: boolean; isSpectating: boolean }> = [];
     for (const [id, p] of this.players) {
       if (p instanceof ServerBot) continue;
+      // A connection that never joined has no body: it must not read as an
+      // unnamed player in /api/admin/players or the admin CLI.
+      if (!this.isRosterBody(id, p)) continue;
       out.push({
         id,
         name: p.name ?? 'unnamed',
@@ -4937,8 +4955,11 @@ export class ServerGame {
   }
 
   broadcastState(): void {
-    // Send individual player updates instead of full state
+    // Send individual player updates instead of full state. Bodies that have not
+    // joined are skipped here too: this stream is what re-created the ghost on
+    // clients that had already received their init snapshot.
     for (const [playerId, player] of this.players) {
+      if (!this.isRosterBody(playerId, player)) continue;
       this.broadcastExcept(playerId, {
         type: 'playerUpdated',
         playerId,
