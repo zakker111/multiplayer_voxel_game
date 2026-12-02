@@ -26,7 +26,7 @@ How to get the game live for developers and playtesters. **Render is the primary
 | `SERVER_BOT_BLOCKS` | `36` | Bot build budget per life |
 | `ROUND_MINUTES` | `30` | Round length in minutes (clock + reset between rounds) |
 | `MAX_PLAYERS` | `12` | Human seats; bots never count against it |
-| `ADMIN_TOKEN` | *(empty)* | Enables remote admin API access; empty = localhost-only |
+| `ADMIN_TOKEN` | *(empty)* | Gates admin API access for tunneled/remote callers; an unrelayed loopback caller (the local CLI) is always allowed; empty = remote admin disabled |
 | `SERVER_PRIVATE` / `SERVER_PASSWORD` | `0` / *(empty)* | Require a join password |
 | `TRUST_PROXY` | `0` | `1` only behind a reverse proxy (per-IP caps + IP bans use `X-Forwarded-For`) |
 | `ALLOWED_ORIGINS` | *(empty)* | Extra page origins allowed to open a game session (comma-separated), besides this server's own. Set it to the static client's origin — e.g. `https://<user>.github.io` — when the page is served from GitHub Pages; every other site gets 403 on `/api/game/events`, `/api/game/message` and the socket upgrade |
@@ -116,7 +116,8 @@ prints the shutdown summary.
    restart resets it), the live round, the time left and the local clock time the
    round ends or the next one starts, the score and the per-team head count, plus
    a row per connected human — no log reading (`npm run who --
-   84.249.14.158:3333` for another server, `--token` when `ADMIN_TOKEN` is set;
+   84.249.14.158:3333` for another server, `--token` for a remote call when
+   `ADMIN_TOKEN` is set (the local CLI needs no token);
    without it uptime and names come from the localhost-only admin endpoint and
    the command still prints counts when that is refused).
 5. **No router access?** Skip forwarding and use a tunnel instead (Option 3) — a
@@ -253,8 +254,10 @@ curl -H "Authorization: Bearer $ADMIN_TOKEN" https://<public-tunnel>/api/admin/s
 npm run who -- --token "$ADMIN_TOKEN"     # the CLI takes the same value
 ```
 
-Because the token is set, a plain loopback call needs it too (the localhost-only
-fallback exists for a server with no token at all). `CF-Connecting-IP` is trusted
+The token gates the tunnel, not the shell: an unrelayed loopback caller (`npm run
+who`, `npm run admin`, `curl localhost`) keeps working without it, because those
+requests carry no proxy header. Only a relayed request needs the token, and
+without `ADMIN_TOKEN` a relayed request gets in nowhere. `CF-Connecting-IP` is trusted
 when the peer is loopback, so per-IP caps, bans and the join audit see the real
 player instead of 127.0.0.1 for everyone behind the tunnel.
 

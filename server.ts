@@ -217,15 +217,21 @@ async function startServer() {
   };
 
   const adminAuth = (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    // Two ways in. An unrelayed loopback caller — the `npm run who` /
+    // `npm run admin` CLI on this same box — is the operator's own shell, so it
+    // keeps working with or without ADMIN_TOKEN; the token gates the tunnel URL,
+    // it does not make local tooling log in. A relayed request is never local,
+    // however its socket looks (a tunnel also connects from 127.0.0.1), so it
+    // needs the token, and with ADMIN_TOKEN unset nothing remote gets in at all.
     // The "localhost-only" fallback is decided from the REAL socket address, so
     // a forged X-Forwarded-For can never reach kick/ban while ADMIN_TOKEN is
-    // unset — and a relayed request is never local, however its socket looks.
+    // unset.
     const socketIp = normalizeIp(req.socket.remoteAddress);
     const ip = clientIpOf(req);
     const isLocal = LOOPBACK_IPS.has(socketIp) && !cameThroughProxy(req.headers);
     const header = req.headers.authorization || '';
     const provided = header.startsWith('Bearer ') ? header.slice(7) : (req.query.token as string) || '';
-    if (tokenOk(provided, ADMIN_TOKEN) && (ADMIN_TOKEN || isLocal)) {
+    if (isLocal || (ADMIN_TOKEN && tokenOk(provided, ADMIN_TOKEN))) {
       return next();
     }
     log.warn(`admin request denied from ${ip} (socket ${socketIp})`);

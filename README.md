@@ -296,7 +296,7 @@ host's environment (Render/dashboard, `docker compose`, or `export`); a local
 | `CONNECT_RATE_MAX` / `CONNECT_RATE_WINDOW_MS` | `MAX_PLAYERS + 2` (14 at 12 seats) / `10000` | New connections allowed per IP inside a sliding window (WS upgrades and SSE streams share one window), on top of the concurrent caps; a whole NAT'd lobby arrives inside it |
 | `BAN_FILE` | `bans.json` | Where persistent bans are written |
 | `LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error` |
-| `ADMIN_TOKEN` | *(empty)* | Required for remote kick/ban CLI access; empty = localhost-only admin API |
+| `ADMIN_TOKEN` | *(empty)* | Required for remote/tunneled kick/ban CLI access; an unrelayed loopback caller (the local CLI) needs no token; empty = remote admin disabled |
 | `ALLOWED_ORIGINS` | *(empty)* | Comma-separated page origins allowed to open a game session besides this server's own. Same-origin pages and scripts (no `Origin` header) always work; set this when the client is served from another host, e.g. `https://<user>.github.io` for the GitHub Pages build. Any other site is refused with 403 |
 | `MAX_PLAYERS` | `12` | Human seats (bots excluded) |
 | `SERVER_PRIVATE` / `SERVER_PASSWORD` | `0` / *(empty)* | Require a join password |

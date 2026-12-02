@@ -16,6 +16,7 @@ import { WebSocket } from 'ws';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '..');
 const ALLOWED = 'https://pages.example';
+const ADMIN = 'hardening-admin-token';
 // Three, not two: the CORS case above already opens one stream to check its
 // headers, so the rate case spends the remaining two and the next is refused.
 const RATE_MAX = 3;
@@ -50,6 +51,9 @@ before(async () => {
       LOG_FILE: '',
       BAN_FILE: banFile,
       ALLOWED_ORIGINS: ALLOWED,
+      // Set on purpose: the loopback fallback has to survive a configured token,
+      // or the CLI on this box would need to pass it for every local call.
+      ADMIN_TOKEN: ADMIN,
       CONNECT_RATE_MAX: String(RATE_MAX),
       CONNECT_RATE_WINDOW_MS: String(RATE_WINDOW_MS),
     },
@@ -128,9 +132,10 @@ test('the framework banner is gone and CORS is answered per caller, not with a w
 
   // A tunnel also connects from 127.0.0.1, so a relayed request must not inherit
   // the localhost-only admin fallback: kick/ban would be open to anyone holding
-  // the tunnel URL. A plain loopback caller (the CLI) still gets in.
+  // the tunnel URL. A plain loopback caller (the CLI) still gets in, even though
+  // this server has ADMIN_TOKEN set — the token gates the tunnel, not the shell.
   const plainAdmin = await fetch(`${base}/api/admin/status`);
-  assert.equal(plainAdmin.status, 200, 'a real loopback caller keeps the localhost fallback');
+  assert.equal(plainAdmin.status, 200, 'a real loopback caller keeps the localhost fallback with ADMIN_TOKEN set');
   for (const headers of [{ 'cf-ray': 'test' }, { 'cf-connecting-ip': '203.0.113.9' }, { 'x-forwarded-for': '203.0.113.9' }]) {
     const relayed = await fetch(`${base}/api/admin/status`, { headers });
     assert.equal(relayed.status, 401, `${Object.keys(headers)[0]} must not count as local`);
@@ -140,6 +145,11 @@ test('the framework banner is gone and CORS is answered per caller, not with a w
     headers: { 'cf-connecting-ip': '203.0.113.9', Authorization: 'Bearer wrong' },
   });
   assert.equal(tunneledView.status, 401);
+  // Remote access still works the way it is documented: the token, and only it.
+  const tunneledAuthed = await fetch(`${base}/api/admin/status`, {
+    headers: { 'cf-connecting-ip': '203.0.113.9', Authorization: `Bearer ${ADMIN}` },
+  });
+  assert.equal(tunneledAuthed.status, 200, 'a relayed caller with the right token is allowed');
 
   // A third-party page gets no CORS grant at all — on any /api route, whatever
   // its status, and not on the preflight either.
