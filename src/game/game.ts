@@ -7399,11 +7399,12 @@ export class Game {
         w.isReloading = false;
       }
     }
-    // Restore build blocks on respawn (the server sends its own
-    // inventoryUpdated in online mode; local games have no server, so restore
-    // the same number they started with).
+    // Restore build blocks on respawn exactly as the server does (it sets the
+    // starting inventory, it does not top up): online the server sends its own
+    // inventoryUpdated, and a local game has no server to ask, so it restores
+    // the same number it started with.
     if (this.gameMode !== 'online') {
-      this.inventory = Math.max(this.inventory, this.devMode ? DEV_MODE_PLAYER_BLOCKS : STARTING_BUILD_BLOCKS);
+      this.inventory = this.devMode ? DEV_MODE_PLAYER_BLOCKS : STARTING_BUILD_BLOCKS;
     }
     this.player.carryingFlag = false;
     this.isReloadAnimating = false;
