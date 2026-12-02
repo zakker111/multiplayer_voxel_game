@@ -464,9 +464,13 @@ function App() {
         setLoadNotice('');
         // Same check for the paths that never pass through the lobby (`?server=`
         // links and saved addresses): an https page cannot open an http server.
+        // The lobby is where the explanation is rendered, so hand it back with
+        // the address still in the field rather than bouncing to the menu.
         const blockedAddress = httpAddressBlockReason(serverUrl, window.location.protocol);
         if (blockedAddress && (gameMode === 'online' || gameMode === 'beta')) {
-          setLoadError(blockedAddress);
+          setLobbyError(blockedAddress);
+          if (serverUrl) setCustomServerUrl(serverUrl);
+          setShowMultiplayerModal(true);
           setGameMode(null);
           return;
         }
