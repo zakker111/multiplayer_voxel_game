@@ -202,36 +202,77 @@ prints the shutdown summary.
     `SERVER_STARTING_BLOCKS=200` saves the tester the first mining run. Set those
     back to the defaults (or drop the lines) for a byte-for-byte dev-mode match.
 
-#### TLS for the static client (Cloudflare quick tunnel)
+#### TLS in front of both servers (Cloudflare tunnels)
 
-The GitHub Pages build is served over `https:`, so it cannot open the plain
-`http://` game server: the browser blocks it as mixed content. A Cloudflare
-*quick* tunnel puts a real certificate in front of the server, on a hostname, with
-no ports to forward, no account and no certificate to renew.
+The GitHub Pages build is served over `https:`, so it cannot open a plain
+`http://` game server at all — the browser blocks the request as mixed content,
+before any CORS rule or origin check runs. And even on the LAN, an http server
+sends the dev password and the admin token in clear text. Both problems are the
+same problem: the game needs a certificate in front of it.
 
-`voxel-tunnel.service` (a systemd **user** unit) keeps one running on the Ubuntu
-machine:
+This machine has no DuckDNS name configured and no ports 80/443 reachable from
+the internet, so **Cloudflare Tunnel** is what fits here: Cloudflare terminates
+TLS at its edge, and `cloudflared` dials *out* from the machine — no port
+forwarding, no inbound firewall rule, no certificate to renew and no privilege to
+bind a low port. Two user units keep one tunnel per server:
+
+| Unit | In front of | Where its URL is logged |
+| :--- | :--- | :--- |
+| `voxel-tunnel.service` | public server `:3333` | `~/voxel-fps/logs/tunnel.log` |
+| `voxel-tunnel-dev.service` | private dev server `:3355` | `~/voxel-fps/logs/tunnel-dev.log` |
 
 ```bash
-systemctl --user enable --now voxel-tunnel.service
-systemctl --user status voxel-tunnel.service      # active (running)
-grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' ~/voxel-fps/logs/tunnel.log | tail -1
+systemctl --user enable --now voxel-tunnel.service voxel-tunnel-dev.service
+grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' ~/voxel-fps/logs/tunnel.log | tail -1      # public
+grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' ~/voxel-fps/logs/tunnel-dev.log | tail -1  # dev
 ```
 
-That hostname is the client's server address: enter it (bare, no scheme) in the
-lobby's address field on the Pages build, or share
-`https://<name>.trycloudflare.com` directly. Past the tunnel the game server still
-speaks plain HTTP/WS on `127.0.0.1:3333`; Cloudflare terminates TLS at its edge.
-`ALLOWED_ORIGINS` still has to list the page's origin (`https://<user>.github.io`),
-or the origin guard refuses the session at the tunnel's far end.
+On the Pages build, put the public tunnel hostname (bare, no scheme) in the
+lobby's address field; or open the dev tunnel URL directly — it serves the dev
+client *same-origin*, so it needs no `ALLOWED_ORIGINS` entry, and its join
+password travels over TLS. Past either tunnel the game still speaks plain
+HTTP/WS on `127.0.0.1`; only the edge is public.
 
-**A quick tunnel is not a permanent address:** the hostname is generated per
-start, so it changes on every restart or reboot, and Cloudflare rate-limits quick
-tunnels and offers no uptime promise. For a stable name, run a *named* tunnel
-(`cloudflared tunnel login`, then a tunnel + DNS route on a domain in your
-Cloudflare account), or put Caddy on the machine with a DuckDNS name — that one
-needs ports 80/443 forwarded to the machine and the privilege to bind them, plus
-the DuckDNS token in `~/.config/voxel-fps/ddns.env`.
+**Behind a tunnel the admin API is not "local".** `cloudflared` connects from
+127.0.0.1, so every relayed request has a loopback socket; without a fix a tunnel
+would publish kick/ban to anyone holding the URL. The server now treats a request
+carrying a proxy header (`cf-ray`, `cf-connecting-ip`, `x-forwarded-for`,
+`x-real-ip`) as remote, so admin needs a token. The public unit reads one from
+`~/.config/voxel-fps/admin.env` (mode `0600`, via `EnvironmentFile=`):
+
+```bash
+source ~/.config/voxel-fps/admin.env
+curl -H "Authorization: Bearer $ADMIN_TOKEN" https://<public-tunnel>/api/admin/status
+npm run who -- --token "$ADMIN_TOKEN"     # the CLI takes the same value
+```
+
+Because the token is set, a plain loopback call needs it too (the localhost-only
+fallback exists for a server with no token at all). `CF-Connecting-IP` is trusted
+when the peer is loopback, so per-IP caps, bans and the join audit see the real
+player instead of 127.0.0.1 for everyone behind the tunnel.
+
+**What a quick tunnel does not give you:** the hostname is generated per start
+(it changes on every restart or reboot), Cloudflare rate-limits quick tunnels and
+offers no uptime promise. When that matters, two upgrades — both need something
+from you:
+
+1. **Cloudflare named tunnel (recommended if you own a domain).** Create a
+   Cloudflare account, add the domain there, then on this machine run
+   `cloudflared tunnel login` (it opens a browser you authorize),
+   `cloudflared tunnel create voxel`, route `voxel.<domain>` and
+   `dev.voxel.<domain>` to it with `cloudflared tunnel route dns`, and put the
+   ingress rules (`3333` → `http://127.0.0.1:3333`, `3355` →
+   `http://127.0.0.1:3355`) in its config. Stable names, your certificate, still
+   no ports to open; the units then run `cloudflared tunnel run voxel`.
+2. **Caddy with a DuckDNS name.** Costs nothing, but you must: create the DuckDNS
+   subdomain and put `DUCKDNS_DOMAIN`/`DUCKDNS_TOKEN` in
+   `~/.config/voxel-fps/ddns.env` so `voxel-ddns.timer` keeps the A record
+   current; forward TCP 80 and 443 on the router to this machine and allow them
+   through its firewall; and let Caddy bind those ports (root, or
+   `setcap cap_net_bind_service=+ep` once). Caddy then serves
+   `https://<name>.duckdns.org` with a Let's Encrypt certificate and proxies to
+   `:3333` — and the lobby/`ALLOWED_ORIGINS` point at that name instead of a
+   tunnel.
 
 For a server that must survive logouts and reboots, use Option 4 (VPS +
 PM2/Nginx); the PM2 boot hook needs root, which is why this option stops at a

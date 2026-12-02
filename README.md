@@ -222,7 +222,10 @@ the address field underneath. **Check again** re-probes. An http server listed
 on an https page shows as **needs https** and cannot be clicked — the browser
 blocks that request, so open the server's own URL instead. Typing a plain
 `http://` address on the https build says the same thing in the lobby (naming the
-address) rather than starting a match that dies on the TLS handshake.
+address) rather than starting a match that dies on the TLS handshake. To play the
+Pages build against the real server, put an **https** address in that field — see
+the Cloudflare tunnel section of `DEPLOYMENT.md`, which puts a certificate in
+front of both the public and the dev server without opening any port.
 The probe is a `GET /api/status`, which also returns `{ status, connectedPlayers,
 roster, maxPlayers, private, requiresPassword, round, version }` for scripts;
 `GET /api/health` is the liveness probe: it answers 200 only while the 20 Hz
