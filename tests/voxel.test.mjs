@@ -4,6 +4,7 @@ import assert from 'node:assert';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { ServerWorld } = require('../dist/tests/serverWorld.cjs');
+const { VoxelWorld: ClientWorld } = require('../dist/tests/world.cjs');
 
 function freshWorld() { return new ServerWorld(); }
 
@@ -108,4 +109,22 @@ test('a structure resting on intact ground survives a nearby blast', () => {
   w.collapseDisconnected(x + 1, top, z);
 
   assert.ok(w.isSolid(x, top + 1, z));
+});
+
+// The offline dig path calls the two steps the client does: damageVoxel with
+// collapse off (the dug cell draws no chip), then collapseDisconnected. Covered
+// here on the client's own world so the bot match gets the same gravity the
+// server path has.
+test('the offline dig sequence drops a tower whose base was mined', () => {
+  const w = new ClientWorld();
+  const { x, z, top } = groundWithSolidNeighbour(w);
+  for (let i = 1; i <= 3; i++) w.setVoxel(x, top + i, z, 4, 3);
+
+  const dug = w.damageVoxel(x, top, z, 3, false);
+  assert.strictEqual(dug.destroyed, true, 'the mined support is gone');
+  w.collapseDisconnected(x, top, z);
+
+  for (let i = 1; i <= 3; i++) {
+    assert.strictEqual(w.isSolid(x, top + i, z), false, `block ${i} above the dig fell`);
+  }
 });

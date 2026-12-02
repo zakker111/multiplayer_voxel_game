@@ -99,3 +99,42 @@ test('a modified client cannot build where the server says no', () => {
   assert.strictEqual(game.world.isSolid(far.x, far.y, far.z), false);
   assert.strictEqual(voxelChangedFor(sent, far), undefined);
 });
+
+// Gravity: a tool that takes a block takes whatever it was holding up with it.
+// (Removing support with the pickaxe used to leave the tower hanging in mid-air,
+// in online and bot matches alike.)
+test('mining the block under a structure drops the blocks above it', () => {
+  const { game, id, sent } = joined('pickaxe');
+  const X = 21, Z = 20;
+  for (let y = 8; y <= 10; y++) game.world.setVoxel(X, y, Z, 4, 3); // 4 = VOXEL_BUILT
+  // Stand two blocks away at the tower's own height so the base is the first cell
+  // the ray reaches, not the top of the stack.
+  game.players.get(id).position = { x: X - 2, y: 8, z: Z };
+  assert.ok(game.world.isSolid(X, 8, Z) && game.world.isSolid(X, 10, Z), 'precondition: the tower exists');
+
+  game.handleMessage(id, { type: 'useTool', tool: 'pickaxe', target: { x: X, y: 8, z: Z } });
+
+  assert.strictEqual(game.world.isSolid(X, 8, Z), false, 'the mined block is gone');
+  assert.strictEqual(game.world.isSolid(X, 9, Z), false, 'the block above it lost its support and fell');
+  assert.strictEqual(game.world.isSolid(X, 10, Z), false, 'the top of the tower fell too');
+
+  const fell = sent.find((m) => m.type === 'voxelChanged' && m.change
+    && m.change.x === X && m.change.y === 10 && m.change.z === Z);
+  assert.ok(fell, 'the fall is broadcast so every client draws it');
+  assert.strictEqual(fell.change.type, VOXEL_AIR);
+  assert.strictEqual(fell.change.by, undefined, 'a collapsing block is not a silent dig');
+});
+
+test('a dug block that still has support leaves its neighbours standing', () => {
+  const { game, id } = joined('pickaxe');
+  const X = 22, Z = 20;
+  game.world.setVoxel(X, 8, Z, 4, 3); // a block resting on its own ground cell
+  assert.ok(game.world.canBuild(X, 9, Z), 'precondition: the cell above it is buildable');
+
+  // Mine a ground cell two columns away: nothing rests on it.
+  game.players.get(id).position = { x: GROUND_VOXEL.x - 1, y: 8, z: GROUND_VOXEL.z };
+  game.handleMessage(id, { type: 'useTool', tool: 'pickaxe', target: { ...GROUND_VOXEL } });
+
+  assert.strictEqual(game.world.isSolid(GROUND_VOXEL.x, GROUND_VOXEL.y, GROUND_VOXEL.z), false, 'the dug cell is gone');
+  assert.ok(game.world.isSolid(X, 8, Z), 'the block with its own ground under it stays');
+});

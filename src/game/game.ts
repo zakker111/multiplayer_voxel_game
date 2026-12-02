@@ -6840,15 +6840,16 @@ export class Game {
       if (this.gameMode === 'online') {
         this.networkClient?.sendUseTool('pickaxe', { x: hit.voxelPos.x, y: hit.voxelPos.y, z: hit.voxelPos.z });
       } else {
-        // Tools never draw debris and never collapse: a dig takes the block it
-        // struck and leaves no chip and no falling neighbour. This is every
-        // mode's rule now, not a Beta experiment, so a tunnel keeps its walls.
+        // The dug cell itself is silent — no chip for the block the pickaxe
+        // took — but anything it was holding up has lost its support and falls,
+        // with debris, exactly as the server collapses it.
         this.debrisMode = 'none';
         const result = this.world.damageVoxel(
           hit.voxelPos.x, hit.voxelPos.y, hit.voxelPos.z, 3, false,
         );
         this.debrisMode = 'fall';
         if (result.destroyed) {
+          this.world.collapseDisconnected(hit.voxelPos.x, hit.voxelPos.y, hit.voxelPos.z);
           this.inventory++;
           this.sounds.pickaxeHit();
         }
@@ -6875,9 +6876,8 @@ export class Game {
         return;
       }
 
-      // Dig the target voxel (and the one below for the trench). Tools draw no
-      // debris, and neither dig collapses neighbours in any mode — the trench is
-      // exactly the two cells dug.
+      // Dig the target voxel (and the one below for the trench). The two dug
+      // cells draw no debris; what the dig unsupported comes down afterwards.
       this.debrisMode = 'none';
       const result1 = this.world.damageVoxel(vx, vy, vz, 3, false);
       if (result1.destroyed) {
@@ -6890,6 +6890,9 @@ export class Game {
       if (result2.destroyed) {
         this.inventory++;
       }
+      
+      if (result1.destroyed) this.world.collapseDisconnected(vx, vy, vz);
+      if (result2.destroyed) this.world.collapseDisconnected(vx, vy - 1, vz);
       
       this.sounds.spadeHit();
     }

@@ -2489,12 +2489,18 @@ export class ServerGame {
       type: 'voxelChanged',
       change: { x, y, z, type: after ? after.type : VOXEL_AIR, durability: after ? after.durability : 0 },
     });
-    if (destroyed) {
-      for (const change of this.world.collapseDisconnected(x, y, z)) {
-        this.broadcast({ type: 'voxelChanged', change });
-      }
-    }
+    if (destroyed) this.collapseAndBroadcast(x, y, z);
     return destroyed;
+  }
+
+  /** Drop every neighbour that lost its path to the ground and tell the clients.
+   *  These go out without `by`: the cell a tool took is silent for the digger,
+   *  but a block that falls because its support is gone is a collapse, and every
+   *  client draws debris for it. */
+  private collapseAndBroadcast(x: number, y: number, z: number): void {
+    for (const change of this.world.collapseDisconnected(x, y, z)) {
+      this.broadcast({ type: 'voxelChanged', change });
+    }
   }
 
   private damageAndBroadcastVoxel(pos: Position): void {
@@ -4223,13 +4229,7 @@ export class ServerGame {
         });
         
         // Check for collapse
-        const collapsed = this.world.collapseDisconnected(x, y, z);
-        for (const change of collapsed) {
-          this.broadcast({
-            type: 'voxelChanged',
-            change,
-          });
-        }
+        this.collapseAndBroadcast(x, y, z);
       } else {
         const voxel = this.world.getVoxel(x, y, z);
         if (voxel) {
@@ -4302,9 +4302,11 @@ export class ServerGame {
         },
       });
       
-      // A tool takes exactly the cell it struck and never drops the wall above
-      // it: no collapse for a pickaxe or spade, in any mode, so a tunnel keeps
-      // its shape. Gunfire and shells still collapse.
+      // A tool takes the cell it struck. Whatever that cell was holding up is
+      // unsupported now and comes down with it (below, once the spade's trench
+      // is dug as well): a tunnel keeps its walls because its ceiling still
+      // reaches the ground within reach, not because tools are exempt from
+      // gravity. Only the dug cell itself is silent for the digger.
     } else {
       const voxel = this.world.getVoxel(x, y, z);
       if (voxel) {
@@ -4341,6 +4343,14 @@ export class ServerGame {
           change: { x, y: belowY, z, type: VOXEL_AIR, durability: 0, by: playerId },
         });
       }
+    }
+
+    // Gravity does not care which tool removed the support: anything above the
+    // dug cell (or above the spade's trench) that can no longer reach the ground
+    // falls now, and every client sees it fall.
+    if (destroyed) {
+      this.collapseAndBroadcast(x, y, z);
+      if (tool === 'spade') this.collapseAndBroadcast(x, y - 1, z);
     }
   }
 
