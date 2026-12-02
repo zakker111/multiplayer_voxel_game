@@ -137,10 +137,12 @@ When evaluating, previewing, or debugging this application within automated AI h
 The application supports direct URL launch parameters:
 - `?mode=spectator`: Starts a bot match with spectator intent and enters the cinematic AI tracking spectator camera as soon as the first frame renders.
 - `?mode=bots`: Automatically starts a local bot match on the Blue team.
+- `?mode=multiplayer`: Alias kept for old links — same as `?mode=bots`.
 - `?mode=online`: Automatically connects to the local WebSocket multiplayer server.
 - `?mode=beta`: Standard game (online server or offline bot match) with the Beta (development) HUD badge.
 - `?mode=dev`: Offline Dev Mode — 15 bots a side (`bot1…bot30`), same game as the dev server, no network.
 - `?mode=sandbox`: Starts free sandbox mode.
+- `?mode=singleplayer`: Alias kept for old links — same as `?mode=sandbox`.
 - `&team=red` or `&team=blue`: Preselects team side (default: `blue`).
 - `&server=<ws_url>`: Specifies custom WebSocket endpoint.
 
@@ -564,9 +566,11 @@ The single source of truth is `ClientMessage` in `src/shared/types.ts`.
 ```bash
 npm install
 npm run lint        # tsc --noEmit (client + server)
-npm test            # node --test tests/ — 452 regression tests (voxel rules, bots, rounds,
+npm test            # node --test tests/ — the whole regression suite (voxel rules, bots, rounds,
                     # workshop/jeep/logistics, spawn shield/regen, feedback, integrity,
-                    # CTF telemetry, and a two-client WebSocket smoke test)
+                    # CTF telemetry, a two-client WebSocket smoke test, and tests/docs.test.mjs,
+                    # which fails when this file, README or DEPLOYMENT disagrees with the code
+                    # about the Dev Mode roster, the dev unit, ALLOWED_ORIGINS or ?mode=)
                     # (pretest bundles src/server/* and server.ts into dist/tests/ — the smoke
                     #  test spawns that server bundle on 127.0.0.1 and drives it over ws)
 npm run smoke       # live check against an already-running server (SMOKE_PORT, default 3110):

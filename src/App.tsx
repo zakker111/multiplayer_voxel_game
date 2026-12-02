@@ -124,7 +124,7 @@ const MODE_LOADING: Record<StartMode, { name: string; blurb: string; tips: strin
   },
   online: {
     name: 'Online Multiplayer',
-    blurb: 'Server-authoritative 10v10 CTF',
+    blurb: 'Server-authoritative 12v12 CTF',
     tips: [
       'The HUD shows LIVE once the server match is connected.',
       'Press F to man a crew-served gun; right-click zooms a cannon or mortar.',
