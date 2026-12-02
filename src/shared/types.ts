@@ -896,3 +896,12 @@ export const SPAWN_X_RANGE = 150;
  * value lives here, in the module client and server already share, rather than
  * in each side's own file. */
 export const DEV_MODE_BOTS_PER_TEAM = 15;
+
+/** Build blocks the offline Dev Mode match hands out. The joining player gets
+ *  what the dev server's `SERVER_STARTING_BLOCKS` gives a tester, and its bots
+ *  get a larger building budget than the standard bot match, because Dev Mode is
+ *  the page-side twin of that server. These two numbers are the only thing Dev
+ *  Mode decides on the client; every other rule, and both numbers on the public
+ *  server, come from the server. */
+export const DEV_MODE_PLAYER_BLOCKS = 200;
+export const DEV_MODE_BOT_BLOCKS = 100;

@@ -18,7 +18,9 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
 const require = createRequire(import.meta.url);
-const { DEV_MODE_BOTS_PER_TEAM, DEFAULT_ROUND_MINUTES } = require('../dist/tests/sharedTypes.cjs');
+const {
+  DEV_MODE_BOTS_PER_TEAM, DEV_MODE_PLAYER_BLOCKS, DEV_MODE_BOT_BLOCKS, DEFAULT_ROUND_MINUTES,
+} = require('../dist/tests/sharedTypes.cjs');
 const { DEFAULT_SETTINGS } = require('../dist/tests/serverSettings.cjs');
 const { isOriginAllowed, normalizeAllowedOrigins } = require('../dist/tests/originGuard.cjs');
 const { transportCaps, connectRateMax } = require('../dist/tests/limits.cjs');
@@ -94,6 +96,23 @@ test('the docs quote the Dev Mode roster from the code, not from memory', () => 
   const badge = `DEV MODE — ${DEV_MODE_BOTS_PER_TEAM}v${DEV_MODE_BOTS_PER_TEAM} BOTS`;
   assert.ok(app.includes(badge), `the HUD badge should read "${badge}"`);
   assert.ok(docs['AGENTS.md'].includes(badge), `AGENTS.md should quote the badge as "${badge}"`);
+
+  // The dev server is the online twin of the button, so the numbers Dev Mode
+  // decides on the client must be the ones that unit hands the server. Skipped
+  // where there is no unit (CI).
+  const devUnit = unit('voxel-fps-dev.service');
+  if (devUnit) {
+    const envNumberIn = (name) => {
+      const match = new RegExp(`^Environment=${name}=(\\d+)$`, 'm').exec(devUnit);
+      return match ? Number(match[1]) : null;
+    };
+    assert.equal(envNumberIn('SERVER_STARTING_BLOCKS'), DEV_MODE_PLAYER_BLOCKS,
+      'the dev server must start a tester with the Dev Mode inventory');
+    assert.equal(envNumberIn('SERVER_BOT_BLOCKS'), DEV_MODE_BOT_BLOCKS,
+      'the dev server\'s bots must build with Dev Mode\'s allowance');
+    assert.equal(envNumberIn('SERVER_BOT_COUNT'), DEV_MODE_BOTS_PER_TEAM,
+      'the dev server must run the Dev Mode roster');
+  }
 
   // The online blurb is the public server's roster, from the same settings the
   // server boots with.

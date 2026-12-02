@@ -138,3 +138,30 @@ test('a dug block that still has support leaves its neighbours standing', () => 
   assert.strictEqual(game.world.isSolid(GROUND_VOXEL.x, GROUND_VOXEL.y, GROUND_VOXEL.z), false, 'the dug cell is gone');
   assert.ok(game.world.isSolid(X, 8, Z), 'the block with its own ground under it stays');
 });
+
+// The spade is the trenching tool on both sides: it digs (and its trench takes
+// the cell below) but it yields no blocks. Only the pickaxe harvests.
+test('the spade trenches but never harvests blocks', () => {
+  const { game, id, sent } = joined('spade');
+
+  game.handleMessage(id, { type: 'useTool', tool: 'spade', target: { ...GROUND_VOXEL } });
+
+  assert.strictEqual(game.world.isSolid(GROUND_VOXEL.x, GROUND_VOXEL.y, GROUND_VOXEL.z), false,
+    'the spade digs the cell it struck');
+  assert.strictEqual(voxelChangedFor(sent, GROUND_VOXEL)?.change.type, VOXEL_AIR, 'the dig is broadcast');
+  assert.strictEqual(sent.find((m) => m.type === 'inventoryUpdated'), undefined,
+    'the spade must not add build blocks');
+  assert.strictEqual(sent.find((m) => m.type === 'resourcesUpdated'), undefined,
+    'the spade must not add depositable blocks either');
+});
+
+test('the pickaxe is the only tool that puts a block in the digger\'s inventory', () => {
+  const pick = joined('pickaxe');
+  pick.game.handleMessage(pick.id, { type: 'useTool', tool: 'pickaxe', target: { ...GROUND_VOXEL } });
+  assert.ok(pick.sent.find((m) => m.type === 'resourcesUpdated'), 'the pickaxe harvests the block');
+
+  const spade = joined('spade');
+  spade.game.handleMessage(spade.id, { type: 'useTool', tool: 'spade', target: { ...GROUND_VOXEL } });
+  assert.ok(!spade.sent.find((m) => m.type === 'resourcesUpdated' || m.type === 'inventoryUpdated'),
+    'the spade harvests nothing');
+});

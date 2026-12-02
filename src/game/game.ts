@@ -19,6 +19,9 @@ import {
   RED_SPAWN_Z_MAX,
   SPAWN_X_RANGE,
   DEV_MODE_BOTS_PER_TEAM,
+  DEV_MODE_PLAYER_BLOCKS,
+  DEV_MODE_BOT_BLOCKS,
+  STARTING_BUILD_BLOCKS,
   BLUE_FLAG_POS,
   RED_FLAG_POS,
   WEAPONS,
@@ -3891,7 +3894,9 @@ export class Game {
         // Equipment loadout
         hasSpade: true, // All combatants carry entrenching tools
         hasBlocks: true, // All combatants have building resources
-        inventoryBlocks: archetype === 'engineer' ? 26 : (archetype === 'breacher' ? 20 : 14),
+        inventoryBlocks: this.devMode
+          ? DEV_MODE_BOT_BLOCKS
+          : (archetype === 'engineer' ? 26 : (archetype === 'breacher' ? 20 : 14)),
         isDigging: false,
         digTimer: 0,
         digTarget: null,
@@ -5113,6 +5118,10 @@ export class Game {
     // never reaches this method, so no mode check is needed here.
     this.localPlayerId = this.localPlayerId ?? 'local-player';
     this.startLocalWorkshops();
+    // Dev Mode hands out the dev server's starting inventory; the standard bot
+    // match keeps the game's default. Online play takes its inventory from the
+    // server (`init.inventory` / `inventoryUpdated`), never from here.
+    this.inventory = this.devMode ? DEV_MODE_PLAYER_BLOCKS : STARTING_BUILD_BLOCKS;
     // Dev Mode mirrors the dev server's 15v15: a full roster to play against
     // alone, so a change can be checked from the page (GitHub Pages included)
     // without a running server. The standard bot match stays 6v7 (13 bots),
@@ -6878,18 +6887,14 @@ export class Game {
 
       // Dig the target voxel (and the one below for the trench). The two dug
       // cells draw no debris; what the dig unsupported comes down afterwards.
+      // The spade is the trenching tool only: unlike the pickaxe it yields no
+      // blocks (TOOLS.spade.harvests is false on the server for the same reason).
       this.debrisMode = 'none';
       const result1 = this.world.damageVoxel(vx, vy, vz, 3, false);
-      if (result1.destroyed) {
-        this.inventory++;
-      }
       
       // Destroy voxel below for trench effect
       const result2 = this.world.damageVoxel(vx, vy - 1, vz, 3, false);
       this.debrisMode = 'fall';
-      if (result2.destroyed) {
-        this.inventory++;
-      }
       
       if (result1.destroyed) this.world.collapseDisconnected(vx, vy, vz);
       if (result2.destroyed) this.world.collapseDisconnected(vx, vy - 1, vz);
@@ -7394,9 +7399,12 @@ export class Game {
         w.isReloading = false;
       }
     }
-    // Restore build blocks on respawn (server also sends inventoryUpdated=20
-    // in online mode; local games have no server so set it here too)
-    if (this.gameMode !== 'online') this.inventory = Math.max(this.inventory, 20);
+    // Restore build blocks on respawn (the server sends its own
+    // inventoryUpdated in online mode; local games have no server, so restore
+    // the same number they started with).
+    if (this.gameMode !== 'online') {
+      this.inventory = Math.max(this.inventory, this.devMode ? DEV_MODE_PLAYER_BLOCKS : STARTING_BUILD_BLOCKS);
+    }
     this.player.carryingFlag = false;
     this.isReloadAnimating = false;
     this.reloadAnimationTime = 0;
@@ -8274,7 +8282,9 @@ export class Game {
           bot.isInTrench = false;
           bot.flankRoute = null;
           bot.flankProgress = 0;
-          bot.inventoryBlocks = this.betaDev ? 50 : 14 + Math.floor(Math.random() * 10);
+          bot.inventoryBlocks = this.devMode
+            ? DEV_MODE_BOT_BLOCKS
+            : (this.betaDev ? 50 : 14 + Math.floor(Math.random() * 10));
           bot.tacticalState = bot.role === 'defender' ? 'defending' : 'capturing';
           bot.tacticalStateTimer = 8 + Math.random() * 4;
           bot.buildCooldown = 2.0;
