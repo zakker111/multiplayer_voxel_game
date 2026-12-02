@@ -132,19 +132,28 @@ test('the framework banner is gone and CORS is answered per caller, not with a w
 
   // A tunnel also connects from 127.0.0.1, so a relayed request must not inherit
   // the localhost-only admin fallback: kick/ban would be open to anyone holding
-  // the tunnel URL. A plain loopback caller (the CLI) still gets in, even though
-  // this server has ADMIN_TOKEN set — the token gates the tunnel, not the shell.
-  const plainAdmin = await fetch(`${base}/api/admin/status`);
-  assert.equal(plainAdmin.status, 200, 'a real loopback caller keeps the localhost fallback with ADMIN_TOKEN set');
-  for (const headers of [{ 'cf-ray': 'test' }, { 'cf-connecting-ip': '203.0.113.9' }, { 'x-forwarded-for': '203.0.113.9' }]) {
-    const relayed = await fetch(`${base}/api/admin/status`, { headers });
-    assert.equal(relayed.status, 401, `${Object.keys(headers)[0]} must not count as local`);
+  // the tunnel URL. The local path is a trust decision, not a credential check:
+  // a plain loopback caller (the CLI) gets in with ADMIN_TOKEN set, and a token
+  // it does not know changes nothing.
+  for (const headers of [{}, { Authorization: 'Bearer wrong' }]) {
+    const local = await fetch(`${base}/api/admin/status`, { headers });
+    assert.equal(local.status, 200, `a loopback caller keeps the fallback (${JSON.stringify(headers)})`);
   }
-  // And the tunnel's client address is what caps/bans see, not 127.0.0.1.
-  const tunneledView = await fetch(`${base}/api/admin/status`, {
-    headers: { 'cf-connecting-ip': '203.0.113.9', Authorization: 'Bearer wrong' },
-  });
-  assert.equal(tunneledView.status, 401);
+  // Every header a supported front end stamps: cloudflared sends the cf-* pair,
+  // the nginx option sends X-Real-IP and X-Forwarded-For. Any one means relayed.
+  const RELAYED = [
+    { 'cf-connecting-ip': '203.0.113.9' },
+    { 'cf-ray': '8f0f6c9d1e2a3b4c' },
+    { 'x-forwarded-for': '203.0.113.9' },
+    { 'x-real-ip': '203.0.113.9' },
+  ];
+  for (const headers of RELAYED) {
+    const name = Object.keys(headers)[0];
+    const bare = await fetch(`${base}/api/admin/status`, { headers });
+    assert.equal(bare.status, 401, `${name} must not count as local`);
+    const wrong = await fetch(`${base}/api/admin/status`, { headers: { ...headers, Authorization: 'Bearer wrong' } });
+    assert.equal(wrong.status, 401, `${name} with the wrong token is refused`);
+  }
   // Remote access still works the way it is documented: the token, and only it.
   const tunneledAuthed = await fetch(`${base}/api/admin/status`, {
     headers: { 'cf-connecting-ip': '203.0.113.9', Authorization: `Bearer ${ADMIN}` },

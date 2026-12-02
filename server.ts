@@ -44,8 +44,9 @@ interface AliveWebSocket extends WebSocket {
 
 /** Simple timing-safe-ish comparison for the admin token. */
 function tokenOk(provided: string | undefined, required: string): boolean {
-  if (!required) return true; // no ADMIN_TOKEN set => local dev mode, allow all
-  if (!provided) return false;
+  // An empty requirement authorizes nothing: with no ADMIN_TOKEN the admin API is
+  // loopback-only, and that decision belongs to adminAuth, not to this compare.
+  if (!required || !provided) return false;
   if (provided.length !== required.length) return false;
   let diff = 0;
   for (let i = 0; i < provided.length; i++) diff |= provided.charCodeAt(i) ^ required.charCodeAt(i);
@@ -188,11 +189,17 @@ async function startServer() {
   // Headers a forwarding proxy (cloudflared, nginx, a tunnel) stamps on a request
   // it relayed. A loopback socket alone does not mean "this machine": a tunnel
   // also connects from 127.0.0.1, so without this every player behind it looked
-  // like one client and the admin API looked local.
+  // like one client and the admin API looked local. Presence is the whole test,
+  // and all four names have to stay: cloudflared stamps cf-ray and
+  // cf-connecting-ip, the nginx option in DEPLOYMENT.md stamps X-Real-IP and
+  // X-Forwarded-For, and dropping either pair fails open — the server would
+  // treat the internet's requests as local.
   const PROXY_HEADERS = ['cf-connecting-ip', 'cf-ray', 'x-forwarded-for', 'x-real-ip'];
   const LOOPBACK_IPS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
-  const cameThroughProxy = (headers: http.IncomingHttpHeaders): boolean =>
-    PROXY_HEADERS.some((name) => headers[name] !== undefined);
+  const socketIpOf = (req: { socket: { remoteAddress?: string } }): string =>
+    normalizeIp(req.socket.remoteAddress);
+  const relayed = (req: { headers: http.IncomingHttpHeaders }): boolean =>
+    PROXY_HEADERS.some((name) => req.headers[name] !== undefined);
   const clientIpOf = (req: {
     headers: http.IncomingHttpHeaders;
     socket: { remoteAddress?: string };
@@ -203,10 +210,13 @@ async function startServer() {
         return normalizeIp(forwarded.split(',')[0].trim());
       }
     }
-    const peer = normalizeIp(req.socket.remoteAddress);
+    const peer = socketIpOf(req);
     // A loopback peer that stamped a client address is our own tunnel: trust
     // that one header, so per-IP caps and bans see the real player instead of
-    // treating everyone behind the tunnel as 127.0.0.1.
+    // treating everyone behind the tunnel as 127.0.0.1. That is a local trust
+    // decision, not authentication: a process already on this machine can pick
+    // its own client IP for caps, bans and the join audit — and can already
+    // reach the admin API without a token — so it gains no reach it lacked.
     if (LOOPBACK_IPS.has(peer)) {
       const tunneled = req.headers['cf-connecting-ip'];
       if (typeof tunneled === 'string' && tunneled.trim()) {
@@ -226,12 +236,13 @@ async function startServer() {
     // The "localhost-only" fallback is decided from the REAL socket address, so
     // a forged X-Forwarded-For can never reach kick/ban while ADMIN_TOKEN is
     // unset.
-    const socketIp = normalizeIp(req.socket.remoteAddress);
+    const socketIp = socketIpOf(req);
     const ip = clientIpOf(req);
-    const isLocal = LOOPBACK_IPS.has(socketIp) && !cameThroughProxy(req.headers);
+    // One rule, shared with clientIpOf: a loopback socket that nothing relayed.
+    const isLocal = LOOPBACK_IPS.has(socketIp) && !relayed(req);
     const header = req.headers.authorization || '';
     const provided = header.startsWith('Bearer ') ? header.slice(7) : (req.query.token as string) || '';
-    if (isLocal || (ADMIN_TOKEN && tokenOk(provided, ADMIN_TOKEN))) {
+    if (isLocal || tokenOk(provided, ADMIN_TOKEN)) {
       return next();
     }
     log.warn(`admin request denied from ${ip} (socket ${socketIp})`);
