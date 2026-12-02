@@ -391,6 +391,15 @@ async function startServer() {
     sseSessions.set(playerId, { ip, res });
     log.info(`SSE client connected id=${playerId} ip=${ip} sessions=${sseSessions.size}`);
 
+    // A client that vanished while this request sat queued has already fired
+    // 'close' before these listeners existed, so nothing would ever tear the
+    // session down: it would hold a stream slot (and a player) until the
+    // process restarted, shrinking the cap by one every time.
+    if (req.destroyed || res.writableEnded) {
+      closeSseSession(playerId, 'client gone before the stream opened');
+      return;
+    }
+
     // Request close, response close and write errors can all fire for one dead
     // stream; closeSseSession is idempotent so the player is removed once.
     req.on('close', () => closeSseSession(playerId, 'request closed'));
@@ -696,15 +705,19 @@ async function startServer() {
     const PRIVATE_FILE = /\.(?:map|cjs)$/i;
     app.use((req, res, next) => {
       if (req.method !== 'GET' && req.method !== 'HEAD') return next();
-      if (PRIVATE_FILE.test(req.path)) return res.status(404).end();
-      let filePath: string;
+      let decoded: string;
       try {
-        // `/` is the SPA shell: a directory has no bytes of its own, so without
-        // this the shell was the one asset sent uncompressed.
-        filePath = req.path === '/' ? shellPath : path.join(distPath, decodeURIComponent(req.path));
+        decoded = decodeURIComponent(req.path);
       } catch {
         return next(); // malformed escape: let the static handler answer it
       }
+      // Decoded *before* the private-file test: `/app.js%2Emap` names the same
+      // source map as `/app.js.map`, and testing the raw path let the encoded
+      // spelling through to express.static, which decodes it again.
+      if (PRIVATE_FILE.test(decoded)) return res.status(404).end();
+      // `/` is the SPA shell: a directory has no bytes of its own, so without
+      // this the shell was the one asset sent uncompressed.
+      const filePath = decoded === '/' ? shellPath : path.join(distPath, decoded);
       // Anything outside dist (".." after decoding) falls through to the
       // static handler, which applies its own containment rules.
       if (!filePath.startsWith(distPath + path.sep)) return next();

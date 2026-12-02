@@ -76,6 +76,25 @@ function compress(filePath: string): Cached | null {
   return entry;
 }
 
+/**
+ * Does this `Accept-Encoding` header accept a coding? A bare token does, and
+ * `q=0` refuses it outright — which the old word-boundary test missed, so a
+ * browser that said `gzip;q=0` was answered with gzip anyway. `*` covers any
+ * coding it did not name.
+ */
+function acceptsCoding(acceptEncoding: string, coding: 'br' | 'gzip'): boolean {
+  let wildcard: boolean | null = null;
+  for (const part of acceptEncoding.split(',')) {
+    const [name, ...params] = part.split(';').map((piece) => piece.trim().toLowerCase());
+    if (!name) continue;
+    const q = params.map((piece) => piece.replace(/\s+/g, '')).find((piece) => piece.startsWith('q='));
+    const allowed = q === undefined ? true : Number(q.slice(2)) > 0;
+    if (name === coding) return allowed;
+    if (name === '*') wildcard = allowed;
+  }
+  return wildcard === true;
+}
+
 /** The best encoded copy of a text file for this request, or null to let the
  *  plain static handler serve it. */
 export function encodedStatic(filePath: string, acceptEncoding: string): EncodedStatic | null {
@@ -83,8 +102,8 @@ export function encodedStatic(filePath: string, acceptEncoding: string): Encoded
   if (!type) return null;
 
   const accepted = acceptEncoding.toLowerCase();
-  const wantsBr = /\bbr\b/.test(accepted);
-  const wantsGzip = /\bgzip\b/.test(accepted);
+  const wantsBr = acceptsCoding(accepted, 'br');
+  const wantsGzip = acceptsCoding(accepted, 'gzip');
   if (!wantsBr && !wantsGzip) return null;
 
   const entry = compress(filePath);
