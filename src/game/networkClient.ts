@@ -1,5 +1,31 @@
 import { ClientMessage, ServerMessage, PlayerInput, Position } from '../shared/types';
 
+/**
+ * Why a typed address cannot be opened from this page, or null when it can.
+ *
+ * An `https:` page may not open a plain-`http:` server: the browser rewrites the
+ * attempt to https/wss, nothing answers TLS, and what the player sees is a bare
+ * handshake error with no explanation. Loopback is excused because browsers
+ * treat `http://localhost` as a trustworthy origin and allow it. A bare
+ * `host:port` is not judged here — it is assumed to speak the page's protocol,
+ * which is what a server behind TLS does.
+ */
+export function httpAddressBlockReason(raw: string | undefined, pageProtocol: string): string | null {
+  const typed = (raw ?? '').trim();
+  if (!typed || pageProtocol !== 'https:') return null;
+  if (!/^(http|ws):\/\//i.test(typed)) return null;
+  let hostname: string;
+  try {
+    // ws:// is not a URL scheme the parser knows; http:// is the same authority.
+    hostname = new URL(typed.replace(/^ws:/i, 'http:')).hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  } catch {
+    return null; // not an address at all; the connect path reports it
+  }
+  if (hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1' || hostname.endsWith('.localhost')) return null;
+  const address = typed.replace(/^(http|ws):\/\//i, '');
+  return `This page is https, so the browser blocks a plain-http server — ${address} can't be opened from here. Open http://${address} in this browser instead, or use an https address for the game.`;
+}
+
 export class NetworkClient {
   private ws: WebSocket | null = null;
   private sse: EventSource | null = null;

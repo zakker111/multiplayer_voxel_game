@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { Game, GameState } from './game/game';
 import { GAME_VERSION, WORKSHOP_REACH, WORKSHOP_TRICKLE_PER_SECOND, JEEP_COST, JEEP_MAX_HP, JEEP_TEAM_LIMIT, SUPPLY_CRATE_CAPACITY, SUPPLY_CRATE_DRAW, SHELL_PACK_COST, SHELL_PACK_LIMIT, EMPLACEMENT_DISMANTLE_SECONDS, EMPLACEMENT_LABELS, emplacementSpec, emplacementTeamLimit, type EmplacementKind } from './shared/types';
 import { Globe, Shield, ArrowLeft, Play, Check, Crosshair, Copy, Link2, Volume2, VolumeX, RadioTower, RefreshCw, Lock } from 'lucide-react';
+import { httpAddressBlockReason } from './game/networkClient';
 
 /** What each bench build is for, so the menu explains itself. */
 const BLUEPRINT_HINTS: Record<EmplacementKind, string> = {
@@ -461,6 +462,14 @@ function App() {
       try {
         setLoadError('');
         setLoadNotice('');
+        // Same check for the paths that never pass through the lobby (`?server=`
+        // links and saved addresses): an https page cannot open an http server.
+        const blockedAddress = httpAddressBlockReason(serverUrl, window.location.protocol);
+        if (blockedAddress && (gameMode === 'online' || gameMode === 'beta')) {
+          setLoadError(blockedAddress);
+          setGameMode(null);
+          return;
+        }
         await nextPaint();
         if (cancelled) return;
 
@@ -549,6 +558,14 @@ function App() {
 
   const handleDeployMultiplayer = () => {
     const target = customServerUrl.trim() || undefined;
+    // An https page cannot open a plain-http server; say why here, where the
+    // address was typed, instead of letting the browser fail the TLS handshake
+    // and dropping the player onto a loading screen with a bare error.
+    const blockedAddress = httpAddressBlockReason(target, window.location.protocol);
+    if (blockedAddress) {
+      setLobbyError(blockedAddress);
+      return;
+    }
     if (target) rememberServer(target);
     setLobbyError('');
     setSelectedTeam(modalTeam);

@@ -3,7 +3,28 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const { NetworkClient } = require('../dist/tests/networkClient.cjs');
+const { NetworkClient, httpAddressBlockReason } = require('../dist/tests/networkClient.cjs');
+
+test('an https page names the plain-http address it cannot open', () => {
+  const message = httpAddressBlockReason('http://84.249.14.158:3333', 'https:');
+  assert.ok(message, 'a plain-http address on an https page is refused');
+  assert.match(message, /84\.249\.14\.158:3333/, 'the message names the address the player typed');
+  assert.match(message, /https/, 'and says what the page is');
+
+  // ws:// is the same mixed-content case; the page would rewrite it to wss and
+  // the plain server would answer nothing.
+  assert.ok(httpAddressBlockReason('ws://84.249.14.158:3333', 'https:'));
+
+  // Nothing is refused when it can actually work.
+  assert.equal(httpAddressBlockReason('http://84.249.14.158:3333', 'http:'), null, 'an http page can open it');
+  assert.equal(httpAddressBlockReason('84.249.14.158:3333', 'https:'), null, 'a bare host is assumed to speak the page protocol');
+  assert.equal(httpAddressBlockReason('https://voxel.example.com', 'https:'), null);
+  assert.equal(httpAddressBlockReason('wss://voxel.example.com', 'https:'), null);
+  assert.equal(httpAddressBlockReason('http://localhost:3333', 'https:'), null, 'loopback is a trustworthy origin');
+  assert.equal(httpAddressBlockReason('http://127.0.0.1:3000', 'https:'), null);
+  assert.equal(httpAddressBlockReason('', 'https:'), null);
+  assert.equal(httpAddressBlockReason(undefined, 'https:'), null);
+});
 
 /**
  * The client is server-authoritative: unless it joins, the server sends it no

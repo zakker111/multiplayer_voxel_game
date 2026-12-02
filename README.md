@@ -212,14 +212,17 @@ is up, with its live socket count:
 - **This server** — the one that served the page, always listed.
 - **Entries from `public/servers.json`** — a JSON array; add your own as
   `{ "name": "My LAN game", "url": "http://192.168.1.24:3000" }` (`ws://`,
-  `wss://` and bare `host:port` also work). It ships empty: the page's own server
-  is always listed.
+  `wss://` and bare `host:port` also work). It ships listing the public game
+  server (`http://84.249.14.158:3333`), so a visitor on the GitHub Pages build
+  sees that row as **needs https** with a copy button instead of an empty list.
 - **Saved servers** — every server this browser has joined before.
 
 Click a row to select it, then **Connect & Deploy**; anything not listed goes in
 the address field underneath. **Check again** re-probes. An http server listed
 on an https page shows as **needs https** and cannot be clicked — the browser
-blocks that request, so open the server's own URL instead.
+blocks that request, so open the server's own URL instead. Typing a plain
+`http://` address on the https build says the same thing in the lobby (naming the
+address) rather than starting a match that dies on the TLS handshake.
 The probe is a `GET /api/status`, which also returns `{ status, connectedPlayers,
 roster, maxPlayers, private, requiresPassword, round, version }` for scripts;
 `GET /api/health` is the liveness probe: it answers 200 only while the 20 Hz
