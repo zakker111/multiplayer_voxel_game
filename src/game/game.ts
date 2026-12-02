@@ -9,6 +9,7 @@ import { NetworkClient } from './networkClient';
 import { spotPostCoverage, type SpotPostCoverage } from '../shared/spotting';
 import { liftCameraOverSightLine } from '../shared/spectatorCamera';
 import { PlayerState, Position, PlayerStats, Workshops, JeepSnapshot, WorkshopSnapshot } from '../shared/types';
+import { LatencyTracker } from '../shared/latency';
 // Local copies previously drifted from the server (shared/types) values;
 // now sourced from the shared module so client and server agree on spawns/flags.
 import {
@@ -699,8 +700,9 @@ export class Game {
   /** Latest server spot report (online play) and when it arrived. */
   private spottedContacts: SpotContact[] = [];
   private spotReportAt = 0;
-  private pingMs: number = 0;
-  private pingTimer: number = 0;
+  /** Round-trip readout: samples come from the pongs the wall-clock probe asks for. */
+  private latency = new LatencyTracker();
+  private latencyProbe: ReturnType<typeof setInterval> | null = null;
   private spawnProtected: boolean = false;
   message: string = '';
   messageTimer: number = 0;
@@ -4366,7 +4368,7 @@ export class Game {
       // Fresh session: drop any feedback left over from a previous server.
       this.killfeed = [];
       this.damageSources = [];
-      this.pingMs = 0;
+      this.latency.reset();
       // Round HUD: adopt the server clock immediately, otherwise a late joiner
       // would show round 1 with a full 30:00 clock until the next 1Hz sync.
       if (msg.round) this.applyRoundSnapshot(msg.round as RoundSnapshot);
@@ -5069,9 +5071,9 @@ export class Game {
     });
 
     this.networkClient.onMessage('pong', (msg: any) => {
-      if (typeof msg?.t === 'number') {
-        this.pingMs = Math.max(0, Math.round(Date.now() - msg.t));
-      }
+      // A pong that queued behind a pause is a backlog sample, not latency: the
+      // tracker drops it and keeps the last plausible round trip.
+      if (typeof msg?.t === 'number') this.latency.sample(msg.t, Date.now());
     });
 
     this.networkClient.onMessage('footstep', (msg: any) => {
@@ -6658,7 +6660,9 @@ export class Game {
         { x: cameraPos.x, y: cameraPos.y, z: cameraPos.z },
         { x: dir.x, y: dir.y, z: dir.z },
         hitRemoteId ? { targetId: hitRemoteId, isHeadshot: hitRemoteHeadshot } : undefined,
-        this.pingMs,
+        // No fresh measurement means no rewind claim; the server clamps whatever
+        // it gets, so a stale number would only over-rewind the target.
+        this.latency.read(Date.now()),
       );
     }
 
@@ -7415,7 +7419,36 @@ export class Game {
   start(): void {
     if (this.running) return;
     this.running = true;
+    this.startLatencyProbe();
     this.animate();
+  }
+
+  /**
+   * Ask the server for a round trip every couple of seconds.
+   *
+   * This runs on the wall clock, not on the render loop. It used to count down
+   * in simulated frame time inside `animate`, with dt clamped to 0.05: a paused,
+   * backgrounded or slow tab stopped probing entirely, and the pong that had
+   * queued behind the pause arrived carrying a timestamp from 23s earlier. The
+   * badge printed that 23591ms for the rest of the session, and every shot sent
+   * it to the server as the rewind claim. A timer keeps measuring through a
+   * paused loop, and the tracker drops backlog samples and ages the readout out.
+   */
+  private startLatencyProbe(): void {
+    this.stopLatencyProbe();
+    if (!this.networkClient) return; // offline play has no one to ask
+    this.latencyProbe = setInterval(() => {
+      if (!this.networkClient || !this.networkClient.isConnected() || !this.localPlayerId) {
+        this.latency.reset();
+        return;
+      }
+      this.networkClient.ping(Date.now());
+    }, PING_INTERVAL_SECONDS * 1000);
+  }
+
+  private stopLatencyProbe(): void {
+    if (this.latencyProbe !== null) clearInterval(this.latencyProbe);
+    this.latencyProbe = null;
   }
 
   private animate = (): void => {
@@ -8058,17 +8091,6 @@ export class Game {
     // Offline HQ trickle: the server runs the same income for online matches,
     // so a match with no miner still keeps building.
     if (this.gameMode !== 'online' && this.roundPhase === 'live') this.updateLocalWorkshopIncome(dt);
-
-    // Latency probe: one round-trip every couple of seconds while connected.
-    if (this.networkClient && this.networkClient.isConnected()) {
-      this.pingTimer -= dt;
-      if (this.pingTimer <= 0) {
-        this.pingTimer = PING_INTERVAL_SECONDS;
-        this.networkClient.ping(Date.now());
-      }
-    } else {
-      this.pingMs = 0;
-    }
 
     this.stateEmitTimer -= dt;
     if (this.stateEmitTimer <= 0) {
@@ -9739,7 +9761,7 @@ export class Game {
         damageIndicators,
         spotContacts: this.spotContactsForHud(),
         spotPost: this.spotPostForHud(),
-        pingMs: this.pingMs,
+        pingMs: this.latency.read(Date.now()),
         spawnProtected: this.spawnProtected,
         audioMuted: this.sounds.isMuted(),
         audioVolume: this.sounds.getVolume(),
@@ -9761,6 +9783,7 @@ export class Game {
 
   destroy(): void {
     this.running = false;
+    this.stopLatencyProbe();
     if (this.animationFrame !== null) {
       cancelAnimationFrame(this.animationFrame);
       this.animationFrame = null;

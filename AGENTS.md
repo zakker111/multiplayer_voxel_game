@@ -486,8 +486,16 @@ rate-limited to one action per 2.5s and capped at four attempts:
   `server*FlagCarrierId` / `server*FlagAtBase` when `gameMode === 'online'` and
   resolves the carrier's name from `remotePlayers`; reading the flag objects
   there made every badge say "At Base" while a bot ran with the flag.
-- `pingMs`: the client sends `{ type: 'ping', t }` every 2s and the server echoes
-  `{ type: 'pong', t }`; the HUD shows the round-trip time (green/amber/red).
+- `pingMs`: the client sends `{ type: 'ping', t }` on a wall-clock timer every
+  2s and the server echoes `{ type: 'pong', t }`; the HUD shows the round-trip
+  time (green/amber/red). The timer is deliberately not the render loop: that
+  loop pauses in a backgrounded or throttled tab, which used to stop the probe
+  and let the pong that queued behind the pause set the readout to 23 591ms for
+  the rest of the session. `src/shared/latency.ts` keeps a sample only if it is
+  plausible (≤ `LATENCY_SAMPLE_MAX_MS`, 2s — anything slower is backlog, not a
+  round trip) and reads 0 once the last good one is `LATENCY_READOUT_MAX_AGE_MS`
+  (6s) old, so the HUD hides the badge rather than showing a stale number.
+  Shots carry the same readout, so an unknown round trip claims no rewind.
 - `tests/feedback.test.mjs` covers the shield on both damage paths, regen timing
   and caps, ping/pong, the killfeed payload and the bearing math.
 
