@@ -282,7 +282,7 @@ try {
       // SSE fallback cap: open exactly SSE_MAX_PER_IP streams from one address,
       // then expect the next one to be refused. The probe reads the cap from its
       // own environment (default 16, the server default).
-      const sseCap = Number(process.env.SSE_MAX_PER_IP || 16);
+      const sseCap = Number(process.env.SSE_MAX_PER_IP || 12);
       const openSse = async (ip) => {
         const abort = new AbortController();
         const res = await fetch(`${BASE}/api/game/events`, {

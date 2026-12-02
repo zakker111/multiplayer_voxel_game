@@ -12,7 +12,7 @@ import { WebSocketServer, WebSocket } from 'ws';
 // image) would crash before serving anything.
 import { ServerGame, GameConnection } from './src/server/serverGame';
 import { normalizeIp } from './src/server/banStore';
-import { ConnectionLimiter, ConnectionRateWindow, SessionRateLimiter, TokenBucket } from './src/server/limits';
+import { ConnectionLimiter, ConnectionRateWindow, SessionRateLimiter, TokenBucket, transportCaps } from './src/server/limits';
 import { isOriginAllowed, normalizeAllowedOrigins } from './src/server/originGuard';
 import { TickClock } from './src/server/tickClock';
 import { GAME_VERSION, type ClientMessage } from './src/shared/types';
@@ -269,8 +269,15 @@ async function startServer() {
   // its own — so a client that keeps losing the stream minted a new "unnamed"
   // ghost player per attempt, each one receiving state and occupying a slot.
   // Bound the sessions and make teardown run exactly once per session.
-  const SSE_MAX_SESSIONS = Number(process.env.SSE_MAX_SESSIONS) || 32;
-  const SSE_MAX_PER_IP = Number(process.env.SSE_MAX_PER_IP) || 16;
+  // Sized from the seats this server offers (see transportCaps): one WebSocket
+  // and one SSE stream per human, plus reconnect/spectator headroom, with each
+  // per-IP cap half its total for the NAT/hairpin case. Env overrides still win.
+  const caps = transportCaps(activeSettings.maxPlayers);
+  log.info(
+    `transport caps: ${caps.seats} seats → SSE ${caps.sseTotal} (${caps.ssePerIp}/ip), WS ${caps.wsTotal} (${caps.wsPerIp}/ip)`,
+  );
+  const SSE_MAX_SESSIONS = caps.sseTotal;
+  const SSE_MAX_PER_IP = caps.ssePerIp;
   // The caps above bound how many connections stand open at once, not how fast
   // they are opened and closed. Both transports spend one shared window, so
   // alternating between them is not a way around the limit.
@@ -436,8 +443,8 @@ async function startServer() {
   // loop, so one client could otherwise open thousands of sockets or spam
   // input. Bound the sockets (globally and per IP); the message budget they
   // also spend is declared once above, next to the HTTP fallback that shares it.
-  const WS_MAX_CLIENTS = Number(process.env.WS_MAX_CLIENTS) || 64;
-  const WS_MAX_PER_IP = Number(process.env.WS_MAX_PER_IP) || 32;
+  const WS_MAX_CLIENTS = caps.wsTotal;
+  const WS_MAX_PER_IP = caps.wsPerIp;
   const wsLimiter = new ConnectionLimiter(WS_MAX_CLIENTS, WS_MAX_PER_IP);
   let lastWsRejectLog = 0;
 

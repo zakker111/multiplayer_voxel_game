@@ -172,3 +172,42 @@ export class ConnectionLimiter {
     return this.counts.get(key) ?? 0;
   }
 }
+
+/** Concurrent transport caps for one server, derived from its seat count. */
+export interface TransportCaps {
+  seats: number;
+  sseTotal: number;
+  ssePerIp: number;
+  wsTotal: number;
+  wsPerIp: number;
+}
+
+/** A positive integer from the environment, or undefined when absent/invalid. */
+function envLimit(raw: string | undefined): number | undefined {
+  if (raw === undefined || raw === '') return undefined;
+  const value = Number(raw);
+  return Number.isFinite(value) && value > 0 ? Math.floor(value) : undefined;
+}
+
+/**
+ * Size the transport caps from the seats instead of picking them in the abstract.
+ *
+ * One human holds one WebSocket (gameplay) and one SSE stream (session), so two
+ * streams per seat is the honest floor. The totals add a round of headroom for a
+ * reconnecting tab and a spectator that never takes a seat; each per-IP cap is
+ * half its total — a whole team's worth — because a NAT, a hairpinned LAN or a
+ * proxied preview puts every player behind one address, and the whole group has
+ * to fit at once. The old flat 64/32 let a 12-seat server hold five times the
+ * sockets it could ever seat. Environment overrides still win, one for one.
+ */
+export function transportCaps(
+  maxPlayers: number,
+  env: Record<string, string | undefined> = process.env,
+): TransportCaps {
+  const seats = Number.isFinite(maxPlayers) && maxPlayers > 0 ? Math.floor(maxPlayers) : 12;
+  const sseTotal = envLimit(env.SSE_MAX_SESSIONS) ?? Math.max(4, seats * 2);
+  const ssePerIp = envLimit(env.SSE_MAX_PER_IP) ?? Math.max(2, Math.ceil(sseTotal / 2));
+  const wsTotal = envLimit(env.WS_MAX_CLIENTS) ?? Math.max(6, seats * 2 + 8);
+  const wsPerIp = envLimit(env.WS_MAX_PER_IP) ?? Math.max(3, Math.ceil(wsTotal / 2));
+  return { seats, sseTotal, ssePerIp, wsTotal, wsPerIp };
+}

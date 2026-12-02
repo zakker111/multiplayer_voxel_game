@@ -34,16 +34,25 @@ How to get the game live for developers and playtesters. **Render is the primary
 | `LOG_FILE` | `logs/server.log` | Append logs here; empty = terminal only (rotates at 5 MB) |
 | `LOG_DEATHS` | `0` | One audit line per death |
 | `BAN_FILE` | `bans.json` | Persistent ban store path |
-| `WS_MAX_CLIENTS` / `WS_MAX_PER_IP` | `64` / `32` | Socket caps (global / per IP) |
+| `WS_MAX_CLIENTS` / `WS_MAX_PER_IP` | `32` / `16` at 12 seats (`2 × MAX_PLAYERS + 8`, half per IP) | Socket caps (global / per IP), sized from `MAX_PLAYERS` |
 | `CONNECT_RATE_MAX` / `CONNECT_RATE_WINDOW_MS` | `10` / `10000` | New connections per IP inside a sliding window, shared by WS upgrades and SSE streams; stops open/close churn the concurrent caps alone allow |
 | `WS_MSG_RATE` / `WS_MSG_BURST` | `60` / `120` | Message budget: per socket on WebSocket, per session on the HTTP fallback |
-| `SSE_MAX_SESSIONS` / `SSE_MAX_PER_IP` | `32` / `16` | HTTP/SSE fallback caps |
+| `SSE_MAX_SESSIONS` / `SSE_MAX_PER_IP` | `24` / `12` at 12 seats (`2 × MAX_PLAYERS`, half per IP) | HTTP/SSE fallback caps, sized the same way |
 
 Set these in the platform's environment (Render dashboard, Docker/Compose, or
 your shell). The Node server reads the process environment and does **not** load
 a `.env` file by itself; `docker compose` only uses one for `${…}` substitution.
 Port, bot count, round length, privacy and logging can also live in
 `server-settings.json` — environment wins over it, and it wins over defaults.
+
+The four transport caps follow `MAX_PLAYERS` unless you set them: one WebSocket
+and one SSE stream per human, plus reconnect and spectator headroom
+(`transportCaps()` in `src/server/limits.ts`). A 12-seat server therefore holds
+**32 sockets and 24 streams** — not the flat 64/32 it used to, which was five
+times the sockets it could seat — and a 6-seat dev server gets 20 and 12. Each
+per-IP cap is half its total, so a whole team behind one NAT or a hairpinned LAN
+address still fits together. The server logs the resolved numbers at startup
+(`transport caps: 12 seats → SSE 24 (12/ip), WS 32 (16/ip)`).
 
 ---
 

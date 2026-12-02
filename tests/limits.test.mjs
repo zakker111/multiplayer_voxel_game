@@ -8,7 +8,40 @@ import { test } from 'node:test';
 import assert from 'node:assert';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
-const { TokenBucket, ConnectionLimiter, ConnectionRateWindow, SessionRateLimiter } = require('../dist/tests/limits.cjs');
+const { TokenBucket, ConnectionLimiter, ConnectionRateWindow, SessionRateLimiter, transportCaps } = require('../dist/tests/limits.cjs');
+
+test('transport caps are sized from the seats, not picked flat', () => {
+  // 12 seats, no overrides: two streams per seat, sockets get the headroom, and
+  // each per-IP cap is a whole team's worth (half the total).
+  assert.deepStrictEqual(transportCaps(12, {}), {
+    seats: 12,
+    sseTotal: 24,
+    ssePerIp: 12,
+    wsTotal: 32,
+    wsPerIp: 16,
+  });
+
+  // A smaller server shrinks with it: 6 seats (the dev server) fits six people.
+  const six = transportCaps(6, {});
+  assert.deepStrictEqual([six.sseTotal, six.ssePerIp, six.wsTotal, six.wsPerIp], [12, 6, 20, 10]);
+
+  // Every seat must be able to hold both transports at once, or the caps would
+  // refuse a player who is legitimately connected.
+  for (const seats of [1, 2, 6, 12, 32, 64]) {
+    const caps = transportCaps(seats, {});
+    assert.ok(caps.sseTotal >= caps.seats, `${seats} seats: SSE total ${caps.sseTotal}`);
+    assert.ok(caps.wsTotal > caps.seats, `${seats} seats: WS total ${caps.wsTotal}`);
+    assert.ok(caps.ssePerIp >= 2 && caps.wsPerIp >= 2, `${seats} seats: per-IP caps allow a reconnect`);
+  }
+
+  // Explicit env settings still win, one for one, and the per-IP default follows
+  // the total it was derived from rather than the seat count.
+  const override = transportCaps(12, { SSE_MAX_SESSIONS: '40', WS_MAX_PER_IP: '20' });
+  assert.equal(override.sseTotal, 40);
+  assert.equal(override.ssePerIp, 20);
+  assert.equal(override.wsPerIp, 20);
+  assert.equal(override.wsTotal, 32);
+});
 
 test('a burst is allowed, then the sustained rate applies', () => {
   const bucket = new TokenBucket(10, 5, 0); // 10/s, burst 5

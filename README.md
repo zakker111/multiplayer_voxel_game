@@ -281,9 +281,9 @@ host's environment (Render/dashboard, `docker compose`, or `export`); a local
 | `SERVER_BOT_HP` | `130` | Bot max health |
 | `ROUND_MINUTES` | `30` | Round length in minutes (clock + reset between rounds) |
 | `TRUST_PROXY` | `0` | Set `1` only behind a reverse proxy, so per-IP caps/bans see the real client address |
-| `WS_MAX_CLIENTS` / `WS_MAX_PER_IP` | `64` / `32` | Global / per-IP WebSocket caps |
+| `WS_MAX_CLIENTS` / `WS_MAX_PER_IP` | `32` / `16` at 12 seats | Global / per-IP WebSocket caps, sized from `MAX_PLAYERS` |
 | `WS_MSG_RATE` / `WS_MSG_BURST` | `60` / `120` | Message budget (sustained / burst): per socket on WebSocket, per session on the HTTP fallback |
-| `SSE_MAX_SESSIONS` / `SSE_MAX_PER_IP` | `32` / `16` | HTTP/SSE fallback stream caps |
+| `SSE_MAX_SESSIONS` / `SSE_MAX_PER_IP` | `24` / `12` at 12 seats | HTTP/SSE fallback stream caps, same sizing |
 | `CONNECT_RATE_MAX` / `CONNECT_RATE_WINDOW_MS` | `10` / `10000` | New connections allowed per IP inside a sliding window (WS upgrades and SSE streams share one window), on top of the concurrent caps |
 | `BAN_FILE` | `bans.json` | Where persistent bans are written |
 | `LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error` |
