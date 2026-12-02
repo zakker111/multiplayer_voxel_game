@@ -126,6 +126,21 @@ test('the framework banner is gone and CORS is answered per caller, not with a w
   assert.equal(plain.status, 200);
   assert.equal(plain.headers.get('x-powered-by'), null, 'X-Powered-By must not be sent');
 
+  // A tunnel also connects from 127.0.0.1, so a relayed request must not inherit
+  // the localhost-only admin fallback: kick/ban would be open to anyone holding
+  // the tunnel URL. A plain loopback caller (the CLI) still gets in.
+  const plainAdmin = await fetch(`${base}/api/admin/status`);
+  assert.equal(plainAdmin.status, 200, 'a real loopback caller keeps the localhost fallback');
+  for (const headers of [{ 'cf-ray': 'test' }, { 'cf-connecting-ip': '203.0.113.9' }, { 'x-forwarded-for': '203.0.113.9' }]) {
+    const relayed = await fetch(`${base}/api/admin/status`, { headers });
+    assert.equal(relayed.status, 401, `${Object.keys(headers)[0]} must not count as local`);
+  }
+  // And the tunnel's client address is what caps/bans see, not 127.0.0.1.
+  const tunneledView = await fetch(`${base}/api/admin/status`, {
+    headers: { 'cf-connecting-ip': '203.0.113.9', Authorization: 'Bearer wrong' },
+  });
+  assert.equal(tunneledView.status, 401);
+
   // A third-party page gets no CORS grant at all — on any /api route, whatever
   // its status, and not on the preflight either.
   for (const path of ['/api/status', '/api/health', '/api/admin/players', '/api/not-a-route']) {

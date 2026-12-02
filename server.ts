@@ -171,6 +171,14 @@ async function startServer() {
   // reverse proxy (TRUST_PROXY=1). Otherwise a caller could rotate fake IPs to
   // dodge the caps and bans, or forge one to get another player banned.
   const TRUST_PROXY = process.env.TRUST_PROXY === '1';
+  // Headers a forwarding proxy (cloudflared, nginx, a tunnel) stamps on a request
+  // it relayed. A loopback socket alone does not mean "this machine": a tunnel
+  // also connects from 127.0.0.1, so without this every player behind it looked
+  // like one client and the admin API looked local.
+  const PROXY_HEADERS = ['cf-connecting-ip', 'cf-ray', 'x-forwarded-for', 'x-real-ip'];
+  const LOOPBACK_IPS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
+  const cameThroughProxy = (headers: http.IncomingHttpHeaders): boolean =>
+    PROXY_HEADERS.some((name) => headers[name] !== undefined);
   const clientIpOf = (req: {
     headers: http.IncomingHttpHeaders;
     socket: { remoteAddress?: string };
@@ -181,16 +189,26 @@ async function startServer() {
         return normalizeIp(forwarded.split(',')[0].trim());
       }
     }
-    return normalizeIp(req.socket.remoteAddress);
+    const peer = normalizeIp(req.socket.remoteAddress);
+    // A loopback peer that stamped a client address is our own tunnel: trust
+    // that one header, so per-IP caps and bans see the real player instead of
+    // treating everyone behind the tunnel as 127.0.0.1.
+    if (LOOPBACK_IPS.has(peer)) {
+      const tunneled = req.headers['cf-connecting-ip'];
+      if (typeof tunneled === 'string' && tunneled.trim()) {
+        return normalizeIp(tunneled.split(',')[0].trim());
+      }
+    }
+    return peer;
   };
 
   const adminAuth = (req: express.Request, res: express.Response, next: express.NextFunction) => {
     // The "localhost-only" fallback is decided from the REAL socket address, so
     // a forged X-Forwarded-For can never reach kick/ban while ADMIN_TOKEN is
-    // unset. The forwarded value, when trusted, is only used for logging.
+    // unset — and a relayed request is never local, however its socket looks.
     const socketIp = normalizeIp(req.socket.remoteAddress);
     const ip = clientIpOf(req);
-    const isLocal = socketIp === '127.0.0.1' || socketIp === '::1' || socketIp === '::ffff:127.0.0.1';
+    const isLocal = LOOPBACK_IPS.has(socketIp) && !cameThroughProxy(req.headers);
     const header = req.headers.authorization || '';
     const provided = header.startsWith('Bearer ') ? header.slice(7) : (req.query.token as string) || '';
     if (tokenOk(provided, ADMIN_TOKEN) && (ADMIN_TOKEN || isLocal)) {
