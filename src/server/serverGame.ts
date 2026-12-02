@@ -3231,6 +3231,10 @@ export class ServerGame {
         if (destroyed) {
           this.depositableBlocks.set(bot.id, carried + 1);
           this.broadcast({ type: 'voxelChanged', change: { x: target.x, y: target.y, z: target.z, type: VOXEL_AIR, durability: 0, by: bot.id } });
+          // A miner's pickaxe leaves no chip for the cell it took, but gravity
+          // applies to bots too: anything that was standing on the block it
+          // mined is unsupported now and comes down for every client.
+          this.collapseAndBroadcast(target.x, target.y, target.z);
           task.target = carried + 1 >= BOT_LOGISTICS_CAPACITY ? { ...workshop } : null;
         }
       } else task.target = null;

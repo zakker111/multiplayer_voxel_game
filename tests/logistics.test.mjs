@@ -44,3 +44,48 @@ test('separate logistics bot gathers natural blocks and deposits them at its wor
   assert.equal(game.workshopStock.red, WORKSHOP_START_STOCK);
   assert.ok((game.depositableBlocks.get(logisticsId) ?? 0) >= 0);
 });
+
+// A miner's pickaxe is the same gravity as a player's: if the block it takes
+// was holding something up, that block comes down too. This used to call
+// damageVoxel and stop, so a bot could mine the ground out from under a
+// structure and leave it hanging.
+test('a miner that takes the block under a tower drops the tower', () => {
+  const game = new ServerGame();
+  game.workshopIncomeRate = 0;
+  for (const id of [...game.players.keys()]) game.removeBot(id);
+
+  game.addBot('blue', 'Engineer one');
+  game.addBot('blue', 'Engineer two');
+  const id = game.addBot('blue', 'Logistics');
+  const bot = game.players.get(id);
+  assert.ok(bot.isLogistics, 'precondition: this bot is a workshop miner');
+
+  const broadcast = game.broadcast.bind(game);
+  const sent = [];
+  game.broadcast = (message) => { sent.push(message); broadcast(message); };
+
+  // A column near the miner with two built blocks standing on the surface cell.
+  const x = 30, z = 30;
+  const surface = Math.round(game.world.getGroundHeight(x, z)) - 1;
+  game.world.setVoxel(x, surface + 1, z, 4, 3); // 4 = VOXEL_BUILT
+  game.world.setVoxel(x, surface + 2, z, 4, 3);
+  assert.ok(game.world.isSolid(x, surface, z) && game.world.isSolid(x, surface + 2, z),
+    'precondition: a tower stands on the surface block');
+
+  game.workshopStock.blue = 0; // low stock keeps the supply trip running
+  bot.position = { x, y: Math.round(game.world.getGroundHeight(x, z)), z: z + 1.2 };
+  game.botLogisticsTasks.set(id, { target: { x, y: surface, z }, phase: 'gather', nextMineAt: 0 });
+
+  for (let i = 0; i < 40 && game.world.isSolid(x, surface, z); i++) game.update(0.05);
+
+  assert.strictEqual(game.world.isSolid(x, surface, z), false, 'the miner takes the surface block');
+  assert.strictEqual(game.world.isSolid(x, surface + 1, z), false, 'the block it was holding up falls');
+  assert.strictEqual(game.world.isSolid(x, surface + 2, z), false, 'and the one above that');
+
+  const dug = sent.find((m) => m.type === 'voxelChanged' && m.change && m.change.x === x && m.change.y === surface && m.change.z === z);
+  assert.ok(dug, 'the mined cell is broadcast');
+  assert.strictEqual(dug.change.by, id, 'the mined cell is silent for the miner');
+  const fell = sent.find((m) => m.type === 'voxelChanged' && m.change && m.change.x === x && m.change.y === surface + 2 && m.change.z === z);
+  assert.ok(fell, 'the fall is broadcast so every client draws it');
+  assert.strictEqual(fell.change.by, undefined, 'a collapsing block is not a silent dig');
+});
