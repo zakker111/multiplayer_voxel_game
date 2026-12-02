@@ -578,6 +578,9 @@ npm run smoke       # live check against an already-running server (SMOKE_PORT, 
 npm run smoke:game  # gameplay smoke the deploy gate runs: boots its own throwaway server
                     # (SMOKE_PORT, default 3311), joins, crafts at the bench, fires a shot,
                     # checks the roster and that the round clock advances
+npm run smoke:lobby # boots a throwaway 12-seat server, fills every seat over sockets
+                    # and over the SSE fallback, restarts it and reconnects the same
+                    # lobby, and checks the caps still refuse the connection past them
 npm run measure:bots -- 30   # headless bot-only round: captures, pickups, deaths,
                     #   structure starts (structuresStarted)/completions, blocks, recoveries
 node scripts/beta-simulate.mjs 30 30 3 10 12345   # full Beta battle sims (minutes, round minutes,

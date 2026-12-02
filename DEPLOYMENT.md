@@ -34,10 +34,10 @@ How to get the game live for developers and playtesters. **Render is the primary
 | `LOG_FILE` | `logs/server.log` | Append logs here; empty = terminal only (rotates at 5 MB) |
 | `LOG_DEATHS` | `0` | One audit line per death |
 | `BAN_FILE` | `bans.json` | Persistent ban store path |
-| `WS_MAX_CLIENTS` / `WS_MAX_PER_IP` | `32` / `16` at 12 seats (`2 × MAX_PLAYERS + 8`, half per IP) | Socket caps (global / per IP), sized from `MAX_PLAYERS` |
-| `CONNECT_RATE_MAX` / `CONNECT_RATE_WINDOW_MS` | `10` / `10000` | New connections per IP inside a sliding window, shared by WS upgrades and SSE streams; stops open/close churn the concurrent caps alone allow |
+| `WS_MAX_CLIENTS` / `WS_MAX_PER_IP` | `14` / `13` at 12 seats (`MAX_PLAYERS + 2`, one more per IP) | Socket caps (global / per IP), sized from `MAX_PLAYERS` |
+| `CONNECT_RATE_MAX` / `CONNECT_RATE_WINDOW_MS` | `MAX_PLAYERS + 2` (14 at 12 seats, floor 10) / `10000` | New connections per IP inside a sliding window, shared by WS upgrades and SSE streams; stops open/close churn the concurrent caps alone allow, while still letting a lobby on one address arrive at once |
 | `WS_MSG_RATE` / `WS_MSG_BURST` | `60` / `120` | Message budget: per socket on WebSocket, per session on the HTTP fallback |
-| `SSE_MAX_SESSIONS` / `SSE_MAX_PER_IP` | `24` / `12` at 12 seats (`2 × MAX_PLAYERS`, half per IP) | HTTP/SSE fallback caps, sized the same way |
+| `SSE_MAX_SESSIONS` / `SSE_MAX_PER_IP` | `14` / `13` at 12 seats (`MAX_PLAYERS + 2`, one more per IP) | HTTP/SSE fallback caps, sized the same way |
 
 Set these in the platform's environment (Render dashboard, Docker/Compose, or
 your shell). The Node server reads the process environment and does **not** load
@@ -45,14 +45,21 @@ a `.env` file by itself; `docker compose` only uses one for `${…}` substitutio
 Port, bot count, round length, privacy and logging can also live in
 `server-settings.json` — environment wins over it, and it wins over defaults.
 
-The four transport caps follow `MAX_PLAYERS` unless you set them: one WebSocket
-and one SSE stream per human, plus reconnect and spectator headroom
-(`transportCaps()` in `src/server/limits.ts`). A 12-seat server therefore holds
-**32 sockets and 24 streams** — not the flat 64/32 it used to, which was five
-times the sockets it could seat — and a 6-seat dev server gets 20 and 12. Each
-per-IP cap is half its total, so a whole team behind one NAT or a hairpinned LAN
-address still fits together. The server logs the resolved numbers at startup
-(`transport caps: 12 seats → SSE 24 (12/ip), WS 32 (16/ip)`).
+The four transport caps follow `MAX_PLAYERS` unless you set them
+(`transportCaps()` in `src/server/limits.ts`). A client uses one transport, not
+two: a WebSocket for play, and the SSE stream only when the socket cannot live
+behind a proxy or an iframe. A full lobby is therefore `MAX_PLAYERS` connections
+on one transport, and the ceiling is that plus the two overlaps a reload creates
+— the tab that reconnects before its old socket is torn down, and one more
+attempt landing while that one closes. A 12-seat server holds **14 sockets and
+14 streams**, with **13 per address** so a whole NAT, hairpinned LAN or proxied
+lobby fits together with one reconnect; a 6-seat dev server gets 8 and 8, 7 per
+address. The shared connection window scales the same way (`MAX_PLAYERS + 2` per
+10 s, floor 10), because the old flat ten refused the eleventh player of a
+twelve-seat lobby and the twelfth reconnect of that lobby after a restart. The
+server logs the resolved numbers at startup (`transport caps: 12 seats → SSE 14
+(13/ip), WS 14 (13/ip)`), and `npm run smoke:lobby` boots a throwaway 12-seat
+server, fills it, restarts it and reconnects the same lobby inside these caps.
 
 ---
 

@@ -8,39 +8,92 @@ import { test } from 'node:test';
 import assert from 'node:assert';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
-const { TokenBucket, ConnectionLimiter, ConnectionRateWindow, SessionRateLimiter, transportCaps } = require('../dist/tests/limits.cjs');
+const { TokenBucket, ConnectionLimiter, ConnectionRateWindow, SessionRateLimiter, connectRateMax, transportCaps } = require('../dist/tests/limits.cjs');
 
 test('transport caps are sized from the seats, not picked flat', () => {
-  // 12 seats, no overrides: two streams per seat, sockets get the headroom, and
-  // each per-IP cap is a whole team's worth (half the total).
+  // 12 seats, no overrides: the lobby plus two, and one more than the lobby per
+  // address. Both transports, because either can be the one a client uses.
   assert.deepStrictEqual(transportCaps(12, {}), {
     seats: 12,
-    sseTotal: 24,
-    ssePerIp: 12,
-    wsTotal: 32,
-    wsPerIp: 16,
+    sseTotal: 14,
+    ssePerIp: 13,
+    wsTotal: 14,
+    wsPerIp: 13,
   });
 
   // A smaller server shrinks with it: 6 seats (the dev server) fits six people.
   const six = transportCaps(6, {});
-  assert.deepStrictEqual([six.sseTotal, six.ssePerIp, six.wsTotal, six.wsPerIp], [12, 6, 20, 10]);
+  assert.deepStrictEqual([six.sseTotal, six.ssePerIp, six.wsTotal, six.wsPerIp], [8, 7, 8, 7]);
 
-  // Every seat must be able to hold both transports at once, or the caps would
-  // refuse a player who is legitimately connected.
+  // Every seat must be able to connect, twice over for a reload, or the caps
+  // would refuse a player who is legitimately connected.
   for (const seats of [1, 2, 6, 12, 32, 64]) {
     const caps = transportCaps(seats, {});
-    assert.ok(caps.sseTotal >= caps.seats, `${seats} seats: SSE total ${caps.sseTotal}`);
-    assert.ok(caps.wsTotal > caps.seats, `${seats} seats: WS total ${caps.wsTotal}`);
-    assert.ok(caps.ssePerIp >= 2 && caps.wsPerIp >= 2, `${seats} seats: per-IP caps allow a reconnect`);
+    assert.ok(caps.sseTotal >= caps.seats + 2, `${seats} seats: SSE total ${caps.sseTotal}`);
+    assert.ok(caps.wsTotal >= caps.seats + 2, `${seats} seats: WS total ${caps.wsTotal}`);
+    assert.ok(caps.ssePerIp >= caps.seats + 1 && caps.wsPerIp >= caps.seats + 1,
+      `${seats} seats: a whole lobby on one address, plus one reconnect (SSE ${caps.ssePerIp}, WS ${caps.wsPerIp})`);
   }
 
-  // Explicit env settings still win, one for one, and the per-IP default follows
-  // the total it was derived from rather than the seat count.
+  // Explicit env settings still win, one for one. A per-IP default is derived
+  // from the seats, not from whatever total the environment asked for.
   const override = transportCaps(12, { SSE_MAX_SESSIONS: '40', WS_MAX_PER_IP: '20' });
   assert.equal(override.sseTotal, 40);
-  assert.equal(override.ssePerIp, 20);
+  assert.equal(override.ssePerIp, 13);
   assert.equal(override.wsPerIp, 20);
-  assert.equal(override.wsTotal, 32);
+  assert.equal(override.wsTotal, 14);
+});
+
+test('a full lobby, and its reconnects, fit inside the caps', () => {
+  for (const seats of [2, 6, 12, 32]) {
+    const caps = transportCaps(seats, {});
+    const sockets = new ConnectionLimiter(caps.wsTotal, caps.wsPerIp);
+
+    // Every seat connected, each player on their own address.
+    for (let i = 0; i < seats; i++) assert.ok(sockets.tryAdd(`player-${i}`), `${seats} seats: player ${i} refused`);
+
+    // A reload: the tab comes back before the server has torn the old socket
+    // down, and one more attempt lands while that one closes.
+    assert.ok(sockets.tryAdd('reloading-player'), `${seats} seats: the reloading tab was refused`);
+    assert.ok(sockets.tryAdd('another-reload'), `${seats} seats: the second reload was refused`);
+
+    // And the ceiling is still a ceiling: filling past it is refused, and the
+    // count never overshoots it.
+    assert.ok(sockets.total >= seats + 2, `${seats} seats: only ${sockets.total} connections fit`);
+    let refused = false;
+    for (let i = 0; i < caps.wsTotal + 4 && !refused; i++) refused = !sockets.tryAdd(`extra-${i}`);
+    assert.ok(refused, `${seats} seats: the cap never refused anyone`);
+    assert.ok(sockets.total <= caps.wsTotal, `${seats} seats: ${sockets.total} open, cap ${caps.wsTotal}`);
+  }
+});
+
+test('a lobby behind one NAT can join, and reconnect after a restart', () => {
+  const caps = transportCaps(12, {});
+  const nat = new ConnectionLimiter(caps.wsTotal, caps.wsPerIp);
+  for (let i = 0; i < 12; i++) assert.ok(nat.tryAdd('203.0.113.7'), `NAT lobby: socket ${i} refused`);
+  assert.ok(nat.tryAdd('203.0.113.7'), 'NAT lobby: the reconnect was refused');
+  assert.strictEqual(nat.tryAdd('203.0.113.7'), false, 'the per-IP cap still holds');
+
+  // A restart is a fresh process, so all twelve reconnect from zero.
+  const restarted = new ConnectionLimiter(caps.wsTotal, caps.wsPerIp);
+  for (let i = 0; i < 12; i++) assert.ok(restarted.tryAdd('203.0.113.7'), `restart: reconnect ${i} refused`);
+});
+
+test('the shared connection window lets a whole lobby on one address through', () => {
+  const max = connectRateMax(12);
+  assert.equal(max, 14);
+  assert.ok(max > 10, 'the old flat ten refused the eleventh player of a twelve-seat lobby');
+
+  const window = new ConnectionRateWindow(max, 10_000);
+  for (let i = 0; i < 12; i++) assert.ok(window.tryAdd('203.0.113.7', 0), `join ${i} refused`);
+  assert.ok(window.tryAdd('203.0.113.7', 0), 'one retry fits');
+  assert.ok(window.tryAdd('203.0.113.7', 0), 'a second retry fits');
+  assert.strictEqual(window.tryAdd('203.0.113.7', 0), false, 'the window still closes');
+  assert.ok(window.tryAdd('203.0.113.7', 10_000), 'the window slides open again');
+
+  // Seats drive it, with the old flat ten as the floor for tiny servers.
+  assert.equal(connectRateMax(2), 10);
+  assert.equal(connectRateMax(64), 66);
 });
 
 test('a burst is allowed, then the sustained rate applies', () => {

@@ -192,22 +192,44 @@ function envLimit(raw: string | undefined): number | undefined {
 /**
  * Size the transport caps from the seats instead of picking them in the abstract.
  *
- * One human holds one WebSocket (gameplay) and one SSE stream (session), so two
- * streams per seat is the honest floor. The totals add a round of headroom for a
- * reconnecting tab and a spectator that never takes a seat; each per-IP cap is
- * half its total — a whole team's worth — because a NAT, a hairpinned LAN or a
- * proxied preview puts every player behind one address, and the whole group has
- * to fit at once. The old flat 64/32 let a 12-seat server hold five times the
- * sockets it could ever seat. Environment overrides still win, one for one.
+ * The two transports are alternatives, not a pair: a client opens one WebSocket
+ * for gameplay and only falls back to one SSE stream when the socket cannot live
+ * (a proxy, an iframe), and the client drops whichever one it is not using. So a
+ * full lobby is `seats` connections on one transport at a time, never twice
+ * that, and the ceiling only has to cover the lobby plus the overlaps a reload
+ * creates: the tab that reconnects before the server has torn down its previous
+ * socket, and one more attempt landing while that one closes. `seats + 2` is that
+ * bound; `seats + 1` per address is the same bound for a whole lobby behind one
+ * NAT, a hairpinned LAN or a proxied preview, so the group fits together and one
+ * reconnect does not lock the rest out.
+ *
+ * The old flat 64/32 held five times the sockets a 12-seat server could seat, and
+ * even `2 × seats` on each held a slot for every player on both transports at
+ * once — a shape no client ever produces, bought with 24 streams and 32 sockets
+ * on a server that seats 12. Environment overrides still win, one for one.
  */
 export function transportCaps(
   maxPlayers: number,
   env: Record<string, string | undefined> = process.env,
 ): TransportCaps {
   const seats = Number.isFinite(maxPlayers) && maxPlayers > 0 ? Math.floor(maxPlayers) : 12;
-  const sseTotal = envLimit(env.SSE_MAX_SESSIONS) ?? Math.max(4, seats * 2);
-  const ssePerIp = envLimit(env.SSE_MAX_PER_IP) ?? Math.max(2, Math.ceil(sseTotal / 2));
-  const wsTotal = envLimit(env.WS_MAX_CLIENTS) ?? Math.max(6, seats * 2 + 8);
-  const wsPerIp = envLimit(env.WS_MAX_PER_IP) ?? Math.max(3, Math.ceil(wsTotal / 2));
+  const sseTotal = envLimit(env.SSE_MAX_SESSIONS) ?? Math.max(4, seats + 2);
+  const ssePerIp = envLimit(env.SSE_MAX_PER_IP) ?? Math.max(2, seats + 1);
+  const wsTotal = envLimit(env.WS_MAX_CLIENTS) ?? Math.max(6, seats + 2);
+  const wsPerIp = envLimit(env.WS_MAX_PER_IP) ?? Math.max(3, seats + 1);
   return { seats, sseTotal, ssePerIp, wsTotal, wsPerIp };
+}
+
+/**
+ * New connections one address may open per window, when `CONNECT_RATE_MAX` is unset.
+ *
+ * Both transports share this window, and a lobby that arrives at once comes from
+ * one address whenever the players sit behind a NAT, a hairpinned LAN or a
+ * proxy. The flat ten refused the eleventh player of a twelve-seat server (and
+ * the twelfth reconnect of that lobby after a restart), so the window now scales
+ * with the seats: the whole lobby plus a retry or two.
+ */
+export function connectRateMax(seats: number): number {
+  const safe = Number.isFinite(seats) && seats > 0 ? Math.floor(seats) : 12;
+  return Math.max(10, safe + 2);
 }

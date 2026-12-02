@@ -24,6 +24,7 @@
     "test": "node --test tests/*.test.mjs",
     "smoke": "node scripts/smoke.mjs",
     "smoke:game": "node scripts/game-smoke.mjs",
+    "smoke:lobby": "node scripts/lobby-reconnect.mjs",
     "measure:bots": "node scripts/measure-bots.mjs",
     "report:match": "node scripts/match-report.mjs",
     "sim:ctf": "node scripts/ctf-sim.mjs",
