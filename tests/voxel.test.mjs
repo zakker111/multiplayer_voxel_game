@@ -128,3 +128,31 @@ test('the offline dig sequence drops a tower whose base was mined', () => {
     assert.strictEqual(w.isSolid(x, top + i, z), false, `block ${i} above the dig fell`);
   }
 });
+
+// The client has to know which removal was a collapse, so it can drop a whole
+// block rather than a handful of chips: that is what makes a tower coming down
+// read as blocks crashing. The dug cell itself is untouched by the flag.
+test('collapsed cells are flagged while they are removed, the dug cell is not', () => {
+  const w = new ClientWorld();
+  const { x, z, top } = groundWithSolidNeighbour(w);
+  for (let i = 1; i <= 3; i++) w.setVoxel(x, top + i, z, 4, 3);
+
+  const seen = [];
+  w.onVoxelDestroyed = (vx, vy, vz, type) => seen.push({ y: vy, type, collapsing: w.isCollapsing });
+
+  assert.strictEqual(w.isCollapsing, false, 'the world is not collapsing at rest');
+  const dug = w.damageVoxel(x, top, z, 3, false);
+  assert.strictEqual(dug.destroyed, true);
+  assert.equal(seen.length, 1, 'only the mined cell was removed so far');
+  assert.deepEqual(seen.map((entry) => entry.collapsing), [false], 'the dug cell is not a collapse');
+  assert.notEqual(seen[0].type, 4, 'and it is the terrain the pickaxe took, not the build');
+
+  w.collapseDisconnected(x, top, z);
+  const fell = seen.slice(1);
+  assert.strictEqual(fell.length, 3, 'the three blocks above it came down');
+  for (const entry of fell) {
+    assert.strictEqual(entry.collapsing, true, 'each collapsed cell is flagged');
+    assert.strictEqual(entry.type, 4, 'and carries the block type so the fall can be drawn');
+  }
+  assert.strictEqual(w.isCollapsing, false, 'the flag is cleared when the collapse ends');
+});

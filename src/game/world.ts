@@ -81,7 +81,15 @@ export class VoxelWorld {
    *  server). The game uses it for cosmetic debris; nothing in the world
    *  simulation depends on it. */
   onVoxelDestroyed: ((x: number, y: number, z: number, type: number) => void) | null = null;
-  
+
+  /** Set while `collapseDisconnected` is removing cells. The destruction hook
+   *  reads it to tell a block that lost its support (which falls as a block)
+   *  from one a blast threw out (which becomes chips). */
+  private collapseDepth = 0;
+
+  /** True while a collapse is removing cells (see `collapseDisconnected`). */
+  get isCollapsing(): boolean { return this.collapseDepth > 0; }
+
   private static sharedGeometry: THREE.BufferGeometry | null = null;
   private static sharedMaterial: THREE.MeshLambertMaterial | null = null;
   /** One rotation per face, mapping the plane's +Z normal to +X, -X, +Y, -Y,
@@ -479,20 +487,26 @@ export class VoxelWorld {
     // Collect voxel data before removing them
     const collapsedVoxels: Array<{ x: number; y: number; z: number; type: number }> = [];
     
-    // Remove all unsupported voxels
-    for (const key of toCollapse) {
-      const parts = key.split(',');
-      const x = parseInt(parts[0]);
-      const y = parseInt(parts[1]);
-      const z = parseInt(parts[2]);
-      
-      // Get voxel type before removing
-      const voxel = this.getVoxel(x, y, z);
-      if (voxel) {
-        collapsedVoxels.push({ x, y, z, type: voxel.type });
+    // Remove all unsupported voxels. The flag has to cover the removals only:
+    // the support walk above still runs outside it.
+    this.collapseDepth++;
+    try {
+      for (const key of toCollapse) {
+        const parts = key.split(',');
+        const x = parseInt(parts[0]);
+        const y = parseInt(parts[1]);
+        const z = parseInt(parts[2]);
+        
+        // Get voxel type before removing
+        const voxel = this.getVoxel(x, y, z);
+        if (voxel) {
+          collapsedVoxels.push({ x, y, z, type: voxel.type });
+        }
+        
+        this.setVoxel(x, y, z, VOXEL_AIR);
       }
-      
-      this.setVoxel(x, y, z, VOXEL_AIR);
+    } finally {
+      this.collapseDepth--;
     }
 
     return { count: toCollapse.length, voxels: collapsedVoxels };

@@ -123,6 +123,10 @@ test('mining the block under a structure drops the blocks above it', () => {
   assert.ok(fell, 'the fall is broadcast so every client draws it');
   assert.strictEqual(fell.change.type, VOXEL_AIR);
   assert.strictEqual(fell.change.by, undefined, 'a collapsing block is not a silent dig');
+  assert.strictEqual(fell.change.collapsed, true,
+    'a collapse is marked so clients drop the whole block instead of chips');
+  const dugCell = voxelChangedFor(sent, { x: X, y: 8, z: Z });
+  assert.strictEqual(dugCell.change.collapsed, undefined, 'the mined cell itself is not a collapse');
 });
 
 test('a dug block that still has support leaves its neighbours standing', () => {

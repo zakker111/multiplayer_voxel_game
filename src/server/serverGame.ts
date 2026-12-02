@@ -1327,9 +1327,9 @@ export class ServerGame {
         change: { x, y, z, type: voxel ? voxel.type : VOXEL_AIR, durability: voxel ? voxel.durability : 0 },
       });
       if (!destroyed) continue;
-      for (const change of this.world.collapseDisconnected(x, y, z)) {
-        this.broadcast({ type: 'voxelChanged', change });
-      }
+      // Through the shared helper: a shell's collapse is a fall like any
+      // other, and clients need the `collapsed` flag to draw it as one.
+      this.collapseAndBroadcast(x, y, z);
     }
     this.broadcast({ type: 'shellImpact', id: shell.id, kind: shell.kind, position: { ...position }, radius });
   }
@@ -2499,7 +2499,10 @@ export class ServerGame {
    *  client draws debris for it. */
   private collapseAndBroadcast(x: number, y: number, z: number): void {
     for (const change of this.world.collapseDisconnected(x, y, z)) {
-      this.broadcast({ type: 'voxelChanged', change });
+      // Marked so clients draw a whole block coming down: a collapse is not a
+      // dig and not a blast, and without the flag it looked like a silent dig
+      // that made the block vanish.
+      this.broadcast({ type: 'voxelChanged', change: { ...change, collapsed: true } });
     }
   }
 

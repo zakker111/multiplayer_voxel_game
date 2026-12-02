@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { VoxelWorld, VOXEL_BUILT, VOXEL_SIZE, WORLD_SIZE, CHUNK_SIZE } from './world';
 import { VoxelDebrisSystem } from './voxelDebris';
+import { FallingBlocks } from './fallingBlocks';
 import { RagdollSystem } from './ragdoll';
 import { Player } from './player';
 import { vehicleClear, vehicleExitSpot, vehicleGround, vehicleRectsOverlap, type ClearanceBodies } from '../shared/vehiclePhysics';
@@ -776,8 +777,10 @@ export class Game {
   /** Landing bursts, stepped in one pass so a spraying nest cannot spawn a
    *  requestAnimationFrame loop per round. */
   private impactBursts: ImpactBurst[] = [];
-  /** Visual-only falling blocks: see voxelDebris.ts. */
+  /** Visual-only debris chips thrown by a blast: see voxelDebris.ts. */
   private readonly voxelDebris: VoxelDebrisSystem;
+  /** Visual-only whole blocks that lost their support: see fallingBlocks.ts. */
+  private readonly fallingBlocks: FallingBlocks;
   /** Visual-only death bodies: see ragdoll.ts. A dying body is cloned, thrown,
    *  tipped over and left lying for a few seconds. */
   private readonly ragdolls: RagdollSystem;
@@ -1008,6 +1011,7 @@ export class Game {
     this.scene.add(this.world.mesh);
     this.groundAt = (x, z) => this.world.getGroundHeight(x, z);
     this.voxelDebris = new VoxelDebrisSystem(this.scene);
+    this.fallingBlocks = new FallingBlocks(this.scene);
     this.ragdolls = new RagdollSystem(this.scene);
     // Cosmetic only: a block that leaves the world drops a chunk of itself for
     // a moment. Nothing in the simulation reads debris, so it blocks nothing.
@@ -2310,10 +2314,17 @@ export class Game {
    *  reach here — a dig leaves nothing behind — so every chip comes from a
    *  blast, thrown out of `debrisOrigin` (a shell's crater, else the camera). */
   private spawnVoxelDebris(x: number, y: number, z: number, type: number): void {
-    if (this.debrisMode === 'none') return;
     const dx = x + 0.5 - this.player.position.x;
     const dz = z + 0.5 - this.player.position.z;
     if (dx * dx + dz * dz > 45 * 45) return;
+    // A block that lost its support was not thrown anywhere: it comes down as a
+    // whole block and only breaks into chips when it hits the ground. That is
+    // what makes a falling tower read as blocks crashing.
+    if (this.world.isCollapsing) {
+      this.fallingBlocks.spawn(x, y, z, type, this.world.getGroundHeight(x + 0.5, z + 0.5));
+      return;
+    }
+    if (this.debrisMode === 'none') return;
     this.voxelDebris.spawn(
       x, y, z, type,
       this.world.getGroundHeight(x + 0.5, z + 0.5),
@@ -4731,6 +4742,7 @@ export class Game {
       // chunk at once and stall the frame for seconds.
       this.world.resetTerrain();
       this.voxelDebris.clear();
+      this.fallingBlocks.clear();
     });
 
     // Handle voxel changes from server
@@ -4740,9 +4752,15 @@ export class Game {
       // `by` names the player or bot whose tool removed the block: digging
       // draws no debris at all, so any tagged removal is silent.
       const by = msg.change.by as string | undefined;
-      this.debrisMode = by === undefined ? 'fall' : 'none';
+      const collapsed = msg.change.collapsed === true;
+      // A collapse is drawn by the falling-block system from the old cell, so
+      // suppress the chips the ordinary removal would throw.
+      this.debrisMode = by === undefined && !collapsed ? 'fall' : 'none';
       this.world.setVoxel(x, y, z, type, durability);
       this.debrisMode = 'fall';
+      if (collapsed && prevVoxel && prevVoxel.type !== 0) {
+        this.fallingBlocks.spawn(x, y, z, prevVoxel.type, this.world.getGroundHeight(x + 0.5, z + 0.5));
+      }
       
       // If solid voxel with partial durability, update color immediately
       if (type !== 0 && durability < VOXEL_MAX_DURABILITY) {
@@ -7519,6 +7537,10 @@ export class Game {
     // player loaded: a shaft always has stone walls and a floor under it.
     this.world.prepareDeepAt(this.player.position.x, this.player.position.z);
     this.voxelDebris.update(dt, this.player.camera.position, this.groundAt);
+    this.fallingBlocks.update(dt, this.player.camera.position, this.groundAt, (x, y, z, type) => {
+      // The block breaking on the ground is the crash: chips from where it hit.
+      this.voxelDebris.spawn(x, y, z, type, y, { x, z });
+    });
     this.ragdolls.update(dt, this.groundAt);
     // Offline matches drive their own jeeps; a connected server stays the owner.
     if (this.gameMode !== 'online') {

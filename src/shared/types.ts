@@ -63,6 +63,10 @@ export interface VoxelChange {
    *  tool removals into their body as chips and draw nothing for anyone else's;
    *  absent for combat damage, which drops the block to the ground. */
   by?: string;
+  /** The block lost its support rather than being dug or shot out. Clients drop
+   *  the whole block instead of a handful of chips, so a collapse reads as the
+   *  structure coming down. */
+  collapsed?: boolean;
 }
 
 export interface ChunkData {
