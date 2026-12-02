@@ -651,6 +651,12 @@ function App() {
   const canBuyShellPack = sessionOnline
     && gameState.shellPacks < SHELL_PACK_LIMIT
     && gameState.workshopStock >= SHELL_PACK_COST;
+  // The HUD slot keys (5/6/7) that already hold a crafted blueprint, so the
+  // bench prompt can name the keys that place them, not just the one that
+  // opens the bench.
+  const craftedSlotKeys = gameState.blueprints
+    .map((blueprint, index) => (blueprint ? index + 5 : null))
+    .filter((slot): slot is number => slot !== null);
   // The standard game's field systems (workshop, bench, jeeps, gun
   // emplacements) run in every mode except Free Sandbox. Only the started HUD
   // reads this, so it needs no separate "started" guard.
@@ -1587,6 +1593,17 @@ function App() {
                     : gameState.jeepRiding
                     ? 'RIDING SHOTGUN · F exit'
                     : 'Press F to board your team’s jeep (no flag carriers)'}
+                </div>
+              )}
+
+              {/* At the bench: the one key that opens it, called out the way the
+                  jeep and gun prompts call out F. The bottom-left panel already
+                  carries the distance and the prices. */}
+              {fieldSystems && gameState.benchOpen && !gameState.benchMenuOpen
+                && !gameState.isDead && !gameState.isSpectating && !gameState.jeepDriving && (
+                <div className="absolute bottom-64 left-1/2 -translate-x-1/2 z-20 bg-gray-900/90 border border-sky-500/50 rounded-xl px-4 py-2 text-sm text-white text-center">
+                  BLUEPRINT BENCH · {gameState.workshopStock} blocks in team stock · Press B to craft
+                  {craftedSlotKeys.length > 0 ? ` · Press ${craftedSlotKeys.join('/')} to place` : ''}
                 </div>
               )}
 
