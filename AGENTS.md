@@ -571,6 +571,9 @@ npm test            # node --test tests/ — 452 regression tests (voxel rules, 
                     #  test spawns that server bundle on 127.0.0.1 and drives it over ws)
 npm run smoke       # live check against an already-running server (SMOKE_PORT, default 3110):
                     # WS join/input/respawn, malformed frames, HTTP token auth, SSE init
+npm run smoke:game  # gameplay smoke the deploy gate runs: boots its own throwaway server
+                    # (SMOKE_PORT, default 3311), joins, crafts at the bench, fires a shot,
+                    # checks the roster and that the round clock advances
 npm run measure:bots -- 30   # headless bot-only round: captures, pickups, deaths,
                     #   structure starts (structuresStarted)/completions, blocks, recoveries
 node scripts/beta-simulate.mjs 30 30 3 10 12345   # full Beta battle sims (minutes, round minutes,

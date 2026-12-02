@@ -156,10 +156,12 @@ prints the shutdown summary.
    the tested port with `GAME_PORT`.
 10. **Deploy by pushing.** `voxel-deploy.timer` checks `origin/main` every minute
     from a dedicated checkout (`~/voxel-fps-src`) and, when it has moved past the
-    last deployed commit, builds, runs `tsc --noEmit` and the test suite, swaps
-    the new `dist/` + scripts into `~/voxel-fps`, restarts the service and waits
-    for `/api/health`. A commit that fails the gate never reaches the running
-    game, and a build that does not come up is rolled back to the previous
+    last deployed commit, builds, runs `tsc --noEmit`, the test suite and a
+    headless **gameplay smoke** (`scripts/game-smoke.mjs`: it boots its own server
+    on a throwaway port, joins, crafts a blueprint at the bench, fires a shot and
+    checks the roster and round clock), swaps the new `dist/` + scripts into
+    `~/voxel-fps`, restarts the service and waits for `/api/health`. A commit
+    that fails the gate never reaches the running game, and a build that does not come up is rolled back to the previous
     `dist/` automatically; the last good commit and failures live in
     `~/voxel-fps/logs/deploy-state.json`. Run it by hand with `npm run deploy`
     (`--force` re-deploys the current commit), and watch it with

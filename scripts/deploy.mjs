@@ -8,8 +8,9 @@
  *
  *   1. hard-resets the checkout to origin/main,
  *   2. builds the client + server with the project's own build script,
- *   3. gates on `tsc --noEmit` and the full test suite (a broken commit never
- *      reaches the running game),
+ *   3. gates on `tsc --noEmit`, the full test suite and a headless gameplay
+ *      smoke (join, craft at the bench, shoot) run against a throwaway port, so
+ *      a commit nobody can actually play never reaches the running game,
  *   4. backs up dist, rsyncs the new dist/scripts into ~/voxel-fps,
  *   5. restarts voxel-fps, waits for /api/health, and rolls the old dist back
  *      (plus a restart) if the new build does not come up.
@@ -272,6 +273,13 @@ async function main() {
       const summary = testOut.split('\n').filter((l) => /^ℹ (tests|pass|fail) /.test(l)).join(' · ');
       log(`tests ok${summary ? ` (${summary})` : ''}`);
     }
+
+    // Unit tests cannot see a match nobody can play. Play one: the script boots
+    // its own server on a throwaway port (never the live one), joins, crafts at
+    // the bench and fires, so a bench outside its own reach or a refused join
+    // fails here instead of reaching players.
+    log('gameplay smoke…');
+    run('gameplay smoke', `${JSON.stringify(NODE)} scripts/game-smoke.mjs`);
 
     log('swapping dist…');
     spawnSync('rm', ['-rf', path.join(RUNTIME, 'dist.prev')], { stdio: 'ignore' });
