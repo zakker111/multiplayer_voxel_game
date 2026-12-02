@@ -231,6 +231,17 @@ bind a low port. Two user units keep one tunnel per server:
 
 ```bash
 systemctl --user enable --now voxel-tunnel.service voxel-tunnel-dev.service
+npm run tunnel:url     # both current URLs, each checked against /api/health
+```
+
+The helper reads the last `https://<words>.trycloudflare.com` in each log
+(override the paths with `TUNNEL_LOG` / `TUNNEL_DEV_LOG`), then asks each host for
+`/api/health` so a URL left over from a tunnel that has since restarted is
+reported as not answering instead of being copied into a chat as if it worked.
+It exits non-zero when either side is missing or silent, so it is also usable in
+a script. When you only want the grep:
+
+```bash
 grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' ~/voxel-fps/logs/tunnel.log | tail -1      # public
 grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' ~/voxel-fps/logs/tunnel-dev.log | tail -1  # dev
 ```
@@ -262,8 +273,8 @@ when the peer is loopback, so per-IP caps, bans and the join audit see the real
 player instead of 127.0.0.1 for everyone behind the tunnel.
 
 **What a quick tunnel does not give you:** the hostname is generated per start
-(it changes on every restart or reboot), Cloudflare rate-limits quick tunnels and
-offers no uptime promise. When that matters, two upgrades — both need something
+(it changes on every restart or reboot — re-run `npm run tunnel:url` and share the
+new link), Cloudflare rate-limits quick tunnels and offers no uptime promise. When that matters, two upgrades — both need something
 from you:
 
 1. **Cloudflare named tunnel (recommended if you own a domain).** Create a

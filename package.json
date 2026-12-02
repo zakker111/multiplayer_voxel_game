@@ -32,6 +32,7 @@
     "port-check": "node scripts/port-check.mjs",
     "rotate:logs": "node scripts/rotate-logs.mjs",
     "who": "node scripts/who.mjs",
+    "tunnel:url": "node scripts/tunnel-url.mjs",
     "ddns": "node scripts/ddns.mjs",
     "dashboard": "node scripts/dashboard.mjs",
     "deploy": "node scripts/deploy.mjs"
