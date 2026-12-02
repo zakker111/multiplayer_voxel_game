@@ -123,11 +123,19 @@
        * The game is split into hashed chunks (index / game / three / react /
        * icons). If any of them fails to arrive, the entry module never finishes
        * evaluating and the page is simply blank — a 503 from a CDN or a flaky
-       * tunnel looks identical to a broken build. Catch the failure (a resource
-       * error on the script/link, a rejected dynamic import, Vite's preload
-       * error, or an app that never mounted) and offer a reload instead of an
+       * tunnel looks identical to a broken build. Offer a reload instead of an
        * empty screen. It lives inline, ahead of the module graph, so it still
        * runs when the chunk that failed is the one that would have drawn it.
+       *
+       * Three failures are reachable, and each needs its own listener:
+       *  - the entry script or a <link rel="modulepreload"> 404s/503s: an `error`
+       *    event on that element, with the file name;
+       *  - the game chunk fails in the built bundle: `App.tsx` loads the game
+       *    with `await import('./game/game')`, which Vite wraps in its preload
+       *    helper, so the failure arrives as `vite:preloadError` and is *not*
+       *    rethrown once `preventDefault()` is called;
+       *  - the same dynamic import fails in dev, where it is a plain native
+       *    import with no Vite wrapper: a rejected promise instead.
        */
       (function () {
         var overlayId = 'boot-load-error';
@@ -191,11 +199,6 @@
           if (button.focus) button.focus();
         }
 
-        function showFrom(reason) {
-          var file = assetFile(reason) || assetFile(window.__voxelLastAsset);
-          show(file);
-        }
-
         // A <script>/<link> that failed to load fires an error in the capture
         // phase, with the element as the target.
         window.addEventListener('error', function (event) {
@@ -204,23 +207,24 @@
           if (el.tagName !== 'SCRIPT' && el.tagName !== 'LINK') return;
           var url = el.src || el.href || '';
           if (!assetFile(url)) return;
-          window.__voxelLastAsset = url;
           show(assetFile(url));
         }, true);
 
-        // Dynamic imports reject with a message naming the chunk, or Vite raises
-        // `vite:preloadError` for a failed modulepreload.
+        // Dev (and any import Vite did not wrap): the import rejects, and the
+        // message names the chunk.
         window.addEventListener('unhandledrejection', function (event) {
           var reason = event && event.reason;
           var text = String((reason && (reason.message || reason)) || '');
           if (/dynamically imported module|Importing a module script failed|module script failed/i.test(text)) {
-            showFrom(text);
+            show(assetFile(text));
           }
         });
+        // Built bundle: Vite's preload helper reports the game chunk instead of
+        // throwing, as long as this handler prevents the default.
         window.addEventListener('vite:preloadError', function (event) {
           var payload = event && event.payload;
           if (event && event.preventDefault) event.preventDefault();
-          showFrom(String((payload && (payload.message || payload)) || ''));
+          show(assetFile(String((payload && (payload.message || payload)) || '')));
         });
 
         // The entry itself may fail with nothing observable (a hung request, a
@@ -232,6 +236,8 @@
           var overlay = document.getElementById(overlayId);
           if (overlay && overlay.parentNode) overlay.parentNode.removeChild(overlay);
         };
+        // Nothing above names the file when the entry chunk hangs instead of
+        // failing, so that card comes without a name.
         setTimeout(function () {
           if (window.__voxelAppMounted) return;
           if (document.readyState !== 'complete') {
@@ -240,7 +246,7 @@
             }, { once: true });
             return;
           }
-          show(assetFile(window.__voxelLastAsset));
+          show('');
         }, 10000);
       })();
     </script>
