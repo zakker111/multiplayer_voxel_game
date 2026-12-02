@@ -30,7 +30,9 @@ interface Argv {
 
 function parseArgv(argv: string[]): Argv {
   const out: Argv = {
-    url: process.env.SERVER_URL || 'http://localhost:3000',
+    // Same default as `npm run who` and the server's own port: the admin CLI
+    // talks to a game server, not to the Vite dev page.
+    url: process.env.SERVER_URL || 'http://127.0.0.1:3333',
     token: process.env.ADMIN_TOKEN || '',
     command: '',
     args: [],
@@ -96,7 +98,7 @@ Commands:
   unban <ip|name>            Remove a ban
   bans                       List active bans
 
-Env: SERVER_URL (default http://localhost:3000), ADMIN_TOKEN, BAN_FILE (server-side)`);
+Env: SERVER_URL (default http://127.0.0.1:3333), ADMIN_TOKEN, BAN_FILE (server-side)`);
     return;
   }
 

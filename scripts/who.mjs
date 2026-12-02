@@ -99,7 +99,7 @@ try {
   console.log(`Voxel FPS · ${base} · server time ${new Date(serverNow).toISOString().slice(11, 19)}Z`);
   console.log(
     uptimeSec === null
-      ? 'Uptime: unknown — /api/admin/status refused this client (localhost-only without ADMIN_TOKEN)'
+      ? 'Uptime: unknown — /api/admin/status refused this client (a remote caller needs ADMIN_TOKEN)'
       : `Uptime: ${humanUp(uptimeSec)} — up since ${clockAt(serverNow - uptimeSec * 1000)} local`,
   );
   console.log(`Round ${round.round ?? '?'} · ${clock}`);
@@ -123,7 +123,7 @@ try {
   }
 
   if (players === null) {
-    console.log('\nNames unavailable: /api/admin/players refused this client (localhost-only without ADMIN_TOKEN).');
+    console.log('\nNames unavailable: /api/admin/players refused this client (a remote caller needs ADMIN_TOKEN).');
   } else if (!players.length) {
     console.log('\nNo human players connected — the match is bots only.');
   } else {
