@@ -57,6 +57,48 @@ test('filling a column never puts a mined block back', () => {
   assert.ok(world.isSolid(x, top - 1, z));
 });
 
+test('a run of identical faces is one quad, and damage re-cuts it', () => {
+  const world = new VoxelWorld();
+  const x = 300, z = 300, y = surfaceY(world, x, z) + 3;
+  const batch = world.batchMeshFor(x, z);
+  // Instances that are actually drawn: a spare slot is a zero-scale matrix.
+  const drawn = () => {
+    let count = 0;
+    const array = batch.instanceMatrix.array;
+    for (let i = 0; i < batch.count; i++) {
+      const o = i * 16;
+      if (Math.hypot(array[o], array[o + 1], array[o + 2]) > 1e-6) count++;
+    }
+    return count;
+  };
+  const empty = drawn();
+
+  for (let dx = 0; dx < 4; dx++) {
+    for (let dz = 0; dz < 2; dz++) world.setVoxel(x + dx, y, z + dz, VOXEL_STONE);
+  }
+  world.update(true);
+
+  const chunk = [...world.chunks.values()].find((c) => x >= c.minX && x <= c.maxX && z >= c.minZ && z <= c.maxZ);
+  const keyAt = (wx, wy, wz) => (wx - chunk.minX) * CHUNK_SIZE * 512 + (wz - chunk.minZ) * 512 + (wy + 128);
+  assert.ok(chunk.mergedCells.has(keyAt(x, y, z)), 'the plate merges the faces of its run');
+  assert.equal(chunk.voxelIndices.has(keyAt(x, y, z)), false, 'a merged face owns no instance of its own');
+  const before = drawn();
+  const added = before - empty;
+  // 4 x 2 blocks: tops, undersides and the four rim strips. Unmerged that is
+  // 24 quads; merged it is a handful.
+  assert.ok(added > 0 && added < 12, `a 4x2 plate adds a handful of quads, not ${added}`);
+
+  // Chipping one block changes the shape of that quad, so it has to be remeshed:
+  // the damaged cell comes back with its own darker quad and the run is re-cut
+  // around it, which costs instances. A colour patch could not do this.
+  // Durability is a 0-1 fraction of `VOXEL_MAX_DURABILITY`, so half is chipped
+  // and 1 would be pristine — the quad would merge again.
+  world.setVoxel(x, y, z, VOXEL_STONE, 0.5);
+  world.update(true);
+  assert.ok(drawn() > before, 'chipping a block re-cuts its merged quad');
+  assert.ok(chunk.voxelIndices.has(keyAt(x, y, z)), 'the damaged cell owns the faces it no longer shares');
+});
+
 test('damage recolours the faces a voxel was meshed with', () => {
   const world = new VoxelWorld();
   const x = 60, z = 60, top = surfaceY(world, x, z);
@@ -71,20 +113,22 @@ test('damage recolours the faces a voxel was meshed with', () => {
   assert.ok(chunk?.slot, 'the built block is meshed into the world batch');
   const batch = world.batchMeshFor(x, z);
   assert.ok(batch, 'the region batch for that chunk exists');
-  const packed = chunk.voxelIndices.get(
+  // A lone block's faces are one quad each, so every instance it draws is
+  // listed against its cell and a damage recolour can patch them in place.
+  const instances = chunk.voxelIndices.get(
     (x - chunk.minX) * CHUNK_SIZE * 512 + (z - chunk.minZ) * 512 + (top + 1 + 128),
   );
-  assert.equal(typeof packed, 'number', 'a voxel maps to one packed entry, not an array');
-  const first = Math.floor(packed / 8);
-  const count = (packed % 8) + 1;
+  assert.ok(Array.isArray(instances), 'a cell maps to the instances that draw it');
+  const count = instances.length;
   assert.ok(count >= 1 && count <= 6, `a voxel draws between one and six faces, got ${count}`);
-  assert.ok(first + count <= batch.count, 'its faces are inside the instance buffer');
+  const cellKey = (x - chunk.minX) * CHUNK_SIZE * 512 + (z - chunk.minZ) * 512 + (top + 1 + 128);
+  assert.equal(chunk.mergedCells.has(cellKey), false, 'a lone block keeps one quad per face');
+  assert.ok(Math.max(...instances) < batch.count, 'its faces are inside the instance buffer');
 
   const color = batch.instanceColor;
-  const red = [];
-  for (let i = 0; i < count; i++) red.push(color.array[(first + i) * 3]);
+  const red = instances.map((instance) => color.array[instance * 3]);
   world.updateVoxelColor(x, top + 1, z, VOXEL_STONE, 1);
-  for (let i = 0; i < count; i++) {
-    assert.ok(color.array[(first + i) * 3] < red[i], 'a chipped block darkens every face it owns');
-  }
+  instances.forEach((instance, i) => {
+    assert.ok(color.array[instance * 3] < red[i], 'a chipped block darkens every face it owns');
+  });
 });

@@ -52,6 +52,31 @@ interface ChunkSlot {
   batch: RegionBatch;
 }
 
+/** One exposed face waiting to be merged, in the local axes of its plane: for
+ *  a +Y face u is x and v is z, for a +X face u is y and v is z, and for a +Z
+ *  face u is x and v is y. */
+interface FaceCell {
+  u: number;
+  v: number;
+  type: number;
+  durability: number;
+  key: number;
+}
+
+/** A run of coplanar, same-type, same-durability faces drawn as one quad. */
+interface FaceQuad {
+  face: number;
+  plane: number;
+  u: number;
+  v: number;
+  w: number;
+  h: number;
+  type: number;
+  durability: number;
+  key: number;
+  area: number;
+}
+
 interface Chunk {
   /** Chunk-local cell key (see `cellKey`) -> the cell. An integer key instead
    *  of an `"x,y,z"` string: collision, raycasts and the remesh do 150k+ of
@@ -63,11 +88,14 @@ interface Chunk {
   maxX: number;
   minZ: number;
   maxZ: number;
-  /** Voxel key -> its face instances, packed as `first * 8 + (count - 1)`. A
-   *  voxel's faces are emitted back to back, so one number is enough: the old
-   *  `number[]` per voxel allocated ~950k little arrays on a full remesh (most
-   *  of its ~600 MB of garbage), and nothing but a damage recolour reads it. */
-  voxelIndices: Map<number, number>;
+  /** Cell -> the batch instances that draw its faces, for the damage recolour.
+   *  Only cells whose faces are drawn one quad each are listed: a face merged
+   *  into a larger quad is shared with its neighbours and cannot be recoloured
+   *  on its own (see `mergedCells`). */
+  voxelIndices: Map<number, number[]>;
+  /** Cells with at least one face inside a merged quad. Damaging one changes
+   *  the quad's shape, so its chunk is remeshed rather than recoloured. */
+  mergedCells: Set<number>;
   /** Where this chunk's faces live in the world batch, so an edit rewrites only
    *  its own slots instead of the whole terrain. */
   slot?: ChunkSlot;
@@ -176,6 +204,7 @@ export class VoxelWorld {
         minZ: chunkZ * CHUNK_SIZE,
         maxZ: (chunkZ + 1) * CHUNK_SIZE - 1,
         voxelIndices: new Map(),
+        mergedCells: new Set(),
         batch: VoxelWorld.batchIndex(chunkX, chunkZ),
       };
       this.chunks.set(key, chunk);
@@ -205,7 +234,7 @@ export class VoxelWorld {
   }
 
   /** Columns whose full depth has been generated on demand. */
-  private readonly fullColumns = new Set<string>();
+  private readonly fullColumns = new Set<number>();
   /** Cells the game already wrote (mined, built or sent by the server), so
    *  lazy generation never puts a block back into a hole somebody opened. */
   private readonly editedCells = new Set<string>();
@@ -220,7 +249,7 @@ export class VoxelWorld {
    *  result matches the server's terrain exactly. */
   private ensureColumn(x: number, z: number): void {
     if (x < -WORLD_HALF || x >= WORLD_HALF || z < -WORLD_HALF || z >= WORLD_HALF) return;
-    const column = `${x},${z}`;
+    const column = (x + 1024) * 4096 + (z + 1024);
     if (this.fullColumns.has(column)) return;
     this.fullColumns.add(column);
     const height = GROUND_LEVEL + Math.floor(Math.sin(x * 0.1) * Math.cos(z * 0.1) * 2);
@@ -653,26 +682,95 @@ export class VoxelWorld {
     if (!chunk || !mesh) return;
 
     const key = VoxelWorld.cellKey(x - chunk.minX, z - chunk.minZ, y + 128);
-    const packed = chunk.voxelIndices.get(key);
-    if (packed === undefined) return;
+    // A face merged into a bigger quad shares its instance with its neighbours,
+    // so darkening just this block means cutting the quad: remesh the chunk
+    // (the update loop runs a few per frame) instead of patching a colour.
+    if (chunk.mergedCells.has(key)) {
+      chunk.dirty = true;
+      return;
+    }
+    const instances = chunk.voxelIndices.get(key);
+    if (!instances) return;
 
     const color = this.getColorWithDurability(type, durability);
-    const first = Math.floor(packed / 8);
-    const count = (packed % 8) + 1;
-    for (let i = 0; i < count; i++) mesh.setColorAt(first + i, color);
+    let first = Infinity;
+    let last = -Infinity;
+    for (const instance of instances) {
+      mesh.setColorAt(instance, color);
+      if (instance < first) first = instance;
+      if (instance > last) last = instance;
+    }
     const colors = mesh.instanceColor;
-    if (colors) {
+    if (colors && last >= first) {
       // Only the chipped block's faces are re-sent, not the whole buffer.
-      colors.addUpdateRange(first * 3, count * 3);
+      colors.addUpdateRange(first * 3, (last - first + 1) * 3);
       colors.needsUpdate = true;
+    }
+  }
+
+  /** Merge every queued direction into rectangles. */
+  private mergeChunkFaces(buckets: Array<Map<number, FaceCell[]>>, merged: Set<number>): FaceQuad[] {
+    const quads: FaceQuad[] = [];
+    for (let face = 0; face < 6; face++) {
+      for (const [plane, cells] of buckets[face]) this.mergePlane(face, plane, cells, quads, merged);
+    }
+    return quads;
+  }
+
+  /** Greedy rectangle merge of one plane's faces: take the longest run along u
+   *  from the current cell, then grow it along v while every cell of the row
+   *  matches. A chunk plane is at most 16 x 16 blocks of ground or ~16 x 90 of
+   *  cliff face, so the scan is a few hundred integer tests. */
+  private mergePlane(face: number, plane: number, cells: FaceCell[], out: FaceQuad[], merged: Set<number>): void {
+    let umin = Infinity, umax = -Infinity, vmin = Infinity, vmax = -Infinity;
+    for (const c of cells) {
+      if (c.u < umin) umin = c.u;
+      if (c.u > umax) umax = c.u;
+      if (c.v < vmin) vmin = c.v;
+      if (c.v > vmax) vmax = c.v;
+    }
+    const width = umax - umin + 1;
+    const height = vmax - vmin + 1;
+    const grid = new Int32Array(width * height).fill(-1);
+    for (let i = 0; i < cells.length; i++) grid[cells[i].u - umin + (cells[i].v - vmin) * width] = i;
+    const used = new Uint8Array(cells.length);
+
+    for (let v = 0; v < height; v++) {
+      for (let u = 0; u < width; u++) {
+        const at = grid[u + v * width];
+        if (at < 0 || used[at]) continue;
+        const first = cells[at];
+        let w = 1;
+        while (u + w < width) {
+          const next = grid[u + w + v * width];
+          if (next < 0 || used[next] || cells[next].type !== first.type || cells[next].durability !== first.durability) break;
+          w++;
+        }
+        let h = 1;
+        grow: while (v + h < height) {
+          for (let k = 0; k < w; k++) {
+            const next = grid[u + k + (v + h) * width];
+            if (next < 0 || used[next] || cells[next].type !== first.type || cells[next].durability !== first.durability) break grow;
+          }
+          h++;
+        }
+        for (let dv = 0; dv < h; dv++) {
+          for (let du = 0; du < w; du++) {
+            const cell = cells[grid[u + du + (v + dv) * width]];
+            used[grid[u + du + (v + dv) * width]] = 1;
+            // Every cell of a merged run shares one instance, so none of them
+            // can be recoloured without re-cutting the quad.
+            if (w > 1 || h > 1) merged.add(cell.key);
+          }
+        }
+        out.push({ face, plane, u: first.u, v: first.v, w, h, type: first.type, durability: first.durability, key: first.key, area: w * h });
+      }
     }
   }
 
   private rebuildChunk(key: number): void {
     const chunk = this.chunks.get(key);
     if (!chunk) return;
-
-    chunk.voxelIndices.clear();
 
     // Only faces that touch air are drawn. A surface block used to submit all
     // six sides of a cube even with five of them buried in the ground, and that
@@ -697,7 +795,21 @@ export class VoxelWorld {
       return this.isSolid(x, y, z);
     };
 
-    const faces: Array<{ x: number; y: number; z: number; face: number; type: number; durability: number; key: number }> = [];
+    chunk.voxelIndices.clear();
+    chunk.mergedCells.clear();
+
+    // Faces are queued per direction and per plane of that direction, then
+    // merged into rectangles before anything is written: the ground alone is
+    // 409,600 single-block quads of identical grass at one height, and a run of
+    // them is one instance. Cells merge only when their type and durability
+    // match, because the instance colour carries both.
+    const buckets: Array<Map<number, FaceCell[]>> = [];
+    for (let face = 0; face < 6; face++) buckets.push(new Map());
+    const queue = (face: number, plane: number, u: number, v: number, type: number, durability: number, key: number): void => {
+      const planeCells = buckets[face].get(plane);
+      if (planeCells) planeCells.push({ u, v, type, durability, key });
+      else buckets[face].set(plane, [{ u, v, type, durability, key }]);
+    };
 
     for (const [voxelKey, v] of chunk.voxels) {
       const x = v.x, y = v.y, z = v.z;
@@ -713,12 +825,11 @@ export class VoxelWorld {
 
       const type = v.type;
       const durability = v.durability;
-      const first = faces.length;
-      if (!solidPX) faces.push({ x, y, z, face: 0, type, durability, key: voxelKey });
-      if (!solidNX) faces.push({ x, y, z, face: 1, type, durability, key: voxelKey });
-      if (!solidPY) faces.push({ x, y, z, face: 2, type, durability, key: voxelKey });
-      if (!solidPZ) faces.push({ x, y, z, face: 4, type, durability, key: voxelKey });
-      if (!solidNZ) faces.push({ x, y, z, face: 5, type, durability, key: voxelKey });
+      if (!solidPX) queue(0, x, y, z, type, durability, voxelKey);
+      if (!solidNX) queue(1, x, y, z, type, durability, voxelKey);
+      if (!solidPY) queue(2, y, x, z, type, durability, voxelKey);
+      if (!solidPZ) queue(4, z, x, y, type, durability, voxelKey);
+      if (!solidNZ) queue(5, z, x, y, type, durability, voxelKey);
       // The load-time map is a shallow shell — three layers of grass and dirt —
       // and the stone underneath is generated only around a player who digs
       // (ensureColumn). Until that happens the shell's lowest cell has a
@@ -726,15 +837,12 @@ export class VoxelWorld {
       // ever see it: those were 409,600 of the map's 947,938 faces. A column
       // that *has* been deepened keeps its downward faces, because those are
       // the ceilings of a tunnel somebody dug.
-      if (!solidNY && this.fullColumns.has(`${x},${z}`)) faces.push({ x, y, z, face: 3, type, durability, key: voxelKey });
-      // One number per voxel instead of an array: the faces it just pushed are
-      // contiguous, so the recolour path needs only a start and a count.
-      if (faces.length > first) {
-        chunk.voxelIndices.set(voxelKey, first * 8 + (faces.length - first - 1));
-      }
+      if (!solidNY && this.fullColumns.has((x + 1024) * 4096 + (z + 1024))) queue(3, y, x, z, type, durability, voxelKey);
     }
 
-    if (faces.length === 0) {
+    const quads = this.mergeChunkFaces(buckets, chunk.mergedCells);
+
+    if (quads.length === 0) {
       this.releaseSlots(chunk);
       return;
     }
@@ -742,52 +850,70 @@ export class VoxelWorld {
     // The chunk keeps its own range of the world batch across edits: a rebuild
     // that still fits is written in place and uploaded as one ranged
     // bufferSubData, so a dig never re-sends the whole instance buffer.
-    const slot = this.reserveSlots(chunk, faces.length);
+    const slot = this.reserveSlots(chunk, quads.length);
     const mesh = slot.batch.mesh;
     const offset = slot.first;
 
     const quats = VoxelWorld.faceQuats!;
     const matrix = new THREE.Matrix4();
     const position = new THREE.Vector3();
-    const unit = new THREE.Vector3(1, 1, 1);
+    const scale = new THREE.Vector3();
     const color = new THREE.Color();
 
-    for (let i = 0; i < faces.length; i++) {
-      const f = faces[i];
+    for (let i = 0; i < quads.length; i++) {
+      const q = quads[i];
       // Half a block out along the face normal: the quad sits in the gap
-      // between this cell and the air cell beside it.
-      position.set(
-        f.x + (f.face === 0 ? 0.5 : f.face === 1 ? -0.5 : 0),
-        f.y + (f.face === 2 ? 0.5 : f.face === 3 ? -0.5 : 0),
-        f.z + (f.face === 4 ? 0.5 : f.face === 5 ? -0.5 : 0),
-      );
-      matrix.compose(position, quats[f.face], unit);
+      // between this cell and the air cell beside it. The rectangle's centre is
+      // the base cell's centre plus half its span, and its local x/y axes are
+      // scaled by that span, so one instance covers w x h blocks.
+      const midU = (q.w - 1) / 2;
+      const midV = (q.h - 1) / 2;
+      let sx: number, sy: number;
+      if (q.face === 0 || q.face === 1) {
+        // Plane is x, u is y, v is z; the plane's local x runs along z.
+        position.set(q.plane + (q.face === 0 ? 0.5 : -0.5), q.u + midU, q.v + midV);
+        sx = q.h;
+        sy = q.w;
+      } else if (q.face === 2 || q.face === 3) {
+        // Plane is y, u is x, v is z.
+        position.set(q.u + midU, q.plane + (q.face === 2 ? 0.5 : -0.5), q.v + midV);
+        sx = q.w;
+        sy = q.h;
+      } else {
+        // Plane is z, u is x, v is y.
+        position.set(q.u + midU, q.v + midV, q.plane + (q.face === 4 ? 0.5 : -0.5));
+        sx = q.w;
+        sy = q.h;
+      }
+      scale.set(sx, sy, 1);
+      matrix.compose(position, quats[q.face], scale);
       mesh.setMatrixAt(offset + i, matrix);
 
       // Durability darkens the block; computed inline to keep a rebuild free of
-      // one Color allocation per voxel.
-      const base = this.getBaseColor(f.type);
-      const factor = f.durability / VOXEL_MAX_DURABILITY;
+      // one Color allocation per quad.
+      const base = this.getBaseColor(q.type);
+      const factor = q.durability / VOXEL_MAX_DURABILITY;
       color.setRGB(
         ((base >> 16) & 0xFF) / 255 * factor,
         ((base >> 8) & 0xFF) / 255 * factor,
         (base & 0xFF) / 255 * factor,
       );
       mesh.setColorAt(offset + i, color);
+
+      // A one-block quad is the only kind a damage recolour can patch in place.
+      if (q.area === 1) {
+        const list = chunk.voxelIndices.get(q.key);
+        if (list) list.push(offset + i);
+        else chunk.voxelIndices.set(q.key, [offset + i]);
+      }
     }
 
-    // A rebuild often has fewer faces than the last one; collapse the spare
+    // A rebuild often has fewer quads than the last one; collapse the spare
     // slots so nothing of the old shape is still drawn from them.
-    const spare = slot.capacity - faces.length;
+    const spare = slot.capacity - quads.length;
     if (spare > 0) {
       matrix.makeScale(0, 0, 0);
-      for (let i = 0; i < spare; i++) mesh.setMatrixAt(offset + faces.length + i, matrix);
-    }
-
-    // Face indices were packed chunk-local because the slot was not known until
-    // the face count was; move them onto the batch's numbering.
-    for (const [voxelKey, packed] of chunk.voxelIndices) {
-      chunk.voxelIndices.set(voxelKey, packed + offset * 8);
+      for (let i = 0; i < spare; i++) mesh.setMatrixAt(offset + quads.length + i, matrix);
     }
 
     this.uploadSlot(slot);
