@@ -889,6 +889,8 @@ export class Game {
    *  online safety net so a dropped/raced playerRespawned event can never leave
    *  the player permanently stuck dead at spawn. */
   private lastRespawnRequestTime = 0;
+  /** One report per death, so the server learns a client-side fall. */
+  private deathReported = false;
   remotePlayers: Map<string, { mesh: THREE.Group; state: PlayerState; targetPosition: THREE.Vector3; targetRotation: THREE.Euler; lastShootingTime: number; flagMesh?: THREE.Group; damageFlashTimer: number }> = new Map();
 
   // ---- Tab-held scoreboard state ----
@@ -7279,6 +7281,7 @@ export class Game {
   private handlePlayerRespawn(customPos?: THREE.Vector3): void {
     const spawnPos = customPos || this.getSafeSpawnPos(this.playerTeam);
     this.player.respawn(this.playerTeam, spawnPos);
+    this.deathReported = false;
     this.player.yaw = this.playerTeam === 'blue' ? Math.PI : 0;
     this.player.pitch = 0;
     this.player.updateCamera();
@@ -7359,6 +7362,33 @@ export class Game {
     if (!this.running) return;
     this.animationFrame = requestAnimationFrame(this.animate);
     const dt = Math.min(this.clock.getDelta(), 0.05);
+
+    // A death the client detects itself — falling out of the world — is invisible
+    // to the server until it says where it happened: the server rejects the
+    // out-of-world position as movement, so without this one report it re-asserts
+    // the last legal spot (the lip the player fell from) instead of respawning
+    // them at base, and the player falls off again every six seconds.
+    if (
+      this.gameMode === 'online' &&
+      this.player.isDead &&
+      !this.deathReported &&
+      this.networkClient?.isConnected()
+    ) {
+      this.deathReported = true;
+      this.networkClient.sendPlayerInput({
+        moveX: 0,
+        moveZ: 0,
+        jump: false,
+        crouch: false,
+        sprint: false,
+        yaw: this.player.yaw,
+        pitch: this.player.pitch,
+        position: { x: this.player.position.x, y: this.player.position.y, z: this.player.position.z },
+        equipment: this.equipment,
+        isAiming: false,
+      });
+    }
+    if (!this.player.isDead) this.deathReported = false;
 
     // Online safety net: if the local player is stuck dead for >6s while
     // connected (e.g. a playerRespawned event was dropped or raced with join),

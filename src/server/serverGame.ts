@@ -3715,6 +3715,19 @@ export class ServerGame {
           }
           break;
         }
+        // Reported falling out of the world is a death, not movement. The client
+        // stops reporting once it dies locally, so this one fatal position is the
+        // last thing it sends; `applyInput` would reject it as a teleport and
+        // leave the last legal position stored, which is the lip the player fell
+        // from — revived there, they fall again, and again.
+        if (message.input && typeof message.input === 'object'
+          && !player.isDead && !player.isSpectating && !this.jeepOf(playerId)) {
+          const reported = message.input.position;
+          if (isVec3(reported) && (isOutOfWorld(reported) || reported.y < WORLD_FLOOR_Y)) {
+            this.killFellOutOfWorld(playerId, player);
+            break;
+          }
+        }
         // Reject movement from dead players (prevents ghost position updates
         // while the respawn timer runs) and spectators (no world presence)
         if (message.input && typeof message.input === 'object'
@@ -3914,13 +3927,7 @@ export class ServerGame {
             const fellOutOfWorld = !player.isSpectating
               && (isOutOfWorld(player.position) || player.position.y < WORLD_FLOOR_Y);
             if (fellOutOfWorld) {
-              player.hp = 0;
-              player.isDead = true;
-              this.handlePlayerDeath(playerId);
-              this.broadcast({ type: 'playerDied', playerId });
-              this.broadcast({ type: 'playerUpdated', playerId, state: player.getState() });
-              this.respawnTimers.set(playerId, 4.0);
-              log.info(`player ${playerId} fell out of the world — respawning at base`);
+              this.killFellOutOfWorld(playerId, player);
               break;
             }
             // Already alive on real ground: the server owns this player's
@@ -4983,6 +4990,18 @@ export class ServerGame {
         state: player.getState(),
       });
     }
+  }
+
+  /** A fall out of the world: same bookkeeping as any other death, so the flag
+   *  drops where they went over and the respawn timer puts them back at base. */
+  private killFellOutOfWorld(playerId: string, player: ServerPlayer): void {
+    player.hp = 0;
+    player.isDead = true;
+    this.handlePlayerDeath(playerId);
+    this.broadcast({ type: 'playerDied', playerId });
+    this.broadcast({ type: 'playerUpdated', playerId, state: player.getState() });
+    this.respawnTimers.set(playerId, 4.0);
+    log.info(`player ${playerId} fell out of the world — respawning at base`);
   }
 
   private getSpawnPosition(team: 'red' | 'blue'): Position {

@@ -421,6 +421,10 @@ export class Player {
     // so any smaller hardcoded extent makes every freshly spawned player "fall out
     // of the world" and get eliminated on the first frame ("spawns eliminated").
     if (isOutOfWorld(newPos)) {
+      // Keep the fatal spot rather than the last safe one: online, this position
+      // is what tells the server the player fell (it rejects it as movement, so
+      // without the report the server revives them at the edge they fell from).
+      this.position.copy(newPos);
       this.hp = 0;
       this.die();
       return;
