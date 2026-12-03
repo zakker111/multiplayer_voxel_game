@@ -4013,6 +4013,12 @@ export class Game {
   /**
    * Bake every bot mesh's parts into the shared instanced batches.
    *
+   * Measured at 30 bots (dev mode, 527 parts): this bake costs 0.755 ms a
+   * frame, of which 0.675 ms is `updateMatrixWorld` — the same transform pass
+   * the per-bot path runs inside the renderer — and 0.08 ms the instance
+   * writes. Against it, instancing draws that scene in 99 calls / 3.28 ms
+   * instead of 323 calls / 7.17 ms, so the bake does not eat the gain.
+   *
    * A batch cannot skip one instance, so a hidden part is written with a
    * zero-scale matrix instead. A mesh that has left the scene loses its parent,
    * which is checked here rather than remembered at every removal site.
