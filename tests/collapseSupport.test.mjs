@@ -156,6 +156,27 @@ test('a placement needs contact and a path to the ground, on both sides', () => 
   assert.equal(tower(server), 12, 'the server stops at the same block');
 });
 
+test('digging underground does not stop a block going into the hole', () => {
+  const { x: x0, z: z0 } = flatRun();
+  const client = new VoxelWorld();
+  const server = new ServerWorld();
+
+  // A one-cell shaft three deep. The floor cell touches terrain on every side,
+  // so the always-on probe has a path to ground one step away — the placement
+  // the old "at or below GROUND_LEVEL" shortcut used to wave through untouched.
+  for (const world of [client, server]) {
+    for (let y = GROUND_LEVEL; y >= GROUND_LEVEL - 2; y--) world.setVoxel(x0, y, z0, VOXEL_AIR);
+    assert.equal(world.canBuild(x0, GROUND_LEVEL - 2, z0), true, 'a block on the shaft floor is allowed');
+    assert.equal(world.canBuild(x0, GROUND_LEVEL + 1, z0), false, 'air above the open shaft is not');
+  }
+
+  // And a block against the shaft wall, one cell up, joins the terrain.
+  assert.deepEqual(
+    [client.canBuild(x0, GROUND_LEVEL - 1, z0), server.canBuild(x0, GROUND_LEVEL - 1, z0)],
+    [true, true],
+  );
+});
+
 test('a block hanging under a roof in a valley column is refused, not left floating', () => {
   const { x, z, top } = valleyColumn();
   const client = new VoxelWorld();

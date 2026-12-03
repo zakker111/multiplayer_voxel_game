@@ -15,6 +15,7 @@ import {
   VOXEL_MAX_DURABILITY,
   VOXEL_DURABILITY_EPSILON,
 } from '../shared/types';
+import { cellKeyString, collectUnsupported, hasSupport, type CellTypeAt } from '../shared/support';
 
 export { WORLD_SIZE, WORLD_HALF, GROUND_LEVEL, WORLD_FLOOR_Y, MAX_BUILD_UP, MAX_DIG_DOWN, CHUNK_SIZE, VOXEL_AIR, VOXEL_DIRT, VOXEL_STONE, VOXEL_GRASS, VOXEL_BUILT };
 
@@ -171,12 +172,6 @@ export class VoxelWorld {
     this.rebuildAllChunks();
   }
 
-  /** World-space cell key, still a string: only the edit bookkeeping uses it
-   *  (mined/built cells and collapsed spans), which is a handful per edit. */
-  private key(x: number, y: number, z: number): string {
-    return `${x},${y},${z}`;
-  }
-
   /** A cell's position inside its chunk as one integer: x and z are 0-15 and y
    *  is offset by 128, which covers the whole column (-32 floor to builds at
    *  33) with room for anything built above the rim. */
@@ -255,7 +250,7 @@ export class VoxelWorld {
     const height = GROUND_LEVEL + Math.floor(Math.sin(x * 0.1) * Math.cos(z * 0.1) * 2);
     this.generatingColumn = true;
     for (let y = WORLD_FLOOR_Y; y <= height - 3; y++) {
-      if (this.editedCells.has(this.key(x, y, z)) || this.getVoxel(x, y, z)) continue;
+      if (this.editedCells.has(cellKeyString(x, y, z)) || this.getVoxel(x, y, z)) continue;
       this.setVoxel(x, y, z, VOXEL_STONE, VOXEL_MAX_DURABILITY);
     }
     this.generatingColumn = false;
@@ -329,7 +324,7 @@ export class VoxelWorld {
   setVoxel(x: number, y: number, z: number, type: number, durability: number = VOXEL_MAX_DURABILITY): void {
     const chunk = this.getOrCreateChunk(x, z);
     const key = VoxelWorld.cellKey(x - chunk.minX, z - chunk.minZ, y + 128);
-    if (!this.generatingColumn) this.editedCells.add(this.key(x, y, z));
+    if (!this.generatingColumn) this.editedCells.add(cellKeyString(x, y, z));
     
     if (type === VOXEL_AIR) {
       const previous = chunk.voxels.get(key);
@@ -438,6 +433,9 @@ export class VoxelWorld {
     return y >= GROUND_LEVEL - MAX_DIG_DOWN && y > WORLD_FLOOR_Y;
   }
 
+  /** Cell type for the shared support walk (air for anything out of range). */
+  private readonly typeAt: CellTypeAt = (x, y, z) => this.getVoxel(x, y, z)?.type ?? VOXEL_AIR;
+
   canBuild(x: number, y: number, z: number): boolean {
     // Check if within build height limit
     if (y > GROUND_LEVEL + MAX_BUILD_UP) {
@@ -449,21 +447,15 @@ export class VoxelWorld {
       return false;
     }
 
-    // A block needs a path to natural ground within 12 blocks, straight down or
-    // through the build it joins. The flood-fill must start from the *filled*
-    // cell, so mark it solid for the probe and take it back out afterwards.
-    //
-    // This is the contact check as well: a cell with nothing solid beside it has
-    // no path, so a block can never be planted in mid-air to hang there forever.
-    // Testing against the global GROUND_LEVEL plane (or the column top) instead
-    // let one through above a valley, or under a roof in the same column, and
-    // nothing ever questions a block that was allowed in — it simply floated,
-    // which is the "collapse never happened" half of the old rule. The server
-    // runs exactly this probe for every placement, so the two cannot disagree.
+    // The support walk (src/shared/support.ts, the rule the server runs too)
+    // starts from the *filled* cell, so mark it solid for the probe and take it
+    // back out afterwards. It is the contact check as well: a cell with nothing
+    // solid beside it has no path to natural ground, so a block can never be
+    // planted in mid-air to hang there forever.
     const chunk = this.getOrCreateChunk(x, z);
     const key = VoxelWorld.cellKey(x - chunk.minX, z - chunk.minZ, y + 128);
     chunk.voxels.set(key, { type: VOXEL_BUILT, durability: VOXEL_MAX_DURABILITY, x, y, z });
-    const supported = this.hasSupport(x, y, z, 12);
+    const supported = hasSupport(x, y, z, this.typeAt);
     chunk.voxels.delete(key);
     return supported;
   }
@@ -516,13 +508,13 @@ export class VoxelWorld {
       const voxel = this.getVoxel(nx, ny, nz);
       if (!voxel || voxel.type === VOXEL_AIR) continue;
       
-      const key = this.key(nx, ny, nz);
+      const key = cellKeyString(nx, ny, nz);
       if (checked.has(key)) continue;
       
-      // Check if this voxel has support (path to ground within 12 blocks)
-      if (!this.hasSupport(nx, ny, nz, 12)) {
-        // This voxel and all connected voxels without support should collapse
-        this.findUnsupportedChain(nx, ny, nz, toCollapse, checked);
+      // A neighbour that still reaches the ground stays, and stops the walk
+      // there: the unsupported part comes down, not the pillar holding it up.
+      if (!hasSupport(nx, ny, nz, this.typeAt)) {
+        collectUnsupported(nx, ny, nz, this.typeAt, undefined, toCollapse, checked);
       }
     }
 
@@ -552,95 +544,6 @@ export class VoxelWorld {
     }
 
     return { count: toCollapse.length, voxels: collapsedVoxels };
-  }
-
-  // Check if a voxel has support (path to ground within maxDistance blocks)
-  private hasSupport(x: number, y: number, z: number, maxDistance: number): boolean {
-    const visited = new Set<string>();
-    const queue: Array<{x: number, y: number, z: number, dist: number}> = [];
-    
-    queue.push({x, y, z, dist: 0});
-    visited.add(this.key(x, y, z));
-
-    while (queue.length > 0) {
-      const current = queue.shift()!;
-      
-      // Terrain at or below the surface plane is ground; a player-built block
-      // is not (see the server's copy of this rule — a built block standing at
-      // GROUND_LEVEL over a hole must not hold up what is stacked on it).
-      if (current.y <= GROUND_LEVEL) {
-        const here = this.getVoxel(current.x, current.y, current.z);
-        if (here && here.type !== VOXEL_BUILT) return true;
-      }
-      
-      // If we exceeded max distance, no support
-      if (current.dist >= maxDistance) {
-        continue;
-      }
-
-      // Check all 6 neighbors
-      const neighbors = [
-        [current.x + 1, current.y, current.z],
-        [current.x - 1, current.y, current.z],
-        [current.x, current.y + 1, current.z],
-        [current.x, current.y - 1, current.z],
-        [current.x, current.y, current.z + 1],
-        [current.x, current.y, current.z - 1],
-      ];
-
-      for (const [nx, ny, nz] of neighbors) {
-        const nkey = this.key(nx, ny, nz);
-        if (visited.has(nkey)) continue;
-        
-        const voxel = this.getVoxel(nx, ny, nz);
-        if (!voxel || voxel.type === VOXEL_AIR) continue;
-        
-        visited.add(nkey);
-        queue.push({x: nx, y: ny, z: nz, dist: current.dist + 1});
-      }
-    }
-
-    return false;
-  }
-
-  // Find all connected voxels that don't have support
-  private findUnsupportedChain(x: number, y: number, z: number, toCollapse: string[], checked: Set<string>): void {
-    const queue: Array<{x: number, y: number, z: number}> = [];
-    queue.push({x, y, z});
-    checked.add(this.key(x, y, z));
-
-    while (queue.length > 0) {
-      const current = queue.shift()!;
-      const key = this.key(current.x, current.y, current.z);
-      
-      // Add to collapse list
-      toCollapse.push(key);
-
-      // Check all 6 neighbors
-      const neighbors = [
-        [current.x + 1, current.y, current.z],
-        [current.x - 1, current.y, current.z],
-        [current.x, current.y + 1, current.z],
-        [current.x, current.y - 1, current.z],
-        [current.x, current.y, current.z + 1],
-        [current.x, current.y, current.z - 1],
-      ];
-
-      for (const [nx, ny, nz] of neighbors) {
-        const nkey = this.key(nx, ny, nz);
-        if (checked.has(nkey)) continue;
-        
-        const voxel = this.getVoxel(nx, ny, nz);
-        if (!voxel || voxel.type === VOXEL_AIR) continue;
-        
-        checked.add(nkey);
-        
-        // Only continue if this neighbor also doesn't have support
-        if (!this.hasSupport(nx, ny, nz, 12)) {
-          queue.push({x: nx, y: ny, z: nz});
-        }
-      }
-    }
   }
 
   private getBaseColor(type: number): number {

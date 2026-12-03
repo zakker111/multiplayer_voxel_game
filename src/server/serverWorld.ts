@@ -17,6 +17,7 @@ import {
   isWorkshopProtectedCell,
   WORKSHOP_CENTERS,
 } from '../shared/types';
+import { cellKeyString, collectUnsupported, hasSupport, type CellTypeAt } from '../shared/support';
 
 interface VoxelData {
   type: number;
@@ -84,10 +85,6 @@ export class ServerWorld {
     const iz = z + WORLD_HALF;
     if (ix < 0 || ix >= WORLD_SIZE || iz < 0 || iz >= WORLD_SIZE) return -1;
     return ((y - WORLD_MIN_Y) * WORLD_SIZE + iz) * WORLD_SIZE + ix;
-  }
-
-  private getVoxelKey(x: number, y: number, z: number): string {
-    return `${x},${y},${z}`;
   }
 
   private generateTerrain(): void {
@@ -206,6 +203,13 @@ export class ServerWorld {
     return y >= GROUND_LEVEL - MAX_DIG_DOWN && y > WORLD_FLOOR_Y;
   }
 
+  /** Cell type for the shared support walk, read straight from the type array
+   *  (`getVoxel` would build a record per cell in the walk). */
+  private readonly typeAt: CellTypeAt = (x, y, z) => {
+    const index = this.indexOf(x, y, z);
+    return index < 0 ? VOXEL_AIR : this.types[index];
+  };
+
   canBuild(x: number, y: number, z: number): boolean {
     if (isWorkshopProtectedCell(x, z)) return false;
     // Height limit
@@ -214,23 +218,18 @@ export class ServerWorld {
     // Position must be empty
     if (this.isSolid(x, y, z)) return false;
 
-    // Structural support: a path to natural ground within 12 blocks, straight
-    // down or through the build the cell joins. The flood-fill must start from
-    // the *filled* cell, so temporarily mark it solid before checking (same
-    // logic as the client's VoxelWorld.canBuild). Write straight into the type
-    // array so this probe is NOT recorded in modifiedVoxels (late joiners must
-    // not receive phantom add+delete pairs).
-    //
-    // This is the contact check too: with nothing solid beside it the probe has
-    // no path, so mid-air placement is refused here instead of becoming a block
-    // that floats forever. An "at or below ground" exemption used to let the
-    // client accept those and the server refuse them (or both accept a block
-    // hanging under a roof), which is the build desync players saw.
+    // The shared support walk (src/shared/support.ts, the same call the client's
+    // VoxelWorld.canBuild makes) starts from the *filled* cell, so mark
+    // it solid for the probe and put the byte back after. Written straight into
+    // the type array: a voxel record here would leave a phantom add+delete pair
+    // for late joiners. It is the contact check too — with nothing solid beside
+    // it there is no path, so mid-air placement is refused rather than left
+    // floating forever.
     const index = this.indexOf(x, y, z);
     if (index < 0) return false;
     const previous = this.types[index];
     this.types[index] = VOXEL_BUILT;
-    const supported = this.hasSupport(x, y, z, 12);
+    const supported = hasSupport(x, y, z, this.typeAt);
     this.types[index] = previous;
     return supported;
   }
@@ -348,12 +347,13 @@ export class ServerWorld {
     for (const [nx, ny, nz] of neighbors) {
       if (!this.isSolid(nx, ny, nz) || isWorkshopProtectedCell(nx, nz)) continue;
 
-      const key = this.getVoxelKey(nx, ny, nz);
+      const key = cellKeyString(nx, ny, nz);
       if (checked.has(key)) continue;
 
-      // Check if this voxel has support (path to ground within 12 blocks)
-      if (!this.hasSupport(nx, ny, nz, 12)) {
-        this.findUnsupportedChain(nx, ny, nz, toCollapse, checked);
+      // A neighbour that still reaches the ground stays, and stops the walk
+      // there: the unsupported part comes down, not the pillar holding it up.
+      if (!hasSupport(nx, ny, nz, this.typeAt)) {
+        collectUnsupported(nx, ny, nz, this.typeAt, isWorkshopProtectedCell, toCollapse, checked);
       }
     }
 
@@ -370,88 +370,5 @@ export class ServerWorld {
     }
 
     return changes;
-  }
-
-  private hasSupport(x: number, y: number, z: number, maxDistance: number): boolean {
-    const visited = new Set<string>();
-    const queue: Array<{x: number, y: number, z: number, dist: number}> = [];
-
-    queue.push({x, y, z, dist: 0});
-    visited.add(this.getVoxelKey(x, y, z));
-
-    let queueHead = 0;
-    while (queueHead < queue.length) {
-      const current = queue[queueHead++];
-
-      // Terrain at or below the surface plane is ground. A player-built block
-      // is not: one standing at GROUND_LEVEL over a blasted-out hole used to
-      // count as ground itself, so everything built on top of it hung in the
-      // air instead of falling when the terrain underneath was destroyed.
-      if (current.y <= GROUND_LEVEL) {
-        const here = this.getVoxel(current.x, current.y, current.z);
-        if (here && here.type !== VOXEL_BUILT) return true;
-      }
-
-      if (current.dist >= maxDistance) {
-        continue;
-      }
-
-      const neighbors = [
-        [current.x + 1, current.y, current.z],
-        [current.x - 1, current.y, current.z],
-        [current.x, current.y + 1, current.z],
-        [current.x, current.y - 1, current.z],
-        [current.x, current.y, current.z + 1],
-        [current.x, current.y, current.z - 1],
-      ];
-
-      for (const [nx, ny, nz] of neighbors) {
-        const nkey = this.getVoxelKey(nx, ny, nz);
-        if (visited.has(nkey)) continue;
-        if (!this.isSolid(nx, ny, nz)) continue;
-
-        visited.add(nkey);
-        queue.push({x: nx, y: ny, z: nz, dist: current.dist + 1});
-      }
-    }
-
-    return false;
-  }
-
-  private findUnsupportedChain(x: number, y: number, z: number, toCollapse: string[], checked: Set<string>): void {
-    const queue: Array<{x: number, y: number, z: number}> = [];
-    queue.push({x, y, z});
-    checked.add(this.getVoxelKey(x, y, z));
-
-    let queueHead = 0;
-    while (queueHead < queue.length) {
-      const current = queue[queueHead++];
-      toCollapse.push(this.getVoxelKey(current.x, current.y, current.z));
-
-      const neighbors = [
-        [current.x + 1, current.y, current.z],
-        [current.x - 1, current.y, current.z],
-        [current.x, current.y + 1, current.z],
-        [current.x, current.y - 1, current.z],
-        [current.x, current.y, current.z + 1],
-        [current.x, current.y, current.z - 1],
-      ];
-
-      for (const [nx, ny, nz] of neighbors) {
-        const nkey = this.getVoxelKey(nx, ny, nz);
-        if (checked.has(nkey)) continue;
-        if (!this.isSolid(nx, ny, nz) || isWorkshopProtectedCell(nx, nz)) continue;
-
-        checked.add(nkey);
-        // Only the unsupported part comes down. Following every solid neighbour
-        // walked straight out of the collapse through the blocks that still
-        // reach the ground — and then through the terrain they stand on, so a
-        // beam whose far end lost its pillar took the near pillar and the
-        // ground with it (the client has always stopped at supported voxels).
-        if (!this.hasSupport(nx, ny, nz, 12)) {
-          queue.push({x: nx, y: ny, z: nz});
-        }
-      }
-    }
   }
 }
