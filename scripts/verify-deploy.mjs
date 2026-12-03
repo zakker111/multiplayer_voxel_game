@@ -19,17 +19,25 @@
 // origin as an argument (that mode behaves like the original single-target run).
 //
 // Freshness: a host is stale when its HTML names a different bundle than the
-// current build. The expected name comes from EXPECTED_BUNDLE when set
-// (e.g. `assets/index-DlPGlxu-.js`), otherwise from the local production build
-// read out of `dist/index.html` — so run `npm run build` first (or point
-// DIST_DIR at a build directory). A same-named bundle is also compared byte for
-// byte against the local file. With neither source the run reports
-// "freshness not verified" instead of silently passing, and every diverging
-// host is listed as STALE in the summary with a non-zero exit.
+// commit under test builds. Both hosts publish a *production* build (render.yaml
+// and the Pages workflow run `npm run build:prod`), so the reference is a
+// production build too — this script builds one from the checkout into a
+// throwaway directory (`--ref=<commit>` or VERIFY_REF picks another commit,
+// default HEAD). Comparing against whatever `dist/` happens to hold was the old
+// behaviour, and a dev-mode build there can never hash-match either host, so
+// every run reported both stale. EXPECTED_BUNDLE (a name) or DIST_DIR (a ready
+// build) still override the build, e.g. from a machine without the toolchain. A
+// same-named bundle is also compared byte for byte against the reference file.
+// When no reference can be produced the run reports "freshness not verified"
+// instead of silently passing, and every diverging host is listed as STALE in
+// the summary with a non-zero exit.
 //
 // Uses the `ws` package out of the repo so it runs with no extra install.
 import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import WebSocket from 'ws';
 
@@ -55,8 +63,13 @@ const EXPECTED_ROSTER = BOTS_PER_TEAM * 2;
 // Team this checker joins as; must match the team `init` reports so the roster
 // assertion below is unambiguous.
 const CHECK_TEAM = 'blue';
-// Where a local production build lives; only used to judge bundle freshness.
-const DIST_DIR = process.env.DIST_DIR || 'dist';
+// A caller-supplied build (`DIST_DIR`), and the commit whose production build
+// is the freshness reference (`--ref=<commit>` or VERIFY_REF, default HEAD).
+const DIST_DIR = process.env.DIST_DIR || null;
+const REF = (cli.find((arg) => arg.startsWith('--ref='))?.slice('--ref='.length)
+  || process.env.VERIFY_REF
+  || 'HEAD').trim();
+const ROOT = process.cwd();
 
 const results = [];
 const targets = [];
@@ -104,24 +117,106 @@ async function get(url, pathname = '') {
   return { res, body };
 }
 
-// The bundle name this repo currently builds. `assets/index-<hash>.js` is what
-// Vite emits into index.html; the hash changes with any client change, so a
-// different name on the host means the deploy predates the current build.
+// ------------------------------------------------------- freshness reference
+// `assets/index-<hash>.js` is the entry Vite emits into index.html, and the hash
+// follows the client's bytes, so a different name on the host means the deploy
+// predates the build. The reference is a production build (what both hosts
+// publish) of REF, cached for the run.
+let reference = null;
+const referenceDirs = [];
+
+function gitBinary() {
+  if (process.env.GIT) return process.env.GIT;
+  const bundled = '/opt/Freebuff/resources/git/bin/git';
+  return existsSync(bundled) ? bundled : 'git';
+}
+
+/** Build the client the way the hosts build it, into a throwaway directory. */
+function buildProduction(ref) {
+  const git = gitBinary();
+  const runGit = (...args) => execFileSync(git, args, {
+    cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+  }).trim();
+
+  let sha = null;
+  try {
+    sha = runGit('rev-parse', '--verify', `${ref}^{commit}`);
+  } catch {
+    throw new Error(`cannot resolve ${ref} to a commit (is git available?)`);
+  }
+  const head = (() => { try { return runGit('rev-parse', '--verify', 'HEAD'); } catch { return null; } })();
+  // Tracked changes only: an untracked scratch file does not enter the bundle.
+  const dirty = sha === head && (() => { try { return runGit('status', '--porcelain', '--untracked-files=no').length > 0; } catch { return false; } })();
+
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'voxel-verify-'));
+  referenceDirs.push(tmp);
+
+  // Another commit is built from its own tree, so the reference is the commit
+  // and not whatever the working directory happens to contain.
+  let src = ROOT;
+  if (sha !== head) {
+    src = path.join(tmp, 'src');
+    mkdirSync(src, { recursive: true });
+    execFileSync('bash', ['-c', `${JSON.stringify(git)} archive ${JSON.stringify(sha)} | tar -x -C ${JSON.stringify(src)}`], {
+      cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    symlinkSync(path.join(ROOT, 'node_modules'), path.join(src, 'node_modules'), 'dir');
+  }
+
+  const outDir = path.join(tmp, 'dist');
+  const vite = path.join(ROOT, 'node_modules', '.bin', 'vite');
+  execFileSync(vite, ['build', '--outDir', outDir, '--emptyOutDir'], {
+    cwd: src, env: { ...process.env, NODE_ENV: 'production' }, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  const html = readFileSync(path.join(outDir, 'index.html'), 'utf8');
+  const name = html.match(/assets\/index-[A-Za-z0-9_-]+\.js/)?.[0];
+  if (!name) throw new Error('the production build emitted no assets/index-*.js');
+
+  const label = `production build of ${sha.slice(0, 7)}${dirty ? ' (declares uncommitted changes)' : ''}`;
+  return { name, dir: outDir, source: label };
+}
+
+process.on('exit', () => {
+  for (const dir of referenceDirs) {
+    try { rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ }
+  }
+});
+
+/** The bundle this repo builds for REF: an override, a ready build, or a build. */
 async function expectedBundle() {
+  if (reference) return reference;
+
   const explicit = (process.env.EXPECTED_BUNDLE || '').trim().replace(/^\.?\//, '');
   if (explicit) {
     const at = explicit.indexOf('assets/');
-    const name = at === -1 ? `assets/${explicit}` : explicit.slice(at);
-    return { name, source: 'EXPECTED_BUNDLE' };
+    return (reference = {
+      name: at === -1 ? `assets/${explicit}` : explicit.slice(at),
+      dir: null,
+      source: 'EXPECTED_BUNDLE',
+    });
   }
+
+  if (DIST_DIR) {
+    try {
+      const html = await readFile(path.join(DIST_DIR, 'index.html'), 'utf8');
+      const name = html.match(/assets\/index-[A-Za-z0-9_-]+\.js/)?.[0];
+      if (name) return (reference = { name, dir: DIST_DIR, source: `${DIST_DIR}/index.html` });
+      console.log(`      reference: ${DIST_DIR}/index.html names no assets/index-*.js, building instead`);
+    } catch {
+      console.log(`      reference: no build in ${DIST_DIR}, building instead`);
+    }
+  }
+
   try {
-    const html = await readFile(path.join(DIST_DIR, 'index.html'), 'utf8');
-    const name = html.match(/assets\/index-[A-Za-z0-9_-]+\.js/)?.[0];
-    if (name) return { name, source: `${DIST_DIR}/index.html` };
-  } catch {
-    // No local build: the caller reports the check as unverified.
+    reference = buildProduction(REF);
+    console.log(`      reference: ${reference.source} — ${reference.name}`);
+    return reference;
+  } catch (error) {
+    const why = String(error?.stderr || error?.message || error).split('\n')[0];
+    console.log(`      reference: could not build ${REF} — ${why}`);
+    return null;
   }
-  return null;
 }
 
 // ---------------------------------------------------------------- page + bundle
@@ -185,7 +280,7 @@ async function checkBundle(target, pageBody) {
   if (!expected) {
     skip(
       'host serves the current build',
-      `cannot tell: no ${DIST_DIR}/index.html and no EXPECTED_BUNDLE — run "npm run build" or set EXPECTED_BUNDLE`,
+      `cannot tell: no production build of ${REF} could be made — see the reference line above, or set EXPECTED_BUNDLE / DIST_DIR`,
     );
   } else {
     verdict.expected = expected.name;
@@ -201,9 +296,9 @@ async function checkBundle(target, pageBody) {
 
     // The hash is content-derived, so an up-to-date name must also match byte
     // for byte; this catches a rebuilt bundle published under an old name.
-    if (servedBytes) {
+    if (servedBytes && expected.dir) {
       try {
-        const local = await readFile(path.join(DIST_DIR, expected.name));
+        const local = await readFile(path.join(expected.dir, expected.name));
         const hash = (buf) => createHash('sha256').update(buf).digest('hex');
         const localHash = hash(local);
         const servedHash = hash(servedBytes);

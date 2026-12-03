@@ -537,8 +537,8 @@ Before opening the game, confirm `/api/status` answers 200 with `"status":"onlin
 Or let the script do it: it checks the page and bundle, every `/api/status` field above, then opens a real WebSocket, joins, and re-checks that the roster counted the human and retired a bot:
 
 ```bash
-npm run build                       # freshness baseline
 npm run verify:live                 # the whole deployment: Pages + Render + the Beta link
+npm run verify:live -- --ref=<commit>                             # check the hosts against another commit
 npm run verify:live -- https://your-app.onrender.com              # one origin, full server
 npm run verify:live -- https://<user>.github.io/<repo> --static   # one origin, no game server
 ```
@@ -551,7 +551,7 @@ With no URL it checks the shipped deployment in one pass, so a stale host fails 
 
 Override the hosts with `PAGES_URL` / `RENDER_URL` / `BETA_URL`. Expect `ALL CHECKS PASSED` and exit code 0 (it exits 1 on any failure, so it works as a post-deploy gate); a multi-host run also prints a bundle summary that marks a diverging host `STALE` next to the bundle it should be serving.
 
-The bundle check is a staleness gate: the host's HTML must name the same `assets/index-<hash>.js` your build just produced, and the served bytes must hash to the same sha256. Build first so `dist/index.html` supplies the expectation, or pass it explicitly with `EXPECTED_BUNDLE=assets/index-<hash>.js` (e.g. when checking from a machine without a build) — a mismatch fails with both bundle names, which is how an old Render or Pages deploy shows up instead of a silent pass. `--static` skips `/api/status` and the WebSocket for Pages, which has no backend.
+The bundle check is a staleness gate, and it builds its own baseline: both hosts publish a **production** build (`npm run build:prod` is what the Pages workflow and `render.yaml` run), so the script builds a production bundle of the commit under test into a temporary directory and compares against that — the host's HTML must name the same `assets/index-<hash>.js`, and the served bytes must hash to the same sha256. There is no need to build first, and a dev-mode `dist/` in your checkout is deliberately ignored: its hashes could never match a production deploy, which used to mark every host stale. `--ref=<commit>` (or `VERIFY_REF`) checks the hosts against a commit other than `HEAD` — useful while a deploy is rolling out — and `EXPECTED_BUNDLE=assets/index-<hash>.js` or `DIST_DIR=<build dir>` uses a build you supply instead of compiling one, e.g. on a machine without the toolchain. A mismatch fails with both bundle names and hashes, which is how an old Render or Pages deploy shows up instead of a silent pass. `--static` skips `/api/status` and the WebSocket for Pages, which has no backend.
 
 A cold instance (free plan, or the first request after a deploy) can take ~1 minute to wake; set `WARMUP_MS=180000` for a slower one.
 
