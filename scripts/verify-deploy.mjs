@@ -21,16 +21,15 @@
 // Freshness: a host is stale when its HTML names a different bundle than the
 // commit under test builds. Both hosts publish a *production* build (render.yaml
 // and the Pages workflow run `npm run build:prod`), so the reference is a
-// production build too — this script builds one from the checkout into a
-// throwaway directory (`--ref=<commit>` or VERIFY_REF picks another commit,
-// default HEAD). Comparing against whatever `dist/` happens to hold was the old
-// behaviour, and a dev-mode build there can never hash-match either host, so
-// every run reported both stale. EXPECTED_BUNDLE (a name) or DIST_DIR (a ready
-// build) still override the build, e.g. from a machine without the toolchain. A
-// same-named bundle is also compared byte for byte against the reference file.
-// When no reference can be produced the run reports "freshness not verified"
-// instead of silently passing, and every diverging host is listed as STALE in
-// the summary with a non-zero exit.
+// production build of that commit — archived out of git and built in a scratch
+// directory, so neither an uncommitted edit nor a dev-mode `dist/` can move the
+// baseline. `--ref=<commit>` or VERIFY_REF picks another commit, default HEAD.
+// DIST_DIR (a build you already made) or EXPECTED_BUNDLE (just a name) replace
+// the reference, e.g. on a machine without the toolchain. A same-named bundle is
+// also compared byte for byte against the reference file. A reference that
+// cannot be produced is reported as "freshness not verified"; a broken DIST_DIR
+// is a configuration mistake and fails instead, and every diverging host is
+// listed as STALE in the summary with a non-zero exit.
 //
 // Uses the `ws` package out of the repo so it runs with no extra install.
 import { createHash } from 'node:crypto';
@@ -53,7 +52,25 @@ const DEFAULT_BETA = `${DEFAULTS.render}/?mode=beta&server=wss%3A%2F%2Fmultiplay
 const cli = process.argv.slice(2);
 const STATIC_ONLY = cli.includes('--static');
 const CHECK_ALL = cli.includes('--all');
+const USAGE = [
+  'usage: verify-deploy.mjs [--all] [--static] [--ref=<commit>] [<origin-url>]',
+  '  hosts:           PAGES_URL / RENDER_URL / BETA_URL',
+  '  reference build: DIST_DIR=<ready build> or EXPECTED_BUNDLE=assets/index-<hash>.js',
+].join('\n');
+// Reject options this script does not have before they become a URL: `--ref 123`
+// or a typo would otherwise be fetched as an origin and fail as a network error.
+function usageError(message) {
+  console.error(`${message}\n${USAGE}`);
+  process.exit(2);
+}
+for (const arg of cli) {
+  if (arg === '--ref') usageError('--ref needs its commit in the same argument');
+  if (arg.startsWith('--') && arg !== '--all' && arg !== '--static' && !arg.startsWith('--ref=')) {
+    usageError(`unknown option ${arg}`);
+  }
+}
 const positional = cli.filter((arg) => !arg.startsWith('-'));
+if (positional.length > 1) usageError(`one origin at a time (got ${positional.join(' ')})`);
 
 const WARMUP_MS = Number(process.env.WARMUP_MS) || 120000; // free tier can take ~1 min to wake
 // render.yaml sets SERVER_BOT_COUNT=12, and a human replaces a bot on their own
@@ -66,9 +83,11 @@ const CHECK_TEAM = 'blue';
 // A caller-supplied build (`DIST_DIR`), and the commit whose production build
 // is the freshness reference (`--ref=<commit>` or VERIFY_REF, default HEAD).
 const DIST_DIR = process.env.DIST_DIR || null;
-const REF = (cli.find((arg) => arg.startsWith('--ref='))?.slice('--ref='.length)
-  || process.env.VERIFY_REF
-  || 'HEAD').trim();
+const REF_ARG = cli.find((arg) => arg.startsWith('--ref='))?.slice('--ref='.length) || process.env.VERIFY_REF || '';
+// A caller-named commit that does not exist is a mistake to report, not an
+// environment to skip: only the default HEAD may fall back to "not verified".
+const REF_EXPLICIT = Boolean(REF_ARG.trim());
+const REF = REF_ARG.trim() || 'HEAD';
 const ROOT = process.cwd();
 
 const results = [];
@@ -120,10 +139,17 @@ async function get(url, pathname = '') {
 // ------------------------------------------------------- freshness reference
 // `assets/index-<hash>.js` is the entry Vite emits into index.html, and the hash
 // follows the client's bytes, so a different name on the host means the deploy
-// predates the build. The reference is a production build (what both hosts
-// publish) of REF, cached for the run.
+// predates the build. The reference is a production build of REF, resolved once
+// per run: an override, or the commit's own tree archived out of git.
 let reference = null;
-const referenceDirs = [];
+/** Why there is no reference, and whether that is the caller's mistake. */
+let referenceError = null;
+/** The scratch checkout + build, removed on exit. */
+let referenceDir = null;
+
+function bundleIn(html) {
+  return html.match(/assets\/index-[A-Za-z0-9_-]+\.js/)?.[0] ?? null;
+}
 
 function gitBinary() {
   if (process.env.GIT) return process.env.GIT;
@@ -131,7 +157,7 @@ function gitBinary() {
   return existsSync(bundled) ? bundled : 'git';
 }
 
-/** Build the client the way the hosts build it, into a throwaway directory. */
+/** Build REF's committed tree the way the hosts build it, into a scratch dir. */
 function buildProduction(ref) {
   const git = gitBinary();
   const runGit = (...args) => execFileSync(git, args, {
@@ -142,50 +168,38 @@ function buildProduction(ref) {
   try {
     sha = runGit('rev-parse', '--verify', `${ref}^{commit}`);
   } catch {
-    throw new Error(`cannot resolve ${ref} to a commit (is git available?)`);
-  }
-  const head = (() => { try { return runGit('rev-parse', '--verify', 'HEAD'); } catch { return null; } })();
-  // Tracked changes only: an untracked scratch file does not enter the bundle.
-  const dirty = sha === head && (() => { try { return runGit('status', '--porcelain', '--untracked-files=no').length > 0; } catch { return false; } })();
-
-  const tmp = mkdtempSync(path.join(os.tmpdir(), 'voxel-verify-'));
-  referenceDirs.push(tmp);
-
-  // Another commit is built from its own tree, so the reference is the commit
-  // and not whatever the working directory happens to contain.
-  let src = ROOT;
-  if (sha !== head) {
-    src = path.join(tmp, 'src');
-    mkdirSync(src, { recursive: true });
-    execFileSync('bash', ['-c', `${JSON.stringify(git)} archive ${JSON.stringify(sha)} | tar -x -C ${JSON.stringify(src)}`], {
-      cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    symlinkSync(path.join(ROOT, 'node_modules'), path.join(src, 'node_modules'), 'dir');
+    throw Object.assign(new Error(`cannot resolve ${ref} to a commit`), { badRef: true });
   }
 
-  const outDir = path.join(tmp, 'dist');
+  referenceDir = mkdtempSync(path.join(os.tmpdir(), 'voxel-verify-'));
+  const src = path.join(referenceDir, 'src');
+  mkdirSync(src, { recursive: true });
+  // The commit's tree, never the checkout: an uncommitted edit must not move the
+  // baseline an operator is comparing the hosts against (DIST_DIR is for that).
+  execFileSync('bash', ['-c', `${JSON.stringify(git)} archive ${JSON.stringify(sha)} | tar -x -C ${JSON.stringify(src)}`], {
+    cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  symlinkSync(path.join(ROOT, 'node_modules'), path.join(src, 'node_modules'), 'dir');
+
+  const outDir = path.join(referenceDir, 'dist');
   const vite = path.join(ROOT, 'node_modules', '.bin', 'vite');
   execFileSync(vite, ['build', '--outDir', outDir, '--emptyOutDir'], {
     cwd: src, env: { ...process.env, NODE_ENV: 'production' }, stdio: ['ignore', 'pipe', 'pipe'],
   });
 
-  const html = readFileSync(path.join(outDir, 'index.html'), 'utf8');
-  const name = html.match(/assets\/index-[A-Za-z0-9_-]+\.js/)?.[0];
+  const name = bundleIn(readFileSync(path.join(outDir, 'index.html'), 'utf8'));
   if (!name) throw new Error('the production build emitted no assets/index-*.js');
-
-  const label = `production build of ${sha.slice(0, 7)}${dirty ? ' (declares uncommitted changes)' : ''}`;
-  return { name, dir: outDir, source: label };
+  return { name, dir: outDir, source: `production build of ${sha.slice(0, 7)}` };
 }
 
 process.on('exit', () => {
-  for (const dir of referenceDirs) {
-    try { rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ }
-  }
+  if (!referenceDir) return;
+  try { rmSync(referenceDir, { recursive: true, force: true }); } catch { /* best effort */ }
 });
 
-/** The bundle this repo builds for REF: an override, a ready build, or a build. */
-async function expectedBundle() {
-  if (reference) return reference;
+/** The bundle this repo builds for REF: an override, or a production build. */
+async function resolveReference() {
+  if (reference || referenceError) return reference;
 
   const explicit = (process.env.EXPECTED_BUNDLE || '').trim().replace(/^\.?\//, '');
   if (explicit) {
@@ -198,14 +212,21 @@ async function expectedBundle() {
   }
 
   if (DIST_DIR) {
+    let name = null;
     try {
-      const html = await readFile(path.join(DIST_DIR, 'index.html'), 'utf8');
-      const name = html.match(/assets\/index-[A-Za-z0-9_-]+\.js/)?.[0];
-      if (name) return (reference = { name, dir: DIST_DIR, source: `${DIST_DIR}/index.html` });
-      console.log(`      reference: ${DIST_DIR}/index.html names no assets/index-*.js, building instead`);
-    } catch {
-      console.log(`      reference: no build in ${DIST_DIR}, building instead`);
+      name = bundleIn(await readFile(path.join(DIST_DIR, 'index.html'), 'utf8'));
+    } catch { /* reported below */ }
+    if (!name) {
+      // An explicit override that cannot be read is the caller's mistake, and
+      // building something else instead would check a baseline nobody asked for.
+      referenceError = {
+        hard: true,
+        reason: `DIST_DIR=${DIST_DIR} has no index.html naming assets/index-*.js — fix it, or set EXPECTED_BUNDLE`,
+      };
+      console.log(`      reference: ${referenceError.reason}`);
+      return null;
     }
+    return (reference = { name, dir: DIST_DIR, source: `${DIST_DIR}/index.html` });
   }
 
   try {
@@ -214,7 +235,12 @@ async function expectedBundle() {
     return reference;
   } catch (error) {
     const why = String(error?.stderr || error?.message || error).split('\n')[0];
-    console.log(`      reference: could not build ${REF} — ${why}`);
+    referenceError = {
+      hard: Boolean(error?.badRef) && REF_EXPLICIT,
+      reason: `no production build of ${REF} could be made (${why})`
+        + (REF_EXPLICIT ? '' : ' — set EXPECTED_BUNDLE or DIST_DIR to supply one'),
+    };
+    console.log(`      reference: ${referenceError.reason}`);
     return null;
   }
 }
@@ -246,7 +272,7 @@ async function checkPage(target) {
 // current build (name, then sha256). Records the verdict for the summary table.
 async function checkBundle(target, pageBody) {
   console.log('\nbundle freshness');
-  const served = pageBody?.match(/assets\/index-[A-Za-z0-9_-]+\.js/)?.[0] ?? null;
+  const served = pageBody ? bundleIn(pageBody) : null;
   const verdict = { target, served, expected: null, stale: null };
   targets.push(verdict);
 
@@ -276,12 +302,11 @@ async function checkBundle(target, pageBody) {
     fail('bundle downloads', error?.message || String(error));
   }
 
-  const expected = await expectedBundle();
+  const expected = await resolveReference();
   if (!expected) {
-    skip(
-      'host serves the current build',
-      `cannot tell: no production build of ${REF} could be made — see the reference line above, or set EXPECTED_BUNDLE / DIST_DIR`,
-    );
+    const detail = `cannot tell: ${referenceError.reason}`;
+    if (referenceError.hard) fail('host serves the current build', detail);
+    else skip('host serves the current build', detail);
   } else {
     verdict.expected = expected.name;
     verdict.stale = served !== expected.name;
@@ -627,6 +652,9 @@ async function checkBeta(betaUrl) {
 
 // ---------------------------------------------------------------------- plan
 const explicit = normalize(positional[0] || process.env.TARGET);
+if (explicit && !/^https?:\/\//i.test(explicit)) {
+  usageError(`not an http(s) origin: ${explicit}`);
+}
 const plan = [];
 let betaUrl = process.env.BETA_URL ? normalize(process.env.BETA_URL) : null;
 if (CHECK_ALL || !explicit) {
