@@ -3994,7 +3994,11 @@ export class Game {
       batch = { mesh, used: 0 };
       this.botPartBatches.set(kind, batch);
     }
-    const part = new THREE.Object3D();
+    // The part is drawn by the batch, never by the camera: a layer the camera
+    // does not see keeps its Mesh, so a ragdoll clone still has real geometry
+    // to hang limbs on (ragdolls put their clones back on layer 0).
+    const part = new THREE.Mesh(batch.mesh.geometry, batch.mesh.material);
+    part.layers.set(1);
     part.userData.botPartKind = kind;
     return part;
   }

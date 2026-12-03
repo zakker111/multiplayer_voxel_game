@@ -86,9 +86,12 @@ export class RagdollSystem {
     if (this.items.length >= MAX_RAGDOLLS) this.remove(0);
 
     const group = source.clone(true) as THREE.Group;
-    // Floating name tags and speech sprites stay with the living.
+    // Floating name tags and speech sprites stay with the living. The living
+    // body's parts sit on a layer the camera skips (its instanced batch draws
+    // them instead), so the corpse puts its own copies back on the camera layer.
     group.traverse((object) => {
       if ((object as THREE.Sprite).isSprite) object.visible = false;
+      else if ((object as THREE.Mesh).isMesh) object.layers.set(0);
     });
 
     const joints = this.hangLimbs(group);
