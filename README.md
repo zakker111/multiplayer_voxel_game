@@ -179,6 +179,9 @@ captures, kicks and bans — the file a host needs to see who played from where.
      [DEPLOYMENT.md](DEPLOYMENT.md) → Option 0.
    - **Tunnel**: `cloudflared tunnel --url http://localhost:3000` (or `ssh -R`,
      Tailscale) and share the generated URL — good for a quick game with a friend.
+     That hostname changes on every tunnel restart, so share the stable link
+     instead: the Pages site's `links.html`, which always names the current
+     server (see DEPLOYMENT.md → a link that survives the hostname change).
 
 **Ports to open — one TCP port, nothing else.** The game page, every `/api` call
 and the game WebSocket all live on the server's single `port` (default 3000; this

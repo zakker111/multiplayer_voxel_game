@@ -33,6 +33,7 @@
     "rotate:logs": "node scripts/rotate-logs.mjs",
     "who": "node scripts/who.mjs",
     "tunnel:url": "node scripts/tunnel-url.mjs",
+    "links:refresh": "node scripts/refresh-links.mjs",
     "ddns": "node scripts/ddns.mjs",
     "dashboard": "node scripts/dashboard.mjs",
     "deploy": "node scripts/deploy.mjs"

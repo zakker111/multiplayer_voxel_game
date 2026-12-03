@@ -1,3 +1,6 @@
 [
-  { "name": "Public server", "url": "http://84.249.14.158:3333" }
+  {
+    "name": "Public server",
+    "url": "wss://leasing-douglas-brush-indices.trycloudflare.com"
+  }
 ]

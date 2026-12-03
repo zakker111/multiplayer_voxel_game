@@ -50,6 +50,9 @@ jobs:
           # The lobby fetches this relative to the page; without it the published
           # list is always empty and its "servers found" hint names a 404.
           cp dist/servers.json pages-dist/servers.json
+          # The stable play link: it reads servers.json and shows the current
+          # tunnel hostname with one Play button.
+          cp dist/links.html pages-dist/links.html
           touch pages-dist/.nojekyll
 
       - name: Upload artifact

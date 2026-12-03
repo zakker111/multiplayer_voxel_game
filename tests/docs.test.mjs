@@ -266,3 +266,45 @@ test('a muzzle flash reuses one shared light instead of adding one per shot', ()
   assert.match(game, /const MAX_MUZZLE_FLASHES = \d+;/, 'the flash list needs a cap');
   assert.match(body, /MAX_MUZZLE_FLASHES/, 'createMuzzleFlash must enforce that cap');
 });
+
+// A quick tunnel's hostname changes on every cloudflared restart, so a chat
+// message or bookmark with the hostname baked in dies with the tunnel. The
+// address players keep is the Pages site, which reads the advertised server
+// list; this script is what keeps that list pointing at the live tunnel.
+test('refresh-links advertises the newest tunnel in the served server list', async () => {
+  const { latestTunnelUrl, serverUrlOf, serverListJson, playLink } = await import('../scripts/refresh-links.mjs');
+  const log = [
+    'INF https://older-words.trycloudflare.com is up',
+    'INF https://newest-words.trycloudflare.com is up',
+  ].join('\n');
+  assert.equal(latestTunnelUrl(log), 'https://newest-words.trycloudflare.com',
+    'the last hostname in the log is the live one');
+  assert.equal(latestTunnelUrl('no tunnel here'), null);
+  assert.equal(serverUrlOf('https://newest-words.trycloudflare.com'), 'wss://newest-words.trycloudflare.com',
+    'the lobby needs a websocket URL, not the tunnel page URL');
+  assert.deepEqual(JSON.parse(serverListJson('wss://newest-words.trycloudflare.com')), [
+    { name: 'Public server', url: 'wss://newest-words.trycloudflare.com' },
+  ]);
+  assert.equal(
+    playLink('https://owner.github.io/game/', 'wss://newest-words.trycloudflare.com'),
+    'https://owner.github.io/game/?mode=online&server=wss%3A%2F%2Fnewest-words.trycloudflare.com',
+  );
+});
+
+test('the Pages build ships the stable link page and the advertised server list', () => {
+  const workflow = read('.github/workflows/deploy-pages.yml');
+  assert.match(workflow, /pages-dist\/servers\.json/, 'Pages must publish the advertised server list');
+  assert.match(workflow, /pages-dist\/links\.html/, 'Pages must publish the stable link page');
+
+  const page = read('public/links.html');
+  assert.match(page, /new URL\('servers\.json', document\.baseURI\)/, 'the page must read the list relative to itself');
+  assert.match(page, /\?mode=online&server=/, 'the page must build a join link for the current server');
+
+  // The Pages site is https:, so a plain http:// entry is blocked as mixed
+  // content before CORS or an origin check can run. Advertise wss:// only.
+  const advertised = JSON.parse(read('public/servers.json'));
+  assert.ok(Array.isArray(advertised) && advertised.length > 0, 'servers.json must advertise the public server');
+  for (const entry of advertised) {
+    assert.match(entry.url, /^wss:\/\//, `${entry.url} must be wss:// to be reachable from the https lobby`);
+  }
+});

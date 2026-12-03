@@ -246,6 +246,31 @@ grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' ~/voxel-fps/logs/tunnel.log | 
 grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' ~/voxel-fps/logs/tunnel-dev.log | tail -1  # dev
 ```
 
+**A link that survives the hostname change.** A shared `?server=wss://…` URL
+(and any bookmark) goes stale as soon as `cloudflared` restarts. The lobby
+already reads `public/servers.json` from its own origin and probes every entry,
+and the Pages build publishes that file, so the stable address is the Pages site
+itself:
+
+- `https://<owner>.github.io/<repo>/` — the lobby lists the live public server,
+- `https://<owner>.github.io/<repo>/links.html` — one **Play now** button that
+  prints the current hostname.
+
+`scripts/refresh-links.mjs` keeps the list current. It reads the newest URL from
+the public tunnel log, requires it to answer `/api/health`, and waits until the
+same hostname has held for a whole timer interval (so a tunnel flapping through
+a network drop cannot write a run of commits). Then it commits only
+`public/servers.json` and pushes `main`; the Pages build advertises it within a
+minute or two. A checkout with uncommitted changes, or with commits of its own,
+is left alone.
+
+```bash
+npm run links:refresh                 # publish if the tunnel changed
+npm run links:refresh -- --print      # the current join/link URLs
+npm run links:refresh -- --dry-run    # what it would advertise
+systemctl --user enable --now voxel-links.timer   # every two minutes, as your user
+```
+
 On the Pages build, put the public tunnel hostname (bare, no scheme) in the
 lobby's address field; or open the dev tunnel URL directly — it serves the dev
 client *same-origin*, so it needs no `ALLOWED_ORIGINS` entry, and its join

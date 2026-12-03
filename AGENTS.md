@@ -644,6 +644,18 @@ The one-click entry points (`start-server.bat` / `start-server.sh`, also
 `npm run serve`) wrap `node scripts/start-local.mjs`; the decisions behind them
 live in `scripts/launcher.mjs` and are covered by `tests/launcher.test.mjs`.
 
+### Play links that outlive the tunnel
+
+A Cloudflare quick tunnel gets a new hostname on every `cloudflared` restart, so
+a `?server=wss://…` link shared in chat dies with it. The stable address is the
+Pages site: its lobby lists every entry in `public/servers.json` and probes it,
+and `public/links.html` turns the first entry into one Play button. Neither file
+is edited by hand — `scripts/refresh-links.mjs` (`npm run links:refresh`) reads
+the newest URL from the public tunnel log, requires `/api/health`, waits out a
+flapping hostname (same URL on two timer runs), then commits only that file and
+pushes `main`; `voxel-links.timer` runs it every two minutes. Never bake a tunnel
+hostname into a doc, a chat answer or a bookmark.
+
 ### One-click launcher (`scripts/start-local.mjs`) and the headless server
 
 ```bash
