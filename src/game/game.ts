@@ -90,6 +90,11 @@ const KILLFEED_SECONDS = 8;
 const MUZZLE_FLASH_SECONDS = 0.07;
 const MUZZLE_LIGHT_INTENSITY = 5;
 const MAX_MUZZLE_FLASHES = 32;
+/** Bot bodies per part-kind batch: online 24 players, dev 30 bots, plus the
+ *  local body and a reconnect in flight. */
+const MAX_BOT_PART_INSTANCES = 96;
+/** A batch cannot skip one instance, so a hidden part is shrunk away. */
+const HIDDEN_INSTANCE_MATRIX = new THREE.Matrix4().makeScale(0, 0, 0);
 /** Paint burned off a destroyed vehicle or build. Dark enough to read as
  *  charcoal, light enough that the facets still catch the light. */
 const WRECK_CHAR_COLOR = 0x57514a;
@@ -425,12 +430,12 @@ interface Bot {
   reloadTimer: number;
   aimPitch: number;
   bodyParts?: {
-    head: THREE.Mesh;
-    helmet: THREE.Mesh;
-    leftArm: THREE.Mesh;
-    rightArm: THREE.Mesh;
-    leftLeg: THREE.Mesh;
-    rightLeg: THREE.Mesh;
+    head: THREE.Object3D;
+    helmet: THREE.Object3D;
+    leftArm: THREE.Object3D;
+    rightArm: THREE.Object3D;
+    leftLeg: THREE.Object3D;
+    rightLeg: THREE.Object3D;
     weaponGroup: THREE.Group;
     spadeGroup: THREE.Group;
     blockGroup: THREE.Group;
@@ -702,6 +707,10 @@ export class Game {
   muzzleFlash: THREE.PointLight;
   /** Seconds of glow left on that shared light. */
   private muzzleLightLife: number = 0;
+  /** One instanced draw per body-part kind, shared by every bot mesh. */
+  private botPartBatches = new Map<string, { mesh: THREE.InstancedMesh; used: number }>();
+  /** Every part object of every live bot mesh, baked into those batches. */
+  private botPartSources: Array<{ group: THREE.Group; entries: Array<{ object: THREE.Object3D; kind: string }> }> = [];
   muzzleTimer: number = 0;
   hitMarkerTimer: number = 0;
   // Feedback layer
@@ -3963,83 +3972,131 @@ export class Game {
     }
   }
 
+  /**
+   * One placeholder for a moving body part, drawn by a shared instanced batch.
+   *
+   * A bot used to build a `THREE.Mesh` of its own for every body part and
+   * every weapon piece — about 16 boxes of a dozen triangles each. At 24 bots
+   * that was 349 of the frame's 622 draw calls, almost all of it per-draw cost.
+   * The placeholder keeps every position, rotation and visibility flag the
+   * animations already set, but the batch draws them all with one call.
+   */
+  private botPart(kind: string, geometry: () => THREE.BufferGeometry, material: () => THREE.Material): THREE.Object3D {
+    let batch = this.botPartBatches.get(kind);
+    if (!batch) {
+      const mesh = new THREE.InstancedMesh(geometry(), material(), MAX_BOT_PART_INSTANCES);
+      mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      // Parts of one kind are spread over the whole arena, so a single batch
+      // bounds cannot cull; the world's own per-region culling still runs.
+      mesh.frustumCulled = false;
+      mesh.count = 0;
+      this.scene.add(mesh);
+      batch = { mesh, used: 0 };
+      this.botPartBatches.set(kind, batch);
+    }
+    const part = new THREE.Object3D();
+    part.userData.botPartKind = kind;
+    return part;
+  }
+
+  /** Visible through its own parents, up to the bot mesh it belongs to. */
+  private partVisible(object: THREE.Object3D): boolean {
+    if (!object.visible) return false;
+    let node: THREE.Object3D | null = object.parent;
+    while (node && !node.userData.botMeshRoot) {
+      if (!node.visible) return false;
+      node = node.parent;
+    }
+    return node !== null;
+  }
+
+  /**
+   * Bake every bot mesh's parts into the shared instanced batches.
+   *
+   * A batch cannot skip one instance, so a hidden part is written with a
+   * zero-scale matrix instead. A mesh that has left the scene loses its parent,
+   * which is checked here rather than remembered at every removal site.
+   */
+  private syncBotPartBatches(): void {
+    for (const batch of this.botPartBatches.values()) {
+      batch.used = 0;
+      batch.mesh.instanceMatrix.clearUpdateRanges();
+    }
+    for (let i = this.botPartSources.length - 1; i >= 0; i--) {
+      const source = this.botPartSources[i];
+      if (!source.group.parent) {
+        this.botPartSources.splice(i, 1);
+        continue;
+      }
+      if (!source.group.visible) continue;
+      source.group.updateMatrixWorld(true);
+      for (const { object, kind } of source.entries) {
+        const batch = this.botPartBatches.get(kind);
+        if (!batch || batch.used >= MAX_BOT_PART_INSTANCES) continue;
+        batch.mesh.setMatrixAt(batch.used++, this.partVisible(object) ? object.matrixWorld : HIDDEN_INSTANCE_MATRIX);
+      }
+    }
+    for (const batch of this.botPartBatches.values()) {
+      batch.mesh.count = batch.used;
+      // Upload only the slots this frame wrote; the tail holds stale matrices.
+      batch.mesh.instanceMatrix.addUpdateRange(0, batch.used * 16);
+      batch.mesh.instanceMatrix.needsUpdate = true;
+    }
+  }
+
   private createBotMesh(team: Team, weaponType: 'rifle' | 'smg' = 'rifle'): {
     group: THREE.Group;
     parts: NonNullable<Bot['bodyParts']>;
   } {
     const colors = TEAM_COLORS[team];
     const group = new THREE.Group();
+    group.userData.botMeshRoot = true;
 
     // Body (torso)
-    const body = new THREE.Mesh(
-      new THREE.BoxGeometry(0.6, 0.8, 0.4),
-      new THREE.MeshLambertMaterial({ color: colors.body })
-    );
+    const body = this.botPart(`body-${team}`, () => new THREE.BoxGeometry(0.6, 0.8, 0.4), () => new THREE.MeshLambertMaterial({ color: colors.body }));
     body.position.y = 1.1;
     group.add(body);
 
     // Head
-    const head = new THREE.Mesh(
-      new THREE.BoxGeometry(0.4, 0.4, 0.4),
-      new THREE.MeshLambertMaterial({ color: 0xffdbac })
-    );
+    const head = this.botPart('head', () => new THREE.BoxGeometry(0.4, 0.4, 0.4), () => new THREE.MeshLambertMaterial({ color: 0xffdbac }));
     head.position.y = 1.8;
     group.add(head);
 
     // Tactical Eyes / Goggles facing forward along -Z
-    const eyeGeo = new THREE.BoxGeometry(0.08, 0.05, 0.03);
-    const eyeMat = new THREE.MeshLambertMaterial({ color: 0x111111 });
-    const leftEye = new THREE.Mesh(eyeGeo, eyeMat);
+    const eye = () => this.botPart('eye', () => new THREE.BoxGeometry(0.08, 0.05, 0.03), () => new THREE.MeshLambertMaterial({ color: 0x111111 }));
+    const leftEye = eye();
     leftEye.position.set(-0.09, 0.03, -0.205);
     head.add(leftEye);
-    const rightEye = new THREE.Mesh(eyeGeo, eyeMat);
+    const rightEye = eye();
     rightEye.position.set(0.09, 0.03, -0.205);
     head.add(rightEye);
 
     // Helmet with forward visor brim extending along -Z
-    const helmet = new THREE.Mesh(
-      new THREE.BoxGeometry(0.46, 0.2, 0.46),
-      new THREE.MeshLambertMaterial({ color: colors.accent })
-    );
+    const helmet = this.botPart(`helmet-${team}`, () => new THREE.BoxGeometry(0.46, 0.2, 0.46), () => new THREE.MeshLambertMaterial({ color: colors.accent }));
     helmet.position.y = 2.05;
     group.add(helmet);
 
-    const brim = new THREE.Mesh(
-      new THREE.BoxGeometry(0.46, 0.04, 0.1),
-      new THREE.MeshLambertMaterial({ color: colors.accent })
-    );
+    const brim = this.botPart(`brim-${team}`, () => new THREE.BoxGeometry(0.46, 0.04, 0.1), () => new THREE.MeshLambertMaterial({ color: colors.accent }));
     brim.position.set(0, -0.07, -0.26);
     helmet.add(brim);
 
     // Left arm
-    const leftArm = new THREE.Mesh(
-      new THREE.BoxGeometry(0.18, 0.6, 0.2),
-      new THREE.MeshLambertMaterial({ color: colors.body })
-    );
+    const leftArm = this.botPart(`arm-${team}`, () => new THREE.BoxGeometry(0.18, 0.6, 0.2), () => new THREE.MeshLambertMaterial({ color: colors.body }));
     leftArm.position.set(-0.4, 1.1, 0);
     group.add(leftArm);
 
     // Right arm
-    const rightArm = new THREE.Mesh(
-      new THREE.BoxGeometry(0.18, 0.6, 0.2),
-      new THREE.MeshLambertMaterial({ color: colors.body })
-    );
+    const rightArm = this.botPart(`arm-${team}`, () => new THREE.BoxGeometry(0.18, 0.6, 0.2), () => new THREE.MeshLambertMaterial({ color: colors.body }));
     rightArm.position.set(0.4, 1.1, 0);
     group.add(rightArm);
 
     // Left leg
-    const leftLeg = new THREE.Mesh(
-      new THREE.BoxGeometry(0.2, 0.6, 0.25),
-      new THREE.MeshLambertMaterial({ color: colors.legs })
-    );
+    const leftLeg = this.botPart(`leg-${team}`, () => new THREE.BoxGeometry(0.2, 0.6, 0.25), () => new THREE.MeshLambertMaterial({ color: colors.legs }));
     leftLeg.position.set(-0.15, 0.3, 0);
     group.add(leftLeg);
 
     // Right leg
-    const rightLeg = new THREE.Mesh(
-      new THREE.BoxGeometry(0.2, 0.6, 0.25),
-      new THREE.MeshLambertMaterial({ color: colors.legs })
-    );
+    const rightLeg = this.botPart(`leg-${team}`, () => new THREE.BoxGeometry(0.2, 0.6, 0.25), () => new THREE.MeshLambertMaterial({ color: colors.legs }));
     rightLeg.position.set(0.15, 0.3, 0);
     group.add(rightLeg);
 
@@ -4047,35 +4104,23 @@ export class Game {
     const weaponGroup = new THREE.Group();
     if (weaponType === 'rifle') {
       // Long wooden rifle stock
-      const stock = new THREE.Mesh(
-        new THREE.BoxGeometry(0.07, 0.12, 0.38),
-        new THREE.MeshLambertMaterial({ color: 0x7a4b28 })
-      );
+      const stock = this.botPart('rifle-stock', () => new THREE.BoxGeometry(0.07, 0.12, 0.38), () => new THREE.MeshLambertMaterial({ color: 0x7a4b28 }));
       stock.position.set(0, 0, 0.12);
       weaponGroup.add(stock);
 
       // Dark metal receiver
-      const receiver = new THREE.Mesh(
-        new THREE.BoxGeometry(0.075, 0.08, 0.26),
-        new THREE.MeshLambertMaterial({ color: 0x2e2e2e })
-      );
+      const receiver = this.botPart('rifle-receiver', () => new THREE.BoxGeometry(0.075, 0.08, 0.26), () => new THREE.MeshLambertMaterial({ color: 0x2e2e2e }));
       receiver.position.set(0, 0.02, -0.15);
       weaponGroup.add(receiver);
 
       // Long cylindrical rifle barrel
-      const barrel = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.018, 0.018, 0.52, 8),
-        new THREE.MeshLambertMaterial({ color: 0x161616 })
-      );
+      const barrel = this.botPart('rifle-barrel', () => new THREE.CylinderGeometry(0.018, 0.018, 0.52, 8), () => new THREE.MeshLambertMaterial({ color: 0x161616 }));
       barrel.rotation.x = Math.PI / 2;
       barrel.position.set(0, 0.03, -0.45);
       weaponGroup.add(barrel);
 
       // Front iron sight
-      const sight = new THREE.Mesh(
-        new THREE.BoxGeometry(0.015, 0.03, 0.02),
-        new THREE.MeshLambertMaterial({ color: 0x111111 })
-      );
+      const sight = this.botPart('rifle-sight', () => new THREE.BoxGeometry(0.015, 0.03, 0.02), () => new THREE.MeshLambertMaterial({ color: 0x111111 }));
       sight.position.set(0, 0.06, -0.65);
       weaponGroup.add(sight);
 
@@ -4092,34 +4137,22 @@ export class Game {
       weaponGroup.add(botEjection);
     } else {
       // SMG: Compact receiver
-      const bodySmg = new THREE.Mesh(
-        new THREE.BoxGeometry(0.08, 0.1, 0.32),
-        new THREE.MeshLambertMaterial({ color: 0x252525 })
-      );
+      const bodySmg = this.botPart('smg-body', () => new THREE.BoxGeometry(0.08, 0.1, 0.32), () => new THREE.MeshLambertMaterial({ color: 0x252525 }));
       bodySmg.position.set(0, 0, -0.08);
       weaponGroup.add(bodySmg);
 
       // Distinctive drum magazine
-      const drum = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.075, 0.075, 0.08, 12),
-        new THREE.MeshLambertMaterial({ color: 0x141414 })
-      );
+      const drum = this.botPart('smg-drum', () => new THREE.CylinderGeometry(0.075, 0.075, 0.08, 12), () => new THREE.MeshLambertMaterial({ color: 0x141414 }));
       drum.position.set(0, -0.09, -0.06);
       weaponGroup.add(drum);
 
       // Tactical front foregrip
-      const grip = new THREE.Mesh(
-        new THREE.BoxGeometry(0.035, 0.11, 0.035),
-        new THREE.MeshLambertMaterial({ color: 0x181818 })
-      );
+      const grip = this.botPart('smg-grip', () => new THREE.BoxGeometry(0.035, 0.11, 0.035), () => new THREE.MeshLambertMaterial({ color: 0x181818 }));
       grip.position.set(0, -0.08, -0.22);
       weaponGroup.add(grip);
 
       // Short barrel shroud
-      const barrel = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.028, 0.028, 0.22, 8),
-        new THREE.MeshLambertMaterial({ color: 0x111111 })
-      );
+      const barrel = this.botPart('smg-barrel', () => new THREE.CylinderGeometry(0.028, 0.028, 0.22, 8), () => new THREE.MeshLambertMaterial({ color: 0x111111 }));
       barrel.rotation.x = Math.PI / 2;
       barrel.position.set(0, 0.02, -0.32);
       weaponGroup.add(barrel);
@@ -4142,17 +4175,11 @@ export class Game {
 
     // Spade tool (shown during trench digging)
     const spadeGroup = new THREE.Group();
-    const spadeHandle = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.02, 0.02, 0.65, 8),
-      new THREE.MeshLambertMaterial({ color: 0x8b5a2b })
-    );
+    const spadeHandle = this.botPart('spade-handle', () => new THREE.CylinderGeometry(0.02, 0.02, 0.65, 8), () => new THREE.MeshLambertMaterial({ color: 0x8b5a2b }));
     spadeHandle.rotation.x = Math.PI / 3;
     spadeGroup.add(spadeHandle);
 
-    const spadeBlade = new THREE.Mesh(
-      new THREE.BoxGeometry(0.18, 0.02, 0.22),
-      new THREE.MeshLambertMaterial({ color: 0x888888 })
-    );
+    const spadeBlade = this.botPart('spade-blade', () => new THREE.BoxGeometry(0.18, 0.02, 0.22), () => new THREE.MeshLambertMaterial({ color: 0x888888 }));
     spadeBlade.position.set(0, -0.25, -0.22);
     spadeGroup.add(spadeBlade);
     spadeGroup.position.set(0.4, 1.1, -0.1);
@@ -4161,10 +4188,7 @@ export class Game {
 
     // Block mesh (shown during cover building)
     const blockGroup = new THREE.Group();
-    const miniBlock = new THREE.Mesh(
-      new THREE.BoxGeometry(0.24, 0.24, 0.24),
-      new THREE.MeshLambertMaterial({ color: 0x4a7c59 })
-    );
+    const miniBlock = this.botPart('build-block', () => new THREE.BoxGeometry(0.24, 0.24, 0.24), () => new THREE.MeshLambertMaterial({ color: 0x4a7c59 }));
     miniBlock.position.set(0, 0, -0.2);
     blockGroup.add(miniBlock);
     blockGroup.position.set(0.4, 1.1, -0.1);
@@ -4182,6 +4206,15 @@ export class Game {
       spadeGroup,
       blockGroup,
     };
+
+    // The placeholder parts draw nothing themselves: the frame bakes them into
+    // the shared instanced batches (syncBotPartBatches).
+    const entries: Array<{ object: THREE.Object3D; kind: string }> = [];
+    group.traverse((object) => {
+      const kind = object.userData.botPartKind;
+      if (typeof kind === 'string') entries.push({ object, kind });
+    });
+    this.botPartSources.push({ group, entries });
 
     return { group, parts };
   }
@@ -8167,6 +8200,8 @@ export class Game {
     // swing to a different firefight, so culling earlier hid the terrain around
     // the new view for a frame.
     this.world.cull(this.player.camera.position.x, this.player.camera.position.z, WORLD_RENDER_RADIUS);
+    // After every bot moved this frame, so the batched bodies match the camera.
+    this.syncBotPartBatches();
     this.renderer.render(this.scene, this.player.camera);
   };
 

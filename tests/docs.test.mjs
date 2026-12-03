@@ -308,3 +308,21 @@ test('the Pages build ships the stable link page and the advertised server list'
     assert.match(entry.url, /^wss:\/\//, `${entry.url} must be wss:// to be reachable from the https lobby`);
   }
 });
+
+// A bot mesh used to build a `THREE.Mesh` per body part and per weapon piece —
+// about 16 boxes of a dozen triangles each. At 24 bots that measured 349 of the
+// frame's 622 draw calls, so the bodies are baked into shared InstancedMeshes.
+test('bot bodies are drawn as instanced batches, not one mesh each', () => {
+  const game = read('src/game/game.ts');
+  const start = game.indexOf('private createBotMesh(');
+  assert.ok(start > 0, 'createBotMesh must exist');
+  const body = game.slice(start, game.indexOf('private createNameTag(', start));
+  assert.doesNotMatch(body, /new THREE\.Mesh\b/,
+    'no Mesh may be built per bot: add a botPart kind instead');
+  assert.match(body, /this\.botPart\(/, 'body parts go through the batched botPart helper');
+  assert.match(game, /const MAX_BOT_PART_INSTANCES = \d+;/, 'the batches need a cap');
+  assert.match(game, /private syncBotPartBatches\(\): void/, 'the batches need one per-frame sync');
+  assert.match(game, /this\.syncBotPartBatches\(\);\s*\n\s*this\.renderer\.render\(/,
+    'the bake must run before the frame renders');
+  assert.match(game, /HIDDEN_INSTANCE_MATRIX/, 'a hidden part must be shrunk, since a batch cannot skip one');
+});
