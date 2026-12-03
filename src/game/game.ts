@@ -1007,20 +1007,16 @@ export class Game {
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
     this.renderer.setSize(window.innerWidth, window.innerHeight);
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-    this.renderer.shadowMap.enabled = true;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    // Nothing in the arena casts a shadow (only the sun used to), so the shadow
+    // pass has always rendered an empty map; leaving it on still cost a pass and
+    // put the shadow-sampling code into every lit material.
+    this.renderer.shadowMap.enabled = false;
 
     const ambient = new THREE.AmbientLight(0xffffff, 0.6);
     this.scene.add(ambient);
 
     const sun = new THREE.DirectionalLight(0xffffff, 0.8);
     sun.position.set(30, 50, 20);
-    sun.castShadow = true;
-    sun.shadow.mapSize.set(1024, 1024);
-    sun.shadow.camera.left = -50;
-    sun.shadow.camera.right = 50;
-    sun.shadow.camera.top = 50;
-    sun.shadow.camera.bottom = -50;
     this.scene.add(sun);
 
     this.world = new VoxelWorld();

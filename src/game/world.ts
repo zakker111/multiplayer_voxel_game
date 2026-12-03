@@ -695,9 +695,16 @@ export class VoxelWorld {
       if (!solidPX) faces.push({ x, y, z, face: 0, type, durability, key: voxelKey });
       if (!solidNX) faces.push({ x, y, z, face: 1, type, durability, key: voxelKey });
       if (!solidPY) faces.push({ x, y, z, face: 2, type, durability, key: voxelKey });
-      if (!solidNY) faces.push({ x, y, z, face: 3, type, durability, key: voxelKey });
       if (!solidPZ) faces.push({ x, y, z, face: 4, type, durability, key: voxelKey });
       if (!solidNZ) faces.push({ x, y, z, face: 5, type, durability, key: voxelKey });
+      // The load-time map is a shallow shell — three layers of grass and dirt —
+      // and the stone underneath is generated only around a player who digs
+      // (ensureColumn). Until that happens the shell's lowest cell has a
+      // downward face with air under it, and no camera above the ground can
+      // ever see it: those were 409,600 of the map's 947,938 faces. A column
+      // that *has* been deepened keeps its downward faces, because those are
+      // the ceilings of a tunnel somebody dug.
+      if (!solidNY && this.fullColumns.has(`${x},${z}`)) faces.push({ x, y, z, face: 3, type, durability, key: voxelKey });
       // One number per voxel instead of an array: the faces it just pushed are
       // contiguous, so the recolour path needs only a start and a count.
       if (faces.length > first) {
@@ -879,8 +886,10 @@ export class VoxelWorld {
     mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     mesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(capacity * 3).fill(1), 3);
     mesh.instanceColor.setUsage(THREE.DynamicDrawUsage);
+    // The arena has no shadow casters, so its materials do not sample a shadow
+    // map either (renderer.shadowMap is off in game.ts).
     mesh.castShadow = false;
-    mesh.receiveShadow = true;
+    mesh.receiveShadow = false;
     // Chunks never move, so the mesh's own matrix is built once and the
     // instances carry all the geometry.
     mesh.matrixAutoUpdate = false;

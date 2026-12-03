@@ -329,3 +329,16 @@ test('bot bodies are drawn as instanced batches, not one mesh each', () => {
   assert.match(read('src/game/ragdoll.ts'), /layers\.set\(0\)/,
     'a ragdoll clone must put its meshes back on the camera layer, or corpses vanish');
 });
+
+// The load-time map is a shallow shell; only a column somebody actually dug has
+// stone beneath it. Its downward faces were 409,600 of the map's 947,938 faces
+// and no camera above the ground can see them, so they are drawn only for a
+// deepened column, where they are a tunnel's ceiling.
+test('the shallow world does not draw the underside nobody can see', () => {
+  const world = read('src/game/world.ts');
+  assert.match(world, /!solidNY && this\.fullColumns\.has\(/,
+    'downward faces belong to fully generated columns only');
+  assert.doesNotMatch(world, /if \(!solidNY\) faces\.push/,
+    'an unconditional downward face is the wasted 43% again');
+});
+
