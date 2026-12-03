@@ -449,36 +449,23 @@ export class VoxelWorld {
       return false;
     }
 
-    // A block must attach to something: either adjacent to an existing solid
-    // voxel, or resting at/below ground level. Without this check, placement
-    // into mid-air fails the support flood-fill (it starts from an empty cell),
-    // which was the bug preventing voxels from being placed.
-    const hasAdjacentSolid =
-      this.isSolid(x + 1, y, z) ||
-      this.isSolid(x - 1, y, z) ||
-      this.isSolid(x, y + 1, z) ||
-      this.isSolid(x, y - 1, z) ||
-      this.isSolid(x, y, z + 1) ||
-      this.isSolid(x, y, z - 1);
-
-    if (!hasAdjacentSolid && y > GROUND_LEVEL) {
-      return false;
-    }
-
-    // Built voxels need structural support within 12 blocks (connectivity to ground).
-    // The flood-fill must start from the *filled* cell, so temporarily mark it solid.
-    if (y > GROUND_LEVEL) {
-      const chunk = this.getOrCreateChunk(x, z);
-      const key = VoxelWorld.cellKey(x - chunk.minX, z - chunk.minZ, y + 128);
-      chunk.voxels.set(key, { type: VOXEL_BUILT, durability: VOXEL_MAX_DURABILITY, x, y, z });
-      const supported = this.hasSupport(x, y, z, 12);
-      chunk.voxels.delete(key);
-      if (!supported) {
-        return false;
-      }
-    }
-
-    return true;
+    // A block needs a path to natural ground within 12 blocks, straight down or
+    // through the build it joins. The flood-fill must start from the *filled*
+    // cell, so mark it solid for the probe and take it back out afterwards.
+    //
+    // This is the contact check as well: a cell with nothing solid beside it has
+    // no path, so a block can never be planted in mid-air to hang there forever.
+    // Testing against the global GROUND_LEVEL plane (or the column top) instead
+    // let one through above a valley, or under a roof in the same column, and
+    // nothing ever questions a block that was allowed in — it simply floated,
+    // which is the "collapse never happened" half of the old rule. The server
+    // runs exactly this probe for every placement, so the two cannot disagree.
+    const chunk = this.getOrCreateChunk(x, z);
+    const key = VoxelWorld.cellKey(x - chunk.minX, z - chunk.minZ, y + 128);
+    chunk.voxels.set(key, { type: VOXEL_BUILT, durability: VOXEL_MAX_DURABILITY, x, y, z });
+    const supported = this.hasSupport(x, y, z, 12);
+    chunk.voxels.delete(key);
+    return supported;
   }
 
   /** Damage a cell, removing it once the damage finishes it. `collapse` decides

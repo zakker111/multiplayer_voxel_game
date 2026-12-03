@@ -214,40 +214,25 @@ export class ServerWorld {
     // Position must be empty
     if (this.isSolid(x, y, z)) return false;
 
-    // A block must attach to something: adjacent solid voxel, or at/below
-    // terrain height (which includes digging into ground). Without this,
-    // mid-air placement passed validation on the server but failed the
-    // client's support flood-fill, causing builds to silently desync/fail.
-    const hasAdjacentSolid =
-      this.isSolid(x + 1, y, z) ||
-      this.isSolid(x - 1, y, z) ||
-      this.isSolid(x, y + 1, z) ||
-      this.isSolid(x, y - 1, z) ||
-      this.isSolid(x, y, z + 1) ||
-      this.isSolid(x, y, z - 1);
-
-    const columnTop = this.getGroundHeight(x, z) - 1; // topmost solid cell in column
-    const restingOnGround = y <= columnTop;
-
-    if (!hasAdjacentSolid && !restingOnGround) return false;
-
-    // Structural support: connectivity to ground within 12 blocks. The
-    // flood-fill must start from the *filled* cell, so temporarily mark it
-    // solid before checking (same logic as the client's VoxelWorld.canBuild).
-    // Write straight into the type array so this probe is NOT recorded in
-    // modifiedVoxels (late joiners must not receive phantom add+delete pairs).
-    if (y > GROUND_LEVEL) {
-      const index = this.indexOf(x, y, z);
-      if (index >= 0) {
-        const previous = this.types[index];
-        this.types[index] = VOXEL_BUILT;
-        const supported = this.hasSupport(x, y, z, 12);
-        this.types[index] = previous;
-        if (!supported) return false;
-      }
-    }
-
-    return true;
+    // Structural support: a path to natural ground within 12 blocks, straight
+    // down or through the build the cell joins. The flood-fill must start from
+    // the *filled* cell, so temporarily mark it solid before checking (same
+    // logic as the client's VoxelWorld.canBuild). Write straight into the type
+    // array so this probe is NOT recorded in modifiedVoxels (late joiners must
+    // not receive phantom add+delete pairs).
+    //
+    // This is the contact check too: with nothing solid beside it the probe has
+    // no path, so mid-air placement is refused here instead of becoming a block
+    // that floats forever. An "at or below ground" exemption used to let the
+    // client accept those and the server refuse them (or both accept a block
+    // hanging under a roof), which is the build desync players saw.
+    const index = this.indexOf(x, y, z);
+    if (index < 0) return false;
+    const previous = this.types[index];
+    this.types[index] = VOXEL_BUILT;
+    const supported = this.hasSupport(x, y, z, 12);
+    this.types[index] = previous;
+    return supported;
   }
 
   damageVoxel(x: number, y: number, z: number, damage: number): boolean {
@@ -458,7 +443,14 @@ export class ServerWorld {
         if (!this.isSolid(nx, ny, nz) || isWorkshopProtectedCell(nx, nz)) continue;
 
         checked.add(nkey);
-        queue.push({x: nx, y: ny, z: nz});
+        // Only the unsupported part comes down. Following every solid neighbour
+        // walked straight out of the collapse through the blocks that still
+        // reach the ground — and then through the terrain they stand on, so a
+        // beam whose far end lost its pillar took the near pillar and the
+        // ground with it (the client has always stopped at supported voxels).
+        if (!this.hasSupport(nx, ny, nz, 12)) {
+          queue.push({x: nx, y: ny, z: nz});
+        }
       }
     }
   }
