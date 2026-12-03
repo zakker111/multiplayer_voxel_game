@@ -63,11 +63,17 @@ test('damage recolours the faces a voxel was meshed with', () => {
   world.setVoxel(x, top + 1, z, VOXEL_STONE, 3);
   world.update(true);
 
-  const chunk = world.chunks.get(`${Math.floor(x / CHUNK_SIZE)},${Math.floor(z / CHUNK_SIZE)}`);
+  // Chunks and their cells are keyed by packed integers (see VoxelWorld): a
+  // chunk by (cx, cz) with 8192 slots apiece and a cell by its position inside
+  // the chunk, x and z in 0-15 and y offset by 128.
+  const chunkKey = (Math.floor(x / CHUNK_SIZE) + 1024) * 8192 + (Math.floor(z / CHUNK_SIZE) + 1024);
+  const chunk = world.chunks.get(chunkKey);
   assert.ok(chunk?.slot, 'the built block is meshed into the world batch');
   const batch = world.batchMeshFor(x, z);
   assert.ok(batch, 'the region batch for that chunk exists');
-  const packed = chunk.voxelIndices.get(`${x},${top + 1},${z}`);
+  const packed = chunk.voxelIndices.get(
+    (x - chunk.minX) * CHUNK_SIZE * 512 + (z - chunk.minZ) * 512 + (top + 1 + 128),
+  );
   assert.equal(typeof packed, 'number', 'a voxel maps to one packed entry, not an array');
   const first = Math.floor(packed / 8);
   const count = (packed % 8) + 1;

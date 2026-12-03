@@ -53,20 +53,21 @@ interface ChunkSlot {
 }
 
 interface Chunk {
-  voxels: Map<string, VoxelData>; // Local voxel storage for this chunk
+  /** Chunk-local cell key (see `cellKey`) -> the cell. An integer key instead
+   *  of an `"x,y,z"` string: collision, raycasts and the remesh do 150k+ of
+   *  these a second, and building two strings per lookup was the single
+   *  largest piece of the client's per-frame JavaScript. */
+  voxels: Map<number, VoxelData>;
   dirty: boolean;
   minX: number;
   maxX: number;
   minZ: number;
   maxZ: number;
-  /** Occupancy for one rebuild, kept per chunk so a remesh refills the same
-   *  hash table instead of allocating another 10k-entry Set. */
-  packed?: Set<number>;
   /** Voxel key -> its face instances, packed as `first * 8 + (count - 1)`. A
    *  voxel's faces are emitted back to back, so one number is enough: the old
    *  `number[]` per voxel allocated ~950k little arrays on a full remesh (most
    *  of its ~600 MB of garbage), and nothing but a damage recolour reads it. */
-  voxelIndices: Map<string, number>;
+  voxelIndices: Map<number, number>;
   /** Where this chunk's faces live in the world batch, so an edit rewrites only
    *  its own slots instead of the whole terrain. */
   slot?: ChunkSlot;
@@ -76,7 +77,7 @@ interface Chunk {
 
 export class VoxelWorld {
   mesh: THREE.Group;
-  chunks: Map<string, Chunk> = new Map();
+  chunks: Map<number, Chunk> = new Map();
   /** Fired when a solid cell becomes air (mined, collapsed or removed by the
    *  server). The game uses it for cosmetic debris; nothing in the world
    *  simulation depends on it. */
@@ -142,14 +143,23 @@ export class VoxelWorld {
     this.rebuildAllChunks();
   }
 
+  /** World-space cell key, still a string: only the edit bookkeeping uses it
+   *  (mined/built cells and collapsed spans), which is a handful per edit. */
   private key(x: number, y: number, z: number): string {
     return `${x},${y},${z}`;
   }
 
-  private getChunkKey(x: number, z: number): string {
+  /** A cell's position inside its chunk as one integer: x and z are 0-15 and y
+   *  is offset by 128, which covers the whole column (-32 floor to builds at
+   *  33) with room for anything built above the rim. */
+  private static cellKey(lx: number, lz: number, ly: number): number {
+    return (lx * CHUNK_SIZE + lz) * 512 + ly;
+  }
+
+  private getChunkKey(x: number, z: number): number {
     const chunkX = Math.floor(x / CHUNK_SIZE);
     const chunkZ = Math.floor(z / CHUNK_SIZE);
-    return `${chunkX},${chunkZ}`;
+    return (chunkX + 1024) * 8192 + (chunkZ + 1024);
   }
 
   private getOrCreateChunk(x: number, z: number): Chunk {
@@ -274,15 +284,23 @@ export class VoxelWorld {
   }
 
   getVoxel(x: number, y: number, z: number): VoxelData | null {
-    const chunk = this.chunks.get(this.getChunkKey(x, z));
+    // The chunk and cell arithmetic is written out rather than calling
+    // getChunkKey/cellKey: this is the hottest function in the client (3,000
+    // calls a frame: collision, raycasts, the remesh) and the call itself cost
+    // as much as the lookup.
+    const chunk = this.chunks.get(
+      (Math.floor(x / CHUNK_SIZE) + 1024) * 8192 + Math.floor(z / CHUNK_SIZE) + 1024,
+    );
     if (!chunk) return null;
-    return chunk.voxels.get(this.key(x, y, z)) || null;
+    const ly = y + 128;
+    if (ly < 0 || ly >= 512) return null;
+    return chunk.voxels.get((x - chunk.minX) * CHUNK_SIZE * 512 + (z - chunk.minZ) * 512 + ly) || null;
   }
 
   setVoxel(x: number, y: number, z: number, type: number, durability: number = VOXEL_MAX_DURABILITY): void {
     const chunk = this.getOrCreateChunk(x, z);
-    const key = this.key(x, y, z);
-    if (!this.generatingColumn) this.editedCells.add(key);
+    const key = VoxelWorld.cellKey(x - chunk.minX, z - chunk.minZ, y + 128);
+    if (!this.generatingColumn) this.editedCells.add(this.key(x, y, z));
     
     if (type === VOXEL_AIR) {
       const previous = chunk.voxels.get(key);
@@ -328,8 +346,16 @@ export class VoxelWorld {
   }
 
   isSolid(x: number, y: number, z: number): boolean {
-    const v = this.getVoxel(x, y, z);
-    return v !== null && v.type !== VOXEL_AIR;
+    // Same lookup as getVoxel, without the call, and without building the whole
+    // VoxelData when only its presence matters.
+    const chunk = this.chunks.get(
+      (Math.floor(x / CHUNK_SIZE) + 1024) * 8192 + Math.floor(z / CHUNK_SIZE) + 1024,
+    );
+    if (!chunk) return false;
+    const ly = y + 128;
+    if (ly < 0 || ly >= 512) return false;
+    const v = chunk.voxels.get((x - chunk.minX) * CHUNK_SIZE * 512 + (z - chunk.minZ) * 512 + ly);
+    return v !== undefined && v.type !== VOXEL_AIR;
   }
 
   private generateTerrain(): void {
@@ -414,7 +440,7 @@ export class VoxelWorld {
     // The flood-fill must start from the *filled* cell, so temporarily mark it solid.
     if (y > GROUND_LEVEL) {
       const chunk = this.getOrCreateChunk(x, z);
-      const key = this.key(x, y, z);
+      const key = VoxelWorld.cellKey(x - chunk.minX, z - chunk.minZ, y + 128);
       chunk.voxels.set(key, { type: VOXEL_BUILT, durability: VOXEL_MAX_DURABILITY, x, y, z });
       const supported = this.hasSupport(x, y, z, 12);
       chunk.voxels.delete(key);
@@ -626,7 +652,7 @@ export class VoxelWorld {
     const mesh = chunk?.slot?.batch.mesh;
     if (!chunk || !mesh) return;
 
-    const key = this.key(x, y, z);
+    const key = VoxelWorld.cellKey(x - chunk.minX, z - chunk.minZ, y + 128);
     const packed = chunk.voxelIndices.get(key);
     if (packed === undefined) return;
 
@@ -642,7 +668,7 @@ export class VoxelWorld {
     }
   }
 
-  private rebuildChunk(key: string): void {
+  private rebuildChunk(key: number): void {
     const chunk = this.chunks.get(key);
     if (!chunk) return;
 
@@ -654,28 +680,24 @@ export class VoxelWorld {
     // distant terrain cost was the difference between ~45 and 60 fps. Each
     // exposed side is one instanced quad.
     //
-    // The exposure test is why a rebuild used to cost ~11 ms: every voxel and
-    // each of its neighbours built an `"x,y,z"` string for the world map. Pack
-    // the chunk's own cells into integer keys once, so an interior voxel is six
-    // Set lookups; only cells on the chunk border fall back to the world.
+    // The exposure test used to cost ~11 ms a rebuild: every voxel and each of
+    // its neighbours built an `"x,y,z"` string for the world map. The chunk's
+    // own cells are already keyed by their packed position, so an interior
+    // voxel is six map lookups and only the chunk border falls back to the
+    // world.
     const width = chunk.maxX - chunk.minX + 1;
     const depth = chunk.maxZ - chunk.minZ + 1;
-    const packed = chunk.packed ?? (chunk.packed = new Set<number>());
-    packed.clear();
-    for (const v of chunk.voxels.values()) {
-      packed.add(((v.x - chunk.minX) * depth + (v.z - chunk.minZ)) * 512 + (v.y + 128));
-    }
     const solidAt = (x: number, y: number, z: number): boolean => {
       const lx = x - chunk.minX;
       const lz = z - chunk.minZ;
       const ly = y + 128;
       if (lx >= 0 && lx < width && lz >= 0 && lz < depth && ly >= 0 && ly < 512) {
-        return packed.has((lx * depth + lz) * 512 + ly);
+        return chunk.voxels.has((lx * CHUNK_SIZE + lz) * 512 + ly);
       }
       return this.isSolid(x, y, z);
     };
 
-    const faces: Array<{ x: number; y: number; z: number; face: number; type: number; durability: number; key: string }> = [];
+    const faces: Array<{ x: number; y: number; z: number; face: number; type: number; durability: number; key: number }> = [];
 
     for (const [voxelKey, v] of chunk.voxels) {
       const x = v.x, y = v.y, z = v.z;

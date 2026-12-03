@@ -187,6 +187,12 @@ export class Player {
     return this.world.isSolid(vx, vy, vz);
   }
 
+  /** The nine sample points across the capsule, as offsets from its centre. */
+  private static readonly BODY_OFFSETS: ReadonlyArray<readonly [number, number]> = [
+    [0, 0], [-1, 0], [1, 0], [0, -1], [0, 1],
+    [-0.7, -0.7], [0.7, -0.7], [-0.7, 0.7], [0.7, 0.7],
+  ];
+
   private checkCollisionAt(pos: THREE.Vector3): boolean {
     const r = this.radius;
     const h = this.currentHeight;
@@ -198,21 +204,18 @@ export class Player {
       pos.y + h - 0.1,       // Just below head
     ];
 
+    // The radius is under a block, so several of the nine samples round to the
+    // same cell — and the same cell cannot change the answer. Skipping the
+    // repeat is worth it: collision is ~900 voxel lookups a frame.
+    let lastX = NaN, lastY = NaN, lastZ = NaN;
     for (const cy of yChecks) {
-      // Check 9 points: center + 8 around the radius
-      const points = [
-        [pos.x, pos.z],                    // Center
-        [pos.x - r, pos.z],                // Left
-        [pos.x + r, pos.z],                // Right
-        [pos.x, pos.z - r],                // Front
-        [pos.x, pos.z + r],                // Back
-        [pos.x - r * 0.7, pos.z - r * 0.7], // Diagonal corners
-        [pos.x + r * 0.7, pos.z - r * 0.7],
-        [pos.x - r * 0.7, pos.z + r * 0.7],
-        [pos.x + r * 0.7, pos.z + r * 0.7],
-      ];
-      for (const [cx, cz] of points) {
-        if (this.isPointInSolid(cx, cy, cz)) return true;
+      const ry = Math.round(cy);
+      for (const [ox, oz] of Player.BODY_OFFSETS) {
+        const rx = Math.round(pos.x + ox * r);
+        const rz = Math.round(pos.z + oz * r);
+        if (rx === lastX && ry === lastY && rz === lastZ) continue;
+        lastX = rx; lastY = ry; lastZ = rz;
+        if (this.world.isSolid(rx, ry, rz)) return true;
       }
     }
     return false;
