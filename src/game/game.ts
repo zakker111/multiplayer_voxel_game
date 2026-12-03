@@ -85,6 +85,11 @@ import { WreckSmoke } from './wreckSmoke';
 
 /** How long a killfeed row stays on screen. */
 const KILLFEED_SECONDS = 8;
+/** A muzzle flash lives 70 ms; these three keep its cost bounded (see
+ *  createMuzzleFlash — one shared light, a capped list). */
+const MUZZLE_FLASH_SECONDS = 0.07;
+const MUZZLE_LIGHT_INTENSITY = 5;
+const MAX_MUZZLE_FLASHES = 32;
 /** Paint burned off a destroyed vehicle or build. Dark enough to read as
  *  charcoal, light enough that the facets still catch the light. */
 const WRECK_CHAR_COLOR = 0x57514a;
@@ -693,7 +698,10 @@ export class Game {
   isRightDown: boolean = false;
   highlightMesh: THREE.Mesh;
   buildPreviewMesh: THREE.Mesh;
+  /** The arena's single muzzle light: every shot moves it (see createMuzzleFlash). */
   muzzleFlash: THREE.PointLight;
+  /** Seconds of glow left on that shared light. */
+  private muzzleLightLife: number = 0;
   muzzleTimer: number = 0;
   hitMarkerTimer: number = 0;
   // Feedback layer
@@ -823,7 +831,6 @@ export class Game {
   }> = [];
 
   muzzleFlashes: Array<{
-    light: THREE.PointLight;
     group: THREE.Group;
     sparks?: Array<{ mesh: THREE.Mesh; velocity: THREE.Vector3 }>;
     life: number;
@@ -1043,7 +1050,7 @@ export class Game {
     this.buildPreviewMesh.visible = false;
     this.scene.add(this.buildPreviewMesh);
 
-    this.muzzleFlash = new THREE.PointLight(0xffaa00, 0, 5);
+    this.muzzleFlash = new THREE.PointLight(0xffb703, 0, 8);
     this.scene.add(this.muzzleFlash);
 
     this.weaponContainer = new THREE.Group();
@@ -7239,10 +7246,22 @@ export class Game {
     }
   }
 
+  /** A shot's flash: a brief bright sprite plus flying sparks.
+   *
+   *  The glow is one *shared* light, not one per shot. A point light is
+   *  fragment-shader uniforms in every lit material, and a firefight spawns
+   *  dozens of these 70 ms pops a second while the step loop that retires them
+   *  can stall (a background tab still receives remote shots). One light per
+   *  flash piled up ~150 point lights in that state, which recompiled the
+   *  arena's MeshStandardMaterials past MAX_FRAGMENT_UNIFORM_VECTORS(1024) and
+   *  left the program invalid — every draw after it logged "program not valid".
+   *  The newest flash moves the one light instead, and the flash list is capped
+   *  so a stalled loop cannot pile up mesh groups either. */
   private createMuzzleFlash(position: THREE.Vector3, direction: THREE.Vector3): void {
-    const light = new THREE.PointLight(0xffb703, 5, 8);
-    light.position.copy(position);
-    this.scene.add(light);
+    while (this.muzzleFlashes.length >= MAX_MUZZLE_FLASHES) this.retireMuzzleFlash(0);
+    this.muzzleFlash.position.copy(position);
+    this.muzzleFlash.intensity = MUZZLE_LIGHT_INTENSITY;
+    this.muzzleLightLife = MUZZLE_FLASH_SECONDS;
 
     const flashGroup = new THREE.Group();
     flashGroup.position.copy(position);
@@ -7300,12 +7319,33 @@ export class Game {
     }
 
     this.muzzleFlashes.push({
-      light,
       group: flashGroup,
       sparks,
       life: 0,
-      maxLife: 0.07,
+      maxLife: MUZZLE_FLASH_SECONDS,
     });
+  }
+
+  /** Drop one flash and everything it owns. */
+  private retireMuzzleFlash(index: number): void {
+    const flash = this.muzzleFlashes[index];
+    if (!flash) return;
+    this.scene.remove(flash.group);
+    if (flash.sparks) {
+      for (const sp of flash.sparks) {
+        this.scene.remove(sp.mesh);
+        sp.mesh.geometry.dispose();
+        (sp.mesh.material as THREE.Material).dispose();
+      }
+    }
+    flash.group.traverse((child) => {
+      if (child instanceof THREE.Mesh) {
+        child.geometry.dispose();
+        if (Array.isArray(child.material)) child.material.forEach(m => m.dispose());
+        else child.material.dispose();
+      }
+    });
+    this.muzzleFlashes.splice(index, 1);
   }
 
   private createBulletTracer(origin: THREE.Vector3, direction: THREE.Vector3, maxDistance: number = 350, speed: number = 280): void {
@@ -7671,25 +7711,14 @@ export class Game {
         }
       }
 
-      if (flash.life >= flash.maxLife) {
-        this.scene.remove(flash.light);
-        this.scene.remove(flash.group);
-        if (flash.sparks) {
-          for (const sp of flash.sparks) {
-            this.scene.remove(sp.mesh);
-            sp.mesh.geometry.dispose();
-            (sp.mesh.material as THREE.Material).dispose();
-          }
-        }
-        flash.group.traverse((child) => {
-          if (child instanceof THREE.Mesh) {
-            child.geometry.dispose();
-            if (Array.isArray(child.material)) child.material.forEach(m => m.dispose());
-            else child.material.dispose();
-          }
-        });
-        this.muzzleFlashes.splice(i, 1);
-      }
+      if (flash.life >= flash.maxLife) this.retireMuzzleFlash(i);
+    }
+
+    // The shared light fades out with the newest flash. If the loop was stalled
+    // long enough for the light to be stale, this lands on 0 either way.
+    if (this.muzzleLightLife > 0) {
+      this.muzzleLightLife = Math.max(0, this.muzzleLightLife - dt);
+      this.muzzleFlash.intensity = MUZZLE_LIGHT_INTENSITY * (this.muzzleLightLife / MUZZLE_FLASH_SECONDS);
     }
 
     for (let i = this.impactBursts.length - 1; i >= 0; i--) {
