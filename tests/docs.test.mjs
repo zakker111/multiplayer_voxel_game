@@ -326,8 +326,10 @@ test('bot bodies are drawn as instanced batches, not one mesh each', () => {
     'the bake must run before the frame renders');
   assert.match(game, /HIDDEN_INSTANCE_MATRIX/, 'a hidden part must be shrunk, since a batch cannot skip one');
   assert.match(game, /part\.layers\.set\(1\)/, 'the batch draws the part; the camera must not draw it twice');
-  assert.match(read('src/game/ragdoll.ts'), /layers\.set\(0\)/,
-    'a ragdoll clone must put its meshes back on the camera layer, or corpses vanish');
+  assert.match(read('src/game/ragdoll.ts'), /this\.onSpawnSource\?\.\(group\)/,
+    'a corpse clone must hand its posed parts to the same batches, or it costs a draw call per box');
+  assert.match(read('src/game/ragdoll.ts'), /layers\.set\(this\.onSpawnSource \? 1 : 0\)/,
+    'a batched corpse clone must sit on the layer the camera skips, or the header says it draws itself');
 });
 
 // The load-time map is a shallow shell; only a column somebody actually dug has

@@ -1024,7 +1024,9 @@ export class Game {
     this.groundAt = (x, z) => this.world.getGroundHeight(x, z);
     this.voxelDebris = new VoxelDebrisSystem(this.scene);
     this.fallingBlocks = new FallingBlocks(this.scene);
-    this.ragdolls = new RagdollSystem(this.scene);
+    // Corpses come back through the same bake as the living bodies: a clone's
+    // 19 boxes become instances in their kind's batch, not 19 draw calls.
+    this.ragdolls = new RagdollSystem(this.scene, (group) => this.registerBotPartSource(group));
     // Cosmetic only: a block that leaves the world drops a chunk of itself for
     // a moment. Nothing in the simulation reads debris, so it blocks nothing.
     this.world.onVoxelDestroyed = (x, y, z, type) => this.spawnVoxelDebris(x, y, z, type);
@@ -3992,11 +3994,25 @@ export class Game {
     }
     // The part is drawn by the batch, never by the camera: a layer the camera
     // does not see keeps its Mesh, so a ragdoll clone still has real geometry
-    // to hang limbs on (ragdolls put their clones back on layer 0).
+    // to hang limbs on (a corpse hands its posed copies to the same batches).
     const part = new THREE.Mesh(batch.mesh.geometry, batch.mesh.material);
     part.layers.set(1);
     part.userData.botPartKind = kind;
     return part;
+  }
+
+  /**
+   * Hand one body's parts to the shared batches. Living bodies (bots and remote
+   * players) come through here when they are built, and a corpse clone when it
+   * is thrown, so a body costs instances rather than a draw call per box.
+   */
+  private registerBotPartSource(group: THREE.Group): void {
+    const entries: Array<{ object: THREE.Object3D; kind: string }> = [];
+    group.traverse((object) => {
+      const kind = object.userData.botPartKind;
+      if (typeof kind === 'string') entries.push({ object, kind });
+    });
+    this.botPartSources.push({ group, entries });
   }
 
   /** Visible through its own parents, up to the bot mesh it belongs to. */
@@ -4215,12 +4231,7 @@ export class Game {
 
     // The placeholder parts draw nothing themselves: the frame bakes them into
     // the shared instanced batches (syncBotPartBatches).
-    const entries: Array<{ object: THREE.Object3D; kind: string }> = [];
-    group.traverse((object) => {
-      const kind = object.userData.botPartKind;
-      if (typeof kind === 'string') entries.push({ object, kind });
-    });
-    this.botPartSources.push({ group, entries });
+    this.registerBotPartSource(group);
 
     return { group, parts };
   }

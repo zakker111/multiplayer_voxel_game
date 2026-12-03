@@ -14,7 +14,10 @@ import * as THREE from 'three';
  * Cost control: a fixed cap of corpses, no physics engine, no raycasts. Each
  * ragdoll is one cloned group of the character's own boxes (geometry and
  * materials are shared with the original) plus a handful of empty pivot groups,
- * stepped with a few multiplications per joint per frame.
+ * stepped with a few multiplications per joint per frame. The boxes are not
+ * drawn by the clone: it hands its posed parts to the same instanced batches
+ * that draw the living bodies, so a corpse costs a few instances instead of a
+ * draw call per box (19 of them, or ~300 calls with a dozen bodies down).
  */
 
 const MAX_RAGDOLLS = 14;
@@ -78,7 +81,17 @@ export class RagdollSystem {
   private readonly items: Ragdoll[] = [];
   private readonly euler = new THREE.Euler();
 
-  constructor(private readonly scene: THREE.Scene) {}
+  /**
+   * `onSpawnSource` hands a finished corpse to whatever draws the shared body
+   * batches (Game.registerBotPartSource): the clone's parts then keep following
+   * their posed pivots inside those batches, and the clone's own meshes sit on
+   * a layer the camera skips. Without it the clone draws itself, which is what
+   * a standalone use of this class gets.
+   */
+  constructor(
+    private readonly scene: THREE.Scene,
+    private readonly onSpawnSource?: (group: THREE.Group) => void,
+  ) {}
 
   /** Throw a limp copy of `source` from `position`. The caller keeps its own
    *  body and is expected to hide it. */
@@ -86,12 +99,14 @@ export class RagdollSystem {
     if (this.items.length >= MAX_RAGDOLLS) this.remove(0);
 
     const group = source.clone(true) as THREE.Group;
-    // Floating name tags and speech sprites stay with the living. The living
-    // body's parts sit on a layer the camera skips (its instanced batch draws
-    // them instead), so the corpse puts its own copies back on the camera layer.
+    // Floating name tags and speech sprites stay with the living. The body's
+    // boxes are drawn by the shared batches, so the clone's own copies go on
+    // the layer the camera skips too, and the bake reads the limbs they hang
+    // from. An unbatched clone (no hook) has nothing else to draw it, so it
+    // stays on the camera layer.
     group.traverse((object) => {
       if ((object as THREE.Sprite).isSprite) object.visible = false;
-      else if ((object as THREE.Mesh).isMesh) object.layers.set(0);
+      else if ((object as THREE.Mesh).isMesh) object.layers.set(this.onSpawnSource ? 1 : 0);
     });
 
     const joints = this.hangLimbs(group);
@@ -101,6 +116,7 @@ export class RagdollSystem {
     group.scale.setScalar(1);
 
     this.scene.add(group);
+    this.onSpawnSource?.(group);
     this.items.push({
       group,
       // A body already standing on the ground needs a real toss to read as
