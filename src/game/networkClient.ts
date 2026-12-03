@@ -737,8 +737,10 @@ export class NetworkClient {
     this.send({ type: 'toggleSpectator' });
   }
 
-  sendRequestRespawn(): void {
-    this.send({ type: 'requestRespawn' });
+  /** Ask for a safe spawn. The position is where we are: when we fell, that is
+   *  the out-of-world spot the server needs to see the death in. */
+  sendRequestRespawn(position?: Position): void {
+    this.send({ type: 'requestRespawn', position });
   }
 
   sendFootstep(volume: number, pitch: number): void {

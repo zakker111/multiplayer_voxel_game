@@ -3715,19 +3715,6 @@ export class ServerGame {
           }
           break;
         }
-        // Reported falling out of the world is a death, not movement. The client
-        // stops reporting once it dies locally, so this one fatal position is the
-        // last thing it sends; `applyInput` would reject it as a teleport and
-        // leave the last legal position stored, which is the lip the player fell
-        // from — revived there, they fall again, and again.
-        if (message.input && typeof message.input === 'object'
-          && !player.isDead && !player.isSpectating && !this.jeepOf(playerId)) {
-          const reported = message.input.position;
-          if (isVec3(reported) && (isOutOfWorld(reported) || reported.y < WORLD_FLOOR_Y)) {
-            this.killFellOutOfWorld(playerId, player);
-            break;
-          }
-        }
         // Reject movement from dead players (prevents ghost position updates
         // while the respawn timer runs) and spectators (no world presence)
         if (message.input && typeof message.input === 'object'
@@ -3910,24 +3897,25 @@ export class ServerGame {
           // which respawns it explicitly.
           if (player.isSpectating) break;
           if (!player.isDead) {
+            // A live driver's position belongs to the jeep: a stale seat
+            // position must never read as a fall.
             if (this.jeepOf(playerId)) break;
-            // The client dies when it falls below the void line (VOID_KILL_Y),
-            // but it stops updating the moment it dies, so the server's last
-            // accepted position can sit just above that line and far below the
-            // terrain (the reported loop was y = -7.93 on ground at y = 8).
-            // Re-asserting it revived the player inside the void, where they
-            // died again on the next frame — an endless "respawning in 4s" loop.
-            // Terrain is solid down to WORLD_FLOOR_Y, so a miner in a deep
-            // shaft is standing on real blocks and only a fall *below the
-            // floor* is a void death. Compare against the world floor, not the
-            // column's surface, so a player under a roof (a tunnel, a build
-            // they put overhead) is never mistaken for a void death.
-            // Spectators are exempt: their body does not move, and their
-            // camera is free to go anywhere.
-            const fellOutOfWorld = !player.isSpectating
-              && (isOutOfWorld(player.position) || player.position.y < WORLD_FLOOR_Y);
-            if (fellOutOfWorld) {
-              this.killFellOutOfWorld(playerId, player);
+            // The client dies the moment it falls out of the world, and
+            // `applyInput` refuses that spot as movement, so the request is the
+            // only place the server can see it. Re-asserting the last legal
+            // position instead revived the player on the map-edge lip they fell
+            // from, and they fell again every six seconds. Terrain is solid down
+            // to WORLD_FLOOR_Y, so a miner at the bedrock is not a fall, and a
+            // request without a position keeps the old behaviour.
+            const reported = isVec3(message.position) ? message.position : null;
+            if (reported && (isOutOfWorld(reported) || reported.y < WORLD_FLOOR_Y)) {
+              player.hp = 0;
+              player.isDead = true;
+              this.handlePlayerDeath(playerId);
+              this.broadcast({ type: 'playerDied', playerId });
+              this.broadcast({ type: 'playerUpdated', playerId, state: player.getState() });
+              this.respawnTimers.set(playerId, 4.0);
+              log.info(`player ${playerId} fell out of the world — respawning at base`);
               break;
             }
             // Already alive on real ground: the server owns this player's
@@ -4990,18 +4978,6 @@ export class ServerGame {
         state: player.getState(),
       });
     }
-  }
-
-  /** A fall out of the world: same bookkeeping as any other death, so the flag
-   *  drops where they went over and the respawn timer puts them back at base. */
-  private killFellOutOfWorld(playerId: string, player: ServerPlayer): void {
-    player.hp = 0;
-    player.isDead = true;
-    this.handlePlayerDeath(playerId);
-    this.broadcast({ type: 'playerDied', playerId });
-    this.broadcast({ type: 'playerUpdated', playerId, state: player.getState() });
-    this.respawnTimers.set(playerId, 4.0);
-    log.info(`player ${playerId} fell out of the world — respawning at base`);
   }
 
   private getSpawnPosition(team: 'red' | 'blue'): Position {

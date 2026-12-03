@@ -119,7 +119,7 @@ export type ClientMessage =
   | { type: 'captureFlag'; team: 'red' | 'blue' }
   | { type: 'toggleSpectator' }
   | { type: 'footstep'; volume: number; pitch: number }
-  | { type: 'requestRespawn' }
+  | { type: 'requestRespawn'; position?: Position }
   // Round-trip probe: the server echoes `t` straight back so the client can
   // measure latency without relying on WebSocket protocol pings.
   | { type: 'ping'; t: number }

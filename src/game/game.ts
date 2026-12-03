@@ -36,7 +36,7 @@ import {
   WORKSHOP_REACH, JEEP_ENTER_REACH, BENCH_REACH, BENCH_OFFSET, benchPosition,
   WORKSHOP_CENTERS, WORKSHOP_CAPACITY, WORKSHOP_TRICKLE_PER_SECOND, CAPTURE_BLOCK_REWARD,
   CAPTURE_ESCAPE_SECONDS,
-  WORLD_HALF, vehicleSpec, WRECK_LIFETIME_SECONDS, JEEP_IDLE_LIFETIME_SECONDS, JEEP_SCUTTLE_WARNING_SECONDS,
+  WORLD_HALF, vehicleSpec, WRECK_LIFETIME_SECONDS, JEEP_IDLE_LIFETIME_SECONDS, JEEP_SCUTTLE_WARNING_SECONDS, isOutOfWorld,
   VOXEL_AIR, VOXEL_DIRT, VOXEL_GRASS, GROUND_LEVEL, WORLD_FLOOR_Y,
   VOXEL_MAX_DURABILITY, VOXEL_SHOT_DAMAGE,
   emplacementSpec, emplacementDismantleRefund, EMPLACEMENTS, EMPLACEMENT_DISMANTLE_SECONDS, type EmplacementKind, type BlueprintSlots, type BlueprintCounts, type EmplacementSnapshot,
@@ -889,8 +889,8 @@ export class Game {
    *  online safety net so a dropped/raced playerRespawned event can never leave
    *  the player permanently stuck dead at spawn. */
   private lastRespawnRequestTime = 0;
-  /** One report per death, so the server learns a client-side fall. */
-  private deathReported = false;
+  /** Set after the first spawn request of a death, so the rest back off to 6s. */
+  private respawnRequested = false;
   remotePlayers: Map<string, { mesh: THREE.Group; state: PlayerState; targetPosition: THREE.Vector3; targetRotation: THREE.Euler; lastShootingTime: number; flagMesh?: THREE.Group; damageFlashTimer: number }> = new Map();
 
   // ---- Tab-held scoreboard state ----
@@ -7281,7 +7281,6 @@ export class Game {
   private handlePlayerRespawn(customPos?: THREE.Vector3): void {
     const spawnPos = customPos || this.getSafeSpawnPos(this.playerTeam);
     this.player.respawn(this.playerTeam, spawnPos);
-    this.deathReported = false;
     this.player.yaw = this.playerTeam === 'blue' ? Math.PI : 0;
     this.player.pitch = 0;
     this.player.updateCamera();
@@ -7363,45 +7362,23 @@ export class Game {
     this.animationFrame = requestAnimationFrame(this.animate);
     const dt = Math.min(this.clock.getDelta(), 0.05);
 
-    // A death the client detects itself — falling out of the world — is invisible
-    // to the server until it says where it happened: the server rejects the
-    // out-of-world position as movement, so without this one report it re-asserts
-    // the last legal spot (the lip the player fell from) instead of respawning
-    // them at base, and the player falls off again every six seconds.
-    if (
-      this.gameMode === 'online' &&
-      this.player.isDead &&
-      !this.deathReported &&
-      this.networkClient?.isConnected()
-    ) {
-      this.deathReported = true;
-      this.networkClient.sendPlayerInput({
-        moveX: 0,
-        moveZ: 0,
-        jump: false,
-        crouch: false,
-        sprint: false,
-        yaw: this.player.yaw,
-        pitch: this.player.pitch,
-        position: { x: this.player.position.x, y: this.player.position.y, z: this.player.position.z },
-        equipment: this.equipment,
-        isAiming: false,
-      });
-    }
-    if (!this.player.isDead) this.deathReported = false;
-
-    // Online safety net: if the local player is stuck dead for >6s while
-    // connected (e.g. a playerRespawned event was dropped or raced with join),
-    // re-request a server-authoritative safe spawn so they can never remain
-    // permanently eliminated at spawn ("join already dead" bug).
-    if (
-      this.networkClient?.isConnected() &&
-      this.localPlayerId &&
-      this.player.isDead &&
-      Date.now() - this.lastRespawnRequestTime > 6000
-    ) {
-      this.lastRespawnRequestTime = Date.now();
-      this.networkClient.sendRequestRespawn();
+    // Ask the server for a safe spawn while dead, carrying the spot we are at.
+    // The server refuses an out-of-world position as movement, so this request
+    // is the only way it learns we fell; an out-of-world spot is a death there,
+    // a legal one is just the old liveness net (a dropped respawn event, a join
+    // race). A fall asks at once, anything else after 6s, and every retry keeps
+    // the same spot, so a lost report cannot strand us back on the lip.
+    if (this.networkClient?.isConnected() && this.localPlayerId && this.player.isDead) {
+      const fell = isOutOfWorld(this.player.position);
+      const wait = fell && !this.respawnRequested ? 0 : 6000;
+      if (Date.now() - this.lastRespawnRequestTime > wait) {
+        this.lastRespawnRequestTime = Date.now();
+        this.respawnRequested = true;
+        const { x, y, z } = this.player.position;
+        this.networkClient.sendRequestRespawn({ x, y, z });
+      }
+    } else {
+      this.respawnRequested = false;
     }
 
     // Seated only while alive and not spectating — dying or switching to
