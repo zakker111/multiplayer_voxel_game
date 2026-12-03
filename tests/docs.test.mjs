@@ -320,11 +320,15 @@ test('bot bodies are drawn as instanced batches, not one mesh each', () => {
   assert.doesNotMatch(body, /new THREE\.Mesh\b/,
     'no Mesh may be built per bot: add a botPart kind instead');
   assert.match(body, /this\.botPart\(/, 'body parts go through the batched botPart helper');
-  assert.match(game, /const MAX_BOT_PART_INSTANCES = \d+;/, 'the batches need a cap');
+  assert.match(read('src/game/bodyParts.ts'), /export const MAX_BOT_PART_INSTANCES = \d+;/,
+    'the batches need a cap');
   assert.match(game, /private syncBotPartBatches\(\): void/, 'the batches need one per-frame sync');
   assert.match(game, /this\.syncBotPartBatches\(\);\s*\n\s*this\.renderer\.render\(/,
     'the bake must run before the frame renders');
-  assert.match(game, /HIDDEN_INSTANCE_MATRIX/, 'a hidden part must be shrunk, since a batch cannot skip one');
+  assert.match(read('src/game/bodyParts.ts'), /HIDDEN_INSTANCE_MATRIX/,
+    'a hidden part must be shrunk, since a batch cannot skip one');
+  assert.match(read('src/game/botRig.ts'), /export function createBotRig\(/,
+    'the body rig must stay shared with tests/botParts.test.mjs, which counts the real parts');
   assert.match(game, /part\.layers\.set\(1\)/, 'the batch draws the part; the camera must not draw it twice');
   assert.match(read('src/game/ragdoll.ts'), /this\.onSpawnSource\?\.\(group\)/,
     'a corpse clone must hand its posed parts to the same batches, or it costs a draw call per box');

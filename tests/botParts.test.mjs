@@ -1,0 +1,154 @@
+// A body missing from the instanced batches looks like nothing at all: no error,
+// no exception, just one draw call per box for however many bodies were skipped.
+// The scene check that would catch it is a screenshot somebody has to remember to
+// take, so these tests count the real rig against the real bake instead:
+//
+//   - a living body is 17 parts, and 30 of them (a dev-mode match) are 510
+//     instances in the batches,
+//   - the death path (hide the body, hand its parts to a corpse clone) moves those
+//     17 instances to the corpse instead of losing them,
+//   - a body that leaves the scene is pruned, and
+//   - the batch cap still covers a full match plus every corpse the pool allows,
+//     so a "silently skipped" body fails here rather than in a screenshot.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+
+const require = createRequire(import.meta.url);
+const {
+  THREE,
+  createBotRig,
+  bakePartSources,
+  collectPartEntries,
+  MAX_BOT_PART_INSTANCES,
+} = require('../dist/tests/bodyParts.cjs');
+
+/** Parts in one body (createBotRig): torso, head, 2 eyes, helmet, brim, 2 arms,
+ *  2 legs, 4 weapon boxes, spade handle + blade, build block. */
+const PARTS_PER_BODY = 17;
+/** `MAX_RAGDOLLS` in src/game/ragdoll.ts is 14. */
+const MAX_CORPSES = 14;
+
+/** The smallest stand-in for a Game: a scene parent (the bake prunes sources
+ *  whose group has none), the batches, and the bake itself. */
+function harness() {
+  const scene = new THREE.Group();
+  const batches = new Map();
+  const sources = [];
+
+  const part = (kind, geometry, material) => {
+    const mesh = new THREE.Mesh(geometry(), material());
+    // botPart's contract: the batch draws the part, the camera does not.
+    mesh.layers.set(1);
+    mesh.userData.botPartKind = kind;
+    return mesh;
+  };
+
+  const addBody = (team, weapon = 'rifle') => {
+    const rig = createBotRig(part, team, weapon);
+    scene.add(rig.group);
+    const entries = collectPartEntries(rig.group);
+    sources.push({ group: rig.group, entries });
+    for (const { kind } of entries) {
+      if (batches.has(kind)) continue;
+      const mesh = new THREE.InstancedMesh(
+        new THREE.BoxGeometry(),
+        new THREE.MeshLambertMaterial(),
+        MAX_BOT_PART_INSTANCES,
+      );
+      mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      mesh.frustumCulled = false;
+      mesh.count = 0;
+      batches.set(kind, { mesh, used: 0 });
+    }
+    return rig;
+  };
+
+  const bake = () => bakePartSources(sources, batches);
+  const baked = () => [...batches.values()].reduce((total, batch) => total + batch.mesh.count, 0);
+  const kindCount = (kind) => batches.get(kind).mesh.count;
+
+  return { scene, batches, sources, addBody, bake, baked, kindCount };
+}
+
+test('every part of every living body is in an instanced batch', () => {
+  const h = harness();
+  const rigs = [];
+  for (let i = 0; i < 30; i++) rigs.push(h.addBody(i % 2 ? 'red' : 'blue'));
+  h.bake();
+
+  for (const [index, rig] of rigs.entries()) {
+    assert.equal(collectPartEntries(rig.group).length, PARTS_PER_BODY, `body ${index} parts`);
+  }
+  assert.equal(h.baked(), 30 * PARTS_PER_BODY, '30 bodies are 510 instances');
+  assert.equal(h.kindCount('head'), 30, 'one head per body');
+  assert.equal(h.kindCount('body-blue') + h.kindCount('body-red'), 30, 'one torso per body');
+  for (const [kind, batch] of h.batches) {
+    assert.ok(batch.mesh.count > 0, `${kind} batch was never written`);
+  }
+});
+
+test('the death path moves a body to its corpse instead of losing it', () => {
+  const h = harness();
+  const rigs = [];
+  for (let i = 0; i < 30; i++) rigs.push(h.addBody(i % 2 ? 'red' : 'blue'));
+  h.bake();
+  assert.equal(h.baked(), 30 * PARTS_PER_BODY);
+
+  // What Game does when a bot dies: clone the body for the ragdoll, hand the
+  // clone to the bake, hide the living mesh.
+  const corpse = rigs[0].group.clone(true);
+  h.scene.add(corpse);
+  h.sources.push({ group: corpse, entries: collectPartEntries(corpse) });
+  rigs[0].group.visible = false;
+  h.bake();
+
+  assert.equal(h.baked(), 30 * PARTS_PER_BODY, '29 living bodies + 1 corpse');
+  assert.equal(h.kindCount('head'), 30, 'the corpse head took the dead head\'s slot');
+  assert.equal(h.kindCount('body-blue') + h.kindCount('body-red'), 30);
+
+  // Without its corpse the dead body leaves the batches entirely.
+  h.scene.remove(corpse);
+  h.bake();
+  assert.equal(h.baked(), 29 * PARTS_PER_BODY, 'a dead body is not baked');
+  assert.equal(h.kindCount('head'), 29);
+});
+
+test('a body that leaves the scene is pruned from the bake', () => {
+  const h = harness();
+  const rigs = [h.addBody('blue'), h.addBody('red')];
+  h.bake();
+  assert.equal(h.sources.length, 2);
+
+  h.scene.remove(rigs[1].group);
+  h.bake();
+  assert.equal(h.sources.length, 1, 'the departed body is dropped from the bake');
+  assert.equal(h.baked(), PARTS_PER_BODY);
+});
+
+test('the batch cap covers a full dev match plus every corpse allowed', () => {
+  const h = harness();
+  const rigs = [];
+  for (let i = 0; i < 30; i++) rigs.push(h.addBody(i % 2 ? 'red' : 'blue'));
+  h.bake();
+
+  // The worst case at once: a full match alive plus every corpse the pool can
+  // hold, since a corpse lingers after its owner has already respawned. If this
+  // overflowed the cap, parts would disappear with no error at all.
+  const corpses = rigs.slice(0, MAX_CORPSES).map((rig) => {
+    const group = rig.group.clone(true);
+    h.scene.add(group);
+    h.sources.push({ group, entries: collectPartEntries(group) });
+    return group;
+  });
+  h.bake();
+
+  const bodies = 30 + corpses.length;
+  assert.equal(h.baked(), bodies * PARTS_PER_BODY, `${bodies} bodies all baked`);
+  assert.equal(h.kindCount('head'), bodies);
+  assert.equal(h.kindCount('eye'), bodies * 2);
+  assert.equal(h.kindCount('arm-blue') + h.kindCount('arm-red'), bodies * 2);
+  for (const [kind, batch] of h.batches) {
+    assert.ok(batch.mesh.count < MAX_BOT_PART_INSTANCES, `${kind} still under the cap`);
+  }
+});
