@@ -24,6 +24,10 @@ import {
   type PartBatch, type PartSource,
 } from '../../src/game/bodyParts';
 import { createBotRig } from '../../src/game/botRig';
+import {
+  EFFECT_FAMILIES, EFFECT_NO_ROTATION, EFFECT_ONE, EffectWriter, createEffectBatch,
+  type EffectFamily,
+} from '../../src/game/effectInstances';
 
 export interface ClientPerfOptions {
   /** Bodies with the full rig, one per player in a full match. */
@@ -32,6 +36,28 @@ export interface ClientPerfOptions {
   props?: number;
   /** Frames of `bakePartSources` to time. */
   frames?: number;
+}
+
+export interface EffectPerfOptions {
+  tracers?: number;
+  flashes?: number;
+  impacts?: number;
+  shells?: number;
+  fireworks?: number;
+  frames?: number;
+}
+
+export interface EffectPerfReport {
+  /** Particles the load draws. */
+  instances: number;
+  /** Distinct families: one geometry and one material each. */
+  families: number;
+  /** The old shape: a mesh, and for most families a geometry and material, per
+   *  effect part. Modelled from the builders in `game.ts`. */
+  legacy: { drawCalls: number; materials: number; geometries: number };
+  /** The instanced shape: one draw call per family, whatever the count. */
+  batched: { drawCalls: number; materials: number; geometries: number };
+  writeMs: { mean: number; p50: number; p95: number; p99: number; max: number };
 }
 
 export interface ClientPerfReport {
@@ -49,6 +75,8 @@ export interface ClientPerfReport {
   createdGeometries: number;
   distinctKinds: number;
   bakeMs: { mean: number; p50: number; p95: number; p99: number; max: number };
+  /** Effects, the other half of a firefight's draw calls. */
+  effects: EffectPerfReport;
 }
 
 /** Part kinds the jeep builder in `game.ts` draws, as [kind, size]. */
@@ -201,10 +229,13 @@ export function measureClientScene(options: ClientPerfOptions = {}): ClientPerfR
     }
   });
 
+  const effects = measureEffectScene({ frames });
+
   return {
     bots,
     props,
     frames,
+    effects,
     drawCalls,
     materials: materials.size,
     textures: textures.size,
@@ -223,3 +254,148 @@ export function measureClientScene(options: ClientPerfOptions = {}): ClientPerfR
     },
   };
 }
+
+/** One particle of the effect load: a family, a pose and its tint. */
+interface EffectInstance {
+  family: EffectFamily;
+  color: number;
+  opacity: number;
+  scale: THREE.Vector3;
+  position: THREE.Vector3;
+}
+
+/**
+ * One firefight's worth of effects, drawn the old way (a mesh per part, a
+ * geometry and material per effect for most families) and the instanced way, so
+ * the draw-call difference is counted, not asserted.
+ *
+ * The load is the one the live probe spawns for its own measurement: 20 tracers,
+ * 8 muzzle flashes (core, flame, two blades, five sparks each), 12 impacts
+ * (flash, dust, ring, four chips each), 20 brass casings and one capture's 32
+ * fireworks.
+ */
+export function measureEffectScene(options: EffectPerfOptions = {}): EffectPerfReport {
+  const tracers = options.tracers ?? 20;
+  const flashes = options.flashes ?? 8;
+  const impacts = options.impacts ?? 12;
+  const shells = options.shells ?? 20;
+  const fireworks = options.fireworks ?? 32;
+  const frames = options.frames ?? 120;
+
+  const load: EffectInstance[] = [];
+  let index = 0;
+  const add = (family: EffectFamily, color: number, scale = 1, opacity = 1): void => {
+    load.push({
+      family,
+      color,
+      opacity,
+      scale: new THREE.Vector3(scale, scale, scale),
+      position: new THREE.Vector3((index % 9) - 4, (Math.floor(index / 9) % 5), -((index % 11) + 3)),
+    });
+    index++;
+  };
+
+  for (let n = 0; n < tracers; n++) add('tracer', 0xffea00, 1, 0.95);
+  for (let n = 0; n < flashes; n++) {
+    add('flashCore', 0xffffff);
+    add('flashFlame', 0xffaa00, 1, 0.85);
+    add('flashBar', 0xffea00, 1, 0.9);
+    add('flashBar', 0xffea00, 1, 0.9);
+    for (let s = 0; s < 5; s++) add('spark', 0xffdd44, 1, 0.95);
+  }
+  for (let n = 0; n < impacts; n++) {
+    add('impactFlash', 0xfff1a8, 1, 0.95);
+    add('impactFlash', 0xd8cdb4, 1.4, 0.5);
+    add('impactRing', 0xffc44d, 1, 0.75);
+    for (let c = 0; c < 4; c++) add('impactChip', 0xffdd77, 1, 0.95);
+  }
+  for (let n = 0; n < shells; n++) add('shell', 0xffffff);
+  for (let n = 0; n < fireworks; n++) add('firework', 0x4488ff);
+
+  // The old shape. Impact parts shared one geometry per part kind (the game held
+  // one impactFlashGeometry/impactRingGeometry/impactChipGeometry); every other
+  // family created its geometry and material per effect.
+  const sharedGeometry = new Map<EffectFamily, THREE.BufferGeometry>();
+  let legacyMaterials = 0;
+  let legacyGeometries = 0;
+  const legacyMeshes: THREE.Mesh[] = [];
+  const sharesGeometry = (family: EffectFamily): boolean =>
+    family === 'impactFlash' || family === 'impactRing' || family === 'impactChip';
+  for (const effect of load) {
+    const factory = EFFECT_FAMILIES[effect.family]();
+    let geometry = factory.geometry;
+    if (sharesGeometry(effect.family)) {
+      const existing = sharedGeometry.get(effect.family);
+      if (existing) {
+        geometry.dispose();
+        geometry = existing;
+      } else {
+        sharedGeometry.set(effect.family, geometry);
+        legacyGeometries++;
+      }
+    } else {
+      legacyGeometries++;
+    }
+    legacyMaterials++;
+    const mesh = new THREE.Mesh(geometry, factory.material);
+    mesh.position.copy(effect.position);
+    mesh.scale.copy(effect.scale);
+    legacyMeshes.push(mesh);
+  }
+
+  // The instanced shape: one batch and one writer per family.
+  const scene = new THREE.Scene();
+  const writers = new Map<EffectFamily, EffectWriter>();
+  for (const effect of load) {
+    if (writers.has(effect.family)) continue;
+    const { geometry, material } = EFFECT_FAMILIES[effect.family]();
+    writers.set(effect.family, new EffectWriter(createEffectBatch(scene, geometry, material), effect.family));
+  }
+  const writeFrame = (): void => {
+    for (const writer of writers.values()) writer.reset();
+    for (const effect of load) {
+      writers.get(effect.family)!.push(effect.position, EFFECT_NO_ROTATION, effect.scale, effect.color, effect.opacity);
+    }
+    for (const writer of writers.values()) writer.finish();
+  };
+  writeFrame();
+
+  let batchedDrawCalls = 0;
+  let batchedMaterials = 0;
+  let batchedGeometries = 0;
+  scene.traverse((object) => {
+    const mesh = object as THREE.Mesh;
+    if (!mesh.isMesh || !mesh.visible) return;
+    if ((mesh as THREE.InstancedMesh).isInstancedMesh && (mesh as THREE.InstancedMesh).count === 0) return;
+    batchedDrawCalls++;
+    batchedMaterials++;
+    batchedGeometries++;
+  });
+
+  const times: number[] = [];
+  for (let f = 0; f < frames; f++) {
+    const start = performance.now();
+    writeFrame();
+    times.push(performance.now() - start);
+  }
+  const sortedTimes = [...times].sort((a, b) => a - b);
+  const meanTime = times.reduce((sum, ms) => sum + ms, 0) / times.length;
+
+  return {
+    instances: load.length,
+    families: writers.size,
+    legacy: { drawCalls: legacyMeshes.length, materials: legacyMaterials, geometries: legacyGeometries },
+    batched: { drawCalls: batchedDrawCalls, materials: batchedMaterials, geometries: batchedGeometries },
+    writeMs: {
+      mean: Number(meanTime.toFixed(3)),
+      p50: Number(median(sortedTimes, 0.5).toFixed(3)),
+      p95: Number(median(sortedTimes, 0.95).toFixed(3)),
+      p99: Number(median(sortedTimes, 0.99).toFixed(3)),
+      max: Number(sortedTimes[sortedTimes.length - 1].toFixed(3)),
+    },
+  };
+}
+
+// The batch primitives, so tests can pin the per-instance alpha and the
+// one-material-per-family rule directly instead of only through the counts.
+export { EFFECT_FAMILIES, EffectWriter, createEffectBatch } from '../../src/game/effectInstances';

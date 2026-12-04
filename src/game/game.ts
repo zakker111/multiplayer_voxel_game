@@ -6,6 +6,7 @@ import { RagdollSystem } from './ragdoll';
 import { createBotRig } from './botRig';
 import { INSTANCE_COLOR_KEY, INSTANCE_EMISSIVE_KEY, MAX_BOT_PART_INSTANCES, MAX_PROP_PART_INSTANCES, bakePartSources, collectPartEntries, createPartBatch, type PartBatch, type PartSource } from './bodyParts';
 import { NameTagBatch, type NameTagHandle } from './nameTags';
+import { EFFECT_FAMILIES, EFFECT_FORWARD, EFFECT_NO_ROTATION, EFFECT_ONE, EffectWriter, createEffectBatch, type EffectFamily } from './effectInstances';
 import { Player } from './player';
 import { vehicleClear, vehicleExitSpot, vehicleGround, vehicleRectsOverlap, type ClearanceBodies } from '../shared/vehiclePhysics';
 import { SoundManager } from './sounds';
@@ -93,6 +94,17 @@ const KILLFEED_SECONDS = 8;
 const MUZZLE_FLASH_SECONDS = 0.07;
 const MUZZLE_LIGHT_INTENSITY = 5;
 const MAX_MUZZLE_FLASHES = 32;
+
+/** Per-frame scratch for the tumbling shells and fireworks: rotation deltas are
+ *  built here, never allocated per shell. */
+const SHELL_SPIN = new THREE.Quaternion();
+const SHELL_SPIN_EULER = new THREE.Euler();
+const FIREWORK_SPIN = new THREE.Quaternion();
+const FIREWORK_SPIN_EULER = new THREE.Euler();
+/** Scale and spin scratch for the effect batches, which copy on write. */
+const EFFECT_SCALE = new THREE.Vector3();
+const EFFECT_SPIN = new THREE.Quaternion();
+const EFFECT_SPIN_EULER = new THREE.Euler();
 /** Paint burned off a destroyed vehicle or build. Dark enough to read as
  *  charcoal, light enough that the facets still catch the light. */
 const WRECK_CHAR_COLOR = 0x57514a;
@@ -106,10 +118,12 @@ const PING_INTERVAL_SECONDS = 2;
 
 /** One round's landing: a flash, a ground/wall ring and a few debris chips. */
 interface ImpactBurst {
-  flash: THREE.Mesh;
-  dust: THREE.Mesh;
-  ring: THREE.Mesh;
-  chips: Array<{ mesh: THREE.Mesh; velocity: THREE.Vector3 }>;
+  /** Where the round landed, and the surface normal it hit. */
+  position: THREE.Vector3;
+  surface: THREE.Vector3;
+  /** Orientation of the ring, which lies along the surface. */
+  ringQuaternion: THREE.Quaternion;
+  chips: Array<{ position: THREE.Vector3; velocity: THREE.Vector3; angle: number }>;
   life: number;
   maxLife: number;
 }
@@ -782,7 +796,9 @@ export class Game {
   deathAnimations: Map<string, { mesh: THREE.Group; timer: number; startPos: THREE.Vector3 }> = new Map();
 
   bulletTracers: Array<{
-    mesh: THREE.Mesh;
+    position: THREE.Vector3;
+    /** Aimed down the shot, the same orientation `lookAt` gave its old mesh. */
+    quaternion: THREE.Quaternion;
     velocity: THREE.Vector3;
     life: number;
     maxLife: number;
@@ -815,9 +831,10 @@ export class Game {
   /** Where the shell being applied landed: a blast throws its chunks out from
    *  the crater, not from the shooter's camera. Null when nothing exploded. */
   private debrisOrigin: THREE.Vector3 | null = null;
-  private readonly impactFlashGeometry = new THREE.SphereGeometry(0.26, 6, 4);
-  private readonly impactChipGeometry = new THREE.BoxGeometry(0.18, 0.18, 0.18);
-  private readonly impactRingGeometry = new THREE.RingGeometry(0.22, 0.5, 14);
+  /** One instanced draw per effect family: tracers, flash parts, sparks,
+   *  impacts, shells and fireworks. Created on the first effect of the family so
+   *  an idle scene carries none of them. */
+  private effectWriters = new Map<EffectFamily, EffectWriter>();
 
   collapseAnimations: Array<{
     mesh: THREE.Mesh;
@@ -832,7 +849,8 @@ export class Game {
   reloadAnimationDuration: number = 1.5;
 
   bulletShells: Array<{
-    mesh: THREE.Mesh;
+    position: THREE.Vector3;
+    quaternion: THREE.Quaternion;
     velocity: THREE.Vector3;
     rotationSpeed: THREE.Vector3;
     life: number;
@@ -841,14 +859,23 @@ export class Game {
   }> = [];
 
   muzzleFlashes: Array<{
-    group: THREE.Group;
-    sparks?: Array<{ mesh: THREE.Mesh; velocity: THREE.Vector3 }>;
+    /** The flash's fixed parts (core, flame, four blades), wound once at spawn. */
+    parts: Array<{
+      family: EffectFamily;
+      position: THREE.Vector3;
+      quaternion: THREE.Quaternion;
+      scale: THREE.Vector3;
+      color: number;
+      opacity: number;
+    }>;
+    sparks: Array<{ position: THREE.Vector3; velocity: THREE.Vector3 }>;
     life: number;
     maxLife: number;
   }> = [];
 
   captureFireworks: Array<{
-    mesh: THREE.Mesh;
+    position: THREE.Vector3;
+    quaternion: THREE.Quaternion;
     velocity: THREE.Vector3;
     life: number;
     maxLife: number;
@@ -4099,11 +4126,6 @@ export class Game {
     const colors = team === 'blue' ? [0x4488ff, 0x00e5ff, 0xffffff, 0xffd700] : [0xff4444, 0xff9100, 0xffffff, 0xffd700];
     for (let i = 0; i < 32; i++) {
       const color = colors[i % colors.length];
-      const geo = new THREE.BoxGeometry(0.18, 0.18, 0.18);
-      const mat = new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 1 });
-      const mesh = new THREE.Mesh(geo, mat);
-      mesh.position.copy(pos);
-      this.scene.add(mesh);
 
       const angle = (i / 32) * Math.PI * 2 + (Math.random() - 0.5) * 0.4;
       const speed = 5 + Math.random() * 7;
@@ -4111,7 +4133,8 @@ export class Game {
       const velocity = new THREE.Vector3(Math.cos(angle) * speed, vy, Math.sin(angle) * speed);
 
       this.captureFireworks.push({
-        mesh,
+        position: pos.clone(),
+        quaternion: new THREE.Quaternion(),
         velocity,
         life: 0,
         maxLife: 1.8 + Math.random() * 0.5,
@@ -7090,59 +7113,84 @@ export class Game {
   private createImpactSparks(position: THREE.Vector3, normal?: THREE.Vector3): void {
     const surface = normal ? normal.clone().normalize() : new THREE.Vector3(0, 1, 0);
 
-    const flash = new THREE.Mesh(
-      this.impactFlashGeometry,
-      new THREE.MeshBasicMaterial({ color: 0xfff1a8, transparent: true, opacity: 0.95, depthWrite: false }),
-    );
-    flash.position.copy(position).addScaledVector(surface, 0.06);
-    this.scene.add(flash);
-
     // A dust puff makes a strike legible at 50-90 m, where a spark is a pixel.
-    const dust = new THREE.Mesh(
-      this.impactFlashGeometry,
-      new THREE.MeshBasicMaterial({ color: 0xd8cdb4, transparent: true, opacity: 0.5, depthWrite: false }),
-    );
-    dust.position.copy(flash.position);
-    this.scene.add(dust);
+    // Both are one sphere family, and the flash sits just off the surface.
+    const centre = position.clone().addScaledVector(surface, 0.06);
 
     // RingGeometry lies in its local XY plane, so face it along the surface.
-    const ring = new THREE.Mesh(
-      this.impactRingGeometry,
-      new THREE.MeshBasicMaterial({ color: 0xffc44d, transparent: true, opacity: 0.75, depthWrite: false, side: THREE.DoubleSide }),
-    );
-    ring.position.copy(flash.position);
-    ring.lookAt(flash.position.clone().add(surface));
-    this.scene.add(ring);
+    const ringQuaternion = new THREE.Quaternion().setFromUnitVectors(EFFECT_FORWARD, surface);
 
-    const chips: Array<{ mesh: THREE.Mesh; velocity: THREE.Vector3 }> = [];
+    const chips: ImpactBurst['chips'] = [];
     for (let i = 0; i < 4; i++) {
-      const chip = new THREE.Mesh(
-        this.impactChipGeometry,
-        new THREE.MeshBasicMaterial({ color: 0xffdd77, transparent: true, opacity: 0.95 }),
-      );
-      chip.position.copy(position);
       const velocity = surface.clone().multiplyScalar(1.5 + Math.random() * 2)
         .add(new THREE.Vector3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).multiplyScalar(5));
-      this.scene.add(chip);
-      chips.push({ mesh: chip, velocity });
+      chips.push({ position: position.clone(), velocity, angle: 0 });
     }
 
-    this.impactBursts.push({ flash, dust, ring, chips, life: 0, maxLife: 1.0 });
+    this.impactBursts.push({ position: centre, surface, ringQuaternion, chips, life: 0, maxLife: 1.0 });
     // A long firefight must not grow the effect list without bound.
-    if (this.impactBursts.length > 60) {
-      const oldest = this.impactBursts.shift();
-      if (oldest) this.removeImpactBurst(oldest);
-    }
+    if (this.impactBursts.length > 60) this.impactBursts.shift();
   }
 
-  /** Drop one burst's meshes and per-burst materials; the geometries are shared. */
-  private removeImpactBurst(burst: ImpactBurst): void {
-    for (const mesh of [burst.flash, burst.dust, burst.ring, ...burst.chips.map((chip) => chip.mesh)]) {
-      this.scene.remove(mesh);
-      const material = mesh.material;
-      if (Array.isArray(material)) material.forEach((entry) => entry.dispose());
-      else material.dispose();
+  /** One writer per family, created the first time that family draws: an idle
+   *  scene carries no effect batch and no effect draw call at all. */
+  private effectWriter(family: EffectFamily): EffectWriter {
+    let writer = this.effectWriters.get(family);
+    if (!writer) {
+      const { geometry, material } = EFFECT_FAMILIES[family]();
+      writer = new EffectWriter(createEffectBatch(this.scene, geometry, material), family);
+      this.effectWriters.set(family, writer);
     }
+    return writer;
+  }
+
+  /**
+   * Write every live effect into its family's instances for this frame: one
+   * transform, one colour and one alpha per particle, batched by family. A
+   * firefight is a handful of draw calls here, not one per spark.
+   */
+  private renderEffects(): void {
+    for (const writer of this.effectWriters.values()) writer.reset();
+
+    for (const tracer of this.bulletTracers) {
+      this.effectWriter('tracer').push(tracer.position, tracer.quaternion, EFFECT_ONE, 0xffea00, 0.95);
+    }
+
+    for (const flash of this.muzzleFlashes) {
+      for (const part of flash.parts) {
+        this.effectWriter(part.family).push(part.position, part.quaternion, part.scale, part.color, part.opacity);
+      }
+      for (const spark of flash.sparks) {
+        this.effectWriter('spark').push(spark.position, EFFECT_NO_ROTATION, EFFECT_ONE, 0xffdd44, 0.95);
+      }
+    }
+
+    for (const burst of this.impactBursts) {
+      const t = Math.min(1, burst.life / burst.maxLife);
+      this.effectWriter('impactFlash')
+        .push(burst.position, EFFECT_NO_ROTATION, EFFECT_SCALE.setScalar(1 + t * 2.2), 0xfff1a8, Math.max(0, 0.95 * (1 - t * 2.2)));
+      this.effectWriter('impactFlash')
+        .push(burst.position, EFFECT_NO_ROTATION, EFFECT_SCALE.setScalar(1 + t * 2.8), 0xd8cdb4, Math.max(0, 0.5 * (1 - t)));
+      this.effectWriter('impactRing')
+        .push(burst.position, burst.ringQuaternion, EFFECT_SCALE.setScalar(1 + t * 2.6), 0xffc44d, Math.max(0, 0.75 * (1 - t)));
+      const chipOpacity = Math.max(0, 0.95 * (1 - t));
+      for (const chip of burst.chips) {
+        EFFECT_SPIN.setFromEuler(EFFECT_SPIN_EULER.set(chip.angle, 0, 0));
+        this.effectWriter('impactChip').push(chip.position, EFFECT_SPIN, EFFECT_ONE, 0xffdd77, chipOpacity);
+      }
+    }
+
+    for (const shell of this.bulletShells) {
+      const fade = shell.life > shell.maxLife - 0.6 ? Math.max(0, (shell.maxLife - shell.life) / 0.6) : 1;
+      this.effectWriter('shell').push(shell.position, shell.quaternion, EFFECT_ONE, 0xffffff, fade);
+    }
+
+    for (const firework of this.captureFireworks) {
+      const fade = firework.life > firework.maxLife - 0.5 ? Math.max(0, (firework.maxLife - firework.life) / 0.5) : 1;
+      this.effectWriter('firework').push(firework.position, firework.quaternion, EFFECT_ONE, firework.color, fade);
+    }
+
+    for (const writer of this.effectWriters.values()) writer.finish();
   }
 
   private startReload(): void {
@@ -7180,104 +7228,63 @@ export class Game {
    *  The newest flash moves the one light instead, and the flash list is capped
    *  so a stalled loop cannot pile up mesh groups either. */
   private createMuzzleFlash(position: THREE.Vector3, direction: THREE.Vector3): void {
-    while (this.muzzleFlashes.length >= MAX_MUZZLE_FLASHES) this.retireMuzzleFlash(0);
+    while (this.muzzleFlashes.length >= MAX_MUZZLE_FLASHES) this.muzzleFlashes.shift();
     this.muzzleFlash.position.copy(position);
     this.muzzleFlash.intensity = MUZZLE_LIGHT_INTENSITY;
     this.muzzleLightLife = MUZZLE_FLASH_SECONDS;
 
-    const flashGroup = new THREE.Group();
-    flashGroup.position.copy(position);
-    flashGroup.lookAt(position.clone().add(direction));
-
-    // Hot bright white-yellow inner core spark
-    const coreGeo = new THREE.SphereGeometry(0.045, 8, 8);
-    const coreMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
-    const coreMesh = new THREE.Mesh(coreGeo, coreMat);
-    coreMesh.position.set(0, 0, 0.04);
-    flashGroup.add(coreMesh);
-
-    // Forward flame burst cone projecting from the barrel
-    const flameGeo = new THREE.ConeGeometry(0.09, 0.24, 6);
-    const flameMat = new THREE.MeshBasicMaterial({ color: 0xffaa00, transparent: true, opacity: 0.85 });
-    const flameMesh = new THREE.Mesh(flameGeo, flameMat);
-    flameMesh.rotation.x = -Math.PI / 2;
-    flameMesh.position.set(0, 0, 0.12);
-    flashGroup.add(flameMesh);
-
-    // Star-burst spark blades
-    const starH = new THREE.Mesh(
-      new THREE.BoxGeometry(0.24, 0.015, 0.015),
-      new THREE.MeshBasicMaterial({ color: 0xffea00, transparent: true, opacity: 0.9 })
-    );
-    starH.position.set(0, 0, 0.06);
-    flashGroup.add(starH);
-
-    const starV = new THREE.Mesh(
-      new THREE.BoxGeometry(0.015, 0.24, 0.015),
-      new THREE.MeshBasicMaterial({ color: 0xffea00, transparent: true, opacity: 0.9 })
-    );
-    starV.position.set(0, 0, 0.06);
-    flashGroup.add(starV);
-
-    this.scene.add(flashGroup);
+    // The flash used to be a group of meshes turned to face the shot. Its parts
+    // are fixed relative to that group, so they are wound once here into world
+    // transforms and every frame after this only writes instances.
+    const quaternion = new THREE.Quaternion().setFromUnitVectors(EFFECT_FORWARD, direction.clone().normalize());
+    const blade = new THREE.Quaternion().setFromEuler(new THREE.Euler(-Math.PI / 2, 0, 0));
+    const part = (
+      family: EffectFamily, offset: THREE.Vector3, local: THREE.Quaternion, scale: THREE.Vector3,
+      color: number, opacity: number,
+    ) => ({
+      family,
+      position: position.clone().add(offset.clone().applyQuaternion(quaternion)),
+      quaternion: quaternion.clone().multiply(local),
+      scale,
+      color,
+      opacity,
+    });
+    const parts = [
+      // Hot bright white-yellow inner core spark
+      part('flashCore', new THREE.Vector3(0, 0, 0.04), new THREE.Quaternion(), new THREE.Vector3(1, 1, 1), 0xffffff, 1),
+      // Forward flame burst cone projecting from the barrel
+      part('flashFlame', new THREE.Vector3(0, 0, 0.12), blade, new THREE.Vector3(1, 1, 1), 0xffaa00, 0.85),
+      // Star-burst spark blades: one unit box, scaled along the axis it spans
+      part('flashBar', new THREE.Vector3(0, 0, 0.06), new THREE.Quaternion(), new THREE.Vector3(0.24, 0.015, 0.015), 0xffea00, 0.9),
+      part('flashBar', new THREE.Vector3(0, 0, 0.06), new THREE.Quaternion(), new THREE.Vector3(0.015, 0.24, 0.015), 0xffea00, 0.9),
+    ];
 
     // Flying incandescent sparks spraying from the barrel opening
-    const sparks: Array<{ mesh: THREE.Mesh; velocity: THREE.Vector3 }> = [];
+    const sparks: Array<{ position: THREE.Vector3; velocity: THREE.Vector3 }> = [];
     const sparkCount = 4 + Math.floor(Math.random() * 3);
     for (let s = 0; s < sparkCount; s++) {
-      const spGeo = new THREE.BoxGeometry(0.02, 0.02, 0.02);
-      const spMat = new THREE.MeshBasicMaterial({ color: 0xffdd44, transparent: true, opacity: 0.95 });
-      const spMesh = new THREE.Mesh(spGeo, spMat);
-      spMesh.position.copy(position);
-      this.scene.add(spMesh);
-
-      // Spray velocity forward and outwards
-      const spVel = direction.clone().multiplyScalar(9 + Math.random() * 9).add(new THREE.Vector3(
-        (Math.random() - 0.5) * 6,
-        (Math.random() - 0.5) * 6,
-        (Math.random() - 0.5) * 6
-      ));
-      sparks.push({ mesh: spMesh, velocity: spVel });
+      sparks.push({
+        position: position.clone(),
+        velocity: direction.clone().multiplyScalar(9 + Math.random() * 9).add(new THREE.Vector3(
+          (Math.random() - 0.5) * 6,
+          (Math.random() - 0.5) * 6,
+          (Math.random() - 0.5) * 6
+        )),
+      });
     }
 
     this.muzzleFlashes.push({
-      group: flashGroup,
+      parts,
       sparks,
       life: 0,
       maxLife: MUZZLE_FLASH_SECONDS,
     });
   }
 
-  /** Drop one flash and everything it owns. */
-  private retireMuzzleFlash(index: number): void {
-    const flash = this.muzzleFlashes[index];
-    if (!flash) return;
-    this.scene.remove(flash.group);
-    if (flash.sparks) {
-      for (const sp of flash.sparks) {
-        this.scene.remove(sp.mesh);
-        sp.mesh.geometry.dispose();
-        (sp.mesh.material as THREE.Material).dispose();
-      }
-    }
-    flash.group.traverse((child) => {
-      if (child instanceof THREE.Mesh) {
-        child.geometry.dispose();
-        if (Array.isArray(child.material)) child.material.forEach(m => m.dispose());
-        else child.material.dispose();
-      }
-    });
-    this.muzzleFlashes.splice(index, 1);
-  }
-
   private createBulletTracer(origin: THREE.Vector3, direction: THREE.Vector3, maxDistance: number = 350, speed: number = 280): void {
-    // High-visibility luminous tracer projectile
-    const tracerGeo = new THREE.BoxGeometry(0.04, 0.04, 1.4);
-    const tracerMat = new THREE.MeshBasicMaterial({ color: 0xffea00, transparent: true, opacity: 0.95 });
-    const mesh = new THREE.Mesh(tracerGeo, tracerMat);
-    mesh.position.copy(origin);
-    mesh.lookAt(origin.clone().add(direction));
-    this.scene.add(mesh);
+    // High-visibility luminous tracer projectile: a bar aimed down the shot.
+    // The bar's long axis is +Z, the axis `lookAt` used to point at the target.
+    const quaternion = new THREE.Quaternion().setFromUnitVectors(EFFECT_FORWARD, direction.clone().normalize());
 
     // The endpoint is where the round lands, so it must not be padded out to a
     // minimum: a wall two metres away would otherwise get its spark 8 m on.
@@ -7286,7 +7293,8 @@ export class Game {
     const maxLife = clampedDist / speed;
 
     this.bulletTracers.push({
-      mesh,
+      position: origin.clone(),
+      quaternion,
       velocity,
       life: 0,
       maxLife,
@@ -7297,25 +7305,13 @@ export class Game {
     });
   }
 
-  private createBulletShell(origin: THREE.Vector3, direction: THREE.Vector3, isBot: boolean = false, botRight?: THREE.Vector3): void {
-    const shellGeo = new THREE.CylinderGeometry(0.012, 0.012, 0.042, 8);
-    const shellMat = new THREE.MeshStandardMaterial({
-      color: 0xdfa020,
-      metalness: 0.85,
-      roughness: 0.18,
-      transparent: true,
-      opacity: 1.0,
-    });
-    const mesh = new THREE.Mesh(shellGeo, shellMat);
-    mesh.position.copy(origin);
-    
+    private createBulletShell(origin: THREE.Vector3, direction: THREE.Vector3, isBot: boolean = false, botRight?: THREE.Vector3): void {
     // Initial random tumble
-    mesh.rotation.set(
+    const quaternion = new THREE.Quaternion().setFromEuler(new THREE.Euler(
       Math.random() * Math.PI,
       Math.random() * Math.PI,
       Math.random() * Math.PI
-    );
-    this.scene.add(mesh);
+    ));
 
     // Compute ejection vector: pops to the right (+X) and up (+Y) and slightly back (-Z) from receiver
     let right: THREE.Vector3;
@@ -7349,7 +7345,8 @@ export class Game {
     );
 
     this.bulletShells.push({
-      mesh,
+      position: origin.clone(),
+      quaternion,
       velocity,
       rotationSpeed,
       life: 0,
@@ -7637,14 +7634,13 @@ export class Game {
       flash.life += dt;
 
       // Animate flying incandescent sparks
-      if (flash.sparks) {
-        for (const sp of flash.sparks) {
-          sp.mesh.position.addScaledVector(sp.velocity, dt);
-          sp.velocity.multiplyScalar(0.92);
-        }
+      for (const sp of flash.sparks) {
+        sp.position.addScaledVector(sp.velocity, dt);
+        sp.velocity.multiplyScalar(0.92);
       }
 
-      if (flash.life >= flash.maxLife) this.retireMuzzleFlash(i);
+      // Nothing to dispose: the flash is data, drawn by the spark/flash batches.
+      if (flash.life >= flash.maxLife) this.muzzleFlashes.splice(i, 1);
     }
 
     // The shared light fades out with the newest flash. If the loop was stalled
@@ -7657,32 +7653,20 @@ export class Game {
     for (let i = this.impactBursts.length - 1; i >= 0; i--) {
       const burst = this.impactBursts[i];
       burst.life += dt;
-      const t = Math.min(1, burst.life / burst.maxLife);
-      const flashMaterial = burst.flash.material as THREE.MeshBasicMaterial;
-      flashMaterial.opacity = Math.max(0, 0.95 * (1 - t * 2.2));
-      burst.flash.scale.setScalar(1 + t * 2.2);
-      const dustMaterial = burst.dust.material as THREE.MeshBasicMaterial;
-      dustMaterial.opacity = Math.max(0, 0.5 * (1 - t));
-      burst.dust.scale.setScalar(1 + t * 2.8);
-      const ringMaterial = burst.ring.material as THREE.MeshBasicMaterial;
-      ringMaterial.opacity = Math.max(0, 0.75 * (1 - t));
-      burst.ring.scale.setScalar(1 + t * 2.6);
+      // The flash, dust and ring fade and grow with `life` at draw time; only
+      // the chips move, so that is all this loop has to step.
       for (const chip of burst.chips) {
         chip.velocity.y -= 12 * dt;
-        chip.mesh.position.addScaledVector(chip.velocity, dt);
-        chip.mesh.rotation.x += dt * 9;
-        (chip.mesh.material as THREE.MeshBasicMaterial).opacity = Math.max(0, 0.95 * (1 - t));
+        chip.position.addScaledVector(chip.velocity, dt);
+        chip.angle += dt * 9;
       }
-      if (burst.life >= burst.maxLife) {
-        this.removeImpactBurst(burst);
-        this.impactBursts.splice(i, 1);
-      }
+      if (burst.life >= burst.maxLife) this.impactBursts.splice(i, 1);
     }
 
     for (let i = this.bulletTracers.length - 1; i >= 0; i--) {
       const tracer = this.bulletTracers[i];
-      const prevPos = tracer.mesh.position.clone();
-      tracer.mesh.position.add(tracer.velocity.clone().multiplyScalar(dt));
+      const prevPos = tracer.position.clone();
+      tracer.position.add(tracer.velocity.clone().multiplyScalar(dt));
       tracer.life += dt;
 
       // Audio bullet whiz when passing close to local player:
@@ -7704,9 +7688,8 @@ export class Game {
       if (tracer.life >= tracer.maxLife) {
         if (tracer.targetDistance && tracer.targetDistance < 340 && !tracer.hasImpacted) {
           tracer.hasImpacted = true;
-          this.createImpactSparks(tracer.mesh.position);
+          this.createImpactSparks(tracer.position);
         }
-        this.scene.remove(tracer.mesh);
         this.bulletTracers.splice(i, 1);
       }
     }
@@ -7715,16 +7698,17 @@ export class Game {
     for (let i = this.bulletShells.length - 1; i >= 0; i--) {
       const shell = this.bulletShells[i];
       shell.velocity.y -= 11.5 * dt; // Gravity
-      shell.mesh.position.addScaledVector(shell.velocity, dt);
-      shell.mesh.rotation.x += shell.rotationSpeed.x * dt;
-      shell.mesh.rotation.y += shell.rotationSpeed.y * dt;
-      shell.mesh.rotation.z += shell.rotationSpeed.z * dt;
+      shell.position.addScaledVector(shell.velocity, dt);
+      // Tumble: the old per-shell Euler spins, applied to the shell's quaternion.
+      shell.quaternion.multiply(SHELL_SPIN.setFromEuler(SHELL_SPIN_EULER.set(
+        shell.rotationSpeed.x * dt, shell.rotationSpeed.y * dt, shell.rotationSpeed.z * dt,
+      )));
       shell.life += dt;
 
       // Voxel terrain collision bounce
-      const sx = Math.round(shell.mesh.position.x);
-      const sy = Math.round(shell.mesh.position.y);
-      const sz = Math.round(shell.mesh.position.z);
+      const sx = Math.round(shell.position.x);
+      const sy = Math.round(shell.position.y);
+      const sz = Math.round(shell.position.z);
       if (this.world.isSolid(sx, sy, sz) && (shell.groundBounces || 0) < 3) {
         shell.groundBounces = (shell.groundBounces || 0) + 1;
         shell.velocity.y = Math.abs(shell.velocity.y) * 0.38;
@@ -7733,18 +7717,9 @@ export class Game {
         shell.rotationSpeed.multiplyScalar(0.5);
       }
       
-      // Fade out in last 0.6 seconds
-      if (shell.life > shell.maxLife - 0.6) {
-        const opacity = Math.max(0, (shell.maxLife - shell.life) / 0.6);
-        (shell.mesh.material as THREE.MeshStandardMaterial).opacity = opacity;
-      }
-      
-      if (shell.life >= shell.maxLife) {
-        this.scene.remove(shell.mesh);
-        shell.mesh.geometry.dispose();
-        (shell.mesh.material as THREE.Material).dispose();
-        this.bulletShells.splice(i, 1);
-      }
+      // The last 0.6 s of a shell's life fades it out; the batch draws that
+      // from `life`, so nothing is written to a material here.
+      if (shell.life >= shell.maxLife) this.bulletShells.splice(i, 1);
     }
 
     // Update celebratory capture fireworks
@@ -7752,21 +7727,10 @@ export class Game {
       const fw = this.captureFireworks[i];
       fw.life += dt;
       fw.velocity.y -= 14.0 * dt; // Gravity
-      fw.mesh.position.addScaledVector(fw.velocity, dt);
-      fw.mesh.rotation.x += 4 * dt;
-      fw.mesh.rotation.y += 4 * dt;
+      fw.position.addScaledVector(fw.velocity, dt);
+      fw.quaternion.multiply(FIREWORK_SPIN.setFromEuler(FIREWORK_SPIN_EULER.set(4 * dt, 4 * dt, 0)));
 
-      if (fw.life > fw.maxLife - 0.5) {
-        const op = Math.max(0, (fw.maxLife - fw.life) / 0.5);
-        (fw.mesh.material as THREE.MeshBasicMaterial).opacity = op;
-      }
-
-      if (fw.life >= fw.maxLife) {
-        this.scene.remove(fw.mesh);
-        fw.mesh.geometry.dispose();
-        (fw.mesh.material as THREE.Material).dispose();
-        this.captureFireworks.splice(i, 1);
-      }
+      if (fw.life >= fw.maxLife) this.captureFireworks.splice(i, 1);
     }
 
     this.updateFlags(dt);
@@ -8103,6 +8067,7 @@ export class Game {
     // After every bot moved this frame, so the batched bodies match the camera.
     this.syncBotPartBatches();
     this.nameTags.update(this.player.camera);
+    this.renderEffects();
     this.renderer.render(this.scene, this.player.camera);
   };
 

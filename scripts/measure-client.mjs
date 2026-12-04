@@ -14,13 +14,17 @@
 // dependent number, bounded generously.
 //
 // What it covers: terrain region batches (`VoxelWorld`), bot bodies
-// (`createBotRig`), and the instancing path the jeep and emplacement builders use
-// (`createPartBatch` / `bakePartSources`). What it does not: GPU time, effects,
-// name tags and the HUD, none of which exist outside a browser.
+// (`createBotRig`), the instancing path the jeep and emplacement builders use
+// (`createPartBatch` / `bakePartSources`) and one firefight's effects
+// (`effectInstances.ts`, drawn both per-part and batched for comparison). What it
+// does not: GPU time, name tags and the HUD, none of which exist outside a
+// browser.
 //
-//   DRAW_CALLS_BUDGET   default 120  meshes drawn from the probe's camera
-//   MATERIALS_BUDGET    default 80   distinct materials among them
-//   BAKE_MS_BUDGET      default 4    ms of one frame's part bake (p99)
+//   DRAW_CALLS_BUDGET      default 120  meshes drawn from the probe's camera
+//   MATERIALS_BUDGET       default 80   distinct materials among them
+//   BAKE_MS_BUDGET         default 4    ms of one frame's part bake (p99)
+//   EFFECT_CALLS_BUDGET    default 12   draw calls for one firefight's effects
+//   EFFECT_WRITE_MS_BUDGET default 2    ms of one frame's effect instance writes
 //
 // Run `npm run pretest` first so dist/tests/clientPerf.cjs exists.
 import { existsSync } from 'node:fs';
@@ -70,6 +74,9 @@ const budgets = {
   drawCalls: Number(process.env.DRAW_CALLS_BUDGET) || 120,
   materials: Number(process.env.MATERIALS_BUDGET) || 80,
   bakeMs: Number(process.env.BAKE_MS_BUDGET) || 4,
+  // A firefight spawns ten effect families; one draw call each is the ceiling.
+  effectCalls: Number(process.env.EFFECT_CALLS_BUDGET) || 12,
+  effectWriteMs: Number(process.env.EFFECT_WRITE_MS_BUDGET) || 2,
 };
 
 // Two runs: the scene as configured, and a lighter roster with the same props.
@@ -89,6 +96,15 @@ const failures = [];
 if (scene.drawCalls > budgets.drawCalls) failures.push(`${scene.drawCalls} draw calls > ${budgets.drawCalls}`);
 if (scene.materials > budgets.materials) failures.push(`${scene.materials} materials > ${budgets.materials}`);
 if (scene.bakeMs.p99 > budgets.bakeMs) failures.push(`bake p99 ${scene.bakeMs.p99} ms > ${budgets.bakeMs} ms`);
+if (scene.effects.batched.drawCalls > budgets.effectCalls) {
+  failures.push(`${scene.effects.batched.drawCalls} effect draw calls > ${budgets.effectCalls}`);
+}
+if (scene.effects.writeMs.p99 > budgets.effectWriteMs) {
+  failures.push(`effect write p99 ${scene.effects.writeMs.p99} ms > ${budgets.effectWriteMs} ms`);
+}
+if (scene.effects.batched.drawCalls >= scene.effects.instances) {
+  failures.push(`${scene.effects.instances} particles drew ${scene.effects.batched.drawCalls} calls: effects are not batched`);
+}
 if (!shared) {
   failures.push(`draw calls/materials scale with the roster (${light.drawCalls} calls for 3 bots vs ${scene.drawCalls} for ${scene.bots}): batching is no longer shared`);
 }
@@ -112,6 +128,12 @@ if (JSON_OUT) {
   console.log(`  part kinds   ${scene.distinctKinds}   ${scene.createdMaterials} materials and ${scene.createdGeometries} geometries created for them`);
   console.log(`  sharing      ${shared ? `ok: ${light.bots} bots and ${scene.bots} bots draw the same ${scene.drawCalls} calls` : `BROKEN: ${light.drawCalls} calls for ${light.bots} bots, ${scene.drawCalls} for ${scene.bots}`}`);
 
+  console.log(`\n=== one firefight's effects (${scene.effects.instances} particles, ${scene.effects.families} families) ===`);
+  console.log(`  draw calls   ${scene.effects.batched.drawCalls} batched   (the old per-part path: ${scene.effects.legacy.drawCalls})`);
+  console.log(`  materials    ${scene.effects.batched.materials}   (old: ${scene.effects.legacy.materials})`);
+  console.log(`  geometries   ${scene.effects.batched.geometries}   (old: ${scene.effects.legacy.geometries}, created per effect)`);
+  console.log(`  write        p50 ${scene.effects.writeMs.p50} ms   p99 ${scene.effects.writeMs.p99} ms per frame`);
+
   console.log('\n=== per-frame part bake (syncBotPartBatches) ===');
   console.log(`  p50 ${scene.bakeMs.p50} ms   p95 ${scene.bakeMs.p95} ms   p99 ${scene.bakeMs.p99} ms   max ${scene.bakeMs.max} ms   mean ${scene.bakeMs.mean} ms`);
   console.log(`  ${scene.frames} frames`);
@@ -120,7 +142,8 @@ if (JSON_OUT) {
 }
 
 if (CHECK) {
-  console.log(`\nbudgets: ${budgets.drawCalls} draw calls, ${budgets.materials} materials, ${budgets.bakeMs} ms bake p99`);
+  console.log(`\nbudgets: ${budgets.drawCalls} draw calls, ${budgets.materials} materials, ${budgets.bakeMs} ms bake p99,`);
+  console.log(`         ${budgets.effectCalls} effect calls, ${budgets.effectWriteMs} ms effect write p99`);
   if (failures.length > 0) {
     for (const failure of failures) console.log(`  OVER BUDGET  ${failure}`);
     console.log('\nPERFORMANCE REGRESSION');

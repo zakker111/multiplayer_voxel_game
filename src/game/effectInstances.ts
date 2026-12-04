@@ -1,0 +1,196 @@
+import * as THREE from 'three';
+
+/**
+ * Instanced effect batches: one geometry and one material per effect family.
+ *
+ * Every effect used to be its own `Mesh` with its own geometry and material, so
+ * a firefight's draw calls were its particle count: 20 tracers, 8 muzzle flashes
+ * (nine parts each) and 12 impacts (seven parts each) added 136 draw calls, and
+ * every new material compiled a program on the frame it first drew.
+ *
+ * A family is now one `InstancedMesh` at a fixed capacity whose `count` is the
+ * number of live instances written this frame. A tracer is still a tracer and a
+ * spark is still a spark, but the renderer sees one call for all of them.
+ *
+ * Two things a shared material cannot do by itself are carried per instance:
+ *
+ *   - `instanceColor`, so the dust puff, the hot flash and the ring can be
+ *     different colours on one family;
+ *   - `instanceOpacity`, a float attribute that multiplies the fragment's alpha,
+ *     so each spark can fade on its own clock. Without it every instance of a
+ *     family would share one `material.opacity` and a burst could only fade as a
+ *     whole.
+ *
+ * This lives outside `Game` so `measure:client` builds the same batches in Node
+ * and counts what the renderer would be asked for.
+ */
+
+/** One slot limit per family. A burst cap keeps the live list bounded anyway. */
+export const MAX_EFFECT_INSTANCES = 512;
+
+/** Plain +Z: the axis `lookAt` aims, and the long axis of a tracer. */
+export const EFFECT_FORWARD = new THREE.Vector3(0, 0, 1);
+export const EFFECT_ONE = new THREE.Vector3(1, 1, 1);
+export const EFFECT_NO_ROTATION = new THREE.Quaternion();
+
+/** The families the game draws, and the single geometry and material each one
+ *  owns. A factory runs once, when the family's first effect appears. */
+export const EFFECT_FAMILIES = {
+  /** Rifle/cannon round in flight: a 1.4 m bar aimed down the shot. */
+  tracer: () => ({
+    geometry: new THREE.BoxGeometry(0.04, 0.04, 1.4),
+    material: new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, depthWrite: false }),
+  }),
+  /** Muzzle flash core: the hot white point at the barrel. */
+  flashCore: () => ({
+    geometry: new THREE.SphereGeometry(0.045, 8, 8),
+    material: new THREE.MeshBasicMaterial({ color: 0xffffff }),
+  }),
+  /** Muzzle flash flame: a cone pushing out of the barrel. */
+  flashFlame: () => ({
+    geometry: new THREE.ConeGeometry(0.09, 0.24, 6),
+    material: new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, depthWrite: false }),
+  }),
+  /** The four star-burst blades: one unit box, scaled per blade. */
+  flashBar: () => ({
+    geometry: new THREE.BoxGeometry(1, 1, 1),
+    material: new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, depthWrite: false }),
+  }),
+  /** Incandescent bits spraying from the barrel. */
+  spark: () => ({
+    geometry: new THREE.BoxGeometry(0.02, 0.02, 0.02),
+    material: new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, depthWrite: false }),
+  }),
+  /** Impact flash and its dust puff: the same sphere at two colours and scales. */
+  impactFlash: () => ({
+    geometry: new THREE.SphereGeometry(0.26, 6, 4),
+    material: new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, depthWrite: false }),
+  }),
+  /** The expanding ring on the surface a round landed on. */
+  impactRing: () => ({
+    geometry: new THREE.RingGeometry(0.22, 0.5, 14),
+    material: new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, depthWrite: false, side: THREE.DoubleSide }),
+  }),
+  /** Debris chips thrown by an impact. */
+  impactChip: () => ({
+    geometry: new THREE.BoxGeometry(0.18, 0.18, 0.18),
+    material: new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true }),
+  }),
+  /** Ejected brass, tumbling and bouncing. */
+  shell: () => ({
+    geometry: new THREE.CylinderGeometry(0.012, 0.012, 0.042, 8),
+    material: new THREE.MeshStandardMaterial({ color: 0xdfa020, metalness: 0.85, roughness: 0.18, transparent: true }),
+  }),
+  /** Capture fireworks: one box, tinted per instance. */
+  firework: () => ({
+    geometry: new THREE.BoxGeometry(0.18, 0.18, 0.18),
+    material: new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true }),
+  }),
+} as const;
+
+export type EffectFamily = keyof typeof EFFECT_FAMILIES;
+
+/** A family's shared geometry and material, created once. */
+export interface EffectBatch {
+  mesh: THREE.InstancedMesh;
+  colors: THREE.InstancedBufferAttribute;
+  opacity: THREE.InstancedBufferAttribute;
+  capacity: number;
+}
+
+/**
+ * Per-instance alpha on a shared material: one float attribute, one varying, and
+ * one multiply on `diffuseColor.a`. The alpha test and the rest of the program
+ * are untouched, so this compiles to the same shader as an unpatched material.
+ */
+export function attachInstanceOpacity(material: THREE.Material): void {
+  material.onBeforeCompile = (shader) => {
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nattribute float instanceOpacity;\nvarying float vInstanceOpacity;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\n  vInstanceOpacity = instanceOpacity;');
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', '#include <common>\nvarying float vInstanceOpacity;')
+      .replace('#include <alphamap_fragment>', '#include <alphamap_fragment>\n  diffuseColor.a *= vInstanceOpacity;');
+  };
+  // Every family shares this injection, so a new family does not compile a new
+  // program: the cache key ignores the material's own settings on purpose.
+  material.customProgramCacheKey = () => 'voxel-instanced-opacity';
+}
+
+/** Build one family's batch and attach it to `parent`. */
+export function createEffectBatch(
+  parent: THREE.Object3D,
+  geometry: THREE.BufferGeometry,
+  material: THREE.Material,
+  capacity = MAX_EFFECT_INSTANCES,
+): EffectBatch {
+  attachInstanceOpacity(material);
+  const colors = new THREE.InstancedBufferAttribute(new Float32Array(capacity * 3), 3);
+  colors.setUsage(THREE.DynamicDrawUsage);
+  const opacity = new THREE.InstancedBufferAttribute(new Float32Array(capacity), 1);
+  opacity.setUsage(THREE.DynamicDrawUsage);
+  geometry.setAttribute('instanceOpacity', opacity);
+  const mesh = new THREE.InstancedMesh(geometry, material, capacity);
+  mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  mesh.instanceColor = colors;
+  mesh.frustumCulled = false;
+  mesh.visible = false;
+  mesh.count = 0;
+  parent.add(mesh);
+  return { mesh, colors, opacity, capacity };
+}
+
+const COLOR_SCRATCH = new THREE.Color();
+const OBJECT_SCRATCH = new THREE.Object3D();
+
+/**
+ * One frame of writes into one family. `reset` drops the previous frame's
+ * count, each `push` writes a full transform with its colour and alpha, and
+ * `finish` uploads exactly the slots used: nothing is allocated per effect.
+ */
+export class EffectWriter {
+  private used = 0;
+
+  constructor(readonly batch: EffectBatch, readonly family: string) {}
+
+  reset(): void {
+    this.used = 0;
+  }
+
+  push(
+    position: THREE.Vector3,
+    quaternion: THREE.Quaternion = EFFECT_NO_ROTATION,
+    scale: THREE.Vector3 = EFFECT_ONE,
+    color = 0xffffff,
+    opacity = 1,
+  ): void {
+    if (this.used >= this.batch.capacity) return;
+    OBJECT_SCRATCH.position.copy(position);
+    OBJECT_SCRATCH.quaternion.copy(quaternion);
+    OBJECT_SCRATCH.scale.copy(scale);
+    OBJECT_SCRATCH.updateMatrix();
+    this.batch.mesh.setMatrixAt(this.used, OBJECT_SCRATCH.matrix);
+    COLOR_SCRATCH.setHex(color);
+    this.batch.colors.setXYZ(this.used, COLOR_SCRATCH.r, COLOR_SCRATCH.g, COLOR_SCRATCH.b);
+    this.batch.opacity.setX(this.used, opacity);
+    this.used++;
+  }
+
+  finish(): void {
+    const { mesh, colors, opacity } = this.batch;
+    mesh.count = this.used;
+    mesh.visible = this.used > 0;
+    if (this.used === 0) return;
+    // Upload only the slots this frame wrote; the tail holds stale transforms.
+    mesh.instanceMatrix.addUpdateRange(0, this.used * 16);
+    mesh.instanceMatrix.needsUpdate = true;
+    colors.addUpdateRange(0, this.used * 3);
+    colors.needsUpdate = true;
+    opacity.addUpdateRange(0, this.used);
+    opacity.needsUpdate = true;
+  }
+
+  get count(): number {
+    return this.used;
+  }
+}

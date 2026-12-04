@@ -257,7 +257,7 @@ test('a muzzle flash reuses one shared light instead of adding one per shot', ()
   const game = read('src/game/game.ts');
   const start = game.indexOf('private createMuzzleFlash(');
   assert.ok(start > 0, 'createMuzzleFlash must exist');
-  const body = game.slice(start, game.indexOf('\n  private retireMuzzleFlash(', start));
+  const body = game.slice(start, game.indexOf('\n  private createBulletTracer(', start));
   assert.ok(body.length > 0, 'createMuzzleFlash body must be findable');
   assert.doesNotMatch(body, /new THREE\.\w*Light\b/,
     'no light may be created per flash: move the shared light instead');
@@ -323,8 +323,8 @@ test('bot bodies are drawn as instanced batches, not one mesh each', () => {
   assert.match(read('src/game/bodyParts.ts'), /export const MAX_BOT_PART_INSTANCES = \d+;/,
     'the batches need a cap');
   assert.match(game, /private syncBotPartBatches\(\): void/, 'the batches need one per-frame sync');
-  assert.match(game, /this\.syncBotPartBatches\(\);\s*\n\s*this\.nameTags\.update\([^)]*\);\s*\n\s*this\.renderer\.render\(/,
-    'the batch bake and the label atlas update must both run before the frame renders');
+  assert.match(game, /this\.syncBotPartBatches\(\);\s*\n\s*this\.nameTags\.update\([^)]*\);\s*\n\s*this\.renderEffects\(\);\s*\n\s*this\.renderer\.render\(/,
+    'the batch bake, the label atlas update and the effect write must all run before the frame renders');
   assert.doesNotMatch(body, /new THREE\.Sprite\b/,
     'no Sprite may be built per bot: labels go through the shared atlas');
   assert.match(read('src/game/bodyParts.ts'), /HIDDEN_INSTANCE_MATRIX/,

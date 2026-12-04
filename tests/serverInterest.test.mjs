@@ -21,14 +21,23 @@ function match() {
   return { game, ids: roster.map(([id]) => id) };
 }
 
+/** Park the roster in a tight grid, so a test is about the wire rule and not
+ *  about how far apart two random spawns happened to be. */
+function park(game, ids) {
+  ids.forEach((id, index) => {
+    const body = game.players.get(id).position;
+    body.x = (index % 3) * 4;
+    body.z = Math.floor(index / 3) * 4;
+  });
+}
+
 const parse = (messages) => messages.map((message) => JSON.parse(message));
 const updates = (messages, playerId) => parse(messages).filter((m) => m.type === 'playerUpdated' && m.playerId === playerId);
 
 test('the first tick sends full states and an unchanged tick sends nothing', () => {
   const { game, ids } = match();
+  park(game, ids);
   const [viewer, other] = ids;
-  game.players.get(other).position.x = game.players.get(viewer).position.x + 5;
-  game.players.get(other).position.z = game.players.get(viewer).position.z;
 
   const first = updates(game.tickMessagesFor(viewer), other);
   assert.equal(first.length, 1, 'the body is sent once');
@@ -40,6 +49,7 @@ test('the first tick sends full states and an unchanged tick sends nothing', () 
 
 test('a body that only moved sends only its position', () => {
   const { game, ids } = match();
+  park(game, ids);
   const [viewer, other] = ids;
   game.tickMessagesFor(viewer); // establish the baseline full state
 
@@ -79,6 +89,7 @@ test('a body outside the interest radius is dropped once and announced', () => {
 
 test('a keyframe carries full states again', () => {
   const { game, ids } = match();
+  park(game, ids);
   const [viewer, other] = ids;
   game.tickMessagesFor(viewer);
   game.players.get(other).position.x += 0.5;
@@ -91,6 +102,12 @@ test('a keyframe carries full states again', () => {
 
 test('interest filtering keeps a client from receiving the whole roster', () => {
   const { game, ids } = match();
+  // Two groups at opposite ends of the map: nobody sees the other group.
+  ids.forEach((id, index) => {
+    const body = game.players.get(id).position;
+    body.x = index % 2 === 0 ? 0 : 300;
+    body.z = 0;
+  });
   const perClient = ids.map((id) => game.tickMessagesFor(id).length);
   assert.ok(perClient.every((count) => count < ids.length - 1), `a client received every body: ${perClient}`);
 });

@@ -9,6 +9,7 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
+const { BLUE_SPAWN_Z_MIN, BLUE_SPAWN_Z_MAX } = require('../dist/tests/sharedTypes.cjs');
 
 const conn = (frames) => ({
   send: (data) => frames.push(typeof data === 'string' ? JSON.parse(data) : data),
@@ -21,6 +22,12 @@ test('an unjoined connection is invisible until it takes a seat', () => {
   const seatedFrames = [];
   const seated = game.addPlayer(conn(seatedFrames), '10.1.0.2');
   game.handleMessage(seated, { type: 'join', team: 'blue', name: 'Seated' });
+  // Bodies are only shipped to a client that could see them (interest radius),
+  // and the spawn band is wider than that. Park the seated body mid-band so this
+  // test measures the roster rule, not the distance between two random spawns.
+  const seatedBody = game.players.get(seated).position;
+  seatedBody.x = 0;
+  seatedBody.z = (BLUE_SPAWN_Z_MIN + BLUE_SPAWN_Z_MAX) / 2;
   assert.equal(game.listPlayers().length, 1, 'only the seated human is listed');
   seatedFrames.length = 0; // everything below is about what the idle tab causes
 
