@@ -4,7 +4,8 @@ import { VoxelDebrisSystem } from './voxelDebris';
 import { FallingBlocks } from './fallingBlocks';
 import { RagdollSystem } from './ragdoll';
 import { createBotRig } from './botRig';
-import { MAX_BOT_PART_INSTANCES, bakePartSources, collectPartEntries, type PartBatch, type PartSource } from './bodyParts';
+import { INSTANCE_COLOR_KEY, MAX_BOT_PART_INSTANCES, MAX_PROP_PART_INSTANCES, bakePartSources, collectPartEntries, type PartBatch, type PartSource } from './bodyParts';
+import { NameTagBatch, type NameTagHandle } from './nameTags';
 import { Player } from './player';
 import { vehicleClear, vehicleExitSpot, vehicleGround, vehicleRectsOverlap, type ClearanceBodies } from '../shared/vehiclePhysics';
 import { SoundManager } from './sounds';
@@ -405,7 +406,8 @@ interface Bot {
   name: string;
   role: 'attacker' | 'defender' | 'flanker' | 'support';
   laneOffset: number;
-  nameTag: THREE.Sprite;
+  /** Anchor the atlas draws this bot's label at. */
+  nameTag: THREE.Object3D;
   isCrouching: boolean;
   crouchTimer: number;
   behaviorState: string;
@@ -479,8 +481,8 @@ interface Bot {
   buildCooldown: number;
   digCooldown: number;
   tacticalBlocksQueued: Array<{ x: number; y: number; z: number }>;
-  nameTagCanvas?: HTMLCanvasElement;
-  nameTagTexture?: THREE.CanvasTexture;
+  /** Atlas cell the batch draws for this bot. */
+  nameTagTag?: NameTagHandle;
   lastDrawnState?: string;
   // Bot archetype, voice radio & breaching capabilities
   archetype: 'assault' | 'marksman' | 'breacher' | 'engineer';
@@ -702,6 +704,8 @@ export class Game {
   /** One instanced draw per body-part kind: 24 online players, 30 dev bots, a
    *  corpse or two, plus the local body and a reconnect in flight. */
   private botPartBatches = new Map<string, PartBatch>();
+  /** Every overhead label in the match, drawn from one atlas in one call. */
+  private nameTags!: NameTagBatch;
   /** Every part object of every body mesh (living or corpse), baked into those
    *  batches by `bakePartSources`. */
   private botPartSources: PartSource[] = [];
@@ -995,6 +999,7 @@ export class Game {
     this.serverPassword = serverPassword ?? '';
 
     this.scene = new THREE.Scene();
+    this.nameTags = new NameTagBatch(this.scene);
     this.scene.background = new THREE.Color(0x87CEEB);
     // Fog tuned for the enlarged map: distant flag bases stay visible across
     // the longer battlefield (was 60/150, which hid everything past midfield).
@@ -1120,22 +1125,26 @@ export class Game {
   }
 
   private addTeamZoneMarkers(): void {
-    const blueMarkerGeo = new THREE.PlaneGeometry(100, 60);
-    const blueMarkerMat = new THREE.MeshBasicMaterial({ color: 0x2244cc, transparent: true, opacity: 0.05, side: THREE.DoubleSide });
-    const blueMarker = new THREE.Mesh(blueMarkerGeo, blueMarkerMat);
-    blueMarker.rotation.x = -Math.PI / 2;
-    blueMarker.position.set(0, this.world.getOriginalGroundLevel() + 0.02, BLUE_FLAG_POS.z);
-    this.scene.add(blueMarker);
-
-    const redMarkerGeo = new THREE.PlaneGeometry(100, 60);
-    const redMarkerMat = new THREE.MeshBasicMaterial({ color: 0xcc2222, transparent: true, opacity: 0.05, side: THREE.DoubleSide });
-    const redMarker = new THREE.Mesh(redMarkerGeo, redMarkerMat);
-    redMarker.rotation.x = -Math.PI / 2;
-    redMarker.position.set(0, this.world.getOriginalGroundLevel() + 0.02, RED_FLAG_POS.z);
-    this.scene.add(redMarker);
-
+    // Both zone tints are one instanced plane batch: one call for the pair
+    // where there used to be a mesh and a material each.
+    const markers = new THREE.Group();
+    markers.userData.botMeshRoot = true;
+    const marker = (tint: number, z: number) => {
+      const part = this.propPart(
+        'team-zone-marker',
+        () => new THREE.PlaneGeometry(100, 60),
+        () => new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.05, side: THREE.DoubleSide }),
+        tint,
+      );
+      part.rotation.x = -Math.PI / 2;
+      part.position.set(0, this.world.getOriginalGroundLevel() + 0.02, z);
+      markers.add(part);
+    };
+    marker(0x2244cc, BLUE_FLAG_POS.z);
+    marker(0xcc2222, RED_FLAG_POS.z);
+    this.scene.add(markers);
+    this.registerBotPartSource(markers);
   }
-
 
   private renderWorkshops(workshops: Workshops): void {
     for (const group of this.workshopMeshes) {
@@ -1196,9 +1205,17 @@ export class Game {
       let jeep = this.jeeps.get(state.id);
       if (!jeep) {
         const mesh = new THREE.Group();
+        // Jeeps draw through the instanced batches: one shared geometry and
+        // material per part kind, with this jeep's paint as an instance colour.
         const box = (w: number, h: number, d: number, x: number, y: number, z: number, color: number) => {
-          const part = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), new THREE.MeshStandardMaterial({ color, roughness: 0.8 }));
-          part.position.set(x, y, z); mesh.add(part);
+          const part = this.propPart(
+            `jeep-${w}x${h}x${d}`,
+            () => new THREE.BoxGeometry(w, h, d),
+            () => new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.8 }),
+            color,
+          );
+          part.position.set(x, y, z);
+          mesh.add(part);
         };
         const color = state.team === 'blue' ? 0x335ec4 : 0xb83535;
         box(2, 0.65, 3.4, 0, 0.9, 0, color);
@@ -1212,13 +1229,17 @@ export class Game {
         const wheel = (x: number, z: number) => {
           const pivot = new THREE.Group();
           pivot.position.set(x, 0.5, z);
-          const tire = new THREE.Mesh(
-            new THREE.BoxGeometry(0.62, JEEP_WHEEL_RADIUS * 2, JEEP_WHEEL_RADIUS * 2),
-            new THREE.MeshStandardMaterial({ color: 0x252930, roughness: 0.95, flatShading: true }),
+          const tire = this.propPart(
+            'jeep-tire',
+            () => new THREE.BoxGeometry(0.62, JEEP_WHEEL_RADIUS * 2, JEEP_WHEEL_RADIUS * 2),
+            () => new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.95, flatShading: true }),
+            0x252930,
           );
-          const hub = new THREE.Mesh(
-            new THREE.BoxGeometry(0.7, 0.22, 0.5),
-            new THREE.MeshStandardMaterial({ color: 0x8a9099, roughness: 0.7 }),
+          const hub = this.propPart(
+            'jeep-hub',
+            () => new THREE.BoxGeometry(0.7, 0.22, 0.5),
+            () => new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.7 }),
+            0x8a9099,
           );
           pivot.add(tire, hub);
           mesh.add(pivot);
@@ -1233,20 +1254,26 @@ export class Game {
           const seat = new THREE.Group();
           // Raised so the shoulders clear the tub and the rear deck: a crew
           // reads as two bodies, not two helmets behind the bodywork.
-          const torso = new THREE.Mesh(
-            new THREE.BoxGeometry(0.62, 0.8, 0.42),
-            // Lighter than the body paint so a seated crew reads against it.
-            new THREE.MeshStandardMaterial({ color: state.team === 'blue' ? 0x5b8ae8 : 0xd9635f, roughness: 0.85 }),
+          // Lighter than the body paint so a seated crew reads against it.
+          const torso = this.propPart(
+            'jeep-crew-torso',
+            () => new THREE.BoxGeometry(0.62, 0.8, 0.42),
+            () => new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.85 }),
+            state.team === 'blue' ? 0x5b8ae8 : 0xd9635f,
           );
           torso.position.y = 1.8;
-          const head = new THREE.Mesh(
-            new THREE.BoxGeometry(0.34, 0.34, 0.34),
-            new THREE.MeshStandardMaterial({ color: 0xe0b48c, roughness: 0.9 }),
+          const head = this.propPart(
+            'jeep-crew-head',
+            () => new THREE.BoxGeometry(0.34, 0.34, 0.34),
+            () => new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.9 }),
+            0xe0b48c,
           );
           head.position.y = 2.36;
-          const helmet = new THREE.Mesh(
-            new THREE.BoxGeometry(0.4, 0.16, 0.4),
-            new THREE.MeshStandardMaterial({ color: state.team === 'blue' ? 0x1d3f86 : 0x7d2424, roughness: 0.75 }),
+          const helmet = this.propPart(
+            'jeep-crew-helmet',
+            () => new THREE.BoxGeometry(0.4, 0.16, 0.4),
+            () => new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.75 }),
+            state.team === 'blue' ? 0x1d3f86 : 0x7d2424,
           );
           helmet.position.y = 2.56;
           seat.add(torso, head, helmet);
@@ -1261,6 +1288,10 @@ export class Game {
         mesh.position.set(state.position.x, state.position.y, state.position.z);
         mesh.rotation.y = state.yaw;
         this.scene.add(mesh);
+        // The batch draws every part; the group only carries the transforms and
+        // the seat visibility rules the update loop already sets.
+        mesh.userData.botMeshRoot = true;
+        this.registerBotPartSource(mesh);
         jeep = { state, mesh, seats, wheels, charred: false }; this.jeeps.set(state.id, jeep);
       }
       jeep.state = state;
@@ -1300,7 +1331,14 @@ export class Game {
   /** Charcoal every painted part of a wreck once, when it is first seen. */
   private charMesh(root: THREE.Object3D): void {
     root.traverse((object) => {
-      if (object instanceof THREE.Mesh && object.material instanceof THREE.MeshStandardMaterial) {
+      if (!(object instanceof THREE.Mesh)) return;
+      // A batched prop carries its paint per instance: charring it must not
+      // recolour the shared material every other prop of its kind uses.
+      if (typeof object.userData[INSTANCE_COLOR_KEY] === 'number') {
+        object.userData[INSTANCE_COLOR_KEY] = WRECK_CHAR_COLOR;
+        return;
+      }
+      if (object.material instanceof THREE.MeshStandardMaterial) {
         object.material.color.setHex(WRECK_CHAR_COLOR);
       }
     });
@@ -3870,7 +3908,7 @@ export class Game {
       const botName = this.devMode
         ? `bot${this.bots.length + 1}`
         : `${team === 'blue' ? 'Blue' : 'Red'} Bot ${i + 1}`;
-      const { sprite: nameTag, canvas: nameTagCanvas, texture: nameTagTexture } = this.createBotNameTag();
+      const { anchor: nameTag, tag: nameTagTag } = this.createBotNameTag();
       nameTag.position.y = 2.65;
       botMesh.add(nameTag);
 
@@ -3944,8 +3982,7 @@ export class Game {
         buildCooldown: 1.5 + Math.random() * 2,
         digCooldown: 2 + Math.random() * 3,
         tacticalBlocksQueued: [],
-        nameTagCanvas,
-        nameTagTexture,
+        nameTagTag,
         lastDrawnState: '',
         archetype,
         speechText: undefined,
@@ -3998,6 +4035,39 @@ export class Game {
   }
 
   /**
+   * The prop equivalent of `botPart`: jeeps, emplacements and zone markers draw
+   * through the same batches, so a prop costs instances rather than a draw call
+   * per box. Props outnumber bodies per kind, hence the larger capacity.
+   *
+   * The batch material stays white and each part carries its own paint in
+   * `userData.instanceColor`, which the bake writes as an instance colour: that
+   * is what lets a wreck char, or a bunker flash when hit, without recolouring
+   * every other prop that shares the batch.
+   */
+  private propPart(
+    kind: string, geometry: () => THREE.BufferGeometry, material: () => THREE.Material, tint: number,
+  ): THREE.Mesh {
+    let batch = this.botPartBatches.get(kind);
+    if (!batch) {
+      const mesh = new THREE.InstancedMesh(geometry(), material(), MAX_PROP_PART_INSTANCES);
+      mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      mesh.frustumCulled = false;
+      mesh.count = 0;
+      const colors = new THREE.InstancedBufferAttribute(new Float32Array(MAX_PROP_PART_INSTANCES * 3), 3);
+      colors.setUsage(THREE.DynamicDrawUsage);
+      mesh.instanceColor = colors;
+      this.scene.add(mesh);
+      batch = { mesh, used: 0, colors };
+      this.botPartBatches.set(kind, batch);
+    }
+    const part = new THREE.Mesh(batch.mesh.geometry, batch.mesh.material);
+    part.layers.set(1);
+    part.userData.botPartKind = kind;
+    part.userData[INSTANCE_COLOR_KEY] = tint;
+    return part;
+  }
+
+  /**
    * Hand one body's parts to the shared batches. Living bodies (bots and remote
    * players) come through here when they are built, and a corpse clone when it
    * is thrown, so a body costs instances rather than a draw call per box.
@@ -4022,21 +4092,22 @@ export class Game {
     return rig;
   }
 
-  private createNameTag(team: Team, name: string): THREE.Sprite {
-    const canvas = document.createElement('canvas');
-    canvas.width = 256;
-    canvas.height = 64;
-    const ctx = canvas.getContext('2d')!;
-    ctx.fillStyle = team === 'blue' ? '#4488ff' : '#ff4444';
-    ctx.font = 'bold 32px Arial';
-    ctx.textAlign = 'center';
-    ctx.fillText(name, 128, 40);
-
-    const texture = new THREE.CanvasTexture(canvas);
-    const mat = new THREE.SpriteMaterial({ map: texture, transparent: true });
-    const sprite = new THREE.Sprite(mat);
-    sprite.scale.set(2, 0.5, 1);
-    return sprite;
+  /**
+   * A one-line label anchored to `team`, drawn from the shared atlas. Returns
+   * the anchor only: callers keep setting `position` and `scale` on it exactly
+   * as they did on the sprite it replaces.
+   */
+  private createNameTag(team: Team, name: string): THREE.Object3D {
+    const anchor = new THREE.Object3D();
+    const tag = this.nameTags.add(anchor, 2, 0.5, 64);
+    const color = team === 'blue' ? '#4488ff' : '#ff4444';
+    this.nameTags.paint(tag, (ctx) => {
+      ctx.fillStyle = color;
+      ctx.font = 'bold 32px Arial';
+      ctx.textAlign = 'center';
+      ctx.fillText(name, 128, 40);
+    });
+    return anchor;
   }
 
   private createCaptureFireworks(pos: THREE.Vector3, team: Team): void {
@@ -4084,27 +4155,20 @@ export class Game {
     }
   }
 
-  private createBotNameTag(): { sprite: THREE.Sprite; canvas: HTMLCanvasElement; texture: THREE.CanvasTexture } {
-    const canvas = document.createElement('canvas');
-    canvas.width = 256;
-    canvas.height = 128;
-    const texture = new THREE.CanvasTexture(canvas);
-    const mat = new THREE.SpriteMaterial({ map: texture, transparent: true, depthWrite: false });
-    const sprite = new THREE.Sprite(mat);
-    sprite.scale.set(2.6, 1.3, 1);
-    return { sprite, canvas, texture };
+  /** A bot's two-line label: name, health bar and the action callout. */
+  private createBotNameTag(): { anchor: THREE.Object3D; tag: NameTagHandle } {
+    const anchor = new THREE.Object3D();
+    const tag = this.nameTags.add(anchor, 2.6, 1.3);
+    return { anchor, tag };
   }
 
   private updateBotNameTag(bot: Bot, actionText: string, actionColor: string): void {
-    if (!bot.nameTagCanvas || !bot.nameTagTexture) return;
+    if (!bot.nameTagTag) return;
     const stateKey = `${actionText}_${Math.round(bot.hp)}_${bot.speechText || ''}`;
     if (bot.lastDrawnState === stateKey) return;
     bot.lastDrawnState = stateKey;
 
-    const ctx = bot.nameTagCanvas.getContext('2d');
-    if (!ctx) return;
-
-    ctx.clearRect(0, 0, 256, 128);
+    this.nameTags.paint(bot.nameTagTag, (ctx) => {
 
     // 1. Speech balloon if bot has an active radio speech callout
     if (bot.speechText) {
@@ -4200,7 +4264,7 @@ export class Game {
     ctx.textAlign = 'center';
     ctx.fillText(actionText, 128, badgeY + 19);
 
-    bot.nameTagTexture.needsUpdate = true;
+    });
   }
 
   private initializeNetwork(): void {
@@ -5405,18 +5469,28 @@ export class Game {
    *  `emplacementMuzzle` where the flash and tracer start. */
   private createEmplacementMesh(
     kind: EmplacementKind,
-    material: THREE.Material,
-    weaponMaterial: THREE.Material = material,
+    material: THREE.Material | null,
+    weaponMaterial: THREE.Material | null = material,
+    batched?: (partKind: string, geometry: THREE.BufferGeometry, tint: number) => THREE.Object3D,
+    tints: { team: number; gun: number } = { team: 0x9a9a9a, gun: 0x2b2f36 },
   ): THREE.Group {
     const group = new THREE.Group();
     const box = (
       parent: THREE.Object3D, w: number, h: number, d: number,
-      x: number, y: number, z: number, mat: THREE.Material = material,
+      x: number, y: number, z: number, weapon = false, tiltX = 0,
     ) => {
-      const mesh = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
-      mesh.position.set(x, y + h / 2, z);
+      const tint = weapon ? tints.gun : tints.team;
+      const geometry = new THREE.BoxGeometry(w, h, d);
+      let mesh: THREE.Object3D;
+      if (batched) {
+        mesh = batched(`emp-${kind}-${weapon ? 'gun' : 'base'}-${w}x${h}x${d}`, geometry, tint);
+      } else {
+        mesh = new THREE.Mesh(geometry, weapon ? weaponMaterial! : material!);
+      }
       // Remember the paint so a damage flash can restore it exactly.
-      mesh.userData.baseColor = (mat as THREE.MeshStandardMaterial).color?.getHex?.() ?? 0xffffff;
+      mesh.userData.baseColor = tint;
+      mesh.position.set(x, y + h / 2, z);
+      if (tiltX) mesh.rotation.x = tiltX;
       parent.add(mesh);
       return mesh;
     };
@@ -5438,37 +5512,37 @@ export class Game {
       box(group, 0.34, 0.75, 1.95, -0.93, 0.3, 0);
       box(group, 0.34, 0.75, 1.95, 0.93, 0.3, 0);
       box(group, 2.2, 0.75, 0.34, 0, 0.3, 0.93);
-      box(group, 0.18, 0.9, 0.18, 0, 0.6, 0.1, weaponMaterial);
-      box(pivot, 0.9, 0.55, 0.12, 0, 0.85, -0.72, weaponMaterial);
-      box(pivot, 0.5, 0.42, 1.15, 0, 1.02, 0.05, weaponMaterial);
-      box(pivot, 0.3, 0.3, 0.55, 0, 1.08, -0.72, weaponMaterial);
-      box(pivot, 0.16, 0.16, 1.25, 0, 1.15, -1.45, weaponMaterial);
-      box(pivot, 0.42, 0.34, 0.4, 0.42, 0.95, 0.18, weaponMaterial);
+      box(group, 0.18, 0.9, 0.18, 0, 0.6, 0.1, true);
+      box(pivot, 0.9, 0.55, 0.12, 0, 0.85, -0.72, true);
+      box(pivot, 0.5, 0.42, 1.15, 0, 1.02, 0.05, true);
+      box(pivot, 0.3, 0.3, 0.55, 0, 1.08, -0.72, true);
+      box(pivot, 0.16, 0.16, 1.25, 0, 1.15, -1.45, true);
+      box(pivot, 0.42, 0.34, 0.4, 0.42, 0.95, 0.18, true);
       muzzle(1.23, -2.08);
     } else if (kind === 'cannon') {
       box(group, 1.9, 0.3, 1.9, 0, 0, 0);
-      box(group, 0.28, 0.85, 0.85, -1.0, 0.15, 0.35, weaponMaterial);
-      box(group, 0.28, 0.85, 0.85, 1.0, 0.15, 0.35, weaponMaterial);
-      box(pivot, 1.7, 0.9, 0.14, 0, 0.35, -0.75, weaponMaterial);
-      box(pivot, 0.55, 0.55, 0.7, 0, 0.75, 0.05, weaponMaterial);
-      box(pivot, 0.28, 0.28, 2.2, 0, 0.9, -1.25, weaponMaterial);
+      box(group, 0.28, 0.85, 0.85, -1.0, 0.15, 0.35, true);
+      box(group, 0.28, 0.85, 0.85, 1.0, 0.15, 0.35, true);
+      box(pivot, 1.7, 0.9, 0.14, 0, 0.35, -0.75, true);
+      box(pivot, 0.55, 0.55, 0.7, 0, 0.75, 0.05, true);
+      box(pivot, 0.28, 0.28, 2.2, 0, 0.9, -1.25, true);
       muzzle(1.04, -2.35);
     } else if (kind === 'mortar') {
       box(group, 1.3, 0.18, 1.3, 0, 0, 0);
-      box(group, 0.12, 0.85, 0.12, -0.45, 0.15, -0.25, weaponMaterial);
-      box(group, 0.12, 0.85, 0.12, 0.45, 0.15, -0.25, weaponMaterial);
-      const tube = box(pivot, 0.26, 1.9, 0.26, 0, 0.35, -0.2, weaponMaterial);
-      tube.rotation.x = -0.55; // elevated toward -z, the mortar's lob
+      box(group, 0.12, 0.85, 0.12, -0.45, 0.15, -0.25, true);
+      box(group, 0.12, 0.85, 0.12, 0.45, 0.15, -0.25, true);
+      // Elevated toward -z, the mortar's lob.
+      box(pivot, 0.26, 1.9, 0.26, 0, 0.35, -0.2, true, -0.55);
       muzzle(1.3 + Math.cos(0.55) * 0.95, -0.2 - Math.sin(0.55) * 0.95);
     } else if (kind === 'supplyCrate' || kind === 'ammoCache') {
       box(group, 1.4, 1.0, 1.4, 0, 0, 0);
       box(group, 1.5, 0.12, 1.5, 0, 1.0, 0);
-      box(group, 1.46, 0.14, 0.16, 0, 0.3, 0.66, weaponMaterial);
-      box(group, 1.46, 0.14, 0.16, 0, 0.7, 0.66, weaponMaterial);
+      box(group, 1.46, 0.14, 0.16, 0, 0.3, 0.66, true);
+      box(group, 1.46, 0.14, 0.16, 0, 0.7, 0.66, true);
       if (kind === 'ammoCache') {
         // Rounds stacked on the lid: the cache reads apart from a supply crate.
-        box(group, 0.5, 0.5, 0.5, -0.36, 1.05, 0.1, weaponMaterial);
-        box(group, 0.5, 0.5, 0.5, 0.36, 1.05, 0.1, weaponMaterial);
+        box(group, 0.5, 0.5, 0.5, -0.36, 1.05, 0.1, true);
+        box(group, 0.5, 0.5, 0.5, 0.36, 1.05, 0.1, true);
       }
     } else {
       box(group, 0.16, 3.6, 0.16, -0.5, 0, -0.5);
@@ -5476,11 +5550,11 @@ export class Game {
       box(group, 0.16, 3.6, 0.16, -0.5, 0, 0.5);
       box(group, 0.16, 3.6, 0.16, 0.5, 0, 0.5);
       box(group, 1.5, 0.16, 1.5, 0, 3.6, 0);
-      box(group, 1.5, 0.12, 0.12, 0, 4.2, -0.69, weaponMaterial);
-      box(group, 1.5, 0.12, 0.12, 0, 4.2, 0.69, weaponMaterial);
-      box(group, 0.12, 0.12, 1.5, -0.69, 4.2, 0, weaponMaterial);
-      box(group, 0.12, 0.12, 1.5, 0.69, 4.2, 0, weaponMaterial);
-      box(group, 0.3, 0.4, 0.3, 0, 3.76, 0, weaponMaterial);
+      box(group, 1.5, 0.12, 0.12, 0, 4.2, -0.69, true);
+      box(group, 1.5, 0.12, 0.12, 0, 4.2, 0.69, true);
+      box(group, 0.12, 0.12, 1.5, -0.69, 4.2, 0, true);
+      box(group, 0.12, 0.12, 1.5, 0.69, 4.2, 0, true);
+      box(group, 0.3, 0.4, 0.3, 0, 3.76, 0, true);
     }
     return group;
   }
@@ -5556,15 +5630,22 @@ export class Game {
       this.emplacedSnapshots.set(snapshot.id, snapshot);
       let mesh = this.emplacementMeshes.get(snapshot.id);
       if (!mesh) {
-        const material = new THREE.MeshStandardMaterial({
-          color: snapshot.team === 'blue' ? 0x4a6fa8 : 0xa8544a,
-          roughness: 0.85,
-        });
+        const teamTint = snapshot.team === 'blue' ? 0x4a6fa8 : 0xa8544a;
         // Guns are bare metal, not team paint: a sandbag nest should not hide
         // its barrel just because the base is blue or red.
-        const weaponMaterial = new THREE.MeshStandardMaterial({ color: 0x2b2f36, metalness: 0.55, roughness: 0.4 });
-        mesh = this.createEmplacementMesh(snapshot.kind, material, weaponMaterial);
+        const gunTint = 0x2b2f36;
+        const paintMaterial = () => new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.85 });
+        const gunMaterial = () => new THREE.MeshStandardMaterial({ color: 0xffffff, metalness: 0.55, roughness: 0.4 });
+        mesh = this.createEmplacementMesh(
+          snapshot.kind, null, null,
+          (partKind, geometry, tint) => this.propPart(
+            partKind, () => geometry, tint === gunTint ? gunMaterial : paintMaterial, tint,
+          ),
+          { team: teamTint, gun: gunTint },
+        );
         this.scene.add(mesh);
+        mesh.userData.botMeshRoot = true;
+        this.registerBotPartSource(mesh);
         this.emplacementMeshes.set(snapshot.id, mesh);
         this.attachHealthBar(snapshot.id, snapshot.team, emplacementSpec(snapshot.kind)?.height ?? 1.6);
       }
@@ -5865,10 +5946,15 @@ export class Game {
         mesh.traverse((object) => {
           const part = object as THREE.Mesh;
           if (!part.isMesh) return;
+          const base = wrecked ? WRECK_CHAR_COLOR : (typeof part.userData.baseColor === 'number' ? part.userData.baseColor : 0x9a9a9a);
+          if (typeof part.userData[INSTANCE_COLOR_KEY] === 'number') {
+            part.userData[INSTANCE_COLOR_KEY] = base;
+            return;
+          }
           const mats = Array.isArray(part.material) ? part.material : [part.material];
           for (const m of mats) {
             if (m instanceof THREE.MeshStandardMaterial) {
-              m.color.setHex(wrecked ? WRECK_CHAR_COLOR : (typeof part.userData.baseColor === 'number' ? part.userData.baseColor : 0x9a9a9a));
+              m.color.setHex(base);
               m.emissive.setHex(0x000000);
             }
           }
@@ -5882,10 +5968,17 @@ export class Game {
       mesh.traverse((object) => {
         const part = object as THREE.Mesh;
         if (!part.isMesh) return;
+        const baseColor = new THREE.Color(typeof part.userData.baseColor === 'number' ? part.userData.baseColor : 0x9a9a9a);
+        // A batched part has no per-instance emissive, so the hit reads as the
+        // paint snapping toward the flash colour instead of glowing.
+        if (typeof part.userData[INSTANCE_COLOR_KEY] === 'number') {
+          baseColor.lerp(flash.color, Math.max(0, 1 - t * 2));
+          part.userData[INSTANCE_COLOR_KEY] = baseColor.getHex();
+          return;
+        }
         const mats = Array.isArray(part.material) ? part.material : [part.material];
         for (const m of mats) {
           if (m instanceof THREE.MeshStandardMaterial) {
-            const baseColor = new THREE.Color(typeof part.userData.baseColor === 'number' ? part.userData.baseColor : 0x9a9a9a);
             m.color.copy(baseColor).lerp(flash.color, Math.max(0, 1 - t * 2));
             m.emissive.copy(flash.color).multiplyScalar(Math.max(0, 0.6 * (1 - t)));
           }
@@ -8010,6 +8103,7 @@ export class Game {
     this.world.cull(this.player.camera.position.x, this.player.camera.position.z, WORLD_RENDER_RADIUS);
     // After every bot moved this frame, so the batched bodies match the camera.
     this.syncBotPartBatches();
+    this.nameTags.update(this.player.camera);
     this.renderer.render(this.scene, this.player.camera);
   };
 

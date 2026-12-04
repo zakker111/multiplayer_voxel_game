@@ -13,6 +13,10 @@ import * as THREE from 'three';
 
 export const MAX_BOT_PART_INSTANCES = 96;
 
+/** Props (jeeps, emplacements, zone markers) share the same batches but are
+ *  spawned far more often per kind: seven jeeps put 28 wheels in one batch. */
+export const MAX_PROP_PART_INSTANCES = 256;
+
 /** A batch cannot skip one instance, so a hidden part is written with this
  *  zero-scale matrix instead. */
 export const HIDDEN_INSTANCE_MATRIX = new THREE.Matrix4().makeScale(0, 0, 0);
@@ -25,7 +29,17 @@ export interface PartSource {
 export interface PartBatch {
   mesh: THREE.InstancedMesh;
   used: number;
+  /** Per-instance tint, written from `userData.instanceColor`. Prop batches
+   *  carry one so a destroyed jeep or a flashing bunker can still change its
+   *  own paint while every part of its kind shares one material. */
+  colors?: THREE.InstancedBufferAttribute;
 }
+
+/** A part that draws through a batch carries its paint here, not on the shared
+ *  material (which every instance of the kind would inherit). */
+export const INSTANCE_COLOR_KEY = 'instanceColor';
+
+const COLOR_SCRATCH = new THREE.Color();
 
 /** Every part placeholder under `group`, in rig order. */
 export function collectPartEntries(group: THREE.Group): Array<{ object: THREE.Object3D; kind: string }> {
@@ -80,8 +94,16 @@ export function bakePartSources(
     source.group.updateMatrixWorld(true);
     for (const { object, kind } of source.entries) {
       const batch = batches.get(kind);
-      if (!batch || batch.used >= capacity) continue;
-      batch.mesh.setMatrixAt(batch.used++, partVisible(object) ? object.matrixWorld : HIDDEN_INSTANCE_MATRIX);
+      // The mesh's own capacity is the hard limit: a batch created for bodies
+      // must never be written past the instances it allocated.
+      if (!batch || batch.used >= Math.min(capacity, batch.mesh.instanceMatrix.count)) continue;
+      batch.mesh.setMatrixAt(batch.used, partVisible(object) ? object.matrixWorld : HIDDEN_INSTANCE_MATRIX);
+      if (batch.colors) {
+        const tint = object.userData[INSTANCE_COLOR_KEY];
+        COLOR_SCRATCH.setHex(typeof tint === 'number' ? tint : 0xffffff);
+        batch.colors.setXYZ(batch.used, COLOR_SCRATCH.r, COLOR_SCRATCH.g, COLOR_SCRATCH.b);
+      }
+      batch.used++;
     }
   }
   for (const batch of batches.values()) {
@@ -89,5 +111,9 @@ export function bakePartSources(
     // Upload only the slots this frame wrote; the tail holds stale matrices.
     batch.mesh.instanceMatrix.addUpdateRange(0, batch.used * 16);
     batch.mesh.instanceMatrix.needsUpdate = true;
+    if (batch.colors) {
+      batch.colors.addUpdateRange(0, batch.used * 3);
+      batch.colors.needsUpdate = true;
+    }
   }
 }

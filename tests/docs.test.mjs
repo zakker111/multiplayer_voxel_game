@@ -323,8 +323,10 @@ test('bot bodies are drawn as instanced batches, not one mesh each', () => {
   assert.match(read('src/game/bodyParts.ts'), /export const MAX_BOT_PART_INSTANCES = \d+;/,
     'the batches need a cap');
   assert.match(game, /private syncBotPartBatches\(\): void/, 'the batches need one per-frame sync');
-  assert.match(game, /this\.syncBotPartBatches\(\);\s*\n\s*this\.renderer\.render\(/,
-    'the bake must run before the frame renders');
+  assert.match(game, /this\.syncBotPartBatches\(\);\s*\n\s*this\.nameTags\.update\([^)]*\);\s*\n\s*this\.renderer\.render\(/,
+    'the batch bake and the label atlas update must both run before the frame renders');
+  assert.doesNotMatch(body, /new THREE\.Sprite\b/,
+    'no Sprite may be built per bot: labels go through the shared atlas');
   assert.match(read('src/game/bodyParts.ts'), /HIDDEN_INSTANCE_MATRIX/,
     'a hidden part must be shrunk, since a batch cannot skip one');
   assert.match(read('src/game/botRig.ts'), /export function createBotRig\(/,
