@@ -57,12 +57,21 @@ test('the per-tick state stream never carries an unjoined body', () => {
     'a client already in the match is never told about the idle body',
   );
 
-  // Positive control: the same stream does carry the body once it joins.
+  // Positive control: the same stream does carry the body once it joins. A join
+  // at the enemy spawn is not announced, because that client cannot see it
+  // (tests/serverInterest.test.mjs covers the rule itself).
   game.handleMessage(idle, { type: 'join', team: 'red', name: 'Late' });
-  assert.ok(
-    seatedFrames.some((f) => f.type === 'playerJoined' && f.playerId === idle),
-    'joining announces the body',
+  assert.equal(
+    seatedFrames.filter((f) => f.type === 'playerJoined' && f.playerId === idle).length,
+    0,
+    'a body across the map is not announced as joined',
   );
+
+  // Walk it into range: now it streams, which is how a client learns of it.
+  const lateBody = game.players.get(idle).position;
+  const seatedBody = game.players.get(seated).position;
+  lateBody.x = seatedBody.x + 5;
+  lateBody.z = seatedBody.z;
   seatedFrames.length = 0;
   game.broadcastState();
   assert.ok(

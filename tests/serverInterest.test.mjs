@@ -1,0 +1,96 @@
+// What a client is actually sent each tick: bodies inside its interest radius,
+// deltas once it has a full state, a playerLeft when a body drops out of range,
+// and a full state on every keyframe. These are the rules the bandwidth numbers
+// rest on, so they are pinned against the real ServerGame rather than a model.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+
+process.env.SERVER_BOT_COUNT = process.env.SERVER_BOT_COUNT || '4';
+const require = createRequire(import.meta.url);
+const { ServerGame } = require('../dist/tests/serverGame.cjs');
+
+const STEP = 1 / 20;
+
+/** A fresh match with a warm roster, plus the roster ids in spawn order. */
+function match() {
+  const game = new ServerGame();
+  for (let i = 0; i < 20; i++) game.update(STEP);
+  const roster = [...game.players.entries()].filter(([, player]) => typeof player.getState === 'function');
+  assert.ok(roster.length >= 4, `expected a roster, got ${roster.length}`);
+  return { game, ids: roster.map(([id]) => id) };
+}
+
+const parse = (messages) => messages.map((message) => JSON.parse(message));
+const updates = (messages, playerId) => parse(messages).filter((m) => m.type === 'playerUpdated' && m.playerId === playerId);
+
+test('the first tick sends full states and an unchanged tick sends nothing', () => {
+  const { game, ids } = match();
+  const [viewer, other] = ids;
+  game.players.get(other).position.x = game.players.get(viewer).position.x + 5;
+  game.players.get(other).position.z = game.players.get(viewer).position.z;
+
+  const first = updates(game.tickMessagesFor(viewer), other);
+  assert.equal(first.length, 1, 'the body is sent once');
+  assert.ok(first[0].state.position, 'a first send carries the whole state');
+  assert.equal(typeof first[0].state.hp, 'number');
+
+  assert.equal(game.tickMessagesFor(viewer).length, 0, 'nothing changed, so nothing is sent');
+});
+
+test('a body that only moved sends only its position', () => {
+  const { game, ids } = match();
+  const [viewer, other] = ids;
+  game.tickMessagesFor(viewer); // establish the baseline full state
+
+  game.players.get(other).position.x += 1;
+  const sent = updates(game.tickMessagesFor(viewer), other);
+  assert.equal(sent.length, 1);
+  assert.deepEqual(Object.keys(sent[0].state), ['position'], `sent ${JSON.stringify(sent[0].state)}`);
+  assert.equal(sent[0].state.position.x, game.players.get(other).position.x);
+});
+
+test('a body outside the interest radius is dropped once and announced', () => {
+  const { game, ids } = match();
+  const [viewer, other] = ids;
+  const viewerPlayer = game.players.get(viewer);
+  const otherPlayer = game.players.get(other);
+
+  otherPlayer.position.x = viewerPlayer.position.x + 10;
+  otherPlayer.position.z = viewerPlayer.position.z;
+  assert.equal(updates(game.tickMessagesFor(viewer), other).length, 1, 'in range to start with');
+
+  otherPlayer.position.x = viewerPlayer.position.x + 400;
+  const leaving = parse(game.tickMessagesFor(viewer));
+  const left = leaving.filter((m) => m.type === 'playerLeft' && m.playerId === other);
+  assert.equal(left.length, 1, 'the client is told the ghost is gone');
+  assert.equal(leaving.filter((m) => m.type === 'playerUpdated' && m.playerId === other).length, 0);
+  assert.equal(
+    parse(game.tickMessagesFor(viewer)).filter((m) => m.type === 'playerLeft' && m.playerId === other).length,
+    0,
+    'the removal is sent once, not every tick',
+  );
+
+  otherPlayer.position.x = viewerPlayer.position.x + 5;
+  const returning = updates(game.tickMessagesFor(viewer), other);
+  assert.equal(returning.length, 1);
+  assert.ok(returning[0].state.position, 'coming back in range is a full state, not a delta');
+});
+
+test('a keyframe carries full states again', () => {
+  const { game, ids } = match();
+  const [viewer, other] = ids;
+  game.tickMessagesFor(viewer);
+  game.players.get(other).position.x += 0.5;
+
+  const keyframe = updates(game.tickMessagesFor(viewer, true), other);
+  assert.equal(keyframe.length, 1);
+  assert.equal(typeof keyframe[0].state.hp, 'number', 'a keyframe restates every field');
+  assert.ok(keyframe[0].state.team);
+});
+
+test('interest filtering keeps a client from receiving the whole roster', () => {
+  const { game, ids } = match();
+  const perClient = ids.map((id) => game.tickMessagesFor(id).length);
+  assert.ok(perClient.every((count) => count < ids.length - 1), `a client received every body: ${perClient}`);
+});

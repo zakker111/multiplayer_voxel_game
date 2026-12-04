@@ -374,7 +374,16 @@ export class ServerGame {
   }
 
   private broadcastEmplacements(): void {
-    this.broadcast({ type: 'emplacementsUpdated', emplacements: this.emplacementSnapshots() });
+    // Structures follow the same interest rule as bodies: a client is told
+    // about the ones it could see. The snapshot list is built once and filtered
+    // per client, so this stays one pass over the structures per recipient.
+    const all = this.emplacementSnapshots();
+    for (const [playerId, conn] of this.connections) {
+      if (!this.isConnOpen(conn)) continue;
+      const viewer = this.players.get(playerId);
+      const emplacements = viewer ? all.filter((e) => this.withinPoint(viewer, e.position)) : all;
+      conn.send(JSON.stringify({ type: 'emplacementsUpdated', emplacements }));
+    }
   }
 
   /** Enemy contacts for each team that owns a live spotting post. Only that
@@ -3335,8 +3344,10 @@ export class ServerGame {
     // player standing at blue spawn.
     const existingPlayersList: Array<{ id: string; state: PlayerState }> = [];
     for (const [id, p] of this.players) {
-      if (!this.isRosterBody(id, p)) continue;
-      existingPlayersList.push({ id, state: p.getState() });
+      if (!this.isRosterBody(id, p) || id === playerId) continue;
+      // Only the bodies this client could see: the tick stream introduces the
+      // rest as they come into range, so a join does not ship the whole map.
+      if (this.withinInterest(player, p)) existingPlayersList.push({ id, state: p.getState() });
     }
 
     this.sendToPlayer(playerId, {
@@ -3355,7 +3366,7 @@ export class ServerGame {
       depositable: this.depositableBlocks.get(playerId) ?? 0,
       workshops: this.getWorkshops(),
       jeeps: this.jeepSnapshots(),
-      emplacements: this.emplacementSnapshots(),
+      emplacements: this.emplacementSnapshots().filter((e) => this.withinPoint(player, e.position)),
       blueprints: [...(this.craftedBlueprints.get(playerId) ?? [null, null, null])] as BlueprintSlots,
       teamBlueprints: this.teamBlueprintCounts(player.team),
       // The HUD's income line reads this rather than the compiled-in default, so
@@ -3394,6 +3405,12 @@ export class ServerGame {
 
   removePlayer(playerId: string): void {
     const player = this.players.get(playerId);
+    // Forget this client's interest state and everyone's copy of its body, so a
+    // rejoin starts from a full state instead of a delta against a stale one.
+    this.lastSentState.delete(playerId);
+    this.visibleBodies.delete(playerId);
+    for (const sent of this.lastSentState.values()) sent.delete(playerId);
+    for (const visible of this.visibleBodies.values()) visible.delete(playerId);
 
     // Drop any carried flag BEFORE the player is deleted. handlePlayerDeath()
     // bails out when the player is already gone, which used to strand the flag
@@ -4966,17 +4983,116 @@ export class ServerGame {
     }
   }
 
-  broadcastState(): void {
-    // Send individual player updates instead of full state. Bodies that have not
-    // joined are skipped here too: this stream is what re-created the ghost on
-    // clients that had already received their init snapshot.
+  /** A client is told about bodies only within this many metres. The map is
+   *  640 m across and fog ends at 400, so a body past this is a dot nobody can
+   *  act on: its update is bytes without information. */
+  static readonly INTEREST_RADIUS = 190;
+  /** Full body state every this many broadcasts, so one lost or skipped delta
+   *  heals on its own. 40 broadcasts is two seconds at 20 Hz. */
+  static readonly KEYFRAME_EVERY = 40;
+
+  /** The last full state each client was sent for each body, for deltas. */
+  private lastSentState = new Map<string, Map<string, PlayerState>>();
+  /** Bodies currently inside each client's interest radius. */
+  private visibleBodies = new Map<string, Set<string>>();
+  private stateTick = 0;
+
+  private withinInterest(viewer: ServerPlayer, other: ServerPlayer): boolean {
+    const dx = viewer.position.x - other.position.x;
+    const dz = viewer.position.z - other.position.z;
+    return dx * dx + dz * dz <= ServerGame.INTEREST_RADIUS * ServerGame.INTEREST_RADIUS;
+  }
+
+  private withinPoint(viewer: ServerPlayer, point: { x: number; z: number }): boolean {
+    const dx = viewer.position.x - point.x;
+    const dz = viewer.position.z - point.z;
+    return dx * dx + dz * dz <= ServerGame.INTEREST_RADIUS * ServerGame.INTEREST_RADIUS;
+  }
+
+  /** The fields of `state` that differ from `previous`, or null when none do.
+   *  Nested values (position, rotation, velocity) are compared field by field,
+   *  so a body that only moved sends only its position. */
+  private deltaSince(previous: PlayerState | undefined, state: PlayerState): Partial<PlayerState> | null {
+    if (!previous) return state;
+    let delta: Partial<PlayerState> | null = null;
+    for (const key of Object.keys(state) as Array<keyof PlayerState>) {
+      if (key === 'id') continue;
+      const before = previous[key] as unknown;
+      const after = state[key] as unknown;
+      if (before === after) continue;
+      if (typeof before === 'object' && before && typeof after === 'object' && after) {
+        const beforeFields = before as Record<string, unknown>;
+        const afterFields = after as Record<string, unknown>;
+        const fields = Object.keys(afterFields);
+        if (Object.keys(beforeFields).length === fields.length
+          && fields.every((field) => beforeFields[field] === afterFields[field])) continue;
+      }
+      if (!delta) delta = {};
+      (delta as Record<string, unknown>)[key as string] = after;
+    }
+    return delta;
+  }
+
+  /**
+   * One client's tick, as the messages it would be sent: bodies inside its
+   * interest radius, deltas once a full state has gone out, a `playerLeft` when
+   * a body drops out of range, and a full state on every keyframe.
+   *
+   * `broadcastState` sends exactly this and `measure:tick` measures exactly
+   * this, so the number the probe reports is the number the wire carries.
+   */
+  tickMessagesFor(recipientId: string, keyframe = false, states?: Map<string, PlayerState>): string[] {
+    const messages: string[] = [];
+    const viewer = this.players.get(recipientId);
+    let sent = this.lastSentState.get(recipientId);
+    if (!sent) { sent = new Map(); this.lastSentState.set(recipientId, sent); }
+    let visible = this.visibleBodies.get(recipientId);
+    if (!visible) { visible = new Set(); this.visibleBodies.set(recipientId, visible); }
+
     for (const [playerId, player] of this.players) {
+      if (playerId === recipientId) continue;
       if (!this.isRosterBody(playerId, player)) continue;
-      this.broadcastExcept(playerId, {
-        type: 'playerUpdated',
-        playerId,
-        state: player.getState(),
-      });
+      if (viewer && !this.withinInterest(viewer, player)) {
+        // Out of range: the ghost leaves the client once, and its next full
+        // state is sent when it comes back rather than as a delta.
+        if (visible.delete(playerId)) {
+          sent.delete(playerId);
+          messages.push(JSON.stringify({ type: 'playerLeft', playerId }));
+        }
+        continue;
+      }
+      visible.add(playerId);
+      // One state snapshot per body per tick, shared by every recipient: with
+      // ten clients, rebuilding it per recipient was most of the serialising.
+      const state = states?.get(playerId) ?? player.getState();
+      const delta = keyframe ? state : this.deltaSince(sent.get(playerId), state);
+      if (!delta) continue;
+      sent.set(playerId, state);
+      messages.push(JSON.stringify({ type: 'playerUpdated', playerId, state: delta }));
+    }
+
+    for (const playerId of [...visible]) {
+      if (!this.players.has(playerId)) { visible.delete(playerId); sent.delete(playerId); }
+    }
+    return messages;
+  }
+
+  /** One snapshot per roster body for this tick, shared by every recipient. */
+  rosterStates(): Map<string, PlayerState> {
+    const states = new Map<string, PlayerState>();
+    for (const [playerId, player] of this.players) {
+      if (this.isRosterBody(playerId, player)) states.set(playerId, player.getState());
+    }
+    return states;
+  }
+
+  broadcastState(): void {
+    this.stateTick++;
+    const keyframe = this.stateTick % ServerGame.KEYFRAME_EVERY === 0;
+    const states = this.rosterStates();
+    for (const [recipientId, conn] of this.connections) {
+      if (!this.isConnOpen(conn)) continue;
+      for (const data of this.tickMessagesFor(recipientId, keyframe, states)) conn.send(data);
     }
   }
 
@@ -5017,8 +5133,31 @@ export class ServerGame {
     }
   }
 
+  /** A body's own client always hears about it; other clients only when they
+   *  could see it. Without this, a respawn or an equipment change anywhere on
+   *  the map put a ghost back on every screen. */
+  private seesBody(recipientId: string, playerId: string, point?: Position): boolean {
+    if (recipientId === playerId) return true;
+    const viewer = this.players.get(recipientId);
+    const subject = point ?? this.players.get(playerId)?.position;
+    if (!viewer || !subject) return true;
+    return this.withinPoint(viewer, subject);
+  }
+
   private broadcast(message: ServerMessage): void {
     const data = JSON.stringify(message);
+    const bodyPoint = message.type === 'playerUpdated' || message.type === 'playerJoined'
+      ? message.state?.position : undefined;
+    const bodyId = message.type === 'playerUpdated' || message.type === 'playerJoined'
+      ? message.playerId : undefined;
+    if (bodyId !== undefined) {
+      for (const [playerId, conn] of this.connections) {
+        if (!this.isConnOpen(conn)) continue;
+        if (!this.seesBody(playerId, bodyId, bodyPoint)) continue;
+        conn.send(data);
+      }
+      return;
+    }
     for (const conn of this.connections.values()) {
       if (this.isConnOpen(conn)) {
         conn.send(data);
@@ -5028,10 +5167,14 @@ export class ServerGame {
 
   private broadcastExcept(exceptPlayerId: string, message: ServerMessage): void {
     const data = JSON.stringify(message);
+    const bodyPoint = message.type === 'playerUpdated' || message.type === 'playerJoined'
+      ? message.state?.position : undefined;
+    const bodyId = message.type === 'playerUpdated' || message.type === 'playerJoined'
+      ? message.playerId : undefined;
     for (const [playerId, conn] of this.connections) {
-      if (playerId !== exceptPlayerId && this.isConnOpen(conn)) {
-        conn.send(data);
-      }
+      if (playerId === exceptPlayerId || !this.isConnOpen(conn)) continue;
+      if (bodyId !== undefined && !this.seesBody(playerId, bodyId, bodyPoint)) continue;
+      conn.send(data);
     }
   }
 }

@@ -82,38 +82,76 @@ for (let i = 0; i < WARMUP_TICKS; i++) game.update(STEP);
 // One sample = one batch of ticks, timed end to end. The median across samples
 // is the number quoted: a single batch catches a JIT tier-up or a GC pause.
 const updateSamples = [];
-const broadcastSamples = [];
 for (let sample = 0; sample < SAMPLES; sample++) {
-  let started = process.hrtime.bigint();
+  const started = process.hrtime.bigint();
   for (let i = 0; i < TICKS_PER_SAMPLE; i++) game.update(STEP);
   updateSamples.push(msSince(started) / TICKS_PER_SAMPLE);
-
-  started = process.hrtime.bigint();
-  for (let i = 0; i < TICKS_PER_SAMPLE; i++) game.broadcastState();
-  broadcastSamples.push(msSince(started) / TICKS_PER_SAMPLE);
 }
 
 const updateMs = median(updateSamples);
-const broadcastMs = median(broadcastSamples);
 
-// The wire cost of one tick: every roster body's update, serialised exactly as
-// broadcastState builds it (sent to every connection but its own).
-const sizes = [];
-for (const [playerId, player] of game.players) {
-  if (typeof player.getState !== 'function') continue;
-  sizes.push(JSON.stringify({ type: 'playerUpdated', playerId, state: player.getState() }).length);
-}
-if (sizes.length === 0) {
+// Per-client wire cost, measured from the messages the server actually builds
+// for one client: interest filtering, deltas and keyframes all apply, so this is
+// what the socket would carry rather than a model of it.
+const roster = [...game.players.entries()].filter(([, player]) => typeof player.getState === 'function');
+if (roster.length === 0) {
   console.error('no roster bodies to measure — SERVER_BOT_COUNT is 0?');
   process.exit(2);
 }
+const bodies = roster.length;
+// Bodies are spread over the map, so one client's cost depends on where it
+// stands. Sample five positions across the roster and report the median client,
+// which is what a random player on this server gets.
+const fromCentre = ([, player]) => Math.hypot(player.position.x, player.position.z);
+const byCentre = roster.slice().sort((a, b) => fromCentre(a) - fromCentre(b));
+const sampleCount = Math.min(5, roster.length);
+const recipients = [];
+for (let i = 0; i < sampleCount; i++) {
+  recipients.push(byCentre[Math.floor(((i + 0.5) * byCentre.length) / sampleCount)][0]);
+}
+const SIZE_TICKS = 40; // two seconds at 20 Hz
+// Serialisation is timed on this same path rather than on `broadcastState`,
+// which needs live sockets to do anything: one client's messages, built from the
+// state that tick actually produced.
+const serializeSamples = [];
+const sizes = [];
+const perRecipient = [];
+for (const recipientId of recipients) {
+  const recipientSizes = [];
+  for (let i = 0; i < SIZE_TICKS; i++) {
+    game.update(STEP);
+    // Like broadcastState: one snapshot per body, then this client's messages.
+    const states = game.rosterStates();
+    const started = process.hrtime.bigint();
+    const messages = game.tickMessagesFor(recipientId, false, states);
+    serializeSamples.push(msSince(started));
+    for (const message of messages) { recipientSizes.push(message.length); sizes.push(message.length); }
+  }
+  perRecipient.push({ recipientId, sizes: recipientSizes });
+}
+const broadcastMs = median(serializeSamples);
+const sizeSeconds = SIZE_TICKS / TICK_RATE;
+const messagesPerSecond = Math.round(sizes.length / sizeSeconds);
+// Median client across the sampled positions, not the sum over all of them.
+const clientKib = median(perRecipient.map(({ sizes: recipientSizes }) =>
+  recipientSizes.reduce((sum, bytes) => sum + bytes, 0) / sizeSeconds / 1024));
+
+// The same client under the old model (every body, full state, every tick), so a
+// run always reports both sides of the change it is measuring.
+const fullStateSizes = roster
+  .filter(([playerId]) => playerId !== recipients[0])
+  .map(([playerId, player]) => JSON.stringify({ type: 'playerUpdated', playerId, state: player.getState() }).length)
+  .sort((a, b) => a - b);
+const unfilteredKib = fullStateSizes.length === 0 ? 0
+  : ((bodies - 1) * TICK_RATE * percentile(fullStateSizes, 0.5)) / 1024;
+const sampledClients = recipients.length;
+
 sizes.sort((a, b) => a - b);
-const bodies = sizes.length;
-const messageBytes = { min: sizes[0], median: percentile(sizes, 0.5), p95: percentile(sizes, 0.95), max: sizes[bodies - 1], mean: Math.round(mean(sizes)) };
-const messagesPerSecond = (bodies - 1) * TICK_RATE;
-const clientKib = (messagesPerSecond * messageBytes.median) / 1024;
+const messageBytes = sizes.length === 0
+  ? { min: 0, median: 0, p95: 0, max: 0, mean: 0 }
+  : { min: sizes[0], median: percentile(sizes, 0.5), p95: percentile(sizes, 0.95), max: sizes[sizes.length - 1], mean: Math.round(mean(sizes)) };
 const egressMib = Object.fromEntries(
-  [1, 6, 13].map((humans) => [humans, (messagesPerSecond * humans * messageBytes.mean) / 1024 / 1024]),
+  [1, 6, 13].map((humans) => [humans, (clientKib * humans) / 1024]),
 );
 
 const failures = [];
@@ -129,7 +167,11 @@ if (JSON_OUT) {
     tickMs: { simulation: Number(updateMs.toFixed(3)), broadcast: Number(broadcastMs.toFixed(3)) },
     cpuMsPerSecond: { simulation: Math.round(updateMs * TICK_RATE), broadcast: Math.round(broadcastMs * TICK_RATE) },
     playerUpdatedBytes: messageBytes,
-    perClient: { messagesPerSecond, kibPerSecond: Number(clientKib.toFixed(1)) },
+    perClient: {
+      messagesPerSecond,
+      kibPerSecond: Number(clientKib.toFixed(1)),
+      unfilteredKibPerSecond: Number(unfilteredKib.toFixed(1)),
+    },
     egressMibPerSecond: Object.fromEntries(Object.entries(egressMib).map(([humans, mib]) => [humans, Number(mib.toFixed(2))])),
     budgets: CHECK ? budgets : null,
     passed: failures.length === 0,
@@ -138,12 +180,13 @@ if (JSON_OUT) {
 } else {
   console.log(`\n=== server tick cost (${bodies} bots, no sockets) ===`);
   console.log(`  simulation   ${updateMs.toFixed(2)} ms/tick   ${Math.round(updateMs * TICK_RATE)} ms CPU per second (${(updateMs * TICK_RATE / 10).toFixed(1)}% of one core)`);
-  console.log(`  broadcast    ${broadcastMs.toFixed(2)} ms/tick   ${Math.round(broadcastMs * TICK_RATE)} ms CPU per second (serialisation only)`);
+  console.log(`  broadcast    ${broadcastMs.toFixed(3)} ms/tick per client   ${Math.round(broadcastMs * TICK_RATE)} ms CPU per second per client`);
   console.log(`  median of ${SAMPLES} x ${TICKS_PER_SAMPLE} ticks, after ${WARMUP_TICKS} warm-up ticks`);
 
   console.log('\n=== snapshot size ===');
   console.log(`  playerUpdated  ${messageBytes.median} B median (${messageBytes.min} min, ${messageBytes.p95} p95, ${messageBytes.max} max, ${messageBytes.mean} mean)`);
-  console.log(`  per client     ${clientKib.toFixed(0)} KiB/s in ${messagesPerSecond} messages/s at ${TICK_RATE} Hz`);
+  console.log(`  per client     ${clientKib.toFixed(0)} KiB/s median of ${sampledClients} clients, ${messagesPerSecond} messages/s at ${TICK_RATE} Hz`);
+  console.log(`  before         ${unfilteredKib.toFixed(0)} KiB/s for the same client (every body, full state, every tick)`);
   console.log(`  server egress  ${Object.entries(egressMib).map(([humans, mib]) => `${mib.toFixed(2)} MiB/s at ${humans}`).join(', ')}`);
 }
 

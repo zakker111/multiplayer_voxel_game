@@ -4455,25 +4455,31 @@ export class Game {
       }
       let remote = this.remotePlayers.get(msg.playerId);
       if (!remote) {
+        // A body this client has not seen before always arrives as a full state;
+        // a delta with no position cannot build a mesh, so it is dropped.
+        if (!msg.state || !msg.state.position) return;
         this.addRemotePlayer(msg.playerId, msg.state);
         remote = this.remotePlayers.get(msg.playerId);
       }
       if (remote) {
+        // The server streams only the fields that changed, so merge instead of
+        // replace: a delta carrying just a position must not wipe hp or team.
+        const nextState = { ...remote.state, ...msg.state };
         // If team changed, rebuild mesh and nametag with the correct team colors!
-        if (remote.state.team !== msg.state.team) {
+        if (remote.state.team !== nextState.team) {
           this.scene.remove(remote.mesh);
-          const { group: mesh } = this.createBotMesh(msg.state.team as Team);
-          const nameTag = this.createNameTag(msg.state.team as Team, `Player ${msg.playerId.slice(-4)}`);
+          const { group: mesh } = this.createBotMesh(nextState.team as Team);
+          const nameTag = this.createNameTag(nextState.team as Team, `Player ${msg.playerId.slice(-4)}`);
           nameTag.position.y = 2.6;
           mesh.add(nameTag);
           this.scene.add(mesh);
           remote.mesh = mesh;
         }
-        remote.state = msg.state;
-        remote.mesh.visible = !msg.state.isDead && ![...this.jeeps.values()].some(jeep =>
+        remote.state = nextState;
+        remote.mesh.visible = !nextState.isDead && ![...this.jeeps.values()].some(jeep =>
           jeep.state.driverId === msg.playerId || jeep.state.passengerId === msg.playerId);
-        remote.targetPosition.set(msg.state.position.x, msg.state.position.y, msg.state.position.z);
-        remote.targetRotation.set(0, msg.state.rotation.yaw, 0, 'YXZ');
+        remote.targetPosition.set(nextState.position.x, nextState.position.y, nextState.position.z);
+        remote.targetRotation.set(0, nextState.rotation.yaw, 0, 'YXZ');
       }
     });
 

@@ -23,22 +23,25 @@ function joinMatch(team = 'blue') {
   return { game, id, conn, sent };
 }
 
-test('a joining client is handed every bot in the match', () => {
+test('a joining client is handed the nearby bots, not the whole map', () => {
   const { sent } = joinMatch();
   const init = sent.find((m) => m.type === 'init');
 
   assert.ok(init, 'the client must receive init');
-  assert.ok(Array.isArray(init.players), 'init must carry the roster');
+  assert.ok(Array.isArray(init.players), 'init must carry a roster');
 
   const bots = init.players.filter(isBot);
-  assert.strictEqual(bots.length, 24, 'a full 12v12 bot match must be in the roster');
+  assert.ok(bots.length > 0, 'the client must be handed the bots it can see');
+  assert.ok(bots.length < 24, `init shipped the whole map (${bots.length} bots)`);
 
-  const teams = [...new Set(bots.map((b) => b.state.team))].sort();
-  assert.deepStrictEqual(teams, ['blue', 'red'], 'both teams must be represented');
-
+  // Everything shipped is inside the interest radius; the rest arrives through
+  // the state stream as they come into range (see the streaming test below).
+  const me = init.state.position;
   for (const bot of bots) {
     assert.ok(bot.state.position, `${bot.id} must carry a position to render at`);
     assert.strictEqual(typeof bot.state.position.x, 'number');
+    const distance = Math.hypot(bot.state.position.x - me.x, bot.state.position.z - me.z);
+    assert.ok(distance <= 190.001, `${bot.id} is ${Math.round(distance)} m away, past the interest radius`);
   }
 });
 
@@ -123,8 +126,8 @@ test('a rejoin while spectating never revives the body', () => {
   assert.strictEqual(game.getStats(id).deaths, 0, 'and the rejoin is not a death either');
 });
 
-test('bot positions keep streaming, which is what keeps them on screen', () => {
-  const { game, sent } = joinMatch();
+test('bot positions keep streaming for the bodies in range, and only those', () => {
+  const { game, sent, id } = joinMatch();
   sent.length = 0; // drop join/init chatter
 
   game.update(0.05);
@@ -133,19 +136,34 @@ test('bot positions keep streaming, which is what keeps them on screen', () => {
   const updates = sent.filter((m) => m.type === 'playerUpdated');
   const botUpdates = updates.filter((m) => m.playerId.startsWith('bot_'));
 
-  assert.ok(botUpdates.length >= 10,
+  assert.ok(botUpdates.length >= 3,
     `expected ongoing bot updates, received ${botUpdates.length}`);
+  const me = game.players.get(id).position;
+  for (const update of updates) {
+    const body = game.players.get(update.playerId).position;
+    const distance = Math.hypot(body.x - me.x, body.z - me.z);
+    assert.ok(distance <= 190.001, `${update.playerId} streamed from ${Math.round(distance)} m away`);
+  }
   for (const update of botUpdates) {
-    assert.ok(update.state?.position, 'every update carries a position');
+    assert.ok(update.state?.position, 'a first update carries a position to render at');
   }
 });
 
 test('bots reach both teams even when the human joins red', () => {
   const { game, sent } = joinMatch('red');
-  const init = sent.find((m) => m.type === 'init');
-  const redBots = init.players.filter((p) => isBot(p) && p.state.team === 'red');
-  const blueBots = init.players.filter((p) => isBot(p) && p.state.team === 'blue');
+  const players = [...game.players.values()];
+  const redBots = players.filter((p) => p.team === 'red' && isBot(p));
+  const blueBots = players.filter((p) => p.team === 'blue' && isBot(p));
 
   assert.ok(redBots.length >= 11 && blueBots.length === 12, 'each team keeps a bot presence');
-  assert.strictEqual([...game.players.values()].filter((p) => p.team === 'red').length, 12);
+  assert.strictEqual(players.filter((p) => p.team === 'red').length, 12);
+
+  // Interest filtering is per team's spawn area, so what arrives at join is a
+  // slice: the roster itself is what must stay balanced.
+  const init = sent.find((m) => m.type === 'init');
+  const me = init.state.position;
+  for (const bot of init.players.filter(isBot)) {
+    const distance = Math.hypot(bot.state.position.x - me.x, bot.state.position.z - me.z);
+    assert.ok(distance <= 190.001, `${bot.id} was shipped from ${Math.round(distance)} m away`);
+  }
 });
