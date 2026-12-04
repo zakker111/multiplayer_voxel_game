@@ -19,6 +19,12 @@ import { cellKeyString, collectUnsupported, hasSupport, type CellTypeAt } from '
 
 export { WORLD_SIZE, WORLD_HALF, GROUND_LEVEL, WORLD_FLOOR_Y, MAX_BUILD_UP, MAX_DIG_DOWN, CHUNK_SIZE, VOXEL_AIR, VOXEL_DIRT, VOXEL_STONE, VOXEL_GRASS, VOXEL_BUILT };
 
+/** Milliseconds one frame may spend rebuilding dirty chunks (see `update`).
+ *  Four rebuilds in one frame were measured at up to 15 ms; two milliseconds is
+ *  about a fifth of a 60 Hz frame, so the queue drains over a few frames
+ *  instead of landing as a hitch. */
+export const REMESH_BUDGET_MS = 2;
+
 export const VOXEL_SIZE = 1;
 
 export interface VoxelData {
@@ -111,6 +117,15 @@ export class VoxelWorld {
    *  server). The game uses it for cosmetic debris; nothing in the world
    *  simulation depends on it. */
   onVoxelDestroyed: ((x: number, y: number, z: number, type: number) => void) | null = null;
+
+  /** One frame's remesh budget in milliseconds; `forceAll` ignores it. A test
+   *  lowers it to 0 to prove the queue drains one chunk per frame. */
+  remeshBudgetMs = REMESH_BUDGET_MS;
+  /** What the last `update` measured: milliseconds spent remeshing, chunks
+   *  rebuilt, and dirty chunks left for the frames that follow. */
+  lastRemeshMs = 0;
+  lastRebuilt = 0;
+  remeshBacklog = 0;
 
   /** Set while `collapseDisconnected` is removing cells. The destruction hook
    *  reads it to tell a block that lost its support (which falls as a block)
@@ -990,19 +1005,26 @@ export class VoxelWorld {
 
   // Call once per frame to handle deferred rebuilds
   update(forceAll: boolean = false): void {
-    // Rebuild dirty chunks (up to 4 per frame, or all if forceAll is true).
-    // Each rebuild re-meshes a whole chunk, so a bigger burst is a visible
-    // hitch on the frame that runs it; four keeps the spike short and still
-    // catches up within a couple of frames after a big crater.
+    // A rebuild re-meshes a whole chunk, and a crater dirties a dozen at once.
+    // Rebuilding a fixed four of them put 15 ms into one frame; the frame gets a
+    // time budget instead. It always rebuilds at least one chunk, so the queue
+    // cannot stall on a frame that is already over budget, then stops as soon as
+    // the budget is spent and leaves the rest for the frames that follow.
+    const budget = forceAll ? Infinity : this.remeshBudgetMs;
+    const started = performance.now();
     let rebuilt = 0;
-    const maxRebuild = forceAll ? 9999 : 4;
     for (const [key, chunk] of this.chunks) {
-      if (chunk.dirty && (forceAll || rebuilt < maxRebuild)) {
-        this.rebuildChunk(key);
-        chunk.dirty = false;
-        rebuilt++;
-      }
+      if (!chunk.dirty) continue;
+      if (!forceAll && rebuilt > 0 && performance.now() - started >= budget) break;
+      this.rebuildChunk(key);
+      chunk.dirty = false;
+      rebuilt++;
     }
+    this.lastRemeshMs = performance.now() - started;
+    this.lastRebuilt = rebuilt;
+    let backlog = 0;
+    for (const chunk of this.chunks.values()) if (chunk.dirty) backlog++;
+    this.remeshBacklog = backlog;
   }
 
   raycast(origin: THREE.Vector3, direction: THREE.Vector3, maxDist: number): {
