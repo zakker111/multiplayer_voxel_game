@@ -614,6 +614,9 @@ npm run measure:tick        # server hot path, no sockets: ms per simulation tic
 npm run measure:client      # client scene, no browser: draw calls, materials, geometries
                     #   created per part kind and one frame's part bake. Draw calls must not
                     #   grow with the roster; `-- --check` exits 1 over budget
+# live client frames: open the game with `?probe=1` and use `window.__voxelProbe`
+#   (renderer.info, scene graph, g.animate() step timing); nothing is exposed
+#   without the parameter
 node scripts/beta-simulate.mjs 30 30 3 10 12345   # full Beta battle sims (minutes, round minutes,
                     #   runs, bots/team, seed): round results, per-kind hardware, jeeps, stalls,
                     #   droughts. Same seed + same args reproduce a report exactly (run i uses
