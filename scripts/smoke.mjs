@@ -1,12 +1,19 @@
 // Live smoke test for the production server (run: node .smoke.mjs).
 // Covers the WebSocket join/input/respawn path, garbage-frame resilience, the
 // HTTP fallback auth (token required, playerId alone rejected) and SSE init.
+//
+// Clients only hear about bodies within the interest radius (and never about
+// themselves), so an observer has to spawn near the player it watches: both
+// clients join the same team here, and the observer's join is retried until the
+// random spawns land inside the radius.
 import WebSocket from 'ws';
 import http from 'node:http';
 
 const PORT = Number(process.env.SMOKE_PORT || 3110);
 const BASE = `http://127.0.0.1:${PORT}`;
 const WS_URL = `ws://127.0.0.1:${PORT}`;
+/** ServerGame.INTEREST_RADIUS: how far a client is told about bodies. */
+const INTEREST_RADIUS = 190;
 
 let failures = 0;
 const check = (name, ok, detail = '') => {
@@ -14,6 +21,13 @@ const check = (name, ok, detail = '') => {
   if (!ok) failures++;
 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** The last position a client was told about for a body. Between keyframes
+ *  playerUpdated carries only the fields that changed, so the newest message for
+ *  a body often has no position in it: take the newest one that does. */
+const lastPosition = (frames, playerId) => frames
+  .filter((f) => f.type === 'playerUpdated' && f.playerId === playerId && f.state?.position)
+  .at(-1)?.state.position;
 
 function wsClient() {
   const ws = new WebSocket(WS_URL);
@@ -36,7 +50,7 @@ async function post(body) {
 async function main() {
   // ---------- WebSocket ----------
   const a = wsClient();
-  const b = wsClient();
+  let b = wsClient();
   await Promise.all([
     new Promise((resolve, reject) => { a.ws.once('open', resolve); a.ws.once('error', reject); }),
     new Promise((resolve, reject) => { b.ws.once('open', resolve); b.ws.once('error', reject); }),
@@ -48,21 +62,49 @@ async function main() {
   check('init has playerId', typeof init?.playerId === 'string' && init.playerId.length > 0);
   check('init has sessionToken', typeof init?.sessionToken === 'string' && init.sessionToken.length > 10);
   check('init has round snapshot', !!init?.round && typeof init.round.timeLeft === 'number');
-  check('init has 24 bots online', (init?.players?.length ?? 0) >= 24, `${init?.players?.length}`);
+
+  // Init ships the bodies this client could see, not the whole roster: every
+  // body listed must be inside the interest radius of the spawn it was built
+  // for. A far body is introduced later by the tick stream.
+  const initPos = init?.state?.position;
+  const initBodies = init?.players ?? [];
+  const farthest = initPos
+    ? Math.max(0, ...initBodies.map((p) => Math.hypot(p.state.position.x - initPos.x, p.state.position.z - initPos.z)))
+    : Infinity;
+  check(
+    'init ships only bodies inside the interest radius',
+    farthest <= INTEREST_RADIUS + 1 && initBodies.length > 0,
+    `${initBodies.length} bodies, farthest ${farthest.toFixed(0)}u of ${INTEREST_RADIUS}`,
+  );
 
   a.ws.send(JSON.stringify({ type: 'join', team: 'blue', name: 'SmokeWS' }));
-  b.ws.send(JSON.stringify({ type: 'join', team: 'red', name: 'SmokeObserver' }));
   await sleep(400);
-  check('join accepted', b.frames.some((f) => f.type === 'playerJoined' && f.playerId === a.frames.find((f) => f.type === 'init')?.playerId)
-    || a.frames.some((f) => f.type === 'playerUpdated'));
+  const joinedA = a.frames.find((f) => f.type === 'joined');
+  const spawn = joinedA?.state?.position ?? init.state.position;
+  check('join accepted', !!joinedA?.state?.position, joinedA ? 'joined' : 'no joined frame');
+
+  // The observer must be near the mover to hear about it, and spawns are random.
+  let observer = null;
+  for (let attempt = 1; attempt <= 12; attempt++) {
+    b.ws.close();
+    b = wsClient();
+    await new Promise((resolve, reject) => { b.ws.once('open', resolve); b.ws.once('error', reject); });
+    await sleep(200);
+    b.ws.send(JSON.stringify({ type: 'join', team: 'blue', name: 'SmokeObserver' }));
+    await sleep(400);
+    const joinedB = b.frames.find((f) => f.type === 'joined')?.state?.position;
+    if (joinedB && Math.hypot(joinedB.x - spawn.x, joinedB.z - spawn.z) < INTEREST_RADIUS - 10) {
+      observer = joinedB;
+      break;
+    }
+  }
+  check('an observer spawns inside the interest radius', !!observer,
+    observer ? `${Math.hypot(observer.x - spawn.x, observer.z - spawn.z).toFixed(0)}u away` : '12 spawns out of range');
 
   // Movement is observed from the other client: the server never echoes a
-  // player's own movement back to them. Spawn x is random within ±120 (SPAWN_X_RANGE), so the
-  // step must be small enough for the movement budget: the old fixed target
-  // (0, -210) was a cross-map teleport that validation rightly refused.
-  // Joining respawns the player at a fresh random spawn, so the init position
-  // is stale; use the authoritative `joined` state.
-  const spawn = a.frames.find((f) => f.type === 'joined')?.state?.position ?? init.state.position;
+  // player's own movement back to them. The step must be small enough for the
+  // movement budget: the old fixed target (0, -210) was a cross-map teleport
+  // that validation rightly refused.
   const target = { x: spawn.x, y: spawn.y, z: spawn.z + 2 };
   for (let i = 0; i < 15; i++) {
     a.ws.send(JSON.stringify({
@@ -72,9 +114,10 @@ async function main() {
     await sleep(50);
   }
   await sleep(300);
-  const seenByB = b.frames.filter((f) => f.type === 'playerUpdated' && f.playerId === init.playerId).at(-1);
-  const legalStep = seenByB?.state.position
-    ? Math.hypot(seenByB.state.position.x - target.x, seenByB.state.position.z - target.z)
+  const observed = lastPosition(b.frames, init.playerId);
+  check('the observer heard the mover at all', !!observed, `${observed ? 'in range' : 'nothing'}`);
+  const legalStep = observed
+    ? Math.hypot(observed.x - target.x, observed.z - target.z)
     : Infinity;
   check(
     'player input reaches other clients',
@@ -93,7 +136,7 @@ async function main() {
     await sleep(50);
   }
   await sleep(300);
-  const afterHack = b.frames.filter((f) => f.type === 'playerUpdated' && f.playerId === init.playerId).at(-1)?.state.position;
+  const afterHack = lastPosition(b.frames, init.playerId);
   const gap = afterHack ? Math.hypot(afterHack.x - hackTarget.x, afterHack.z - hackTarget.z) : 0;
   check('a teleport is clamped under movement validation', gap > 100, `still ${gap.toFixed(0)}u short`);
 
