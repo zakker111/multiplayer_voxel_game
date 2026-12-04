@@ -39,11 +39,7 @@ export interface ClientPerfOptions {
 }
 
 export interface EffectPerfOptions {
-  tracers?: number;
-  flashes?: number;
-  impacts?: number;
-  shells?: number;
-  fireworks?: number;
+  /** Frames of the instance write pass to time. */
   frames?: number;
 }
 
@@ -67,7 +63,6 @@ export interface ClientPerfReport {
   drawCalls: number;
   materials: number;
   textures: number;
-  meshes: number;
   instancedMeshes: number;
   instances: number;
   /** Factory calls: one per distinct part kind, never one per part. */
@@ -131,39 +126,29 @@ export function measureClientScene(options: ClientPerfOptions = {}): ClientPerfR
   let createdMaterials = 0;
   let createdGeometries = 0;
 
-  const part = (kind: string, size: [number, number, number], tint: number): THREE.Mesh => {
+  /** A part placeholder: it names the batch (and carries the instance tint),
+   *  and sits on a layer the camera does not see, because the batch draws it. */
+  const batchedPart = (
+    kind: string, geometry: () => THREE.BufferGeometry, material: () => THREE.Material, tint: number,
+  ): THREE.Mesh => {
     const batch = createPartBatch(batches, kind, () => {
       createdGeometries++;
-      return new THREE.BoxGeometry(size[0], size[1], size[2]);
+      return geometry();
     }, () => {
       createdMaterials++;
-      return new THREE.MeshLambertMaterial({ color: 0xffffff });
+      return material();
     }, MAX_PROP_PART_INSTANCES);
     if (!batch.mesh.parent) scene.add(batch.mesh);
-    const mesh = new THREE.Mesh(batch.mesh.geometry, batch.mesh.material);
-    mesh.layers.set(1);
-    mesh.userData.botPartKind = kind;
-    mesh.userData[INSTANCE_COLOR_KEY] = tint;
-    return mesh;
+    const part = new THREE.Mesh(batch.mesh.geometry, batch.mesh.material);
+    part.layers.set(1);
+    part.userData.botPartKind = kind;
+    part.userData[INSTANCE_COLOR_KEY] = tint;
+    return part;
   };
 
   for (let i = 0; i < bots; i++) {
     const { group } = createBotRig(
-      (kind, geometry, material) => {
-        const batch = createPartBatch(batches, kind, () => {
-          createdGeometries++;
-          return geometry();
-        }, () => {
-          createdMaterials++;
-          return material();
-        }, MAX_PROP_PART_INSTANCES);
-        if (!batch.mesh.parent) scene.add(batch.mesh);
-        const mesh = new THREE.Mesh(batch.mesh.geometry, batch.mesh.material);
-        mesh.layers.set(1);
-        mesh.userData.botPartKind = kind;
-        mesh.userData[INSTANCE_COLOR_KEY] = 0xffffff;
-        return mesh;
-      },
+      (kind, geometry, material) => batchedPart(kind, geometry, material, 0xffffff),
       i % 2 === 0 ? 'blue' : 'red',
       i % 3 === 0 ? 'smg' : 'rifle',
     );
@@ -179,7 +164,12 @@ export function measureClientScene(options: ClientPerfOptions = {}): ClientPerfR
     const tint = jeep ? 0x6b7a55 : (i % 4 === 1 ? 0x4a6fa8 : 0xa8544a);
     const parts = jeep ? JEEP_PARTS : EMPLACEMENT_PARTS;
     for (const [kind, size] of parts) {
-      const mesh = part(kind, size, tint);
+      const mesh = batchedPart(
+        kind,
+        () => new THREE.BoxGeometry(size[0], size[1], size[2]),
+        () => new THREE.MeshLambertMaterial({ color: 0xffffff }),
+        tint,
+      );
       mesh.position.set((i % 3) - 1, 0.6, (Math.floor(i / 3) % 3) - 1);
       group.add(mesh);
     }
@@ -192,7 +182,7 @@ export function measureClientScene(options: ClientPerfOptions = {}): ClientPerfR
   for (let f = 0; f < frames; f++) {
     for (const source of sources) source.group.position.x += 0.002;
     const start = performance.now();
-    bakePartSources(sources, batches, MAX_PROP_PART_INSTANCES);
+    bakePartSources(sources, batches);
     times.push(performance.now() - start);
   }
   const sorted = [...times].sort((a, b) => a - b);
@@ -206,7 +196,6 @@ export function measureClientScene(options: ClientPerfOptions = {}): ClientPerfR
   const materials = new Set<string>();
   const textures = new Set<string>();
   let drawCalls = 0;
-  let meshes = 0;
   let instancedMeshes = 0;
   let instances = 0;
   scene.traverse((object) => {
@@ -215,7 +204,6 @@ export function measureClientScene(options: ClientPerfOptions = {}): ClientPerfR
     if (mesh.isInstancedMesh && mesh.count === 0) return;
     if (mesh.frustumCulled && !frustum.intersectsObject(mesh)) return;
     drawCalls++;
-    meshes++;
     if (mesh.isInstancedMesh) {
       instancedMeshes++;
       instances += mesh.count;
@@ -239,7 +227,6 @@ export function measureClientScene(options: ClientPerfOptions = {}): ClientPerfR
     drawCalls,
     materials: materials.size,
     textures: textures.size,
-    meshes,
     instancedMeshes,
     instances,
     createdMaterials,
@@ -274,13 +261,11 @@ interface EffectInstance {
  * (flash, dust, ring, four chips each), 20 brass casings and one capture's 32
  * fireworks.
  */
+const EFFECT_LOAD = { tracers: 20, flashes: 8, impacts: 12, shells: 20, fireworks: 32 };
+
 export function measureEffectScene(options: EffectPerfOptions = {}): EffectPerfReport {
-  const tracers = options.tracers ?? 20;
-  const flashes = options.flashes ?? 8;
-  const impacts = options.impacts ?? 12;
-  const shells = options.shells ?? 20;
-  const fireworks = options.fireworks ?? 32;
   const frames = options.frames ?? 120;
+  const { tracers, flashes, impacts, shells, fireworks } = EFFECT_LOAD;
 
   const load: EffectInstance[] = [];
   let index = 0;
@@ -349,7 +334,7 @@ export function measureEffectScene(options: EffectPerfOptions = {}): EffectPerfR
   for (const effect of load) {
     if (writers.has(effect.family)) continue;
     const { geometry, material } = EFFECT_FAMILIES[effect.family]();
-    writers.set(effect.family, new EffectWriter(createEffectBatch(scene, geometry, material), effect.family));
+    writers.set(effect.family, new EffectWriter(createEffectBatch(scene, geometry, material)));
   }
   const writeFrame = (): void => {
     for (const writer of writers.values()) writer.reset();
@@ -360,16 +345,20 @@ export function measureEffectScene(options: EffectPerfOptions = {}): EffectPerfR
   };
   writeFrame();
 
+  // Count what the meshes reference, so "one material and geometry per family"
+  // is read off the objects rather than assumed from the mesh count.
   let batchedDrawCalls = 0;
-  let batchedMaterials = 0;
-  let batchedGeometries = 0;
+  const batchedMaterials = new Set<string>();
+  const batchedGeometries = new Set<string>();
   scene.traverse((object) => {
     const mesh = object as THREE.Mesh;
     if (!mesh.isMesh || !mesh.visible) return;
     if ((mesh as THREE.InstancedMesh).isInstancedMesh && (mesh as THREE.InstancedMesh).count === 0) return;
     batchedDrawCalls++;
-    batchedMaterials++;
-    batchedGeometries++;
+    for (const material of Array.isArray(mesh.material) ? mesh.material : [mesh.material]) {
+      if (material) batchedMaterials.add(material.uuid);
+    }
+    batchedGeometries.add(mesh.geometry.uuid);
   });
 
   const times: number[] = [];
@@ -385,7 +374,11 @@ export function measureEffectScene(options: EffectPerfOptions = {}): EffectPerfR
     instances: load.length,
     families: writers.size,
     legacy: { drawCalls: legacyMeshes.length, materials: legacyMaterials, geometries: legacyGeometries },
-    batched: { drawCalls: batchedDrawCalls, materials: batchedMaterials, geometries: batchedGeometries },
+    batched: {
+      drawCalls: batchedDrawCalls,
+      materials: batchedMaterials.size,
+      geometries: batchedGeometries.size,
+    },
     writeMs: {
       mean: Number(meanTime.toFixed(3)),
       p50: Number(median(sortedTimes, 0.5).toFixed(3)),

@@ -157,6 +157,33 @@ test('the batch cap covers a full dev match plus every corpse allowed', () => {
   }
 });
 
+// Prop batches are built for 256 instances while bodies get 96. The bake used to
+// clamp every batch to the body default, so a scene past 96 of one prop kind
+// silently lost the rest; the batch's own allocation is the only limit now.
+test('a prop batch bakes past the body cap', () => {
+  const scene = new THREE.Group();
+  const batches = new Map();
+  const batch = createPartBatch(
+    batches, 'jeep-tire',
+    () => new THREE.BoxGeometry(1, 1, 1),
+    () => new THREE.MeshLambertMaterial(),
+    256,
+  );
+  scene.add(batch.mesh);
+
+  const group = new THREE.Group();
+  for (let i = 0; i < MAX_BOT_PART_INSTANCES + 24; i++) {
+    const part = new THREE.Mesh(batch.mesh.geometry, batch.mesh.material);
+    part.layers.set(1);
+    part.userData.botPartKind = 'jeep-tire';
+    group.add(part);
+  }
+  scene.add(group);
+
+  bakePartSources([{ group, entries: collectPartEntries(group) }], batches);
+  assert.equal(batch.mesh.count, MAX_BOT_PART_INSTANCES + 24, 'props were clamped to the body cap');
+});
+
 // A hit would flash a prop's paint instead of lighting it if the batch had no
 // per-instance emissive, so the light and the paint are checked separately here:
 // the paint must not move when the flash fires.
@@ -182,14 +209,14 @@ test('a hit flash lights one instance without repainting it', () => {
   scene.add(group);
   sources.push({ group, entries: [{ object: part, kind: 'bunker-wall' }] });
 
-  bakePartSources(sources, batches, 8);
+  bakePartSources(sources, batches);
   const emissive = batch.mesh.geometry.getAttribute('instanceEmissive');
   assert.ok(emissive && emissive.isInstancedBufferAttribute, 'the batch geometry carries a per-instance emissive');
   assert.equal(emissive.count, 8);
   assert.deepEqual([emissive.getX(0), emissive.getY(0), emissive.getZ(0)], [0, 0, 0], 'no glow without a flash');
 
   part.userData[INSTANCE_EMISSIVE_KEY] = 0xffffff;
-  bakePartSources(sources, batches, 8);
+  bakePartSources(sources, batches);
   assert.deepEqual([emissive.getX(0), emissive.getY(0), emissive.getZ(0)], [1, 1, 1], 'the flash lights the instance');
 
   const paint = new THREE.Color(0x4a6fa8);

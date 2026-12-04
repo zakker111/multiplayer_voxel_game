@@ -30,7 +30,7 @@ test('each instance carries its own colour and alpha on the shared material', ()
   const scene = new THREE.Scene();
   const { geometry, material } = EFFECT_FAMILIES.tracer();
   const batch = createEffectBatch(scene, geometry, material, 4);
-  const writer = new EffectWriter(batch, 'tracer');
+  const writer = new EffectWriter(batch);
 
   writer.push(new THREE.Vector3(1, 2, 3), undefined, undefined, 0xff0000, 1);
   writer.push(new THREE.Vector3(4, 5, 6), undefined, undefined, 0x00ff00, 0.25);
@@ -52,7 +52,7 @@ test('a batch with nothing live draws nothing', () => {
   const scene = new THREE.Scene();
   const { geometry, material } = EFFECT_FAMILIES.spark();
   const batch = createEffectBatch(scene, geometry, material, 4);
-  const writer = new EffectWriter(batch, 'spark');
+  const writer = new EffectWriter(batch);
 
   writer.push(new THREE.Vector3(), undefined, undefined, 0xffffff, 1);
   writer.finish();

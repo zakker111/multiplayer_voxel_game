@@ -145,11 +145,7 @@ export function partVisible(object: THREE.Object3D): boolean {
  * nothing. A body that has left the scene loses its parent, which is checked
  * here rather than remembered at every removal site.
  */
-export function bakePartSources(
-  sources: PartSource[],
-  batches: Map<string, PartBatch>,
-  capacity = MAX_BOT_PART_INSTANCES,
-): void {
+export function bakePartSources(sources: PartSource[], batches: Map<string, PartBatch>): void {
   for (const batch of batches.values()) {
     batch.used = 0;
     batch.mesh.instanceMatrix.clearUpdateRanges();
@@ -164,9 +160,10 @@ export function bakePartSources(
     source.group.updateMatrixWorld(true);
     for (const { object, kind } of source.entries) {
       const batch = batches.get(kind);
-      // The mesh's own capacity is the hard limit: a batch created for bodies
-      // must never be written past the instances it allocated.
-      if (!batch || batch.used >= Math.min(capacity, batch.mesh.instanceMatrix.count)) continue;
+      // The mesh's own capacity is the limit. It used to be a parameter as well,
+      // and the game passed the body default (96) while prop batches were built
+      // for 256, so props were silently clamped well below their allocation.
+      if (!batch || batch.used >= batch.mesh.instanceMatrix.count) continue;
       batch.mesh.setMatrixAt(batch.used, partVisible(object) ? object.matrixWorld : HIDDEN_INSTANCE_MATRIX);
       if (batch.colors) {
         const tint = object.userData[INSTANCE_COLOR_KEY];

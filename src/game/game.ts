@@ -7138,7 +7138,7 @@ export class Game {
     let writer = this.effectWriters.get(family);
     if (!writer) {
       const { geometry, material } = EFFECT_FAMILIES[family]();
-      writer = new EffectWriter(createEffectBatch(this.scene, geometry, material), family);
+      writer = new EffectWriter(createEffectBatch(this.scene, geometry, material));
       this.effectWriters.set(family, writer);
     }
     return writer;

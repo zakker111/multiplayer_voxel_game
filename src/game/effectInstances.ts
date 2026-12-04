@@ -151,7 +151,7 @@ const OBJECT_SCRATCH = new THREE.Object3D();
 export class EffectWriter {
   private used = 0;
 
-  constructor(readonly batch: EffectBatch, readonly family: string) {}
+  constructor(readonly batch: EffectBatch) {}
 
   reset(): void {
     this.used = 0;

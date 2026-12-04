@@ -123,7 +123,7 @@ if (JSON_OUT) {
   }, null, 2) + '\n');
 } else {
   console.log(`\n=== client draw cost (${scene.bots} bots, ${scene.props} props) ===`);
-  console.log(`  draw calls   ${scene.drawCalls}   (${scene.instancedMeshes} instanced of ${scene.meshes} meshes, ${scene.instances} instances)`);
+  console.log(`  draw calls   ${scene.drawCalls}   (${scene.instancedMeshes} instanced, ${scene.instances} instances)`);
   console.log(`  materials    ${scene.materials}   ${scene.textures} textures`);
   console.log(`  part kinds   ${scene.distinctKinds}   ${scene.createdMaterials} materials and ${scene.createdGeometries} geometries created for them`);
   console.log(`  sharing      ${shared ? `ok: ${light.bots} bots and ${scene.bots} bots draw the same ${scene.drawCalls} calls` : `BROKEN: ${light.drawCalls} calls for ${light.bots} bots, ${scene.drawCalls} for ${scene.bots}`}`);
