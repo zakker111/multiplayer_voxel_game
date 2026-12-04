@@ -218,3 +218,21 @@ test('the emissive injection reaches the shader and skips materials without one'
   assert.equal(basic.vertexShader, '#include <common>');
   assert.equal(basic.fragmentShader, '#include <common>');
 });
+
+// onBeforeCompile patches shaders by string, so a three upgrade that renames a
+// chunk would silently stop the glow instead of failing a build. This runs the
+// injection against the real lambert source three ships, so the anchors are
+// checked whenever three moves.
+test('the emissive injection still finds its anchors in three\'s own lambert shader', () => {
+  const lit = new THREE.MeshLambertMaterial();
+  attachInstanceEmissive(lit);
+  const shader = {
+    vertexShader: THREE.ShaderLib.lambert.vertexShader,
+    fragmentShader: THREE.ShaderLib.lambert.fragmentShader,
+  };
+  lit.onBeforeCompile(shader, null);
+  assert.match(shader.vertexShader, /attribute vec3 instanceEmissive;/);
+  assert.match(shader.vertexShader, /vInstanceEmissive = instanceEmissive;/);
+  assert.match(shader.fragmentShader, /varying vec3 vInstanceEmissive;/);
+  assert.match(shader.fragmentShader, /totalEmissiveRadiance = emissive \+ vInstanceEmissive;/);
+});
