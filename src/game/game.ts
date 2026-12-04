@@ -7408,12 +7408,9 @@ export class Game {
   start(): void {
     if (this.running) return;
     this.running = true;
-    // A frame probe needs the live game from a console, and the scene probe in
-    // `npm run measure:client` cannot see a browser. Behind a query parameter so
-    // normal play never gets a global handle to the simulation.
-    if (typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('probe')) {
-      (window as unknown as { __voxelProbe?: Game }).__voxelProbe = this;
-    }
+    // No global handle to the running game: `npm run measure:client` builds the
+    // scene in Node and counts its draw cost, which is repeatable and checkable
+    // in a way a console handle onto a live tab never was.
     this.startLatencyProbe();
     this.animate();
   }

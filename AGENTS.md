@@ -612,11 +612,11 @@ npm run measure:tick        # server hot path, no sockets: ms per simulation tic
                     #   broadcastState (serialisation), playerUpdated bytes and the KiB/s a
                     #   client receives. `npm run measure:tick -- --check` exits 1 over budget
 npm run measure:client      # client scene, no browser: draw calls, materials, geometries
-                    #   created per part kind and one frame's part bake. Draw calls must not
-                    #   grow with the roster; `-- --check` exits 1 over budget
-# live client frames: open the game with `?probe=1` and use `window.__voxelProbe`
-#   (renderer.info, scene graph, g.animate() step timing); nothing is exposed
-#   without the parameter
+                    #   created per part kind, one frame's part bake and one firefight's
+                    #   effects (batched vs per-part). Draw calls must not grow with the
+                    #   roster; `-- --check` exits 1 over budget. This is the client draw
+                    #   cost check: the game exposes no debug handle on window, so there is
+                    #   no live console probe to measure instead
 node scripts/beta-simulate.mjs 30 30 3 10 12345   # full Beta battle sims (minutes, round minutes,
                     #   runs, bots/team, seed): round results, per-kind hardware, jeeps, stalls,
                     #   droughts. Same seed + same args reproduce a report exactly (run i uses
