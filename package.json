@@ -26,6 +26,7 @@
     "smoke:game": "node scripts/game-smoke.mjs",
     "smoke:lobby": "node scripts/lobby-reconnect.mjs",
     "measure:bots": "node scripts/measure-bots.mjs",
+    "measure:tick": "node scripts/measure-tick.mjs",
     "report:match": "node scripts/match-report.mjs",
     "sim:ctf": "node scripts/ctf-sim.mjs",
     "verify:live": "node scripts/verify-deploy.mjs",

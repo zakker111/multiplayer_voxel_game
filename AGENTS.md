@@ -608,6 +608,9 @@ npm run smoke:lobby # boots a throwaway 12-seat server, fills every seat over so
                     # lobby, and checks the caps still refuse the connection past them
 npm run measure:bots -- 30   # headless bot-only round: captures, pickups, deaths,
                     #   structure starts (structuresStarted)/completions, blocks, recoveries
+npm run measure:tick        # server hot path, no sockets: ms per simulation tick, ms per
+                    #   broadcastState (serialisation), playerUpdated bytes and the KiB/s a
+                    #   client receives. `npm run measure:tick -- --check` exits 1 over budget
 node scripts/beta-simulate.mjs 30 30 3 10 12345   # full Beta battle sims (minutes, round minutes,
                     #   runs, bots/team, seed): round results, per-kind hardware, jeeps, stalls,
                     #   droughts. Same seed + same args reproduce a report exactly (run i uses
