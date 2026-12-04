@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from 'react';
 // a megabyte of WebGL code has downloaded.
 import type { Game, GameState } from './game/game';
 import { GAME_VERSION, WORKSHOP_REACH, WORKSHOP_TRICKLE_PER_SECOND, JEEP_COST, JEEP_MAX_HP, JEEP_TEAM_LIMIT, SUPPLY_CRATE_CAPACITY, SUPPLY_CRATE_DRAW, SHELL_PACK_COST, SHELL_PACK_LIMIT, EMPLACEMENT_DISMANTLE_SECONDS, EMPLACEMENT_LABELS, emplacementSpec, emplacementTeamLimit, type EmplacementKind } from './shared/types';
-import { Globe, Shield, ArrowLeft, Play, Check, Crosshair, Copy, Link2, Volume2, VolumeX, RadioTower, RefreshCw, Lock } from 'lucide-react';
+import { Globe, Shield, ArrowLeft, Play, Check, Crosshair, Copy, Link2, Volume2, VolumeX, RadioTower, RefreshCw, Lock, Settings } from 'lucide-react';
 import { httpAddressBlockReason } from './game/networkClient';
 
 /** What each bench build is for, so the menu explains itself. */
@@ -66,6 +66,51 @@ function devServerOrigin(): string {
 
 const CUSTOM_SERVERS_KEY = 'voxel-fps.custom-servers';
 const MAX_SAVED_SERVERS = 5;
+/** Display preference: the FPS counter is off until a player asks for it. */
+const FPS_SETTING_KEY = 'voxel-fps.show-fps';
+
+/** The keys a player cannot read off the HUD at the moment they need them.
+ *  Silent controls (mute, spectator, the cam's own key row on the spectator
+ *  banner) are already prompted on screen and are not repeated here. */
+const KEY_BINDINGS: { group: string; rows: Array<[string, string]> }[] = [
+  {
+    group: 'Movement',
+    rows: [
+      ['W A S D', 'Move'],
+      ['Space', 'Jump'],
+      ['Shift', 'Sprint'],
+      ['Ctrl / C', 'Crouch (toggle)'],
+    ],
+  },
+  {
+    group: 'Combat',
+    rows: [
+      ['Left click', 'Fire / use tool'],
+      ['Right click', 'Iron sights / place blueprint'],
+      ['R', 'Reload / load shell pack'],
+      ['1 – 4', 'Rifle, SMG, spade, pickaxe'],
+      ['Wheel', 'Cycle equipment'],
+      ['X (hold)', 'Dismantle build / scuttle jeep'],
+    ],
+  },
+  {
+    group: 'Field',
+    rows: [
+      ['B', 'Blueprint bench'],
+      ['5 / 6 / 7', 'Place a crafted blueprint'],
+      ['Q', 'Rotate blueprint'],
+      ['E / G', 'Bank blocks / build a jeep'],
+      ['F', 'Man a gun / enter a jeep'],
+    ],
+  },
+  {
+    group: 'Match',
+    rows: [
+      ['Tab (hold)', 'Scoreboard'],
+      ['Esc', 'Close the bench or this panel'],
+    ],
+  },
+];
 
 /** Servers this player has joined before, newest first, as http(s) origins. */
 function readSavedServers(): string[] {
@@ -235,6 +280,47 @@ function BenchBuyRow({ label, price, detail, canBuy, onBuy }: {
   );
 }
 
+/** Master audio — mute toggle, volume slider and readout. The HUD toolbar
+ *  and the settings panel both render this one control, so the two cannot
+ *  drift apart on styling or on how they write to the audio engine. */
+function AudioControl({ muted, volume, onToggleMute, onVolumeChange, className = '', sliderClassName = 'w-20' }: {
+  muted: boolean;
+  volume: number;
+  onToggleMute: () => void;
+  onVolumeChange: (volume: number) => void;
+  className?: string;
+  sliderClassName?: string;
+}) {
+  const percent = Math.round(volume * 100);
+  return (
+    <div className={`flex items-center gap-2 ${className}`}>
+      <button
+        type="button"
+        onClick={onToggleMute}
+        className={`px-2 py-1 rounded-lg transition-colors cursor-pointer ${muted ? 'bg-red-600/80 hover:bg-red-500 text-white' : 'bg-gray-800 hover:bg-gray-700 text-emerald-300 border border-gray-700'}`}
+        title={muted ? 'Unmute game audio (M)' : 'Mute game audio (M)'}
+        aria-label={muted ? 'Unmute game audio' : 'Mute game audio'}
+      >
+        {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+      </button>
+      <input
+        type="range"
+        min={0}
+        max={100}
+        step={5}
+        value={percent}
+        onChange={(e) => onVolumeChange(Number(e.target.value) / 100)}
+        className={`${sliderClassName} accent-[#00ff88] cursor-pointer`}
+        title="Master volume"
+        aria-label="Master volume"
+      />
+      <span className={`text-[10px] font-mono w-8 text-right ${muted ? 'text-red-300' : 'text-gray-300'}`}>
+        {muted ? 'MUTE' : `${percent}%`}
+      </span>
+    </div>
+  );
+}
+
 function App() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const gameRef = useRef<Game | null>(null);
@@ -283,6 +369,15 @@ function App() {
   const [bootAttempt, setBootAttempt] = useState(0);
   const [selectedTeam, setSelectedTeam] = useState<'red' | 'blue'>('blue');
   const [isPointerLocked, setIsPointerLocked] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [showFps, setShowFps] = useState(() => {
+    try {
+      return localStorage.getItem(FPS_SETTING_KEY) === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [fps, setFps] = useState(0);
 
   // Multiplayer Server & Team Selection state
   const isGitHubPages = typeof window !== 'undefined' && window.location.hostname.endsWith('github.io');
@@ -662,6 +757,43 @@ function App() {
   // reads this, so it needs no separate "started" guard.
   const fieldSystems = gameMode !== 'singleplayer';
 
+  // FPS comes from the browser's frame callbacks, not the 20 Hz game tick, so
+  // it measures what the player actually sees. Sampled twice a second while on.
+  useEffect(() => {
+    if (!started || !showFps) {
+      setFps(0);
+      return;
+    }
+    let frames = 0;
+    let windowStart = performance.now();
+    let raf = 0;
+    const sample = (now: number) => {
+      frames += 1;
+      const elapsed = now - windowStart;
+      if (elapsed >= 500) {
+        setFps(Math.round((frames * 1000) / elapsed));
+        frames = 0;
+        windowStart = now;
+      }
+      raf = requestAnimationFrame(sample);
+    };
+    raf = requestAnimationFrame(sample);
+    return () => cancelAnimationFrame(raf);
+  }, [started, showFps]);
+
+  // Keep the counter choice for the next visit; private browsing just skips it.
+  useEffect(() => {
+    try { localStorage.setItem(FPS_SETTING_KEY, showFps ? '1' : '0'); } catch { /* private browsing */ }
+  }, [showFps]);
+
+  // Escape closes the settings panel the way it closes the bench menu.
+  useEffect(() => {
+    if (!settingsOpen) return;
+    const close = (event: KeyboardEvent) => { if (event.code === 'Escape') setSettingsOpen(false); };
+    window.addEventListener('keydown', close);
+    return () => window.removeEventListener('keydown', close);
+  }, [settingsOpen]);
+
   return (
     <div className="relative w-screen h-screen overflow-hidden bg-black">
       <canvas ref={canvasRef} className="w-full h-full block" onClick={handleCanvasClick} onContextMenu={handleRightClick} />
@@ -1002,6 +1134,86 @@ function App() {
 
       {started && (
         <>
+          {/* Settings & status (top right): display, audio and the key map, plus
+              the optional FPS counter. Kept in its own corner so the audio and
+              spectator controls on the left stay where regulars expect them. */}
+          <div className="absolute top-4 right-4 z-40 flex flex-col items-end gap-2">
+            <div className="flex items-center gap-2">
+              {showFps && (
+                <div
+                  className="bg-gray-900/90 backdrop-blur-md px-2.5 py-2 rounded-xl border border-gray-700 shadow-lg font-mono text-[11px] font-bold text-emerald-300"
+                  title="Frames per second"
+                >
+                  {fps} FPS
+                </div>
+              )}
+              <button
+                type="button"
+                onClick={() => setSettingsOpen((open) => !open)}
+                className={`px-2.5 py-2 rounded-xl border shadow-lg transition-colors cursor-pointer flex items-center gap-1.5 text-xs font-bold ${
+                  settingsOpen
+                    ? 'bg-emerald-600 hover:bg-emerald-500 text-white border-emerald-400'
+                    : 'bg-gray-900/90 hover:bg-gray-800 text-gray-300 border-gray-700'
+                }`}
+                title="Settings, audio and key bindings"
+                aria-label="Settings, audio and key bindings"
+                aria-expanded={settingsOpen}
+              >
+                <Settings className="w-4 h-4" />
+                <span className="hidden sm:inline">Settings</span>
+              </button>
+            </div>
+
+            {settingsOpen && (
+              <div
+                className="w-80 max-h-[75vh] overflow-y-auto rounded-2xl border border-gray-700 bg-gray-950/95 backdrop-blur-md shadow-2xl p-4 text-gray-200"
+                role="dialog"
+                aria-label="Settings and key bindings"
+              >
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={showFps}
+                  onClick={() => setShowFps((on) => !on)}
+                  className="flex w-full cursor-pointer items-center justify-between gap-3 rounded-lg bg-gray-900 px-3 py-2 text-left hover:bg-gray-800/80"
+                >
+                  <span className="text-sm text-white">Show FPS</span>
+                  <span
+                    aria-hidden="true"
+                    className={`relative h-5 w-10 shrink-0 rounded-full transition-colors ${showFps ? 'bg-emerald-500' : 'bg-gray-700'}`}
+                  >
+                    <span className={`absolute top-0.5 h-4 w-4 rounded-full bg-white transition-all ${showFps ? 'left-5' : 'left-0.5'}`} />
+                  </span>
+                </button>
+
+                {/* Audio: the same shared control the HUD bar renders. */}
+                <AudioControl
+                  muted={gameState.audioMuted}
+                  volume={gameState.audioVolume}
+                  onToggleMute={() => gameRef.current?.sounds.toggleMuted()}
+                  onVolumeChange={(value) => gameRef.current?.sounds.setVolume(value)}
+                  className="mt-2 rounded-lg bg-gray-900 px-3 py-2"
+                  sliderClassName="min-w-0 flex-1"
+                />
+
+                {/* The keys the HUD does not already prompt, as a field manual. */}
+                {KEY_BINDINGS.map(({ group, rows }) => (
+                  <section key={group} className="mt-3">
+                    <h3 className="mb-1 text-[10px] font-bold uppercase tracking-[0.2em] text-emerald-400">{group}</h3>
+                    <dl className="grid grid-cols-[5.5rem_1fr] gap-x-2 text-[11px] leading-4">
+                      {rows.map(([keys, action]) => (
+                        <div key={keys} className="contents">
+                          <dt className="font-mono font-bold text-gray-100">{keys}</dt>
+                          <dd className="text-gray-400">{action}</dd>
+                        </div>
+                      ))}
+                    </dl>
+                  </section>
+                ))}
+              </div>
+            )}
+          </div>
+
           {/* Quick Preview & Spectator Toolbar (Top Left) */}
           <div className="absolute top-4 left-4 z-40 flex items-center gap-2">
             {!isPointerLocked && !gameState.isSpectating && (
@@ -1030,31 +1242,13 @@ function App() {
             </button>
 
             {/* Master audio: mute toggle + volume slider (mirrors the M key) */}
-            <div className="bg-gray-900/90 backdrop-blur-md pl-2 pr-3 py-1.5 rounded-xl border border-gray-700 shadow-lg flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => gameRef.current?.sounds.toggleMuted()}
-                className={`px-2 py-1 rounded-lg transition-colors cursor-pointer ${gameState.audioMuted ? 'bg-red-600/80 hover:bg-red-500 text-white' : 'bg-gray-800 hover:bg-gray-700 text-emerald-300 border border-gray-700'}`}
-                title={gameState.audioMuted ? 'Unmute game audio (M)' : 'Mute game audio (M)'}
-                aria-label={gameState.audioMuted ? 'Unmute game audio' : 'Mute game audio'}
-              >
-                {gameState.audioMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
-              </button>
-              <input
-                type="range"
-                min={0}
-                max={100}
-                step={5}
-                value={Math.round(gameState.audioVolume * 100)}
-                onChange={(e) => gameRef.current?.sounds.setVolume(Number(e.target.value) / 100)}
-                className="w-20 accent-[#00ff88] cursor-pointer"
-                title="Master volume"
-                aria-label="Master volume"
-              />
-              <span className={`text-[10px] font-mono w-8 text-right ${gameState.audioMuted ? 'text-red-300' : 'text-gray-300'}`}>
-                {gameState.audioMuted ? 'MUTE' : `${Math.round(gameState.audioVolume * 100)}%`}
-              </span>
-            </div>
+            <AudioControl
+              muted={gameState.audioMuted}
+              volume={gameState.audioVolume}
+              onToggleMute={() => gameRef.current?.sounds.toggleMuted()}
+              onVolumeChange={(value) => gameRef.current?.sounds.setVolume(value)}
+              className="bg-gray-900/90 backdrop-blur-md pl-2 pr-3 py-1.5 rounded-xl border border-gray-700 shadow-lg"
+            />
 
             {gameMode === 'online' && (
               <div className="bg-gray-900/90 backdrop-blur-md px-3 py-2 rounded-xl border border-emerald-500/40 text-xs text-gray-300 flex items-center gap-2 shadow-lg">
@@ -1123,9 +1317,9 @@ function App() {
             </div>
           )}
 
-          {/* Online Multiplayer Live Status */}
+          {/* Online Multiplayer Live Status (below the settings button) */}
           {gameMode === 'online' && (
-            <div className="absolute top-4 right-4 z-30 flex flex-col items-end gap-2 pointer-events-auto">
+            <div className="absolute top-14 right-4 z-30 flex flex-col items-end gap-2 pointer-events-auto">
               <div className="bg-gray-900/90 backdrop-blur-md px-3.5 py-2 rounded-xl border border-purple-500/50 shadow-xl flex items-center gap-2.5 text-xs text-white">
                 <span className={`w-2.5 h-2.5 rounded-full ${gameState.isNetworkConnected ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'}`}></span>
                 <span className="font-semibold">
@@ -1607,8 +1801,9 @@ function App() {
                 </div>
               )}
 
-              {/* Inventory */}
-              <div className="absolute top-8 right-8 z-10">
+              {/* Inventory: below the Settings row in the same corner, so the
+                  gear and FPS badge never sit on top of it. */}
+              <div className="absolute top-16 right-8 z-10">
                 <div className="bg-gray-900/80 backdrop-blur-sm rounded-xl px-5 py-3 border-2 border-gray-700">
                   <div className="text-gray-400 text-xs">Inventory</div>
                   <div className="text-white font-bold text-xl">📦 {gameState.inventory}</div>

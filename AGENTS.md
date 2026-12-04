@@ -48,7 +48,8 @@ Welcome to the **Voxel FPS** codebase. This guide provides artificial intelligen
 ├── vite.config.js            # Vite bundler configuration with Tailwind CSS plugin
 └── src/
     ├── App.tsx               # Primary React HUD UI, start menu, mode-aware loading screen
-    │                         #   (tips + indeterminate bar + retry), scoreboard, ammo counters
+    │                         #   (tips + indeterminate bar + retry), scoreboard, ammo counters,
+    │                         #   settings panel (audio, FPS toggle, key map)
     ├── index.css             # Global CSS with Tailwind CSS import (@import "tailwindcss";)
     ├── main.tsx              # React DOM bootstrap entry point
     ├── game/
@@ -128,6 +129,17 @@ defaults). Because browsers only allow audio after user interaction, the
 `AudioContext` is created lazily on the first click/keypress, then resumed if
 suspended. The HUD mirrors the state from `GameState.audioMuted` /
 `audioVolume`, so the `M` shortcut and the on-screen controls never disagree.
+
+The gear in the top-right corner opens a settings panel that renders that same
+control: one `AudioControl` component is used by the HUD bar and the panel, so a
+change to its markup or its write path lands in both and the copies cannot
+drift. The panel's other setting is **Show FPS**, which stores
+`voxel-fps.show-fps` (its own key, not the audio one) and mounts a badge beside
+the gear that samples `requestAnimationFrame` every 500 ms while a session is
+started — it counts frames, not game ticks, and reads 0 while the browser is not
+producing frames. `KEY_BINDINGS` in `App.tsx` is hand-written prose over
+`game.ts`'s handlers; keep it to keys the HUD does not already prompt (bench and
+workshop prompts, the spectator banner), because nothing derives it.
 
 ---
 

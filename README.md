@@ -2,10 +2,10 @@
 
 A high-performance, full-stack 3D voxel first-person shooter with Red vs Blue Capture the Flag gameplay, a fully destructible/buildable voxel world, vicious tactical AI bots (server-side), and real-time authoritative multiplayer. Built with React 18, Three.js, TypeScript, Vite, Express, and `ws`.
 
-![Version](https://img.shields.io/badge/version-2.1.5-blue.svg)
+![Version](https://img.shields.io/badge/version-2.1.6-blue.svg)
 ![License](https://img.shields.io/badge/license-MIT-green.svg)
 ![TypeScript](https://img.shields.io/badge/typescript-5.7+-blue.svg)
-![Tests](https://img.shields.io/badge/tests-452%2F452%20passing-brightgreen.svg)
+![Tests](https://img.shields.io/badge/tests-564%2F564%20passing-brightgreen.svg)
 
 ---
 
@@ -32,6 +32,7 @@ A high-performance, full-stack 3D voxel first-person shooter with Red vs Blue Ca
 - **🔫 WW2 Arsenal**: M1 Garand rifle (semi-auto — one shot per click, true single-fire), Thompson SMG (hold to auto-fire), Trench Spade, Pickaxe. Iron sights, recoil, muzzle flash, hit markers.
 - **👁️ Spectator Mode & Accessibility**: Press `P` for the cinematic orbiting spectator camera (follows firefights and flag carriers). Drag-to-look and arrow-key steering work without pointer lock (iframe/AI-harness friendly). Spectating is a dev/admin tool: entering it takes your body out of the round — it dies where it stands and a bot takes the freed slot, so the teams stay the same size — and spectators are hard-blocked server-side from shooting, building, capturing, and pickups. Leaving spectator mode retires the stand-in bot and respawns you at your base.
 - **🔊 Master Audio Controls**: Mute instantly with `M` or the in-game speaker button, and set master volume from the HUD slider. Every procedural effect (gunfire, footsteps, spatial shots, cues) routes through one master gain, and the setting persists across reloads.
+- **⚙️ Settings Panel & FPS Counter**: The gear in the top-right corner opens one panel with that same audio control, a **Show FPS** switch that puts a live frame-rate badge beside the gear (remembered per browser, off by default), and a short key reference for the controls the HUD does not already prompt. The audio control is one shared component rendered by both the HUD bar and the panel, so the two cannot drift apart; `Esc` or the gear closes the panel.
 - **📡 Structured Server Logs + Admin CLI**: Timestamped `[INFO]/[WARN]` logs tagged by subsystem. Kick or ban players live from the command line (`npm run admin -- ...`) via a localhost-only (or `ADMIN_TOKEN`-protected) admin API. Bans persist to `bans.json` and are enforced at WebSocket connect time.
 - **✅ Test-Ready**: Automated regression suite (`npm test`) covering voxel place/stack/bridge/mine rules and end-to-end bot trench construction, wired into GitHub Actions CI.
 
@@ -59,6 +60,8 @@ A high-performance, full-stack 3D voxel first-person shooter with Red vs Blue Ca
 | **Crouch** | `C` or `Ctrl` | Lowers profile, tightens spread, speeds up footsteps interval |
 | **Mute Audio** | `M` | Toggles all game audio; HUD slider sets master volume (persisted) |
 | **Spectate** | `P` | Cinematic battle-tracking camera |
+| **Settings** | Gear (top right) | Master audio, the FPS-toggle switch and the key reference; `Esc` closes it |
+| **FPS counter** | Settings → **Show FPS** | Frame-rate badge beside the gear; remembered per browser |
 
 ---
 
@@ -251,7 +254,7 @@ npm run dev
 
 # Full verification pipeline (used by CI)
 npm run lint      # tsc --noEmit
-npm test          # node --test tests/  (452 regression tests)
+npm test          # node --test tests/  (564 regression tests)
 npm run smoke     # live WS/HTTP/SSE check against a running server
 npm run build     # development build (unminified + sourcemaps) by default
 npm run build:prod  # minified release build (what Docker/Render/CI publish)
@@ -344,7 +347,7 @@ Banned IPs/names are rejected at the WebSocket upgrade stage with a clear messag
 
 ## 🧪 Testing & Playtesting
 
-- **Automated**: `npm test` runs 452 regression tests against the real server classes — voxel build/mine rules (ground place, stack, bridge, reject mid-air/height/occupied, mine-to-destruction, collapse check), bot TRENCH construction and stuck-state handling, engineer assignment and forward-base/annex construction, workshop deposits/jeep economics, bot jeep driving and workshop logistics bots, rally staging, structure telemetry, every emplacement kind's place/damage/dismantle path, CTF flag drop rules, spawn bounds, weapon balance, the round lifecycle, and the spawn-shield/regen/killfeed/latency layer. GitHub Actions CI (`ci.yml`) runs lint → build → test on every push/PR.
+- **Automated**: `npm test` runs 564 regression tests against the real server classes — voxel build/mine rules (ground place, stack, bridge, reject mid-air/height/occupied, mine-to-destruction, collapse check), bot TRENCH construction and stuck-state handling, engineer assignment and forward-base/annex construction, workshop deposits/jeep economics, bot jeep driving and workshop logistics bots, rally staging, structure telemetry, every emplacement kind's place/damage/dismantle path, CTF flag drop rules, spawn bounds, weapon balance, the round lifecycle, and the spawn-shield/regen/killfeed/latency layer. GitHub Actions CI (`ci.yml`) runs lint → build → test on every push/PR.
 - **Bot simulation**: `npm run measure:bots -- 30` runs a headless 30-minute bot-only round against the real server. It reports pickups, captures, deaths, structure starts and completions, blocks placed and stuck recoveries. On the old 452m layout (±160 stands with the spawn band only 32m behind them) runs produced 0–12 captures and 12–63 pickups; on the 512m layout used at the time (±140 stands, ±210–240 spawns; the arena has since grown to 640m with stands at ±175) two 30-minute runs produced 17 and 33 captures with 38 and 88 pickups, 381–411 deaths, 1428–3284 blocks and completed structures of every kind. Two samples per layout, so read the direction as measured and the exact numbers as noisy.
 - **Tick cost and snapshot size**: `npm run measure:tick` runs the real server simulation headlessly (no sockets) and reports milliseconds per tick, milliseconds to serialise a tick's `playerUpdated` messages, and the bytes one client receives per second. `npm run measure:tick -- --check` exits non-zero when any of those crosses its budget, so a new snapshot field or a slow bot probe cannot land unnoticed.
 - **Client draw cost**: `npm run measure:client` builds the client's scene out of the real modules in Node — terrain region batches, bot bodies through `createBotRig`, and the instancing path the jeep and emplacement builders use — and reports draw calls, materials, geometries created per part kind and the millisecond cost of one frame's part bake. It opens no browser, so the numbers are code facts: draw calls and materials depend on how many part kinds exist, not on how many bodies are in view, and the probe checks that (3 bots and 13 bots must draw the same calls), so a part that quietly gets its own material fails the run. It also draws one firefight's effects twice, per part and batched, and reports the draw calls, materials and geometries each way plus the millisecond cost of one frame's instance writes. `npm run measure:client -- --check` exits non-zero over budget (`DRAW_CALLS_BUDGET`, `MATERIALS_BUDGET`, `BAKE_MS_BUDGET`, `EFFECT_CALLS_BUDGET`, `EFFECT_WRITE_MS_BUDGET`); `--bots N --props N` changes the roster. This is the client draw-cost check: nothing exposes the running game on `window`. GPU time, name tags and the HUD exist only in a browser and are not measured.
@@ -404,7 +407,7 @@ Banned IPs/names are rejected at the WebSocket upgrade stage with a clear messag
 │   ├── shared/types.ts        # Network protocol, shared game types, GAME_VERSION
 │   ├── shared/botBrain.ts     # Bot rules both hosts share: eye height, LOS ray,
 │   │                          #   build sight range, gun recruit/idle/leave thresholds
-│   ├── App.tsx                # React HUD, menus, scoreboard, lobby
+│   ├── App.tsx                # React HUD, menus, scoreboard, lobby, settings panel
 │   └── main.tsx               # React entry
 ├── server.ts                  # Production entry: applies server-settings.json (env > file > default),
 │                              #   then Express static + WS + admin API
