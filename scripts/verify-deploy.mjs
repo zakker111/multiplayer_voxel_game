@@ -2,11 +2,10 @@
 // One-shot check for the deployed Voxel FPS CTF origins.
 //
 //   node verify-deploy.mjs                 # the whole deployment: Pages + Render + Beta link
-//   node verify-deploy.mjs --all           # same, spelled out
 //   node verify-deploy.mjs https://your-app.onrender.com          # one origin, full server
 //   node verify-deploy.mjs https://you.github.io/repo --static    # one origin, no game server
 //
-// The default run (and `--all`) checks, in order:
+// The default run checks, in order:
 //   1. GitHub Pages — static client: page, mount point, bundle freshness.
 //   2. Render — the authoritative server: page, bundle freshness, every
 //      /api/status field, then a real WebSocket join that proves the roster
@@ -16,20 +15,19 @@
 //      against the local client), that its page serves the current bundle, and
 //      that the named wss:// origin completes a handshake, init, join and ping.
 // Override the hosts with PAGES_URL / RENDER_URL / BETA_URL, or hand a single
-// origin as an argument (that mode behaves like the original single-target run).
+// origin as an argument.
 //
 // Freshness: a host is stale when its HTML names a different bundle than the
-// commit under test builds. Both hosts publish a *production* build (render.yaml
-// and the Pages workflow run `npm run build:prod`), so the reference is a
-// production build of that commit — archived out of git and built in a scratch
-// directory, so neither an uncommitted edit nor a dev-mode `dist/` can move the
-// baseline. `--ref=<commit>` or VERIFY_REF picks another commit, default HEAD.
+// commit under test builds. Both hosts publish a *production* build (the Pages
+// workflow and render.yaml run `npm run build:prod`), so the reference is a
+// production build of that commit's tree, archived out of git into a scratch
+// directory: neither an uncommitted edit nor a dev-mode `dist/` can move the
+// baseline. `--ref=<commit>` or VERIFY_REF picks another commit, default HEAD;
 // DIST_DIR (a build you already made) or EXPECTED_BUNDLE (just a name) replace
-// the reference, e.g. on a machine without the toolchain. A same-named bundle is
-// also compared byte for byte against the reference file. A reference that
-// cannot be produced is reported as "freshness not verified"; a broken DIST_DIR
-// is a configuration mistake and fails instead, and every diverging host is
-// listed as STALE in the summary with a non-zero exit.
+// it, e.g. without a toolchain. A same-named bundle is also compared byte for
+// byte. With no reference to compare against, the hosts are reported as
+// "freshness not verified" and the run still exits 0; an unresolvable --ref or
+// a broken DIST_DIR is a mistake in the command and fails instead.
 //
 // Uses the `ws` package out of the repo so it runs with no extra install.
 import { createHash } from 'node:crypto';
@@ -51,9 +49,8 @@ const DEFAULT_BETA = `${DEFAULTS.render}/?mode=beta&server=wss%3A%2F%2Fmultiplay
 
 const cli = process.argv.slice(2);
 const STATIC_ONLY = cli.includes('--static');
-const CHECK_ALL = cli.includes('--all');
 const USAGE = [
-  'usage: verify-deploy.mjs [--all] [--static] [--ref=<commit>] [<origin-url>]',
+  'usage: verify-deploy.mjs [--static] [--ref=<commit>] [<origin-url>]',
   '  hosts:           PAGES_URL / RENDER_URL / BETA_URL',
   '  reference build: DIST_DIR=<ready build> or EXPECTED_BUNDLE=assets/index-<hash>.js',
 ].join('\n');
@@ -64,8 +61,10 @@ function usageError(message) {
   process.exit(2);
 }
 for (const arg of cli) {
-  if (arg === '--ref') usageError('--ref needs its commit in the same argument');
-  if (arg.startsWith('--') && arg !== '--all' && arg !== '--static' && !arg.startsWith('--ref=')) {
+  if (arg === '--ref' || (arg.startsWith('--ref=') && !arg.slice('--ref='.length).trim())) {
+    usageError('--ref needs a commit: use --ref=<commit>');
+  }
+  if (arg.startsWith('-') && arg !== '--static' && !arg.startsWith('--ref=')) {
     usageError(`unknown option ${arg}`);
   }
 }
@@ -83,11 +82,9 @@ const CHECK_TEAM = 'blue';
 // A caller-supplied build (`DIST_DIR`), and the commit whose production build
 // is the freshness reference (`--ref=<commit>` or VERIFY_REF, default HEAD).
 const DIST_DIR = process.env.DIST_DIR || null;
-const REF_ARG = cli.find((arg) => arg.startsWith('--ref='))?.slice('--ref='.length) || process.env.VERIFY_REF || '';
-// A caller-named commit that does not exist is a mistake to report, not an
-// environment to skip: only the default HEAD may fall back to "not verified".
-const REF_EXPLICIT = Boolean(REF_ARG.trim());
-const REF = REF_ARG.trim() || 'HEAD';
+const REF = (cli.find((arg) => arg.startsWith('--ref='))?.slice('--ref='.length)
+  || process.env.VERIFY_REF
+  || 'HEAD').trim() || 'HEAD';
 const ROOT = process.cwd();
 
 const results = [];
@@ -157,6 +154,16 @@ function gitBinary() {
   return existsSync(bundled) ? bundled : 'git';
 }
 
+/** Is there a git to archive a commit with? */
+function gitAvailable() {
+  try {
+    execFileSync(gitBinary(), ['--version'], { stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Build REF's committed tree the way the hosts build it, into a scratch dir. */
 function buildProduction(ref) {
   const git = gitBinary();
@@ -176,9 +183,9 @@ function buildProduction(ref) {
   mkdirSync(src, { recursive: true });
   // The commit's tree, never the checkout: an uncommitted edit must not move the
   // baseline an operator is comparing the hosts against (DIST_DIR is for that).
-  execFileSync('bash', ['-c', `${JSON.stringify(git)} archive ${JSON.stringify(sha)} | tar -x -C ${JSON.stringify(src)}`], {
-    cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'],
-  });
+  const LIMIT = 64 * 1024 * 1024;
+  const archive = execFileSync(git, ['archive', sha], { cwd: ROOT, maxBuffer: LIMIT });
+  execFileSync('tar', ['-x', '-C', src], { input: archive, maxBuffer: LIMIT });
   symlinkSync(path.join(ROOT, 'node_modules'), path.join(src, 'node_modules'), 'dir');
 
   const outDir = path.join(referenceDir, 'dist');
@@ -234,12 +241,26 @@ async function resolveReference() {
     console.log(`      reference: ${reference.source} — ${reference.name}`);
     return reference;
   } catch (error) {
+    // Three causes, three verdicts: without git there is nothing to build from
+    // (skip), a commit that does not resolve is a wrong argument (fail), and a
+    // failed build is this machine's toolchain (skip).
     const why = String(error?.stderr || error?.message || error).split('\n')[0];
-    referenceError = {
-      hard: Boolean(error?.badRef) && REF_EXPLICIT,
-      reason: `no production build of ${REF} could be made (${why})`
-        + (REF_EXPLICIT ? '' : ' — set EXPECTED_BUNDLE or DIST_DIR to supply one'),
-    };
+    if (!gitAvailable()) {
+      referenceError = {
+        hard: false,
+        reason: 'git is not available, so no reference build can be made — set EXPECTED_BUNDLE or DIST_DIR to supply one',
+      };
+    } else if (error?.badRef) {
+      referenceError = {
+        hard: true,
+        reason: `cannot resolve ${REF} to a commit — check the ref, or set EXPECTED_BUNDLE / DIST_DIR`,
+      };
+    } else {
+      referenceError = {
+        hard: false,
+        reason: `no production build of ${REF} could be made (${why}) — set EXPECTED_BUNDLE or DIST_DIR to supply one`,
+      };
+    }
     console.log(`      reference: ${referenceError.reason}`);
     return null;
   }
@@ -304,9 +325,13 @@ async function checkBundle(target, pageBody) {
 
   const expected = await resolveReference();
   if (!expected) {
-    const detail = `cannot tell: ${referenceError.reason}`;
-    if (referenceError.hard) fail('host serves the current build', detail);
-    else skip('host serves the current build', detail);
+    const detail = `${referenceError.hard ? 'no usable reference' : 'cannot tell'}: ${referenceError.reason}`;
+    if (referenceError.hard) {
+      verdict.stale = true;
+      fail('host serves the current build', detail);
+    } else {
+      skip('host serves the current build', detail);
+    }
   } else {
     verdict.expected = expected.name;
     verdict.stale = served !== expected.name;
@@ -657,7 +682,7 @@ if (explicit && !/^https?:\/\//i.test(explicit)) {
 }
 const plan = [];
 let betaUrl = process.env.BETA_URL ? normalize(process.env.BETA_URL) : null;
-if (CHECK_ALL || !explicit) {
+if (!explicit) {
   // Whole-deployment run: both public hosts plus the authoritative Beta link.
   const pages = normalize(process.env.PAGES_URL || DEFAULTS.pages);
   const render = normalize(process.env.RENDER_URL || DEFAULTS.render);
@@ -694,7 +719,7 @@ if (targets.length > 1) {
     const state = entry.stale === null
       ? 'freshness not verified'
       : entry.stale
-        ? `STALE — current build is ${entry.expected}`
+        ? `STALE — current build is ${entry.expected ?? 'unknown'}`
         : 'current build';
     const mark = entry.stale === null ? 'SKIP' : entry.stale ? 'STALE' : 'OK';
     console.log(`  ${mark.padEnd(5)} ${normalize(entry.target)} — ${entry.served ?? 'no bundle'} (${state})`);
