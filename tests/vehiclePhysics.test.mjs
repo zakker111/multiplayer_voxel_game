@@ -7,7 +7,6 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const {
   vehicleGround, vehicleClear, vehicleExitSpot, vehicleRectsOverlap, projectVehicle, projectedRectsOverlap,
-  VehicleProjectionCache,
 } = require('../dist/tests/vehiclePhysics.cjs');
 
 const JEEP = { halfWidth: 1.3, halfLength: 2, height: 2 };
@@ -195,47 +194,4 @@ test('vehicleRectsOverlap keeps exactly touching edges clear', () => {
   // unrolled arithmetic has to keep it that way (>=, not >).
   assert.equal(vehicleRectsOverlap(0, 0, 0, box, 2, 0, 0, box), false);
   assert.equal(vehicleRectsOverlap(0, 0, 0, box, 1.999999999, 0, 0, box), true);
-});
-
-test('vehicleClear gives the same verdict with and without a projection cache', () => {
-  const next = random(0xc0ffee);
-  const cache = new VehicleProjectionCache();
-  const ground = terrain(0);
-  const vehicles = [
-    { id: 'jeep-a', kind: 'jeep', position: at(1.5, 0.5, 0), yaw: 0.3 },
-    { id: 'jeep-b', kind: 'jeep', position: at(-2, 0.5, 1), yaw: 1.2 },
-  ];
-  const nest = { id: 'nest-1', kind: 'mgNest', position: at(3, 0.5, -1), yaw: 0.4 };
-  let blocked = 0;
-  for (let i = 0; i < 4000; i++) {
-    // Move one body between probes: a cache that reused a stale projection
-    // would diverge from the uncached call here.
-    const mover = vehicles[i % vehicles.length];
-    mover.position.x = (next() - 0.5) * 12;
-    mover.position.z = (next() - 0.5) * 12;
-    mover.yaw = next() * Math.PI * 2;
-    const bodies = { vehicles, structures: [nest] };
-    const pos = at((next() - 0.5) * 10, 0.5, (next() - 0.5) * 10);
-    const yaw = next() * Math.PI * 2;
-    const cached = vehicleClear(ground, pos, yaw, JEEP, bodies, cache);
-    const fresh = vehicleClear(ground, pos, yaw, JEEP, bodies);
-    assert.equal(cached, fresh, `probe ${i}: (${pos.x}, ${pos.z}, ${yaw})`);
-    if (!fresh) blocked++;
-  }
-  assert.ok(blocked > 50, `expected some blocked probes, got ${blocked}`);
-});
-
-test('vehicleClear reuses a cached projection until the body moves', () => {
-  const cache = new VehicleProjectionCache();
-  // Two 2.6m-wide bodies: centres 2m apart overlap, 30m apart do not.
-  const other = { id: 'jeep-b', kind: 'jeep', position: at(2, 0.5, 0), yaw: 0 };
-  const ground = terrain(0);
-  // Parked beside the probe: blocked. The cache stores jeep-b's projection here.
-  assert.equal(vehicleClear(ground, at(0, 0.5, 0), 0, JEEP, { vehicles: [other] }, cache), false);
-  // Moving it without touching the pose fields cannot happen; changing the pose
-  // must re-project, and the verdict has to follow.
-  other.position.x = 30;
-  assert.equal(vehicleClear(ground, at(0, 0.5, 0), 0, JEEP, { vehicles: [other] }, cache), true);
-  other.position.x = 2;
-  assert.equal(vehicleClear(ground, at(0, 0.5, 0), 0, JEEP, { vehicles: [other] }, cache), false);
 });

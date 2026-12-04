@@ -73,37 +73,39 @@ export interface VehicleProjection {
   ss: number;
 }
 
-/** Project a body's footprint onto its own axes. */
-export function projectVehicle(x: number, z: number, yaw: number, spec: Footprint): VehicleProjection {
+/** Write a body's footprint projection into an existing object. The one body of
+ *  arithmetic behind both `projectVehicle` and `vehicleRectsOverlap`, so the two
+ *  cannot drift apart. */
+function fillProjection(p: VehicleProjection, x: number, z: number, yaw: number, spec: Footprint): void {
   const sin = Math.sin(yaw), cos = Math.cos(yaw);
   const fx = -sin, fz = -cos;
   const sx = cos, sz = -sin;
-  return {
-    x, z, yaw, spec,
-    fx, fz, sx, sz,
-    ff: Math.abs(fx * fx + fz * fz),
-    sf: Math.abs(sx * fx + sz * fz),
-    fs: Math.abs(fx * sx + fz * sz),
-    ss: Math.abs(sx * sx + sz * sz),
-  };
+  p.x = x;
+  p.z = z;
+  p.yaw = yaw;
+  p.spec = spec;
+  p.fx = fx;
+  p.fz = fz;
+  p.sx = sx;
+  p.sz = sz;
+  p.ff = Math.abs(fx * fx + fz * fz);
+  p.sf = Math.abs(sx * fx + sz * fz);
+  p.fs = Math.abs(fx * sx + fz * sz);
+  p.ss = Math.abs(sx * sx + sz * sz);
 }
 
-/** Footprint projections cached by body, reused across the probes of one tick.
- *  Keyed by the body object itself (a WeakMap, so no key string is built per
- *  probe and the cache cannot outlive a body), and an entry is only reused
- *  while the pose and the spec object still match: a body that moved is
- *  re-projected, so a cached compare is always the fresh one. */
-export class VehicleProjectionCache {
-  private readonly entries = new WeakMap<object, VehicleProjection>();
-
-  of(body: object, x: number, z: number, yaw: number, spec: Footprint): VehicleProjection {
-    const hit = this.entries.get(body);
-    if (hit && hit.x === x && hit.z === z && hit.yaw === yaw && hit.spec === spec) return hit;
-    const projection = projectVehicle(x, z, yaw, spec);
-    this.entries.set(body, projection);
-    return projection;
-  }
+/** Project a body's footprint onto its own axes. */
+export function projectVehicle(x: number, z: number, yaw: number, spec: Footprint): VehicleProjection {
+  const projection: VehicleProjection = { x, z, yaw, spec, fx: 0, fz: 0, sx: 0, sz: 0, ff: 0, sf: 0, fs: 0, ss: 0 };
+  fillProjection(projection, x, z, yaw, spec);
+  return projection;
 }
+
+/** The scratch pair `vehicleRectsOverlap` compares through. Both are overwritten
+ *  before the sweep reads them and are consumed before the call returns, and the
+ *  sweep calls nothing that could reach them, so no caller can see stale data. */
+const SCRATCH_A: VehicleProjection = projectVehicle(0, 0, 0, CELL);
+const SCRATCH_B: VehicleProjection = projectVehicle(0, 0, 0, CELL);
 
 /** The voxel cells a vehicle's oriented footprint overlaps. Ground and
  *  clearance walk the same cells, so they cannot disagree about a step the body
@@ -130,17 +132,17 @@ function footprintCells(
 }
 
 /**
- * The sweep for two footprints that were projected earlier. The four axes are
- * unrolled and nothing is allocated. The order of the arithmetic is exactly the
- * order the original object-based version used (same products, same adds, same
- * abs), which is what keeps the result bit-identical; the parity test in
- * `tests/vehiclePhysics.test.mjs` compares this and `vehicleRectsOverlap`
+ * The sweep for two footprints that were projected earlier: the only copy of
+ * this arithmetic. The four axes are unrolled and nothing is allocated, and the
+ * order of the operations is exactly the order the original object-based version
+ * used (same products, same adds, same abs), which is what keeps the result
+ * bit-identical; the parity test in `tests/vehiclePhysics.test.mjs` compares it
  * against a verbatim copy of that version over random poses.
  *
- * Unrolled on purpose rather than sharing a helper: a 24-argument kernel cost
- * more in call overhead than the unrolling saved (measured 0.91x-1.20x against
- * the object version, where this is 1.86x-2.35x). The two bodies of arithmetic
- * below must stay in step with `vehicleRectsOverlap`.
+ * It takes projections rather than eight scalars each because the clearance
+ * probes hand it bodies they projected once, and because a wide scalar kernel
+ * measured slower than it saved: 24 arguments cost 0.91x-1.20x against the old
+ * object version, where this is 1.83x-2.27x.
  */
 export function projectedRectsOverlap(a: VehicleProjection, b: VehicleProjection): boolean {
   const ahl = a.spec.halfLength, ahw = a.spec.halfWidth;
@@ -175,47 +177,19 @@ export function projectedRectsOverlap(a: VehicleProjection, b: VehicleProjection
 /** Separating-axis test for two oriented footprints on the XZ plane. Touching
  *  edges count as clear, so parked vehicles can be adjacent, and each side uses
  *  its own spec so vehicles and emplacements of different sizes compare
- *  correctly. Allocation-free: callers that test the same body repeatedly should
- *  project once and use `projectedRectsOverlap`. */
+ *  correctly. Allocation-free: it projects both bodies into the scratch pair and
+ *  runs the one sweep. That costs ~25% of this function's standalone speed
+ *  against an inlined copy (172 ns vs 129 ns a call) and buys one implementation
+ *  of the arithmetic; no tick path calls it - the tick goes through
+ *  `vehicleClear`, which projects once and uses `projectedRectsOverlap` - so the
+ *  trade costs nothing where it is hot. */
 export function vehicleRectsOverlap(
   ax: number, az: number, ayaw: number, aSpec: Footprint,
   bx: number, bz: number, byaw: number, bSpec: Footprint,
 ): boolean {
-  const asin = Math.sin(ayaw), acos = Math.cos(ayaw);
-  const bsin = Math.sin(byaw), bcos = Math.cos(byaw);
-  const afx = -asin, afz = -acos, asx = acos, asz = -asin;
-  const bfx = -bsin, bfz = -bcos, bsx = bcos, bsz = -bsin;
-  const ahl = aSpec.halfLength, ahw = aSpec.halfWidth;
-  const bhl = bSpec.halfLength, bhw = bSpec.halfWidth;
-  const aff = Math.abs(afx * afx + afz * afz), asf = Math.abs(asx * afx + asz * afz);
-  const afs = Math.abs(afx * asx + afz * asz), ass = Math.abs(asx * asx + asz * asz);
-  const bff = Math.abs(bfx * bfx + bfz * bfz), bsf = Math.abs(bsx * bfx + bsz * bfz);
-  const bfs = Math.abs(bfx * bsx + bfz * bsz), bss = Math.abs(bsx * bsx + bsz * bsz);
-  // axis a.f
-  let pa = ax * afx + az * afz;
-  let pb = bx * afx + bz * afz;
-  let ha = ahl * aff + ahw * asf;
-  let hb = bhl * Math.abs(bfx * afx + bfz * afz) + bhw * Math.abs(bsx * afx + bsz * afz);
-  if (Math.abs(pa - pb) >= ha + hb) return false;
-  // axis a.s
-  pa = ax * asx + az * asz;
-  pb = bx * asx + bz * asz;
-  ha = ahl * afs + ahw * ass;
-  hb = bhl * Math.abs(bfx * asx + bfz * asz) + bhw * Math.abs(bsx * asx + bsz * asz);
-  if (Math.abs(pa - pb) >= ha + hb) return false;
-  // axis b.f
-  pa = ax * bfx + az * bfz;
-  pb = bx * bfx + bz * bfz;
-  ha = ahl * Math.abs(afx * bfx + afz * bfz) + ahw * Math.abs(asx * bfx + asz * bfz);
-  hb = bhl * bff + bhw * bsf;
-  if (Math.abs(pa - pb) >= ha + hb) return false;
-  // axis b.s
-  pa = ax * bsx + az * bsz;
-  pb = bx * bsx + bz * bsz;
-  ha = ahl * Math.abs(afx * bsx + afz * bsz) + ahw * Math.abs(asx * bsx + asz * bsz);
-  hb = bhl * bfs + bhw * bss;
-  if (Math.abs(pa - pb) >= ha + hb) return false;
-  return true;
+  fillProjection(SCRATCH_A, ax, az, ayaw, aSpec);
+  fillProjection(SCRATCH_B, bx, bz, byaw, bSpec);
+  return projectedRectsOverlap(SCRATCH_A, SCRATCH_B);
 }
 
 /**
@@ -269,12 +243,7 @@ export function surfaceGround(sampler: SolidSampler, x: number, z: number, curre
  */
 export function vehicleClear(
   sampler: SolidSampler, position: Position, yaw: number, spec: Footprint, bodies: ClearanceBodies = {},
-  cache?: VehicleProjectionCache,
 ): boolean {
-  // The candidate's projection is built for this call; the bodies it is tested
-  // against are projected once and reused (`cache`), which is what the bot
-  // steering probe needs: one jeep, hundreds of hypothetical poses, the same
-  // few parked bodies.
   const self = projectVehicle(position.x, position.z, yaw, spec);
   const extentX = spec.halfLength * Math.abs(self.fx) + spec.halfWidth * Math.abs(self.sx);
   const extentZ = spec.halfLength * Math.abs(self.fz) + spec.halfWidth * Math.abs(self.sz);
@@ -288,20 +257,14 @@ export function vehicleClear(
     const otherSpec = vehicleSpec(other.kind);
     if (other.id === bodies.ignoreVehicleId) continue;
     if (Math.abs(other.position.y - position.y) >= (spec.height + otherSpec.height) / 2) continue;
-    const otherProjection = cache
-      ? cache.of(other, other.position.x, other.position.z, other.yaw, otherSpec)
-      : projectVehicle(other.position.x, other.position.z, other.yaw, otherSpec);
-    if (projectedRectsOverlap(self, otherProjection)) return false;
+    if (projectedRectsOverlap(self, projectVehicle(other.position.x, other.position.z, other.yaw, otherSpec))) return false;
   }
   for (const structure of bodies.structures ?? []) {
     if (structure.id === bodies.ignoreStructureId || structure.wreck) continue;
     const structureSpec = emplacementSpec(structure.kind);
     if (!structureSpec) continue;
     if (Math.abs(structure.position.y - position.y) >= (spec.height + structureSpec.height) / 2) continue;
-    const structureProjection = cache
-      ? cache.of(structure, structure.position.x, structure.position.z, structure.yaw, structureSpec)
-      : projectVehicle(structure.position.x, structure.position.z, structure.yaw, structureSpec);
-    if (projectedRectsOverlap(self, structureProjection)) return false;
+    if (projectedRectsOverlap(self, projectVehicle(structure.position.x, structure.position.z, structure.yaw, structureSpec))) return false;
   }
   for (const body of bodies.players ?? []) {
     if (body.id === bodies.ignorePlayerId || body.isDead || body.isSpectating) continue;
