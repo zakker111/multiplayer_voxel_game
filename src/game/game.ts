@@ -4,7 +4,7 @@ import { VoxelDebrisSystem } from './voxelDebris';
 import { FallingBlocks } from './fallingBlocks';
 import { RagdollSystem } from './ragdoll';
 import { createBotRig } from './botRig';
-import { INSTANCE_COLOR_KEY, MAX_BOT_PART_INSTANCES, MAX_PROP_PART_INSTANCES, bakePartSources, collectPartEntries, type PartBatch, type PartSource } from './bodyParts';
+import { INSTANCE_COLOR_KEY, MAX_BOT_PART_INSTANCES, MAX_PROP_PART_INSTANCES, bakePartSources, collectPartEntries, createPartBatch, type PartBatch, type PartSource } from './bodyParts';
 import { NameTagBatch, type NameTagHandle } from './nameTags';
 import { Player } from './player';
 import { vehicleClear, vehicleExitSpot, vehicleGround, vehicleRectsOverlap, type ClearanceBodies } from '../shared/vehiclePhysics';
@@ -4047,19 +4047,8 @@ export class Game {
   private propPart(
     kind: string, geometry: () => THREE.BufferGeometry, material: () => THREE.Material, tint: number,
   ): THREE.Mesh {
-    let batch = this.botPartBatches.get(kind);
-    if (!batch) {
-      const mesh = new THREE.InstancedMesh(geometry(), material(), MAX_PROP_PART_INSTANCES);
-      mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-      mesh.frustumCulled = false;
-      mesh.count = 0;
-      const colors = new THREE.InstancedBufferAttribute(new Float32Array(MAX_PROP_PART_INSTANCES * 3), 3);
-      colors.setUsage(THREE.DynamicDrawUsage);
-      mesh.instanceColor = colors;
-      this.scene.add(mesh);
-      batch = { mesh, used: 0, colors };
-      this.botPartBatches.set(kind, batch);
-    }
+    const batch = createPartBatch(this.botPartBatches, kind, geometry, material, MAX_PROP_PART_INSTANCES);
+    if (!batch.mesh.parent) this.scene.add(batch.mesh);
     const part = new THREE.Mesh(batch.mesh.geometry, batch.mesh.material);
     part.layers.set(1);
     part.userData.botPartKind = kind;

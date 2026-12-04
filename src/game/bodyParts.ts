@@ -39,6 +39,34 @@ export interface PartBatch {
  *  material (which every instance of the kind would inherit). */
 export const INSTANCE_COLOR_KEY = 'instanceColor';
 
+/**
+ * One instanced mesh per part kind, created on first use and shared by every
+ * body and prop of that kind afterwards. The geometry and material factories run
+ * once per kind, which is the whole point: a jeep's twenty boxes cost two
+ * creators and one draw call for all jeeps in view, not forty of each.
+ *
+ * The game's `propPart` and the client render probe both build through this, so
+ * a regression that gives a part its own material shows up in both places.
+ */
+export function createPartBatch(
+  batches: Map<string, PartBatch>, kind: string,
+  geometry: () => THREE.BufferGeometry, material: () => THREE.Material,
+  capacity = MAX_PROP_PART_INSTANCES,
+): PartBatch {
+  const existing = batches.get(kind);
+  if (existing) return existing;
+  const mesh = new THREE.InstancedMesh(geometry(), material(), capacity);
+  mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  mesh.frustumCulled = false;
+  mesh.count = 0;
+  const colors = new THREE.InstancedBufferAttribute(new Float32Array(capacity * 3), 3);
+  colors.setUsage(THREE.DynamicDrawUsage);
+  mesh.instanceColor = colors;
+  const batch: PartBatch = { mesh, used: 0, colors };
+  batches.set(kind, batch);
+  return batch;
+}
+
 const COLOR_SCRATCH = new THREE.Color();
 
 /** Every part placeholder under `group`, in rig order. */

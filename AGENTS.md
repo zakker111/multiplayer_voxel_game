@@ -611,6 +611,9 @@ npm run measure:bots -- 30   # headless bot-only round: captures, pickups, death
 npm run measure:tick        # server hot path, no sockets: ms per simulation tick, ms per
                     #   broadcastState (serialisation), playerUpdated bytes and the KiB/s a
                     #   client receives. `npm run measure:tick -- --check` exits 1 over budget
+npm run measure:client      # client scene, no browser: draw calls, materials, geometries
+                    #   created per part kind and one frame's part bake. Draw calls must not
+                    #   grow with the roster; `-- --check` exits 1 over budget
 node scripts/beta-simulate.mjs 30 30 3 10 12345   # full Beta battle sims (minutes, round minutes,
                     #   runs, bots/team, seed): round results, per-kind hardware, jeeps, stalls,
                     #   droughts. Same seed + same args reproduce a report exactly (run i uses
