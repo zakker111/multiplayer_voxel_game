@@ -8,6 +8,10 @@ export {
   bakePartSources,
   collectPartEntries,
   partVisible,
+  createPartBatch,
+  attachInstanceEmissive,
+  INSTANCE_COLOR_KEY,
+  INSTANCE_EMISSIVE_KEY,
   MAX_BOT_PART_INSTANCES,
   HIDDEN_INSTANCE_MATRIX,
 } from '../../src/game/bodyParts';

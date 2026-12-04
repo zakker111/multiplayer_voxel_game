@@ -33,11 +33,47 @@ export interface PartBatch {
    *  carry one so a destroyed jeep or a flashing bunker can still change its
    *  own paint while every part of its kind shares one material. */
   colors?: THREE.InstancedBufferAttribute;
+  /** Per-instance emissive, written from `userData.instanceEmissive`. A hit
+   *  flash has to glow, and a shared material has no per-instance emissive of
+   *  its own, so the batch carries the light each instance emits. */
+  emissive?: THREE.InstancedBufferAttribute;
 }
 
 /** A part that draws through a batch carries its paint here, not on the shared
  *  material (which every instance of the kind would inherit). */
 export const INSTANCE_COLOR_KEY = 'instanceColor';
+
+/** Light a single instance emits, as a hex colour, on top of the shared
+ *  material's own emissive. Unset means none. */
+export const INSTANCE_EMISSIVE_KEY = 'instanceEmissive';
+
+/**
+ * Add `instanceEmissive` to a material's shaders, so a batch can light one
+ * instance without giving it a material: the geometry attribute is read in the
+ * vertex shader and added to `totalEmissiveRadiance`, the same term the flash
+ * used to set on a per-part `MeshStandardMaterial`. Costs one vec3 attribute and
+ * a varying; no extra draw call, material or program per flashing prop.
+ *
+ * Only emissive-capable materials are patched: the team-zone markers are
+ * `MeshBasicMaterial`, which has no emissive term and never flashes.
+ */
+export function attachInstanceEmissive(material: THREE.Material): void {
+  const emissiveCapable = material instanceof THREE.MeshLambertMaterial
+    || material instanceof THREE.MeshStandardMaterial
+    || material instanceof THREE.MeshPhongMaterial;
+  if (!emissiveCapable) return;
+  material.onBeforeCompile = (shader) => {
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nattribute vec3 instanceEmissive;\nvarying vec3 vInstanceEmissive;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\n  vInstanceEmissive = instanceEmissive;');
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vInstanceEmissive;')
+      .replace('vec3 totalEmissiveRadiance = emissive;', 'vec3 totalEmissiveRadiance = emissive + vInstanceEmissive;');
+  };
+  // The injection is identical for every patched material, so they can share a
+  // program instead of compiling one per part kind.
+  material.customProgramCacheKey = () => 'voxel-instanced-emissive';
+}
 
 /**
  * One instanced mesh per part kind, created on first use and shared by every
@@ -55,14 +91,20 @@ export function createPartBatch(
 ): PartBatch {
   const existing = batches.get(kind);
   if (existing) return existing;
-  const mesh = new THREE.InstancedMesh(geometry(), material(), capacity);
+  const materialInstance = material();
+  attachInstanceEmissive(materialInstance);
+  const geometryInstance = geometry();
+  const emissive = new THREE.InstancedBufferAttribute(new Float32Array(capacity * 3), 3);
+  emissive.setUsage(THREE.DynamicDrawUsage);
+  geometryInstance.setAttribute('instanceEmissive', emissive);
+  const mesh = new THREE.InstancedMesh(geometryInstance, materialInstance, capacity);
   mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
   mesh.frustumCulled = false;
   mesh.count = 0;
   const colors = new THREE.InstancedBufferAttribute(new Float32Array(capacity * 3), 3);
   colors.setUsage(THREE.DynamicDrawUsage);
   mesh.instanceColor = colors;
-  const batch: PartBatch = { mesh, used: 0, colors };
+  const batch: PartBatch = { mesh, used: 0, colors, emissive };
   batches.set(kind, batch);
   return batch;
 }
@@ -131,6 +173,11 @@ export function bakePartSources(
         COLOR_SCRATCH.setHex(typeof tint === 'number' ? tint : 0xffffff);
         batch.colors.setXYZ(batch.used, COLOR_SCRATCH.r, COLOR_SCRATCH.g, COLOR_SCRATCH.b);
       }
+      if (batch.emissive) {
+        const glow = object.userData[INSTANCE_EMISSIVE_KEY];
+        COLOR_SCRATCH.setHex(typeof glow === 'number' ? glow : 0x000000);
+        batch.emissive.setXYZ(batch.used, COLOR_SCRATCH.r, COLOR_SCRATCH.g, COLOR_SCRATCH.b);
+      }
       batch.used++;
     }
   }
@@ -142,6 +189,10 @@ export function bakePartSources(
     if (batch.colors) {
       batch.colors.addUpdateRange(0, batch.used * 3);
       batch.colors.needsUpdate = true;
+    }
+    if (batch.emissive) {
+      batch.emissive.addUpdateRange(0, batch.used * 3);
+      batch.emissive.needsUpdate = true;
     }
   }
 }

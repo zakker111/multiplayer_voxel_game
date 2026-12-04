@@ -21,6 +21,10 @@ const {
   bakePartSources,
   collectPartEntries,
   MAX_BOT_PART_INSTANCES,
+  createPartBatch,
+  attachInstanceEmissive,
+  INSTANCE_COLOR_KEY,
+  INSTANCE_EMISSIVE_KEY,
 } = require('../dist/tests/bodyParts.cjs');
 
 /** Parts in one body (createBotRig): torso, head, 2 eyes, helmet, brim, 2 arms,
@@ -151,4 +155,66 @@ test('the batch cap covers a full dev match plus every corpse allowed', () => {
   for (const [kind, batch] of h.batches) {
     assert.ok(batch.mesh.count < MAX_BOT_PART_INSTANCES, `${kind} still under the cap`);
   }
+});
+
+// A hit would flash a prop's paint instead of lighting it if the batch had no
+// per-instance emissive, so the light and the paint are checked separately here:
+// the paint must not move when the flash fires.
+test('a hit flash lights one instance without repainting it', () => {
+  const scene = new THREE.Group();
+  const batches = new Map();
+  const sources = [];
+  const material = new THREE.MeshLambertMaterial({ color: 0xffffff });
+  const batch = createPartBatch(
+    batches, 'bunker-wall',
+    () => new THREE.BoxGeometry(1, 1, 0.2),
+    () => material,
+    8,
+  );
+  scene.add(batch.mesh);
+
+  const group = new THREE.Group();
+  const part = new THREE.Mesh(batch.mesh.geometry, batch.mesh.material);
+  part.layers.set(1);
+  part.userData.botPartKind = 'bunker-wall';
+  part.userData[INSTANCE_COLOR_KEY] = 0x4a6fa8;
+  group.add(part);
+  scene.add(group);
+  sources.push({ group, entries: [{ object: part, kind: 'bunker-wall' }] });
+
+  bakePartSources(sources, batches, 8);
+  const emissive = batch.mesh.geometry.getAttribute('instanceEmissive');
+  assert.ok(emissive && emissive.isInstancedBufferAttribute, 'the batch geometry carries a per-instance emissive');
+  assert.equal(emissive.count, 8);
+  assert.deepEqual([emissive.getX(0), emissive.getY(0), emissive.getZ(0)], [0, 0, 0], 'no glow without a flash');
+
+  part.userData[INSTANCE_EMISSIVE_KEY] = 0xffffff;
+  bakePartSources(sources, batches, 8);
+  assert.deepEqual([emissive.getX(0), emissive.getY(0), emissive.getZ(0)], [1, 1, 1], 'the flash lights the instance');
+
+  const paint = new THREE.Color(0x4a6fa8);
+  assert.ok(Math.abs(batch.mesh.instanceColor.getX(0) - paint.r) < 1e-6, 'the paint is untouched by the flash');
+  assert.ok(Math.abs(batch.mesh.instanceColor.getZ(0) - paint.b) < 1e-6, 'the paint is untouched by the flash');
+});
+
+test('the emissive injection reaches the shader and skips materials without one', () => {
+  const lit = new THREE.MeshLambertMaterial();
+  attachInstanceEmissive(lit);
+  const shader = {
+    vertexShader: '#include <common>\nvoid main() {\n#include <begin_vertex>\n}',
+    fragmentShader: '#include <common>\nvec3 totalEmissiveRadiance = emissive;\n',
+  };
+  lit.onBeforeCompile(shader, null);
+  assert.match(shader.vertexShader, /attribute vec3 instanceEmissive;/);
+  assert.match(shader.vertexShader, /vInstanceEmissive = instanceEmissive;/);
+  assert.match(shader.fragmentShader, /varying vec3 vInstanceEmissive;/);
+  assert.match(shader.fragmentShader, /totalEmissiveRadiance = emissive \+ vInstanceEmissive;/);
+
+  // The team-zone markers are MeshBasicMaterial: no emissive term to add to.
+  const flat = new THREE.MeshBasicMaterial();
+  attachInstanceEmissive(flat);
+  const basic = { vertexShader: '#include <common>', fragmentShader: '#include <common>' };
+  flat.onBeforeCompile(basic, null);
+  assert.equal(basic.vertexShader, '#include <common>');
+  assert.equal(basic.fragmentShader, '#include <common>');
 });

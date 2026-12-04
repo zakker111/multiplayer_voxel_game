@@ -4,7 +4,7 @@ import { VoxelDebrisSystem } from './voxelDebris';
 import { FallingBlocks } from './fallingBlocks';
 import { RagdollSystem } from './ragdoll';
 import { createBotRig } from './botRig';
-import { INSTANCE_COLOR_KEY, MAX_BOT_PART_INSTANCES, MAX_PROP_PART_INSTANCES, bakePartSources, collectPartEntries, createPartBatch, type PartBatch, type PartSource } from './bodyParts';
+import { INSTANCE_COLOR_KEY, INSTANCE_EMISSIVE_KEY, MAX_BOT_PART_INSTANCES, MAX_PROP_PART_INSTANCES, bakePartSources, collectPartEntries, createPartBatch, type PartBatch, type PartSource } from './bodyParts';
 import { NameTagBatch, type NameTagHandle } from './nameTags';
 import { Player } from './player';
 import { vehicleClear, vehicleExitSpot, vehicleGround, vehicleRectsOverlap, type ClearanceBodies } from '../shared/vehiclePhysics';
@@ -96,6 +96,9 @@ const MAX_MUZZLE_FLASHES = 32;
 /** Paint burned off a destroyed vehicle or build. Dark enough to read as
  *  charcoal, light enough that the facets still catch the light. */
 const WRECK_CHAR_COLOR = 0x57514a;
+/** Scratch for the per-instance flash colour: the flash loop runs per part per
+ *  frame for 180 ms, so it must not allocate a Color each time. */
+const FLASH_SCRATCH = new THREE.Color();
 /** How long a damage-direction arc lingers after you are hit. */
 const DAMAGE_INDICATOR_SECONDS = 2;
 /** Latency probe interval (ms, measured every N seconds). */
@@ -4013,18 +4016,11 @@ export class Game {
    * animations already set, but the batch draws them all with one call.
    */
   private botPart(kind: string, geometry: () => THREE.BufferGeometry, material: () => THREE.Material): THREE.Object3D {
-    let batch = this.botPartBatches.get(kind);
-    if (!batch) {
-      const mesh = new THREE.InstancedMesh(geometry(), material(), MAX_BOT_PART_INSTANCES);
-      mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-      // Parts of one kind are spread over the whole arena, so a single batch
-      // bounds cannot cull; the world's own per-region culling still runs.
-      mesh.frustumCulled = false;
-      mesh.count = 0;
-      this.scene.add(mesh);
-      batch = { mesh, used: 0 };
-      this.botPartBatches.set(kind, batch);
-    }
+    // Bodies and props share one factory: the batch must carry the per-instance
+    // emissive for a hit flash, and a second copy of this code is how the two
+    // paths drifted apart before.
+    const batch = createPartBatch(this.botPartBatches, kind, geometry, material, MAX_BOT_PART_INSTANCES);
+    if (!batch.mesh.parent) this.scene.add(batch.mesh);
     // The part is drawn by the batch, never by the camera: a layer the camera
     // does not see keeps its Mesh, so a ragdoll clone still has real geometry
     // to hang limbs on (a corpse hands its posed copies to the same batches).
@@ -5938,6 +5934,7 @@ export class Game {
           const base = wrecked ? WRECK_CHAR_COLOR : (typeof part.userData.baseColor === 'number' ? part.userData.baseColor : 0x9a9a9a);
           if (typeof part.userData[INSTANCE_COLOR_KEY] === 'number') {
             part.userData[INSTANCE_COLOR_KEY] = base;
+            part.userData[INSTANCE_EMISSIVE_KEY] = 0;
             return;
           }
           const mats = Array.isArray(part.material) ? part.material : [part.material];
@@ -5958,11 +5955,12 @@ export class Game {
         const part = object as THREE.Mesh;
         if (!part.isMesh) return;
         const baseColor = new THREE.Color(typeof part.userData.baseColor === 'number' ? part.userData.baseColor : 0x9a9a9a);
-        // A batched part has no per-instance emissive, so the hit reads as the
-        // paint snapping toward the flash colour instead of glowing.
+        // A batched part keeps its paint and glows through the batch's
+        // per-instance emissive, the same light the unbatched path sets on its
+        // own material, so a hit looks the same batched or not.
         if (typeof part.userData[INSTANCE_COLOR_KEY] === 'number') {
-          baseColor.lerp(flash.color, Math.max(0, 1 - t * 2));
-          part.userData[INSTANCE_COLOR_KEY] = baseColor.getHex();
+          part.userData[INSTANCE_EMISSIVE_KEY] = FLASH_SCRATCH.copy(flash.color)
+            .multiplyScalar(Math.max(0, 0.6 * (1 - t))).getHex();
           return;
         }
         const mats = Array.isArray(part.material) ? part.material : [part.material];
