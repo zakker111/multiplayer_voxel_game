@@ -94,6 +94,11 @@ const KILLFEED_SECONDS = 8;
 const MUZZLE_FLASH_SECONDS = 0.07;
 const MUZZLE_LIGHT_INTENSITY = 5;
 const MAX_MUZZLE_FLASHES = 32;
+/** Hit feedback on a build. At the old 180 ms/0.6 peak the glow spent most of
+ *  its life near white and flattened the nest into a silhouette, so it now
+ *  peaks lower and clears sooner while staying unmistakable at night. */
+const HIT_FLASH_SECONDS = 0.14;
+const HIT_FLASH_EMISSIVE = 0.4;
 
 /** Per-frame scratch for the tumbling shells and fireworks: rotation deltas are
  *  built here, never allocated per shell. */
@@ -109,7 +114,7 @@ const EFFECT_SPIN_EULER = new THREE.Euler();
  *  charcoal, light enough that the facets still catch the light. */
 const WRECK_CHAR_COLOR = 0x57514a;
 /** Scratch for the per-instance flash colour: the flash loop runs per part per
- *  frame for 180 ms, so it must not allocate a Color each time. */
+ *  frame for the flash window, so it must not allocate a Color each time. */
 const FLASH_SCRATCH = new THREE.Color();
 /** How long a damage-direction arc lingers after you are hit. */
 const DAMAGE_INDICATOR_SECONDS = 2;
@@ -2784,7 +2789,10 @@ export class Game {
     const snapshot = this.emplacedSnapshots.get(id);
     if (snapshot) snapshot.hp = emplacement.hp;
     this.updateHealthBarVisibility(id, emplacement.hp, spec.maxHp);
-    this.emplacementFlashes.set(id, { until: performance.now() + 180, color: new THREE.Color(0xffffff) });
+    this.emplacementFlashes.set(id, {
+      until: performance.now() + HIT_FLASH_SECONDS * 1000,
+      color: new THREE.Color(0xffffff),
+    });
     if (emplacement.hp > 0) return;
     if (this.mountedEmplacementId === id) this.dismountLocalEmplacement(true);
     const botGunner = emplacement.gunnerId ? this.bots.find(b => b.name === emplacement.gunnerId) : undefined;
@@ -4773,7 +4781,7 @@ export class Game {
         const intensity = Math.min(1, damage / maxHp);
         const teamColor = snapshot?.team === 'blue' ? 0x6aa0ff : 0xff7a5c;
         this.emplacementFlashes.set(id, {
-          until: performance.now() + 180,
+          until: performance.now() + HIT_FLASH_SECONDS * 1000,
           color: new THREE.Color(teamColor).lerp(new THREE.Color(0xffffff), intensity),
         });
       }
@@ -5979,7 +5987,7 @@ export class Game {
       // While flashing: tint each material toward the flash color.
       const mesh = this.emplacementMeshes.get(id);
       if (!mesh) continue;
-      const t = 1 - (flash.until - now) / 180;
+      const t = 1 - (flash.until - now) / (HIT_FLASH_SECONDS * 1000);
       mesh.traverse((object) => {
         const part = object as THREE.Mesh;
         if (!part.isMesh) return;
@@ -5989,14 +5997,14 @@ export class Game {
         // own material, so a hit looks the same batched or not.
         if (typeof part.userData[INSTANCE_COLOR_KEY] === 'number') {
           part.userData[INSTANCE_EMISSIVE_KEY] = FLASH_SCRATCH.copy(flash.color)
-            .multiplyScalar(Math.max(0, 0.6 * (1 - t))).getHex();
+            .multiplyScalar(Math.max(0, HIT_FLASH_EMISSIVE * (1 - t))).getHex();
           return;
         }
         const mats = Array.isArray(part.material) ? part.material : [part.material];
         for (const m of mats) {
           if (m instanceof THREE.MeshStandardMaterial) {
             m.color.copy(baseColor).lerp(flash.color, Math.max(0, 1 - t * 2));
-            m.emissive.copy(flash.color).multiplyScalar(Math.max(0, 0.6 * (1 - t)));
+            m.emissive.copy(flash.color).multiplyScalar(Math.max(0, HIT_FLASH_EMISSIVE * (1 - t)));
           }
         }
       });
