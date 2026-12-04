@@ -134,7 +134,7 @@ import {
   EMPLACEMENT_SHELL_GRAVITY, CANNON_BLAST_RADIUS, CANNON_BLAST_DAMAGE, MORTAR_BLAST_RADIUS, MORTAR_BLAST_DAMAGE,
   type Footprint, type EmplacementSpec, type EmplacementSnapshot, type BlueprintSlots, type BlueprintCounts, type SpotContact,
 } from '../shared/types';
-import { surfaceGround, vehicleClear, vehicleExitSpot, vehicleGround, vehicleRectsOverlap } from '../shared/vehiclePhysics';
+import { VehicleProjectionCache, surfaceGround, vehicleClear, vehicleExitSpot, vehicleGround, vehicleRectsOverlap } from '../shared/vehiclePhysics';
 import { CANNON_SHELL_SPEED, MORTAR_SHELL_SPEED, SHELL_IMPACT_SAMPLE, ballisticVelocity, blastBuildHits, blastDistance, blastFalloff, blastVoxelHits, mortarImpactPoint, shellStopsAt, type ShellObstacle } from '../shared/ballistics';
 
 export interface GameConnection {
@@ -318,6 +318,9 @@ export class ServerGame {
    *  bought jeep that rolled off the shop floor. */
   private craftedBlueprints = new Map<string, BlueprintSlots>();
   private jeeps = new Map<string, ServerJeep>();
+  /** Footprint projections of the parked bodies, reused by every clearance
+   *  probe and re-projected the moment a body's pose changes (see jeepClear). */
+  private readonly vehicleProjections = new VehicleProjectionCache();
   private jeepSequence = 0;
   private emplacements = new Map<string, EmplacementSnapshot>();
   /** Server clock when each wrecked build stops smoking and leaves the map. */
@@ -1359,7 +1362,7 @@ export class ServerGame {
       players,
       ignoreVehicleId: ignoreId ?? null,
       ignorePlayerId: null,
-    });
+    }, this.vehicleProjections);
   }
 
   /** Which seat, if any, this player holds in a live jeep. */
