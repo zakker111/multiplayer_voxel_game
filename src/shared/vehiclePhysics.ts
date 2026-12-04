@@ -107,28 +107,53 @@ export function projectVehicle(x: number, z: number, yaw: number, spec: Footprin
 const SCRATCH_A: VehicleProjection = projectVehicle(0, 0, 0, CELL);
 const SCRATCH_B: VehicleProjection = projectVehicle(0, 0, 0, CELL);
 
-/** The voxel cells a vehicle's oriented footprint overlaps. Ground and
- *  clearance walk the same cells, so they cannot disagree about a step the body
- *  is standing on: that disagreement used to stop a jeep dead at a one-voxel
- *  ledge it could have climbed. */
-function footprintCells(
-  position: Position, yaw: number, spec: Footprint, projection?: VehicleProjection,
-): Array<[number, number]> {
-  // The cell's own projection never changes (yaw 0, unit footprint); the scan
-  // only moves its centre, so one object serves every cell in the grid.
-  const self = projection ?? projectVehicle(position.x, position.z, yaw, spec);
-  const extentX = spec.halfLength * Math.abs(self.fx) + spec.halfWidth * Math.abs(self.sx);
-  const extentZ = spec.halfLength * Math.abs(self.fz) + spec.halfWidth * Math.abs(self.sz);
-  const cell = projectVehicle(0, 0, 0, CELL);
-  const cells: Array<[number, number]> = [];
-  for (let x = Math.floor(position.x - extentX - 0.5); x <= Math.ceil(position.x + extentX + 0.5); x++) {
-    for (let z = Math.floor(position.z - extentZ - 0.5); z <= Math.ceil(position.z + extentZ + 0.5); z++) {
-      cell.x = x;
-      cell.z = z;
-      if (projectedRectsOverlap(self, cell)) cells.push([x, z]);
+/** What a clearance probe compares against: the candidate body's footprint and,
+ *  refilled once per body it tests, the other body's. The probes run once per
+ *  candidate position per tick, so both live here and none is allocated; the
+ *  `vehicleRectsOverlap` pair stays separate so a world sampler that asks it a
+ *  question mid-probe cannot disturb a running one. A sampler only reads voxels
+ *  and never starts a second probe, which is what makes one pair per probe safe. */
+const SELF: VehicleProjection = projectVehicle(0, 0, 0, CELL);
+const OTHER: VehicleProjection = projectVehicle(0, 0, 0, CELL);
+/** A voxel cell's basis never changes (yaw 0, unit footprint); the scan below
+ *  only moves its centre, so one projection serves every cell in the grid. */
+const CELL_PROJECTION: VehicleProjection = projectVehicle(0, 0, 0, CELL);
+
+/** Cells under a footprint, as x/z pairs in `cellXZ`, and how many there are.
+ *  Ground and clearance walk the same list, so they cannot disagree about a step
+ *  the body is standing on: that disagreement used to stop a jeep dead at a
+ *  one-voxel ledge it could have climbed. The list is module state because the
+ *  old per-call array and its per-cell tuples were the probe's remaining
+ *  allocations; it grows only until it fits the largest footprint seen. */
+let cellXZ = new Int32Array(0);
+let cellCount = 0;
+/** Extents `footprintCells` measured for the footprint it last scanned. */
+let cellExtentX = 0;
+let cellExtentZ = 0;
+
+/** Fill `cellXZ` with the voxel cells a projected footprint overlaps. */
+function footprintCells(self: VehicleProjection): void {
+  const spec = self.spec;
+  cellExtentX = spec.halfLength * Math.abs(self.fx) + spec.halfWidth * Math.abs(self.sx);
+  cellExtentZ = spec.halfLength * Math.abs(self.fz) + spec.halfWidth * Math.abs(self.sz);
+  cellCount = 0;
+  const minX = Math.floor(self.x - cellExtentX - 0.5), maxX = Math.ceil(self.x + cellExtentX + 0.5);
+  const minZ = Math.floor(self.z - cellExtentZ - 0.5), maxZ = Math.ceil(self.z + cellExtentZ + 0.5);
+  for (let x = minX; x <= maxX; x++) {
+    for (let z = minZ; z <= maxZ; z++) {
+      CELL_PROJECTION.x = x;
+      CELL_PROJECTION.z = z;
+      if (!projectedRectsOverlap(self, CELL_PROJECTION)) continue;
+      if (cellCount * 2 + 1 >= cellXZ.length) {
+        const grown = new Int32Array(Math.max(64, cellXZ.length * 2));
+        grown.set(cellXZ);
+        cellXZ = grown;
+      }
+      cellXZ[cellCount * 2] = x;
+      cellXZ[cellCount * 2 + 1] = z;
+      cellCount++;
     }
   }
-  return cells;
 }
 
 /**
@@ -200,8 +225,11 @@ export function vehicleRectsOverlap(
  * when the spot is not drivable.
  */
 export function vehicleGround(sampler: SolidSampler, position: Position, yaw: number, spec: Footprint): number | null {
+  fillProjection(SELF, position.x, position.z, yaw, spec);
+  footprintCells(SELF);
   let high = -Infinity, low = Infinity;
-  for (const [x, z] of footprintCells(position, yaw, spec)) {
+  for (let i = 0; i < cellCount; i++) {
+    const x = cellXZ[i * 2], z = cellXZ[i * 2 + 1];
     let top: number | null = null;
     // Start a voxel above the body: a step up has to lift it before the body
     // touches the step, or the body clips the step and the move is refused.
@@ -244,11 +272,11 @@ export function surfaceGround(sampler: SolidSampler, x: number, z: number, curre
 export function vehicleClear(
   sampler: SolidSampler, position: Position, yaw: number, spec: Footprint, bodies: ClearanceBodies = {},
 ): boolean {
-  const self = projectVehicle(position.x, position.z, yaw, spec);
-  const extentX = spec.halfLength * Math.abs(self.fx) + spec.halfWidth * Math.abs(self.sx);
-  const extentZ = spec.halfLength * Math.abs(self.fz) + spec.halfWidth * Math.abs(self.sz);
-  if (Math.abs(position.x) + extentX >= WORLD_HALF || Math.abs(position.z) + extentZ >= WORLD_HALF) return false;
-  for (const [x, z] of footprintCells(position, yaw, spec, self)) {
+  fillProjection(SELF, position.x, position.z, yaw, spec);
+  footprintCells(SELF);
+  if (Math.abs(position.x) + cellExtentX >= WORLD_HALF || Math.abs(position.z) + cellExtentZ >= WORLD_HALF) return false;
+  for (let i = 0; i < cellCount; i++) {
+    const x = cellXZ[i * 2], z = cellXZ[i * 2 + 1];
     for (let y = Math.floor(position.y + 0.5); y <= Math.ceil(position.y + spec.height - 0.5); y++) {
       if (sampler.isSolid(x, y, z)) return false;
     }
@@ -257,22 +285,24 @@ export function vehicleClear(
     const otherSpec = vehicleSpec(other.kind);
     if (other.id === bodies.ignoreVehicleId) continue;
     if (Math.abs(other.position.y - position.y) >= (spec.height + otherSpec.height) / 2) continue;
-    if (projectedRectsOverlap(self, projectVehicle(other.position.x, other.position.z, other.yaw, otherSpec))) return false;
+    fillProjection(OTHER, other.position.x, other.position.z, other.yaw, otherSpec);
+    if (projectedRectsOverlap(SELF, OTHER)) return false;
   }
   for (const structure of bodies.structures ?? []) {
     if (structure.id === bodies.ignoreStructureId || structure.wreck) continue;
     const structureSpec = emplacementSpec(structure.kind);
     if (!structureSpec) continue;
     if (Math.abs(structure.position.y - position.y) >= (spec.height + structureSpec.height) / 2) continue;
-    if (projectedRectsOverlap(self, projectVehicle(structure.position.x, structure.position.z, structure.yaw, structureSpec))) return false;
+    fillProjection(OTHER, structure.position.x, structure.position.z, structure.yaw, structureSpec);
+    if (projectedRectsOverlap(SELF, OTHER)) return false;
   }
   for (const body of bodies.players ?? []) {
     if (body.id === bodies.ignorePlayerId || body.isDead || body.isSpectating) continue;
     if (Math.abs(body.position.y - position.y) >= spec.height) continue;
     // Infantry capsule (0.5m radius) against the vehicle rectangle.
     const dx = body.position.x - position.x, dz = body.position.z - position.z;
-    const localForward = dx * self.fx + dz * self.fz;
-    const localSide = dx * self.sx + dz * self.sz;
+    const localForward = dx * SELF.fx + dz * SELF.fz;
+    const localSide = dx * SELF.sx + dz * SELF.sz;
     const clampedForward = Math.max(-spec.halfLength, Math.min(spec.halfLength, localForward));
     const clampedSide = Math.max(-spec.halfWidth, Math.min(spec.halfWidth, localSide));
     if (Math.hypot(localForward - clampedForward, localSide - clampedSide) < 0.5) return false;

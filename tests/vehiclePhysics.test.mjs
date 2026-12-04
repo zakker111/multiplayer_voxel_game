@@ -195,3 +195,135 @@ test('vehicleRectsOverlap keeps exactly touching edges clear', () => {
   assert.equal(vehicleRectsOverlap(0, 0, 0, box, 2, 0, 0, box), false);
   assert.equal(vehicleRectsOverlap(0, 0, 0, box, 1.999999999, 0, 0, box), true);
 });
+
+/* ---------- clearance parity: scratch probe vs the allocating one ---------- */
+
+const { WORLD_HALF, vehicleSpec, emplacementSpec } = require('../dist/tests/sharedTypes.cjs');
+
+// `vehicleClear` used to project every body it tested into a fresh object and
+// build its cell list as an array of `[x, z]` tuples. It now writes both into
+// module scratch, so this is that implementation kept verbatim as the oracle:
+// the probe has to answer exactly the same for every world, not merely a
+// plausible same, and the free version must not leak state between calls.
+const CELL_SPEC = { halfWidth: 0.5, halfLength: 0.5, height: 1 };
+
+function referenceClearance(sampler, position, yaw, spec, bodies = {}) {
+  const self = projectVehicle(position.x, position.z, yaw, spec);
+  const extentX = spec.halfLength * Math.abs(self.fx) + spec.halfWidth * Math.abs(self.sx);
+  const extentZ = spec.halfLength * Math.abs(self.fz) + spec.halfWidth * Math.abs(self.sz);
+  if (Math.abs(position.x) + extentX >= WORLD_HALF || Math.abs(position.z) + extentZ >= WORLD_HALF) return false;
+  const cell = projectVehicle(0, 0, 0, CELL_SPEC);
+  const cells = [];
+  for (let x = Math.floor(position.x - extentX - 0.5); x <= Math.ceil(position.x + extentX + 0.5); x++) {
+    for (let z = Math.floor(position.z - extentZ - 0.5); z <= Math.ceil(position.z + extentZ + 0.5); z++) {
+      cell.x = x;
+      cell.z = z;
+      if (projectedRectsOverlap(self, cell)) cells.push([x, z]);
+    }
+  }
+  for (const [x, z] of cells) {
+    for (let y = Math.floor(position.y + 0.5); y <= Math.ceil(position.y + spec.height - 0.5); y++) {
+      if (sampler.isSolid(x, y, z)) return false;
+    }
+  }
+  for (const other of bodies.vehicles ?? []) {
+    const otherSpec = vehicleSpec(other.kind);
+    if (other.id === bodies.ignoreVehicleId) continue;
+    if (Math.abs(other.position.y - position.y) >= (spec.height + otherSpec.height) / 2) continue;
+    if (projectedRectsOverlap(self, projectVehicle(other.position.x, other.position.z, other.yaw, otherSpec))) return false;
+  }
+  for (const structure of bodies.structures ?? []) {
+    if (structure.id === bodies.ignoreStructureId || structure.wreck) continue;
+    const structureSpec = emplacementSpec(structure.kind);
+    if (!structureSpec) continue;
+    if (Math.abs(structure.position.y - position.y) >= (spec.height + structureSpec.height) / 2) continue;
+    if (projectedRectsOverlap(self, projectVehicle(structure.position.x, structure.position.z, structure.yaw, structureSpec))) return false;
+  }
+  for (const body of bodies.players ?? []) {
+    if (body.id === bodies.ignorePlayerId || body.isDead || body.isSpectating) continue;
+    if (Math.abs(body.position.y - position.y) >= spec.height) continue;
+    const dx = body.position.x - position.x, dz = body.position.z - position.z;
+    const localForward = dx * self.fx + dz * self.fz;
+    const localSide = dx * self.sx + dz * self.sz;
+    const clampedForward = Math.max(-spec.halfLength, Math.min(spec.halfLength, localForward));
+    const clampedSide = Math.max(-spec.halfWidth, Math.min(spec.halfWidth, localSide));
+    if (Math.hypot(localForward - clampedForward, localSide - clampedSide) < 0.5) return false;
+  }
+  return true;
+}
+
+/** A world with a floor and a few loose blocks, plus nearby bodies of every
+ *  kind the probe switches on (vehicles, structures, wrecks, dead infantry). */
+function randomScene(next, i) {
+  const blocks = new Set();
+  for (let b = 0; b < Math.floor(next() * 6); b++) {
+    blocks.add(`${Math.floor(next() * 16) - 8},${1 + Math.floor(next() * 3)},${Math.floor(next() * 16) - 8}`);
+  }
+  const sampler = { isSolid: (x, y, z) => y <= 0 || blocks.has(`${x},${y},${z}`) };
+  const spot = () => ({ x: (next() - 0.5) * 14, y: 0.5, z: (next() - 0.5) * 14 });
+  const kinds = ['mgNest', 'cannon', 'mortar', 'supplyCrate', 'spottingPost', 'ammoCache'];
+  const rngYaw = () => next() * Math.PI * 2;
+  const bodies = {
+    vehicles: Array.from({ length: Math.floor(next() * 4) }, (_, v) => ({ id: `v${v}`, kind: 'jeep', position: spot(), yaw: rngYaw() })),
+    structures: Array.from({ length: Math.floor(next() * 5) }, (_, s) => ({
+      id: `s${s}`, kind: kinds[Math.floor(next() * kinds.length)], position: spot(), yaw: rngYaw(), wreck: next() < 0.2,
+    })),
+    players: Array.from({ length: Math.floor(next() * 6) }, (_, p) => ({
+      id: `p${p}`, position: spot(), isDead: next() < 0.15, isSpectating: next() < 0.1,
+    })),
+    ignoreVehicleId: i % 7 === 0 ? 'v0' : null,
+    ignoreStructureId: i % 11 === 0 ? 's0' : null,
+    ignorePlayerId: i % 5 === 0 ? 'p0' : null,
+  };
+  return { sampler, bodies, position: spot(), yaw: rngYaw() };
+}
+
+test('vehicleClear matches the allocating probe on random worlds', () => {
+  const next = random(0xc1ea7);
+  const specs = [
+    JEEP,
+    { halfWidth: 0.5, halfLength: 0.5, height: 1 },
+    { halfWidth: 2.4, halfLength: 3.4, height: 2 },
+  ];
+  let blocked = 0;
+  let clear = 0;
+  let byBodies = 0;
+  for (let i = 0; i < 8000; i++) {
+    const { sampler, bodies, position, yaw } = randomScene(next, i);
+    const spec = specs[i % specs.length];
+    const expected = referenceClearance(sampler, position, yaw, spec, bodies);
+    assert.equal(
+      vehicleClear(sampler, position, yaw, spec, bodies), expected,
+      `case ${i}: (${position.x}, ${position.z}, ${yaw}) spec ${JSON.stringify(spec)}`,
+    );
+    if (expected) clear++;
+    else blocked++;
+    // Every body kind has to be exercised by both outcomes, otherwise the test
+    // could pass while the body loops stopped being compared at all.
+    if (bodies.vehicles.length + bodies.structures.length + bodies.players.length > 0) byBodies++;
+  }
+  assert.ok(clear > 1000 && blocked > 1000, `both outcomes must be exercised (${clear} clear, ${blocked} blocked)`);
+  assert.ok(byBodies > 6000, `most worlds must contain bodies (${byBodies})`);
+});
+
+test('vehicleClear keeps its own scratch while the sampler projects other bodies', () => {
+  // A world sampler is only a voxel lookup, but it is allowed to ask the public
+  // overlap helpers questions; those use their own pair of projections, so a
+  // probe in progress must not be disturbed by one.
+  const next = random(0x5c3a7c4);
+  const box = { halfWidth: 1, halfLength: 2, height: 2 };
+  for (let i = 0; i < 500; i++) {
+    const { sampler, bodies, position, yaw } = randomScene(next, i);
+    let asked = 0;
+    const busy = {
+      isSolid: (x, y, z) => {
+        asked++;
+        vehicleRectsOverlap(x, z, 0.3, box, -x, -z, 1.1, JEEP);
+        projectVehicle(x, z, 2.2, JEEP);
+        return sampler.isSolid(x, y, z);
+      },
+    };
+    assert.equal(vehicleClear(busy, position, yaw, JEEP, bodies), referenceClearance(sampler, position, yaw, JEEP, bodies), `case ${i}`);
+    assert.ok(asked > 0, `case ${i} never consulted the world`);
+  }
+});
