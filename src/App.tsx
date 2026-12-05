@@ -414,7 +414,10 @@ function App() {
       const serverParam = params.get('server');
       if (serverParam) setServerUrl(serverParam);
 
-      pendingSpectatorRef.current = modeParam === 'spectator';
+      // `?spectate=1` starts any mode on the spectator camera, which is how a
+      // harness watches an online firefight without pointer lock (the AI
+      // tracking camera follows the action instead of a spawn).
+      pendingSpectatorRef.current = modeParam === 'spectator' || params.get('spectate') === '1';
       if (modeParam === 'spectator') {
         setSelectedTeam(teamParam);
         setGameMode('multiplayer');

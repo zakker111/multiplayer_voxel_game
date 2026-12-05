@@ -7973,6 +7973,27 @@ export class Game {
             if (livingBot) {
               desiredTarget = livingBot.position.clone();
               targetLabel = `${livingBot.name} (${livingBot.role.toUpperCase()})`;
+            } else {
+              // Online matches keep every other body in remotePlayers, not in
+              // this.bots, so without this the action cam sat on the midfield
+              // overview instead of following the online fight. Prefer a
+              // remote player who is firing; among those, stay near the last
+              // target so the camera does not hop between distant fights.
+              let bestRemote: { state: PlayerState; targetPosition: THREE.Vector3 } | null = null;
+              let bestScore = -Infinity;
+              for (const remote of this.remotePlayers.values()) {
+                if (remote.state.isDead) continue;
+                const score = (remote.state.isShooting ? 1e6 : 0) -
+                  remote.targetPosition.distanceToSquared(this.spectatorTarget);
+                if (score > bestScore) {
+                  bestScore = score;
+                  bestRemote = remote;
+                }
+              }
+              if (bestRemote) {
+                desiredTarget = bestRemote.targetPosition.clone();
+                targetLabel = `${bestRemote.state.name ?? 'Player'} (${bestRemote.state.team.toUpperCase()} • ONLINE)`;
+              }
             }
           }
         }
