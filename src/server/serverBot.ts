@@ -22,7 +22,7 @@
 import { ServerPlayer } from './serverPlayer';
 import type { ServerWorld } from './serverWorld';
 import {
-  BOT_BUILD_SIGHT_RANGE, BOT_EYE_HEIGHT, GUN_IDLE_SECONDS, GUN_RECRUIT_RANGE,
+  BOT_BUILD_SIGHT_RANGE, BOT_EYE_HEIGHT, GUN_RECRUIT_RANGE,
   botShouldAbandonIdleGun, botShouldLeaveGun,
 } from '../shared/botBrain';
 
@@ -922,7 +922,6 @@ export class ServerBot extends ServerPlayer {
           ctx.canSee(this.eyePos(), p.position),
         );
         if (prey) {
-          const ex = prey.position.x - this.position.x;
           const ez = prey.position.z - this.position.z;
           this.flankSide = ez >= 0 ? 1 : -1;
           this.flankChain = 1;
