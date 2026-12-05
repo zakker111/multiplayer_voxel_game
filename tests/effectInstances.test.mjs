@@ -73,6 +73,37 @@ test('sustained fire holds the tracer and spark lists at their caps', () => {
   assert.equal(fire.sparks.oldestFlash, 0, 'the oldest burst gives its sparks up first');
 });
 
+// A spark takes the fast path: identity rotation and unit scale written straight
+// into the instance buffer. It must produce exactly what the composed write did.
+test('a flat spark write matches a composed one', () => {
+  const make = () => {
+    const scene = new THREE.Scene();
+    const { geometry, material } = EFFECT_FAMILIES.spark();
+    return new EffectWriter(createEffectBatch(scene, geometry, material, 4));
+  };
+  const composed = make();
+  const flat = make();
+  const position = new THREE.Vector3(3, -2, 7.5);
+
+  composed.push(position, undefined, undefined, 0xffdd44, 0.95);
+  flat.pushFlat(position, 0xffdd44, 0.95);
+  composed.finish();
+  flat.finish();
+
+  assert.deepEqual(
+    Array.from(flat.batch.mesh.instanceMatrix.array.slice(0, 16)),
+    Array.from(composed.batch.mesh.instanceMatrix.array.slice(0, 16)),
+    'the flat write composes the same transform as push() with no rotation and unit scale',
+  );
+  assert.deepEqual(
+    Array.from(flat.batch.colors.array.slice(0, 3)),
+    Array.from(composed.batch.colors.array.slice(0, 3)),
+    'the tint matches',
+  );
+  assert.ok(Math.abs(flat.batch.opacity.getX(0) - 0.95) < 1e-6, 'the alpha matches');
+  assert.equal(flat.batch.mesh.count, 1);
+});
+
 test('a batch with nothing live draws nothing', () => {
   const scene = new THREE.Scene();
   const { geometry, material } = EFFECT_FAMILIES.spark();

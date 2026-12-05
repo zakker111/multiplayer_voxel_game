@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { VoxelWorld } from './world';
-import { BLUE_SPAWN_Z_MIN, BLUE_SPAWN_Z_MAX, RED_SPAWN_Z_MIN, RED_SPAWN_Z_MAX, SPAWN_X_RANGE, isOutOfWorld } from '../shared/types';
+import { BLUE_SPAWN_Z_MIN, BLUE_SPAWN_Z_MAX, RED_SPAWN_Z_MIN, RED_SPAWN_Z_MAX, SPAWN_X_RANGE, DEFAULT_RESPAWN_SECONDS, isOutOfWorld } from '../shared/types';
 
 export class Player {
   camera: THREE.PerspectiveCamera;
@@ -137,7 +137,9 @@ export class Player {
 
   die(): void {
     this.isDead = true;
-    this.respawnTimer = 4;
+    // Offline countdown; online the server owns the clock and its RESPAWN_SECONDS
+    // reaches the client in `init`, which overwrites this per death.
+    this.respawnTimer = DEFAULT_RESPAWN_SECONDS;
   }
 
   respawn(team: 'red' | 'blue' = 'blue', customPos?: THREE.Vector3): void {

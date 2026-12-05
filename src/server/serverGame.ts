@@ -91,6 +91,7 @@ import {
   RoundSnapshot,
   RoundWinner,
   DEFAULT_ROUND_MINUTES,
+  DEFAULT_RESPAWN_SECONDS,
   INTERMISSION_SECONDS,
   SPAWN_PROTECTION_SECONDS,
   CAPTURE_ESCAPE_SECONDS,
@@ -260,6 +261,14 @@ export class ServerGame {
     60,
     (Number(process.env.ROUND_MINUTES) || DEFAULT_ROUND_MINUTES) * 60,
   );
+  /** Seconds a dead player (or bot) waits before the server respawns them.
+   *  Hosts set `RESPAWN_SECONDS` (or `respawnSeconds` in server-settings.json);
+   *  it is read once at construction so a value cannot change mid-match and
+   *  leave the HUD countdown disagreeing with the server's clock. */
+  private readonly respawnSeconds = Math.max(
+    0,
+    Math.min(120, envNumber('RESPAWN_SECONDS', DEFAULT_RESPAWN_SECONDS)),
+  );
   private roundNumber: number = 1;
   private roundPhase: RoundPhase = 'live';
   private roundTimeLeft: number = this.roundSeconds;
@@ -374,16 +383,12 @@ export class ServerGame {
   }
 
   private broadcastEmplacements(): void {
-    // Structures follow the same interest rule as bodies: a client is told
-    // about the ones it could see. The snapshot list is built once and filtered
-    // per client, so this stays one pass over the structures per recipient.
-    const all = this.emplacementSnapshots();
-    for (const [playerId, conn] of this.connections) {
-      if (!this.isConnOpen(conn)) continue;
-      const viewer = this.players.get(playerId);
-      const emplacements = viewer ? all.filter((e) => this.withinPoint(viewer, e.position)) : all;
-      conn.send(JSON.stringify({ type: 'emplacementsUpdated', emplacements }));
-    }
+    // Structures are not interest-filtered like bodies. This message replaces
+    // the client's whole list, and there is no re-sync when one comes into
+    // range, so a filtered list made a build invisible until some unrelated
+    // change happened nearby. There are only a handful per team, so the saving
+    // was not worth hiding a structure the client had already been told about.
+    this.broadcast({ type: 'emplacementsUpdated', emplacements: this.emplacementSnapshots() });
   }
 
   /** Enemy contacts for each team that owns a live spotting post. Only that
@@ -2555,7 +2560,7 @@ export class ServerGame {
         weapon: attacker?.equipment,
         isHeadshot,
       });
-      this.respawnTimers.set(targetId, 4.0);
+      this.respawnTimers.set(targetId, this.respawnSeconds);
     }
   }
 
@@ -3338,10 +3343,11 @@ export class ServerGame {
     // player standing at blue spawn.
     const existingPlayersList: Array<{ id: string; state: PlayerState }> = [];
     for (const [id, p] of this.players) {
+      // The roster is complete: a client has to know which bodies exist to
+      // attribute scoreboard entries and bot-driven builds. Their positions
+      // still stream by interest radius, which is where the bandwidth is.
       if (!this.isRosterBody(id, p) || id === playerId) continue;
-      // Only the bodies this client could see: the tick stream introduces the
-      // rest as they come into range, so a join does not ship the whole map.
-      if (this.withinInterest(player, p)) existingPlayersList.push({ id, state: p.getState() });
+      existingPlayersList.push({ id, state: p.getState() });
     }
 
     this.sendToPlayer(playerId, {
@@ -3360,12 +3366,15 @@ export class ServerGame {
       depositable: this.depositableBlocks.get(playerId) ?? 0,
       workshops: this.getWorkshops(),
       jeeps: this.jeepSnapshots(),
-      emplacements: this.emplacementSnapshots().filter((e) => this.withinPoint(player, e.position)),
+      emplacements: this.emplacementSnapshots(),
       blueprints: [...(this.craftedBlueprints.get(playerId) ?? [null, null, null])] as BlueprintSlots,
       teamBlueprints: this.teamBlueprintCounts(player.team),
       // The HUD's income line reads this rather than the compiled-in default, so
       // a host that tunes WORKSHOP_INCOME_PER_SECOND sees the truth.
       workshopIncomePerSecond: this.workshopIncomeRate,
+      // The death-screen countdown reads this, so a host's RESPAWN_SECONDS is
+      // what players see, not the compiled-in 4 s.
+      respawnSeconds: this.respawnSeconds,
       // The ruleset lives on the server: a host running beta rules gives the
       // ammo cache and the four-per-team caps to every client, whatever mode the
       // page opened in.
@@ -3925,7 +3934,7 @@ export class ServerGame {
               this.handlePlayerDeath(playerId);
               this.broadcast({ type: 'playerDied', playerId });
               this.broadcast({ type: 'playerUpdated', playerId, state: player.getState() });
-              this.respawnTimers.set(playerId, 4.0);
+              this.respawnTimers.set(playerId, this.respawnSeconds);
               log.info(`player ${playerId} fell out of the world — respawning at base`);
               break;
             }
@@ -3947,6 +3956,14 @@ export class ServerGame {
             log.info(`player ${playerId} requested respawn while alive — re-asserted position`);
             break;
           }
+
+          // The 4 s death timer is the respawn clock. The client asks for a
+          // respawn on its first dead frame (its liveness net), and honouring
+          // that request here made every death an instant respawn, whatever the
+          // match or server. A pending timer means the tick will respawn at the
+          // right moment; a request with no timer left is still honoured, so a
+          // lost playerRespawned event cannot strand a body.
+          if (this.respawnTimers.has(playerId)) break;
 
           // Dead: drop anything they were carrying at the death spot first.
           this.dropCarriedFlag(playerId);
@@ -4217,7 +4234,7 @@ export class ServerGame {
 
         // Respawn after 4s via the game loop tick (no setTimeout: survives
         // connection churn and dead players can't ghost-update meanwhile)
-        this.respawnTimers.set(targetId, 4.0);
+        this.respawnTimers.set(targetId, this.respawnSeconds);
       }
 
       return;
@@ -5140,10 +5157,10 @@ export class ServerGame {
 
   private broadcast(message: ServerMessage): void {
     const data = JSON.stringify(message);
-    const bodyPoint = message.type === 'playerUpdated' || message.type === 'playerJoined'
-      ? message.state?.position : undefined;
-    const bodyId = message.type === 'playerUpdated' || message.type === 'playerJoined'
-      ? message.playerId : undefined;
+    // Joins are roster events and go to every client; only the full-state
+    // playerUpdated chatter is limited to the bodies a client could see.
+    const bodyPoint = message.type === 'playerUpdated' ? message.state?.position : undefined;
+    const bodyId = message.type === 'playerUpdated' ? message.playerId : undefined;
     if (bodyId !== undefined) {
       for (const [playerId, conn] of this.connections) {
         if (!this.isConnOpen(conn)) continue;
@@ -5161,10 +5178,8 @@ export class ServerGame {
 
   private broadcastExcept(exceptPlayerId: string, message: ServerMessage): void {
     const data = JSON.stringify(message);
-    const bodyPoint = message.type === 'playerUpdated' || message.type === 'playerJoined'
-      ? message.state?.position : undefined;
-    const bodyId = message.type === 'playerUpdated' || message.type === 'playerJoined'
-      ? message.playerId : undefined;
+    const bodyPoint = message.type === 'playerUpdated' ? message.state?.position : undefined;
+    const bodyId = message.type === 'playerUpdated' ? message.playerId : undefined;
     for (const [playerId, conn] of this.connections) {
       if (playerId === exceptPlayerId || !this.isConnOpen(conn)) continue;
       if (bodyId !== undefined && !this.seesBody(playerId, bodyId, bodyPoint)) continue;

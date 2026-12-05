@@ -204,7 +204,7 @@ export interface JeepSnapshot {
 export type BlueprintCounts = Partial<Record<EmplacementKind, number>>;
 
 export type ServerMessage =
-  | { type: 'init'; playerId: string; sessionToken?: string; state: PlayerState; players: Array<{ id: string; state: PlayerState }>; scores: { red: number; blue: number }; captures: { red: number; blue: number }; stats?: Record<string, PlayerStats>; inventory?: number; depositable?: number; workshops?: Workshops;   jeeps?: JeepSnapshot[]; emplacements?: EmplacementSnapshot[]; voxelChanges?: VoxelChange[]; flags?: { blue: FlagSnapshot; red: FlagSnapshot }; round?: RoundSnapshot; blueprints?: BlueprintSlots; teamBlueprints?: BlueprintCounts; workshopIncomePerSecond?: number; /** The server runs the beta ruleset (cap 4, ammo cache): the client mirrors it. */ betaRules?: boolean; /** False when this server keeps the spectator camera for admins only. */ canSpectate?: boolean }
+  | { type: 'init'; playerId: string; sessionToken?: string; state: PlayerState; players: Array<{ id: string; state: PlayerState }>; scores: { red: number; blue: number }; captures: { red: number; blue: number }; stats?: Record<string, PlayerStats>; inventory?: number; depositable?: number; workshops?: Workshops;   jeeps?: JeepSnapshot[]; emplacements?: EmplacementSnapshot[]; voxelChanges?: VoxelChange[]; flags?: { blue: FlagSnapshot; red: FlagSnapshot }; round?: RoundSnapshot; blueprints?: BlueprintSlots; teamBlueprints?: BlueprintCounts; workshopIncomePerSecond?: number; /** Seconds a dead player waits before respawning (the server's RESPAWN_SECONDS). */ respawnSeconds?: number; /** The server runs the beta ruleset (cap 4, ammo cache): the client mirrors it. */ betaRules?: boolean; /** False when this server keeps the spectator camera for admins only. */ canSpectate?: boolean }
   | { type: 'roundUpdate'; round: RoundSnapshot }
   | { type: 'roundEnded'; round: number; winner: RoundWinner; captures: { red: number; blue: number }; touches?: { red: number; blue: number }; returns?: { red: number; blue: number }; wins: { red: number; blue: number } }
   | { type: 'gameState'; state: GameState }
@@ -707,6 +707,10 @@ export const DEFAULT_ROUND_MINUTES = 30;
 
 /** Pause between rounds: flags return to their stands, everyone respawns. */
 export const INTERMISSION_SECONDS = 20;
+
+/** Seconds a dead player waits before respawning (the server's RESPAWN_SECONDS
+ *  overrides it; offline play and the HUD countdown use this default). */
+export const DEFAULT_RESPAWN_SECONDS = 4;
 
 /** Spawn invulnerability. Given on join, respawn and round start; a player's
  *  own shot cancels it early so it can never be used as an attack shield. */

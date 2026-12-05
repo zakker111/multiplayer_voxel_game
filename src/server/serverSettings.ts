@@ -12,6 +12,7 @@
  */
 import fs from 'fs';
 import path from 'path';
+import { DEFAULT_RESPAWN_SECONDS } from '../shared/types';
 
 export interface BotSettings {
   /** `false` keeps the servers human-only (no AI roster at all). */
@@ -26,6 +27,8 @@ export interface ServerSettings {
   maxPlayers: number;
   bots: BotSettings;
   roundMinutes: number;
+  /** Seconds a dead player waits before respawning (`RESPAWN_SECONDS`). */
+  respawnSeconds: number;
   /** Private servers refuse every join without the right password. */
   private: boolean;
   password: string;
@@ -43,6 +46,7 @@ export const DEFAULT_SETTINGS: ServerSettings = {
   maxPlayers: 12,
       bots: { enabled: true, perTeam: 12, hp: 130 },
   roundMinutes: 30,
+  respawnSeconds: DEFAULT_RESPAWN_SECONDS,
   private: false,
   password: '',
   logFile: 'logs/server.log',
@@ -64,7 +68,7 @@ export interface LoadResult {
   warnings: string[];
 }
 
-const KNOWN_KEYS = ['port', 'maxPlayers', 'bots', 'roundMinutes', 'private', 'password', 'logFile', 'logDeaths', 'beta'];
+const KNOWN_KEYS = ['port', 'maxPlayers', 'bots', 'roundMinutes', 'respawnSeconds', 'private', 'password', 'logFile', 'logDeaths', 'beta'];
 
 function fail(source: string, message: string): never {
   throw new Error(`${source}: ${message}`);
@@ -153,6 +157,9 @@ export function loadServerSettings(options: LoadOptions = {}): LoadResult {
     if (data.port !== undefined) settings.port = readInt(label, 'port', data.port, 1, 65535);
     if (data.maxPlayers !== undefined) settings.maxPlayers = readInt(label, 'maxPlayers', data.maxPlayers, 1, 64);
     if (data.roundMinutes !== undefined) settings.roundMinutes = readInt(label, 'roundMinutes', data.roundMinutes, 1, 600);
+    if (data.respawnSeconds !== undefined) {
+      settings.respawnSeconds = readInt(label, 'respawnSeconds', data.respawnSeconds, 0, 120);
+    }
     if (data.private !== undefined) settings.private = readPrivateFlag(label, data.private);
     if (data.password !== undefined) settings.password = readString(label, 'password', data.password);
     if (data.logFile !== undefined) {
@@ -194,6 +201,9 @@ export function loadServerSettings(options: LoadOptions = {}): LoadResult {
   if (env.ROUND_MINUTES !== undefined && env.ROUND_MINUTES !== '') {
     settings.roundMinutes = envInt('ROUND_MINUTES', env.ROUND_MINUTES, 1, 600);
   }
+  if (env.RESPAWN_SECONDS !== undefined && env.RESPAWN_SECONDS !== '') {
+    settings.respawnSeconds = envInt('RESPAWN_SECONDS', env.RESPAWN_SECONDS, 0, 120);
+  }
   if (env.SERVER_PRIVATE !== undefined && env.SERVER_PRIVATE !== '') {
     settings.private = envBool('SERVER_PRIVATE', env.SERVER_PRIVATE);
   }
@@ -231,6 +241,7 @@ export function applyServerSettings(
   env.SERVER_BOT_COUNT = String(settings.bots.enabled ? settings.bots.perTeam : 0);
   env.SERVER_BOT_HP = String(settings.bots.hp);
   env.ROUND_MINUTES = String(settings.roundMinutes);
+  env.RESPAWN_SECONDS = String(settings.respawnSeconds);
   env.SERVER_PRIVATE = settings.private ? '1' : '0';
   env.SERVER_PASSWORD = settings.password;
   env.LOG_DEATHS = settings.logDeaths ? '1' : '0';
@@ -248,6 +259,7 @@ export function describeSettings(settings: ServerSettings): string[] {
     `max players   ${settings.maxPlayers} human seats`,
     `bots          ${bots}`,
     `round         ${settings.roundMinutes} minutes`,
+    `respawn       ${settings.respawnSeconds}s after death`,
     `private       ${settings.private ? 'yes (password required)' : 'no'}`,
     `beta rules    ${settings.beta ? 'on (cap 4, ammo cache, 50-block bots)' : 'off'}`,
     `log file      ${settings.logFile ?? 'terminal only'}`,

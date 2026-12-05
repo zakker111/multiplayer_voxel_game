@@ -88,6 +88,82 @@ test('requestRespawn while dead spawns alive at full HP', () => {
   assert.strictEqual(game.inventories.get(id), 20);
 });
 
+// The client asks for a respawn on its first dead frame as a liveness net. That
+// request used to be honoured while the 4 s death timer was still pending, so
+// every death respawned instantly on every server; only an expired (or absent)
+// timer may be shortcut.
+test('a requestRespawn cannot shortcut the 4s death timer', () => {
+  const game = new ServerGame();
+  const id = game.addPlayer(conn(), '127.0.0.1');
+  const player = game.players.get(id);
+  player.team = 'blue';
+  const killerId = game.addBot('red', 'Killer');
+
+  game.applyDamage(id, 1000, killerId);
+  assert.equal(player.isDead, true, 'the shot killed the player');
+  const timer = game.respawnTimers.get(id) ?? 0;
+  assert.ok(timer > 3.9, `the death scheduled a ~4s respawn, got ${timer}`);
+
+  // The client's immediate request: the body must stay dead and the clock keep
+  // running, not be replaced by an instant spawn.
+  game.handleMessage(id, { type: 'requestRespawn', position: { ...player.position } });
+  assert.equal(player.isDead, true, 'the request must not respawn before the timer');
+  assert.ok((game.respawnTimers.get(id) ?? 0) > 3.9, 'the death timer is untouched');
+
+  // 3.9 s of ticks: still dead. One more tenth: respawned at base, full HP.
+  for (let i = 0; i < 78; i++) game.update(0.05);
+  assert.equal(player.isDead, true, 'still dead just before the timer expires');
+  for (let i = 0; i < 4; i++) game.update(0.05);
+  assert.equal(player.isDead, false, 'respawned when the death timer ran out');
+  assert.equal(player.hp, player.maxHp);
+  assert.equal(game.inventories.get(id), 20, 'respawn restores the starting blocks');
+});
+
+// Hosts tune the death clock with RESPAWN_SECONDS; the server reads it once at
+// construction and schedules every death with that value.
+test('RESPAWN_SECONDS sets the respawn timer the server schedules', () => {
+  const previous = process.env.RESPAWN_SECONDS;
+  process.env.RESPAWN_SECONDS = '9';
+  try {
+    const game = new ServerGame();
+    const id = game.addPlayer(conn(), '127.0.0.1');
+    const player = game.players.get(id);
+    player.team = 'blue';
+    const killerId = game.addBot('red', 'Killer');
+
+    game.applyDamage(id, 1000, killerId);
+    const timer = game.respawnTimers.get(id) ?? 0;
+    assert.ok(timer > 8.9 && timer <= 9, `expected the configured 9 s timer, got ${timer}`);
+
+    // The configured delay is still a floor: an immediate request cannot skip it.
+    game.handleMessage(id, { type: 'requestRespawn', position: { ...player.position } });
+    assert.equal(player.isDead, true);
+  } finally {
+    if (previous === undefined) delete process.env.RESPAWN_SECONDS;
+    else process.env.RESPAWN_SECONDS = previous;
+  }
+});
+
+test('RESPAWN_SECONDS=0 respawns on the next server tick', () => {
+  const previous = process.env.RESPAWN_SECONDS;
+  process.env.RESPAWN_SECONDS = '0';
+  try {
+    const game = new ServerGame();
+    const id = game.addPlayer(conn(), '127.0.0.1');
+    const player = game.players.get(id);
+    player.team = 'blue';
+    const killerId = game.addBot('red', 'Killer');
+
+    game.applyDamage(id, 1000, killerId);
+    assert.equal(player.isDead, true, 'the shot killed the player');
+    game.update(0.05);
+    assert.equal(player.isDead, false, 'a zero delay respawns on the next tick');
+  } finally {
+    if (previous === undefined) delete process.env.RESPAWN_SECONDS;
+    else process.env.RESPAWN_SECONDS = previous;
+  }
+});
+
 test('retiring a bot while it carries drops the flag', () => {
   const game = new ServerGame();
   const botId = game.addBot('red', 'Carrier');

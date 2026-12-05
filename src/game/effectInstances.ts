@@ -184,6 +184,8 @@ export function createEffectBatch(
 
 const COLOR_SCRATCH = new THREE.Color();
 const OBJECT_SCRATCH = new THREE.Object3D();
+/** X axis for an impact chip's tumble, which is a rotation about X only. */
+export const EFFECT_X_AXIS = new THREE.Vector3(1, 0, 0);
 
 /**
  * One frame of writes into one family. `reset` drops the previous frame's
@@ -212,6 +214,30 @@ export class EffectWriter {
     OBJECT_SCRATCH.scale.copy(scale);
     OBJECT_SCRATCH.updateMatrix();
     this.batch.mesh.setMatrixAt(this.used, OBJECT_SCRATCH.matrix);
+    COLOR_SCRATCH.setHex(color);
+    this.batch.colors.setXYZ(this.used, COLOR_SCRATCH.r, COLOR_SCRATCH.g, COLOR_SCRATCH.b);
+    this.batch.opacity.setX(this.used, opacity);
+    this.used++;
+  }
+
+  /**
+   * Push an instance with no rotation and unit scale: a spark, not a tracer.
+   *
+   *  Most of the effect cost in a firefight is composing a 4x4 matrix per
+   *  particle through `Object3D.updateMatrix`. A spark never rotates, so its
+   *  matrix is the identity plus a translation; writing those 16 floats straight
+   *  into the instance buffer skips the compose, the quaternion copy and the
+   *  scale copy. Colours and alpha are per instance exactly as in `push`.
+   */
+  pushFlat(position: THREE.Vector3, color = 0xffffff, opacity = 1): void {
+    if (this.used >= this.batch.capacity) return;
+    const matrix = this.batch.mesh.instanceMatrix.array as Float32Array;
+    const o = this.used * 16;
+    // Column-major identity, then the translation in the last column.
+    matrix[o] = 1; matrix[o + 1] = 0; matrix[o + 2] = 0; matrix[o + 3] = 0;
+    matrix[o + 4] = 0; matrix[o + 5] = 1; matrix[o + 6] = 0; matrix[o + 7] = 0;
+    matrix[o + 8] = 0; matrix[o + 9] = 0; matrix[o + 10] = 1; matrix[o + 11] = 0;
+    matrix[o + 12] = position.x; matrix[o + 13] = position.y; matrix[o + 14] = position.z; matrix[o + 15] = 1;
     COLOR_SCRATCH.setHex(color);
     this.batch.colors.setXYZ(this.used, COLOR_SCRATCH.r, COLOR_SCRATCH.g, COLOR_SCRATCH.b);
     this.batch.opacity.setX(this.used, opacity);

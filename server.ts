@@ -172,6 +172,8 @@ async function startServer() {
       requiresPassword: activeSettings.private && !!activeSettings.password,
       // Round clock: lets ops see which round is live without opening the game.
       round: game.getRoundSnapshot(),
+      // Seconds a dead player waits before respawning (RESPAWN_SECONDS).
+      respawnSeconds: activeSettings.respawnSeconds,
     });
   });
 

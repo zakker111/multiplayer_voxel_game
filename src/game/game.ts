@@ -7,7 +7,7 @@ import { createBotRig } from './botRig';
 import { INSTANCE_COLOR_KEY, INSTANCE_EMISSIVE_KEY, MAX_BOT_PART_INSTANCES, MAX_PROP_PART_INSTANCES, bakePartSources, collectPartEntries, createPartBatch, type PartBatch, type PartSource } from './bodyParts';
 import { NameTagBatch, type NameTagHandle } from './nameTags';
 import { frameProfile } from './frameProfile';
-import { EFFECT_FAMILIES, EFFECT_FORWARD, EFFECT_NO_ROTATION, EFFECT_ONE, EffectWriter, MAX_LIVE_TRACERS, createEffectBatch, pushRetiringOldest, trimSparksToCap, type EffectFamily } from './effectInstances';
+import { EFFECT_FAMILIES, EFFECT_FORWARD, EFFECT_NO_ROTATION, EFFECT_ONE, EFFECT_X_AXIS, EffectWriter, MAX_LIVE_TRACERS, createEffectBatch, pushRetiringOldest, trimSparksToCap, type EffectFamily } from './effectInstances';
 import { Player } from './player';
 import { rayVehicleDistance, vehicleClear, vehicleExitSpot, vehicleGround, vehicleRectsOverlap, type ClearanceBodies } from '../shared/vehiclePhysics';
 import { SoundManager } from './sounds';
@@ -38,6 +38,7 @@ import {
   weaponDamage,
   gunStats,
   DEFAULT_ROUND_MINUTES,
+  DEFAULT_RESPAWN_SECONDS,
   INTERMISSION_SECONDS,
   relativeBearingDegrees,
   WORKSHOP_REACH, JEEP_ENTER_REACH, BENCH_REACH, BENCH_OFFSET, benchPosition,
@@ -118,7 +119,13 @@ const FIREWORK_SPIN_EULER = new THREE.Euler();
 /** Scale and spin scratch for the effect batches, which copy on write. */
 const EFFECT_SCALE = new THREE.Vector3();
 const EFFECT_SPIN = new THREE.Quaternion();
-const EFFECT_SPIN_EULER = new THREE.Euler();
+/** Tracer-step scratch: the whiz check runs per tracer per frame and used to
+ *  allocate five vectors each time, which a firefight paid as GC pauses. */
+const TRACER_PREV = new THREE.Vector3();
+const TRACER_DIR = new THREE.Vector3();
+const TRACER_TO_PLAYER = new THREE.Vector3();
+const TRACER_CLOSEST = new THREE.Vector3();
+const TRACER_HEAD = new THREE.Vector3();
 /** Paint burned off a destroyed vehicle or build. Dark enough to read as
  *  charcoal, light enough that the facets still catch the light. */
 const WRECK_CHAR_COLOR = 0x57514a;
@@ -942,6 +949,9 @@ export class Game {
   private lastRespawnRequestTime = 0;
   /** Set after the first spawn request of a death, so the rest back off to 6s. */
   private respawnRequested = false;
+  /** Seconds the server waits before respawning a dead player, from its `init`
+   *  frame (RESPAWN_SECONDS). Offline play keeps the shared 4 s default. */
+  private respawnSeconds = DEFAULT_RESPAWN_SECONDS;
   remotePlayers: Map<string, { mesh: THREE.Group; state: PlayerState; targetPosition: THREE.Vector3; targetRotation: THREE.Euler; lastShootingTime: number; flagMesh?: THREE.Group; damageFlashTimer: number }> = new Map();
 
   // ---- Tab-held scoreboard state ----
@@ -2853,7 +2863,7 @@ export class Game {
     if (bot.nestId) this.releaseBotNest(bot, false);
     this.ragdolls.spawn(bot.mesh, bot.position, bot.mesh.rotation.y);
     bot.mesh.visible = false;
-    bot.respawnTimer = 4;
+    bot.respawnTimer = DEFAULT_RESPAWN_SECONDS;
     if (bot.carryingFlag) {
       const carried = bot.team === 'blue' ? this.redFlag : this.blueFlag;
       if (carried) {
@@ -4321,6 +4331,9 @@ export class Game {
     this.networkClient.onMessage('init', (msg: any) => {
       this.localPlayerId = msg.playerId;
       this.serverBetaRules = msg.betaRules === true;
+      if (typeof msg.respawnSeconds === 'number' && msg.respawnSeconds >= 0) {
+        this.respawnSeconds = msg.respawnSeconds;
+      }
       this.canSpectate = msg.canSpectate !== false;
       // Fresh session: drop any feedback left over from a previous server.
       this.killfeed = [];
@@ -4591,6 +4604,10 @@ export class Game {
         // Guard against re-applying death (double respawn timers / sounds)
         if (!this.player.isDead) {
           this.player.die();
+          // Start the liveness net's 6 s clock at the death, not at process
+          // start: `lastRespawnRequestTime` began at 0, so the first dead frame
+          // looked 6 s stale and asked the server for a respawn at once.
+          this.lastRespawnRequestTime = Date.now();
           // Clear flag-carry state immediately; the server also broadcasts a
           // flagDropped event which repositions the flag on the ground.
           this.player.carryingFlag = false;
@@ -4603,7 +4620,7 @@ export class Game {
           this.serverCarriedFlagTeam = null;
           // Entering spectator mode kills the body on purpose, and no respawn
           // is coming until the player steps back in.
-          this.player.respawnTimer = this.isSpectating ? 0 : 4;
+          this.player.respawnTimer = this.isSpectating ? 0 : this.respawnSeconds;
           // Dying releases the seat on the server, but it only sends
           // emplacementExited to a gunner who is still alive. Clearing it here
           // matters: a stale mount pins the camera to the nest and drops the
@@ -4615,7 +4632,7 @@ export class Game {
             this.showMessage('🎥 Spectating — your body is out of the round');
           } else {
             this.sounds.deathSound();
-            this.showMessage('☠️ You were eliminated! Respawning in 4s...');
+            this.showMessage(`☠️ You were eliminated! Respawning in ${this.respawnSeconds}s...`);
           }
         }
       } else {
@@ -6766,7 +6783,7 @@ export class Game {
         hitBot.isDead = true;
         this.ragdolls.spawn(hitBot.mesh, hitBot.position, hitBot.mesh.rotation.y);
         hitBot.mesh.visible = false;
-        hitBot.respawnTimer = 4;
+        hitBot.respawnTimer = DEFAULT_RESPAWN_SECONDS;
 
         // Drop flag if bot was carrying it so it reappears on the ground
         if (hitBot.carryingFlag) {
@@ -7185,8 +7202,10 @@ export class Game {
       for (const part of flash.parts) {
         this.effectWriter(part.family).push(part.position, part.quaternion, part.scale, part.color, part.opacity);
       }
+      // A spark never rotates: write its identity transform straight into the
+      // instance buffer instead of composing a matrix per bit.
       for (const spark of flash.sparks) {
-        this.effectWriter('spark').push(spark.position, EFFECT_NO_ROTATION, EFFECT_ONE, 0xffdd44, 0.95);
+        this.effectWriter('spark').pushFlat(spark.position, 0xffdd44, 0.95);
       }
     }
 
@@ -7200,7 +7219,9 @@ export class Game {
         .push(burst.position, burst.ringQuaternion, EFFECT_SCALE.setScalar(1 + t * 2.6), 0xffc44d, Math.max(0, 0.75 * (1 - t)));
       const chipOpacity = Math.max(0, 0.95 * (1 - t));
       for (const chip of burst.chips) {
-        EFFECT_SPIN.setFromEuler(EFFECT_SPIN_EULER.set(chip.angle, 0, 0));
+        // The tumble is a rotation about X only; axis-angle skips the Euler
+        // conversion every chip paid on every frame.
+        EFFECT_SPIN.setFromAxisAngle(EFFECT_X_AXIS, chip.angle);
         this.effectWriter('impactChip').push(chip.position, EFFECT_SPIN, EFFECT_ONE, 0xffdd77, chipOpacity);
       }
     }
@@ -7694,23 +7715,27 @@ export class Game {
       if (burst.life >= burst.maxLife) this.impactBursts.splice(i, 1);
     }
 
+    // The whiz check is per tracer per frame; it reads the player's head and a
+    // few intermediate points, so it uses scratch vectors instead of cloning
+    // five Vector3s for every live tracer. The head does not move inside a frame.
+    TRACER_HEAD.set(this.player.position.x, this.player.position.y + 1.2, this.player.position.z);
     for (let i = this.bulletTracers.length - 1; i >= 0; i--) {
       const tracer = this.bulletTracers[i];
-      const prevPos = tracer.position.clone();
-      tracer.position.add(tracer.velocity.clone().multiplyScalar(dt));
+      TRACER_PREV.copy(tracer.position);
+      tracer.position.addScaledVector(tracer.velocity, dt);
       tracer.life += dt;
 
       // Audio bullet whiz when passing close to local player:
       if (!tracer.hasWhizzed && !this.player.isDead) {
-        const rayDir = tracer.velocity.clone().normalize();
-        const toPlayer = this.player.position.clone().add(new THREE.Vector3(0, 1.2, 0)).sub(prevPos);
-        const t = toPlayer.dot(rayDir);
+        TRACER_DIR.copy(tracer.velocity).normalize();
+        TRACER_TO_PLAYER.copy(TRACER_HEAD).sub(TRACER_PREV);
+        const t = TRACER_TO_PLAYER.dot(TRACER_DIR);
         if (t > 0 && t < tracer.velocity.length() * dt + 1.2) {
-          const closestPt = prevPos.clone().addScaledVector(rayDir, t);
-          const dist = closestPt.distanceTo(this.player.position.clone().add(new THREE.Vector3(0, 1.2, 0)));
+          TRACER_CLOSEST.copy(TRACER_PREV).addScaledVector(TRACER_DIR, t);
+          const dist = TRACER_CLOSEST.distanceTo(TRACER_HEAD);
           if (dist > 0.45 && dist < 3.2) {
             tracer.hasWhizzed = true;
-            const pan = Math.sin(Math.atan2(closestPt.x - this.player.position.x, closestPt.z - this.player.position.z) - this.player.yaw);
+            const pan = Math.sin(Math.atan2(TRACER_CLOSEST.x - this.player.position.x, TRACER_CLOSEST.z - this.player.position.z) - this.player.yaw);
             this.sounds.bulletWhiz(pan);
           }
         }

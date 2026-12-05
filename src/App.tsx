@@ -151,6 +151,29 @@ type ServerProbe = {
   /** Private servers answer only with the right password. */
   requiresPassword?: boolean;
   maxPlayers?: number;
+  /** Version the server reported on /api/status; absent on servers too old to send it. */
+  version?: string;
+};
+
+/** Ask one server's /api/status what it is: state, live socket count and the
+ *  build it runs. Shared by the lobby's discovery sweep and the address field,
+ *  so a pasted server shows its version without joining it first. */
+const probeServer = async (origin: string): Promise<Pick<ServerProbe, 'state' | 'players' | 'requiresPassword' | 'maxPlayers' | 'version'>> => {
+  if (window.location.protocol === 'https:' && origin.startsWith('http:')) return { state: 'blocked' };
+  try {
+    const response = await fetch(`${origin}/api/status`, { cache: 'no-store', signal: AbortSignal.timeout(2000) });
+    if (!response.ok) return { state: 'offline' };
+    const status = await response.json();
+    const players = typeof status?.connectedPlayers === 'number' ? status.connectedPlayers : undefined;
+    const maxPlayers = typeof status?.maxPlayers === 'number' ? status.maxPlayers : undefined;
+    // The server already advertises its build; show it so a player can tell
+    // a matching server from an old or newer one before deploying.
+    const version = typeof status?.version === 'string' && status.version.trim() ? status.version.trim() : undefined;
+    return { state: 'online', players, maxPlayers, requiresPassword: status?.requiresPassword === true, version };
+  } catch {
+    // No answer inside 2s or no JSON: down, or not a game server.
+    return { state: 'offline' };
+  }
 };
 
 type StartMode = 'multiplayer' | 'singleplayer' | 'online' | 'beta' | 'dev';
@@ -395,6 +418,9 @@ function App() {
   const [copiedInvite, setCopiedInvite] = useState(false);
   const [copiedServer, setCopiedServer] = useState('');
   const [serverProbes, setServerProbes] = useState<ServerProbe[]>([]);
+  /** The typed address when it is not one of the listed rows; asked directly so
+   *  a pasted server shows its build (and player count) before Deploy. */
+  const [typedProbe, setTypedProbe] = useState<ServerProbe | null>(null);
   const [probeRound, setProbeRound] = useState(0);
   const pageOrigin = typeof window !== 'undefined' ? window.location.origin : '';
   // The server Connect & Deploy will use: this page's own origin unless an
@@ -404,6 +430,12 @@ function App() {
   // address that has not been probed might be private, so ask there too.
   const chosenProbe = serverProbes.find((probe) => probe.origin === chosenOrigin);
   const passwordNeeded = chosenProbe ? chosenProbe.requiresPassword === true : customServerUrl.trim().length > 0;
+  // The build belongs to the selected server whether it came from the list or
+  // was typed in; ask before Deploy, not after a join that arrives with
+  // missing or extra fields.
+  const versionProbe = chosenProbe ?? (typedProbe?.origin === chosenOrigin ? typedProbe : undefined);
+  const chosenVersionMismatch = versionProbe?.state === 'online'
+    && !!versionProbe.version && versionProbe.version !== GAME_VERSION;
 
   // Auto-launch support for automated previewing and AI testing via URL query parameters (?mode=spectator, ?mode=bots, ?mode=online)
   useEffect(() => {
@@ -466,24 +498,6 @@ function App() {
     let cancelled = false;
     const here = window.location.origin;
 
-    // What one /api/status says. The https check is separate from the fetch:
-    // the browser blocks that request before it leaves, so such a server is
-    // unreachable, not down, and the row says which.
-    const probe = async (origin: string): Promise<Pick<ServerProbe, 'state' | 'players' | 'requiresPassword' | 'maxPlayers'>> => {
-      if (window.location.protocol === 'https:' && origin.startsWith('http:')) return { state: 'blocked' };
-      try {
-        const response = await fetch(`${origin}/api/status`, { cache: 'no-store', signal: AbortSignal.timeout(2000) });
-        if (!response.ok) return { state: 'offline' };
-        const status = await response.json();
-        const players = typeof status?.connectedPlayers === 'number' ? status.connectedPlayers : undefined;
-        const maxPlayers = typeof status?.maxPlayers === 'number' ? status.maxPlayers : undefined;
-        return { state: 'online', players, maxPlayers, requiresPassword: status?.requiresPassword === true };
-      } catch {
-        // No answer inside 2s or no JSON: down, or not a game server.
-        return { state: 'offline' };
-      }
-    };
-
     // public/servers.json is a plain array of { name, url }; a host without one
     // just has no advertised servers.
     const listed = async (): Promise<Array<{ name: string; origin: string }>> => {
@@ -522,13 +536,36 @@ function App() {
       });
       if (cancelled) return;
       setServerProbes(unique.map((candidate) => ({ ...candidate, state: 'checking' })));
-      const probed = await Promise.all(unique.map(async (candidate) => ({ ...candidate, ...(await probe(candidate.origin)) })));
+      const probed = await Promise.all(unique.map(async (candidate) => ({ ...candidate, ...(await probeServer(candidate.origin)) })));
       if (!cancelled) setServerProbes(probed);
     };
 
     void discover();
     return () => { cancelled = true; };
   }, [showMultiplayerModal, probeRound]);
+
+  // An address that is not one of the listed rows is asked directly, with a
+  // short debounce so a half-typed host does not fire a fetch per keypress. The
+  // answer supplies the same build badge a listed row gets from its probe.
+  useEffect(() => {
+    if (!showMultiplayerModal) {
+      setTypedProbe(null);
+      return;
+    }
+    const typed = customServerUrl.trim();
+    const origin = typed ? httpOriginOf(typed) : '';
+    if (!origin || origin === pageOrigin || serverProbes.some((probe) => probe.origin === origin)) {
+      setTypedProbe(null);
+      return;
+    }
+    let cancelled = false;
+    setTypedProbe({ origin, name: 'Typed server', state: 'checking' });
+    const timer = setTimeout(async () => {
+      const result = await probeServer(origin);
+      if (!cancelled) setTypedProbe({ origin, name: 'Typed server', ...result });
+    }, 350);
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, [showMultiplayerModal, customServerUrl, pageOrigin, serverProbes]);
 
   useEffect(() => {
     if (!canvasRef.current || gameRef.current || !gameMode) return;
@@ -979,7 +1016,9 @@ function App() {
             )}
 
             <div className="mb-1 flex items-center justify-between">
-              <span className="text-[11px] font-semibold uppercase tracking-wider text-gray-500">Servers</span>
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-gray-500">
+                Servers <span className="ml-1 font-normal normal-case tracking-normal text-gray-600">— your client is v{GAME_VERSION}</span>
+              </span>
               <button
                 type="button"
                 onClick={() => setProbeRound((round) => round + 1)}
@@ -1023,6 +1062,24 @@ function App() {
                           ? probe.players !== undefined ? `${probe.players} on` : 'online'
                           : probe.state === 'checking' ? '…' : blocked ? 'needs https' : 'offline'}
                       </span>
+                      {probe.state === 'online' && (
+                        <span
+                          title={probe.version
+                            ? probe.version === GAME_VERSION
+                              ? `Server runs v${probe.version} — same version as your client`
+                              : `Server runs v${probe.version}; your client is v${GAME_VERSION}`
+                            : 'This server did not report a version'}
+                          className={`shrink-0 rounded px-1 py-0.5 font-mono text-[9px] font-bold ${
+                            probe.version === GAME_VERSION
+                              ? 'bg-emerald-950/80 text-emerald-300'
+                              : probe.version
+                                ? 'bg-amber-950/80 text-amber-300'
+                                : 'bg-gray-800 text-gray-400'
+                          }`}
+                        >
+                          {probe.version ? `v${probe.version}` : 'v?'}
+                        </span>
+                      )}
                     </button>
                     {blocked && (
                       <button
@@ -1040,13 +1097,36 @@ function App() {
               })}
               {serverProbes.length === 0 && <p className="px-1 py-2 text-[11px] text-gray-500">Looking for servers…</p>}
             </div>
-            <input
-              type="text"
-              value={customServerUrl}
-              onChange={(event) => setCustomServerUrl(event.target.value)}
-              placeholder="Or enter an address — 192.168.1.24:3000"
-              className="mb-4 w-full rounded-lg border border-gray-800 bg-gray-950 px-3 py-2 font-mono text-xs text-white placeholder-gray-600 focus:border-blue-500 focus:outline-none"
-            />
+            <div className="mb-4">
+              <input
+                type="text"
+                value={customServerUrl}
+                onChange={(event) => setCustomServerUrl(event.target.value)}
+                placeholder="Or enter an address — 192.168.1.24:3000"
+                className="w-full rounded-lg border border-gray-800 bg-gray-950 px-3 py-2 font-mono text-xs text-white placeholder-gray-600 focus:border-blue-500 focus:outline-none"
+              />
+              {typedProbe && typedProbe.origin === chosenOrigin && (
+                <p className={`mt-1 font-mono text-[10px] ${
+                  typedProbe.state === 'online' ? 'text-emerald-400/90'
+                    : typedProbe.state === 'checking' ? 'text-gray-500'
+                    : typedProbe.state === 'blocked' ? 'text-amber-500/80' : 'text-gray-500'
+                }`}>
+                  {typedProbe.state === 'checking'
+                    ? `Checking ${typedProbe.origin.replace(/^https?:\/\//, '')}…`
+                    : typedProbe.state === 'online'
+                      ? `${typedProbe.players ?? 0} on · v${typedProbe.version ?? '?'}`
+                      : typedProbe.state === 'blocked'
+                        ? 'needs https — this page cannot reach an http address'
+                        : 'no answer from that address'}
+                </p>
+              )}
+              {chosenVersionMismatch && (
+                <p className="mt-2 rounded-lg border border-amber-900/40 bg-amber-950/30 px-3 py-2 text-[11px] leading-relaxed text-amber-300/90">
+                  That server runs <b>v{versionProbe?.version}</b>; your client is <b>v{GAME_VERSION}</b>.
+                  Update the older side so both match before joining.
+                </p>
+              )}
+            </div>
 
             <div className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-gray-500">Callsign</div>
             <div className="relative mb-3">

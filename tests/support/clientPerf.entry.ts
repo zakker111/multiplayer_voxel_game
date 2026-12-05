@@ -340,7 +340,10 @@ export function measureEffectScene(options: EffectPerfOptions = {}): EffectPerfR
   const writeFrame = (): void => {
     for (const writer of writers.values()) writer.reset();
     for (const effect of load) {
-      writers.get(effect.family)!.push(effect.position, EFFECT_NO_ROTATION, effect.scale, effect.color, effect.opacity);
+      const writer = writers.get(effect.family)!;
+      // Mirrors the game: sparks never rotate, so they take the flat write.
+      if (effect.family === 'spark') writer.pushFlat(effect.position, effect.color, effect.opacity);
+      else writer.push(effect.position, EFFECT_NO_ROTATION, effect.scale, effect.color, effect.opacity);
     }
     for (const writer of writers.values()) writer.finish();
   };

@@ -23,25 +23,25 @@ function joinMatch(team = 'blue') {
   return { game, id, conn, sent };
 }
 
-test('a joining client is handed the nearby bots, not the whole map', () => {
+test('a joining client is handed the whole bot roster', () => {
   const { sent } = joinMatch();
   const init = sent.find((m) => m.type === 'init');
 
   assert.ok(init, 'the client must receive init');
-  assert.ok(Array.isArray(init.players), 'init must carry a roster');
+  assert.ok(Array.isArray(init.players), 'init must carry the roster');
 
+  // Roster knowledge is global (a client attributes scoreboard entries and
+  // bot-driven builds from it); only the per-tick positions are filtered by
+  // interest radius (see the streaming test below).
   const bots = init.players.filter(isBot);
-  assert.ok(bots.length > 0, 'the client must be handed the bots it can see');
-  assert.ok(bots.length < 24, `init shipped the whole map (${bots.length} bots)`);
+  assert.ok(bots.length >= 23,
+    `init must carry the 12v12 roster minus the human's seat, got ${bots.length}`);
+  const teams = [...new Set(bots.map((b) => b.state.team))].sort();
+  assert.deepStrictEqual(teams, ['blue', 'red'], 'both teams must be represented');
 
-  // Everything shipped is inside the interest radius; the rest arrives through
-  // the state stream as they come into range (see the streaming test below).
-  const me = init.state.position;
   for (const bot of bots) {
     assert.ok(bot.state.position, `${bot.id} must carry a position to render at`);
     assert.strictEqual(typeof bot.state.position.x, 'number');
-    const distance = Math.hypot(bot.state.position.x - me.x, bot.state.position.z - me.z);
-    assert.ok(distance <= 190.001, `${bot.id} is ${Math.round(distance)} m away, past the interest radius`);
   }
 });
 
@@ -158,12 +158,10 @@ test('bots reach both teams even when the human joins red', () => {
   assert.ok(redBots.length >= 11 && blueBots.length === 12, 'each team keeps a bot presence');
   assert.strictEqual(players.filter((p) => p.team === 'red').length, 12);
 
-  // Interest filtering is per team's spawn area, so what arrives at join is a
-  // slice: the roster itself is what must stay balanced.
+  // The join ships the whole roster, not just the team standing nearby.
   const init = sent.find((m) => m.type === 'init');
-  const me = init.state.position;
-  for (const bot of init.players.filter(isBot)) {
-    const distance = Math.hypot(bot.state.position.x - me.x, bot.state.position.z - me.z);
-    assert.ok(distance <= 190.001, `${bot.id} was shipped from ${Math.round(distance)} m away`);
-  }
+  const initBots = init.players.filter(isBot);
+  assert.ok(initBots.length >= 23, `init shipped ${initBots.length} of the roster`);
+  assert.ok(initBots.some((b) => b.state.team === 'red') && initBots.some((b) => b.state.team === 'blue'),
+    'both teams are in the roster a joining red player is handed');
 });

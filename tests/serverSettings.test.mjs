@@ -80,6 +80,7 @@ test('environment variables beat the file', () => {
     private: false,
     password: 'file',
     logDeaths: false,
+    respawnSeconds: 9,
   });
   const { settings } = loadServerSettings({
     file,
@@ -91,6 +92,7 @@ test('environment variables beat the file', () => {
       SERVER_PRIVATE: '1',
       SERVER_PASSWORD: 'env',
       LOG_DEATHS: '1',
+      RESPAWN_SECONDS: '7',
     },
   });
   assert.equal(settings.port, 4100);
@@ -100,6 +102,24 @@ test('environment variables beat the file', () => {
   assert.equal(settings.private, true);
   assert.equal(settings.password, 'env');
   assert.equal(settings.logDeaths, true);
+  assert.equal(settings.respawnSeconds, 7, 'RESPAWN_SECONDS beats the file value');
+});
+
+test('respawnSeconds is a validated setting with a 4 s default', () => {
+  assert.equal(DEFAULT_SETTINGS.respawnSeconds, 4);
+  const file = fileIn('respawn.json', { respawnSeconds: 12 });
+  assert.equal(loadServerSettings({ file, env: {} }).settings.respawnSeconds, 12);
+  assert.throws(
+    () => loadServerSettings({ file: fileIn('respawn-low.json', { respawnSeconds: -1 }), env: {} }),
+    /"respawnSeconds" must be a whole number between 0 and 120/,
+  );
+  assert.throws(
+    () => loadServerSettings({ file: fileIn('respawn-high.json', { respawnSeconds: 121 }), env: {} }),
+    /"respawnSeconds"/,
+  );
+  assert.throws(() => loadServerSettings({ cwd: dir, env: { RESPAWN_SECONDS: 'soon' } }), /RESPAWN_SECONDS/);
+  // 0 is legal: the server respawns on its next tick.
+  assert.equal(loadServerSettings({ cwd: dir, env: { RESPAWN_SECONDS: '0' } }).settings.respawnSeconds, 0);
 });
 
 test('a bad environment value is named', () => {
@@ -120,6 +140,7 @@ test('applyServerSettings maps the resolved values onto the environment', () => 
       password: 'pw',
       logFile: null,
       logDeaths: true,
+      respawnSeconds: 6,
     },
     env,
   );
@@ -128,6 +149,7 @@ test('applyServerSettings maps the resolved values onto the environment', () => 
   assert.equal(env.SERVER_BOT_COUNT, '0');
   assert.equal(env.SERVER_BOT_HP, '90');
   assert.equal(env.ROUND_MINUTES, '12');
+  assert.equal(env.RESPAWN_SECONDS, '6');
   assert.equal(env.SERVER_PRIVATE, '1');
   assert.equal(env.SERVER_PASSWORD, 'pw');
   assert.equal(env.LOG_DEATHS, '1');

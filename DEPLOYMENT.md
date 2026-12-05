@@ -25,6 +25,7 @@ How to get the game live for developers and playtesters. **Render is the primary
 | `SERVER_BOT_HP` | `130` | Bot max health |
 | `SERVER_BOT_BLOCKS` | `36` | Bot build budget per life |
 | `ROUND_MINUTES` | `30` | Round length in minutes (clock + reset between rounds) |
+| `RESPAWN_SECONDS` | `4` | Seconds a dead player waits before respawning (`0`-`120`, read at startup) |
 | `MAX_PLAYERS` | `12` | Human seats; bots never count against it |
 | `ADMIN_TOKEN` | *(empty)* | Gates admin API access for tunneled/remote callers; an unrelayed loopback caller (the local CLI) is always allowed; empty = remote admin disabled |
 | `SERVER_PRIVATE` / `SERVER_PASSWORD` | `0` / *(empty)* | Require a join password |

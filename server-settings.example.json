@@ -7,6 +7,7 @@
     "hp": 130
   },
   "roundMinutes": 30,
+  "respawnSeconds": 4,
   "private": false,
   "password": "",
   "logFile": "logs/server.log",

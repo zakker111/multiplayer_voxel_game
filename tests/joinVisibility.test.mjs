@@ -22,9 +22,8 @@ test('an unjoined connection is invisible until it takes a seat', () => {
   const seatedFrames = [];
   const seated = game.addPlayer(conn(seatedFrames), '10.1.0.2');
   game.handleMessage(seated, { type: 'join', team: 'blue', name: 'Seated' });
-  // Bodies are only shipped to a client that could see them (interest radius),
-  // and the spawn band is wider than that. Park the seated body mid-band so this
-  // test measures the roster rule, not the distance between two random spawns.
+  // Park the seated body mid-band so this test measures the roster rule, not
+  // the distance between two random spawns.
   const seatedBody = game.players.get(seated).position;
   seatedBody.x = 0;
   seatedBody.z = (BLUE_SPAWN_Z_MIN + BLUE_SPAWN_Z_MAX) / 2;
@@ -64,14 +63,19 @@ test('the per-tick state stream never carries an unjoined body', () => {
     'a client already in the match is never told about the idle body',
   );
 
-  // Positive control: the same stream does carry the body once it joins. A join
-  // at the enemy spawn is not announced, because that client cannot see it
-  // (tests/serverInterest.test.mjs covers the rule itself).
+  // Positive control: a join is a roster event and reaches every client, even
+  // one across the map, so it can attribute that body. Only the per-tick stream
+  // is limited by interest radius (tests/serverInterest.test.mjs).
   game.handleMessage(idle, { type: 'join', team: 'red', name: 'Late' });
   assert.equal(
     seatedFrames.filter((f) => f.type === 'playerJoined' && f.playerId === idle).length,
+    1,
+    'the join is announced wherever the body stands',
+  );
+  assert.equal(
+    seatedFrames.filter((f) => f.type === 'playerUpdated' && f.playerId === idle).length,
     0,
-    'a body across the map is not announced as joined',
+    'but a far body is not streamed',
   );
 
   // Walk it into range: now it streams, which is how a client learns of it.

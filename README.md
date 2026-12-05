@@ -5,7 +5,7 @@ A high-performance, full-stack 3D voxel first-person shooter with Red vs Blue Ca
 ![Version](https://img.shields.io/badge/version-2.2.0-blue.svg)
 ![License](https://img.shields.io/badge/license-MIT-green.svg)
 ![TypeScript](https://img.shields.io/badge/typescript-5.7+-blue.svg)
-![Tests](https://img.shields.io/badge/tests-568%2F568%20passing-brightgreen.svg)
+![Tests](https://img.shields.io/badge/tests-573%2F573%20passing-brightgreen.svg)
 
 ---
 
@@ -139,6 +139,7 @@ can come from.
 | `bots.perTeam` | `12` | Bots per team at startup (`SERVER_BOT_COUNT`) |
 | `bots.hp` | `130` | Bot max health (`SERVER_BOT_HP`) |
 | `roundMinutes` | `30` | Round length (`ROUND_MINUTES`) |
+| `respawnSeconds` | `4` | Seconds a dead player waits before respawning, `0`-`120` (`RESPAWN_SECONDS`); the death-screen countdown shows this value |
 | `private` | `false` | Requires the password to join (`SERVER_PRIVATE=1`) |
 | `password` | `""` | Join password; required when `private` is on (`SERVER_PASSWORD`) |
 | `logFile` | `logs/server.log` | Log destination, `null` = terminal only (`LOG_FILE`). Rotates at 5 MB to `.1` |
@@ -225,6 +226,13 @@ is up, with its live socket count:
   empty list.
 - **Saved servers** — every server this browser has joined before.
 
+Every online row carries the build the server reports on `/api/status`: a small
+`v2.2.0` badge that is green when it matches this client, amber when the server
+runs another version (hover it for both numbers), and `v?` for a server too old
+to report one. An address typed into the field is probed the same way, so its
+player count and version appear just underneath it, and selecting a server on a
+different build shows a warning naming both versions above **Connect & Deploy**.
+
 Click a row to select it, then **Connect & Deploy**; anything not listed goes in
 the address field underneath. **Check again** re-probes. An http server listed
 on an https page shows as **needs https** and cannot be clicked — the browser
@@ -235,8 +243,10 @@ Pages build against the real server, put an **https** address in that field — 
 the Cloudflare tunnel section of `DEPLOYMENT.md`, which puts a certificate in
 front of both the public and the dev server without opening any port.
 The probe is a `GET /api/status`, which also returns `{ status, connectedPlayers,
-roster, maxPlayers, private, requiresPassword, transport, round, version }` for
-scripts — `transport` is `{ seats, sseMaxSessions, sseMaxPerIp, wsMaxClients,
+roster, maxPlayers, private, requiresPassword, transport, round,
+respawnSeconds, version }` for
+scripts (the lobby reads `version` to badge each row, so a client can see which
+servers are on its build before joining) — `transport` is `{ seats, sseMaxSessions, sseMaxPerIp, wsMaxClients,
 wsMaxPerIp }`, the ceilings this process resolved, so monitoring can see a
 deploy's real limits without reading its startup log;
 `GET /api/health` is the liveness probe: it answers 200 only while the 20 Hz
@@ -256,7 +266,7 @@ npm run dev
 
 # Full verification pipeline (used by CI)
 npm run lint      # tsc --noEmit
-npm test          # node --test tests/*.test.mjs  (568 regression tests)
+npm test          # node --test tests/*.test.mjs  (573 regression tests)
 npm run smoke     # live WS/HTTP/SSE check against a running server
 npm run build     # development build (unminified + sourcemaps) by default
 npm run build:prod  # minified release build (what Docker/Render/CI publish)
@@ -297,6 +307,7 @@ host's environment (Render/dashboard, `docker compose`, or `export`); a local
 | `SERVER_BOT_COUNT` | `12` | Bots per team at startup (total = 2×) |
 | `SERVER_BOT_HP` | `130` | Bot max health |
 | `ROUND_MINUTES` | `30` | Round length in minutes (clock + reset between rounds) |
+| `RESPAWN_SECONDS` | `4` | Seconds a dead player waits before respawning (`0`-`120`, read at startup; also mirrored in `/api/status` and the death-screen countdown) |
 | `TRUST_PROXY` | `0` | Set `1` only behind a reverse proxy, so per-IP caps/bans see the real client address |
 | `WS_MAX_CLIENTS` / `WS_MAX_PER_IP` | `14` / `13` at 12 seats | Global / per-address WebSocket caps: a full lobby plus its reconnects, sized from `MAX_PLAYERS` |
 | `WS_MSG_RATE` / `WS_MSG_BURST` | `60` / `120` | Message budget (sustained / burst): per socket on WebSocket, per session on the HTTP fallback |
@@ -349,7 +360,7 @@ Banned IPs/names are rejected at the WebSocket upgrade stage with a clear messag
 
 ## 🧪 Testing & Playtesting
 
-- **Automated**: `npm test` runs 568 regression tests against the real server classes — voxel build/mine rules (ground place, stack, bridge, reject mid-air/height/occupied, mine-to-destruction, collapse check), bot TRENCH construction and stuck-state handling, engineer assignment and forward-base/annex construction, workshop deposits/jeep economics, bot jeep driving and workshop logistics bots, rally staging, structure telemetry, every emplacement kind's place/damage/dismantle path, CTF flag drop rules, spawn bounds, weapon balance, the round lifecycle, and the spawn-shield/regen/killfeed/latency layer. GitHub Actions CI (`ci.yml`) runs lint → build → test on every push/PR.
+- **Automated**: `npm test` runs 573 regression tests against the real server classes — voxel build/mine rules (ground place, stack, bridge, reject mid-air/height/occupied, mine-to-destruction, collapse check), bot TRENCH construction and stuck-state handling, engineer assignment and forward-base/annex construction, workshop deposits/jeep economics, bot jeep driving and workshop logistics bots, rally staging, structure telemetry, every emplacement kind's place/damage/dismantle path, CTF flag drop rules, spawn bounds, weapon balance, the round lifecycle, and the spawn-shield/regen/killfeed/latency layer. GitHub Actions CI (`ci.yml`) runs lint → build → test on every push/PR.
 - **Bot simulation**: `npm run measure:bots -- 30` runs a headless 30-minute bot-only round against the real server. It reports pickups, captures, deaths, structure starts and completions, blocks placed and stuck recoveries. On the old 452m layout (±160 stands with the spawn band only 32m behind them) runs produced 0–12 captures and 12–63 pickups; on the 512m layout used at the time (±140 stands, ±210–240 spawns; the arena has since grown to 640m with stands at ±175) two 30-minute runs produced 17 and 33 captures with 38 and 88 pickups, 381–411 deaths, 1428–3284 blocks and completed structures of every kind. Two samples per layout, so read the direction as measured and the exact numbers as noisy.
 - **Tick cost and snapshot size**: `npm run measure:tick` runs the real server simulation headlessly (no sockets) and reports milliseconds per tick, milliseconds to serialise a tick's `playerUpdated` messages, and the bytes one client receives per second. `npm run measure:tick -- --check` exits non-zero when any of those crosses its budget, so a new snapshot field or a slow bot probe cannot land unnoticed.
 - **Client draw cost**: `npm run measure:client` builds the client's scene out of the real modules in Node — terrain region batches, bot bodies through `createBotRig`, and the instancing path the jeep and emplacement builders use — and reports draw calls, materials, geometries created per part kind and the millisecond cost of one frame's part bake. It opens no browser, so the numbers are code facts: draw calls and materials depend on how many part kinds exist, not on how many bodies are in view, and the probe checks that (3 bots and 13 bots must draw the same calls), so a part that quietly gets its own material fails the run. It also draws one firefight's effects twice, per part and batched, and reports the draw calls, materials and geometries each way plus the millisecond cost of one frame's instance writes. `npm run measure:client -- --check` exits non-zero over budget (`DRAW_CALLS_BUDGET`, `MATERIALS_BUDGET`, `BAKE_MS_BUDGET`, `EFFECT_CALLS_BUDGET`, `EFFECT_WRITE_MS_BUDGET`); `--bots N --props N` changes the roster. This is the client draw-cost check. Per-frame JavaScript in a real browser is measured separately: open any mode with `?profile=1` (add `&sink=<url>` to POST the batch) and the opt-in profiler in `src/game/frameProfile.ts` splits `Game.animate` into update, terrain remesh, part bake and render submit, leaving the samples on `window.__voxelFrameProfile`. That measures JS sections, not GPU time; nothing else exposes the running game on `window`.
