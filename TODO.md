@@ -121,7 +121,7 @@ These are starting choices for playtesting, not final balance numbers.
 - [x] Let engineer or logistics bots gather and deposit resources under the same server rules as humans.
 - [x] Ammo economy: every gun reloads from a pouch, magazines are bought at the team bench with workshop blocks (3 per rifle magazine, 2 per SMG, six-magazine cap), and bots buy theirs from the same stock while leaving a build floor. Bots and humans both run dry when a team stops mining.
 - [x] Add a jeep passenger seat for bots and humans.
-- [ ] Make bots collect resources when supplies are low and request a jeep when it helps an attack, without wasting the entire team stockpile.
+- [x] Make bots collect resources when supplies are low and request a jeep when it helps an attack, without wasting the entire team stockpile. `assignBotLogisticsTasks` feeds a bench that is short of a structure (`benchSupplyDue`), and `assignBotJeepTasks` sends one jeep per team at a time on its own flank lane.
 - [ ] Show useful feedback such as low supplies, build progress and vehicle or emplacement availability.
 - [ ] Decide how teams recover from repeated vehicle losses without forcing repetitive mining.
 

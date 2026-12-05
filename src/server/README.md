@@ -59,7 +59,7 @@ settings keys. The build version shown in the HUD and `/api/status` is
 | `PORT` | `3000` | HTTP + WebSocket bind port |
 | `NODE_ENV` | `development` | `production` disables the Vite middleware |
 | `ADMIN_TOKEN` | *(empty)* | Remote admin access; empty = localhost-only admin API |
-| `SERVER_BOT_COUNT` | `10` | Bots per team at startup and the rebalance target |
+| `SERVER_BOT_COUNT` | `12` | Bots per team at startup and the rebalance target |
 | `SERVER_BOT_HP` | `130` | Bot max HP |
 | `SERVER_BOT_BLOCKS` | `36` | Bot build budget per life (`50` when `SERVER_BETA=1`) |
 | `SERVER_BETA` | `0` | Beta development rules: every structure caps at 4 per team, the ammo-cache blueprint can be crafted and placed, and bots spawn with 50 blocks |
@@ -106,7 +106,7 @@ too, so a bot sees at one eye height, one line-of-sight tolerance, one build
 sight range and leaves a gun seat on one set of thresholds online and offline.
 The decision model (this FSM) stays server-side.
 
-Assault bots can request and drive team jeeps; one bot per team is assigned at a time, leaving engineers and defenders on foot. Separately, one **workshop logistics** bot per team mines natural terrain and deposits blocks into its team's workshop (12-block carries, departs below a 30-block stock, mines terrain near its own team's base), keeping the jeep supply flowing without touching the two firebase engineers. Nearby humans get garage priority. Drivers evaluate reachable steering arcs against vehicle collision and ground checks, reverse and detour when blocked, and abandon after bounded retries. Movement collision uses the jeep's exact oriented rectangle — the same footprint bullets raycast — rather than a circumscribed circle. Across nine consecutive 10-minute bot matches there were no stuck abandonments; remaining exits were damage exits from enemy fire. Browser playtesting is still pending.
+Assault bots can request and drive team jeeps; one bot per team is assigned at a time, leaving engineers and defenders on foot. Separately, **workshop logistics** bots (up to two per team on a full roster) mine natural terrain and deposit blocks into their team's workshop — 12-block carries, topping the stock up to `BOT_LOGISTICS_MIN_STOCK` (110) and mining within 8 m of the workshop — keeping the jeep supply flowing without touching the two firebase engineers. Nearby humans get garage priority. Drivers evaluate reachable steering arcs against vehicle collision and ground checks, reverse and detour when blocked, and abandon after bounded retries. Movement collision uses the jeep's exact oriented rectangle — the same footprint bullets raycast — rather than a circumscribed circle. Across nine consecutive 10-minute bot matches there were no stuck abandonments; remaining exits were damage exits from enemy fire. Browser playtesting is still pending.
 
 States: `ENGAGE`, `FLANK`, `CAMP`, `ADVANCE`, `GRABFLAG`, `RETURN`, `ESCORT`,
 `DEFEND`, `BUILD`, `TRENCH`, `RETREAT`. Roles split roughly 60% assault (commit
