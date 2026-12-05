@@ -1582,18 +1582,31 @@ function App() {
                   <div className="bg-gray-900/90 rounded-xl px-4 py-3 border border-amber-500/50 text-sm text-gray-200 max-w-xs">
                     <div className="font-bold text-amber-300">{selectedTeam.toUpperCase()} WORKSHOP</div>
                     <div>Team stock: {gameState.workshopStock} / {gameState.workshopCapacity}</div>
-                    <div>Carried mined blocks: {gameState.depositable}</div>
+                    <div className={gameState.depositable > 0 ? 'font-semibold text-amber-200' : 'text-gray-400'}>
+                      Carried mined blocks: {gameState.depositable}
+                    </div>
                     <div className="text-xs text-gray-400">
                       HQ trickle +{Math.round(gameState.workshopIncomePerSecond * 60)} blocks/min · no miner needed
                     </div>
-                    <div className="text-xs text-gray-400 mt-1">
-                      {gameState.workshopDistance <= WORKSHOP_REACH
-                        ? 'Press E to deposit mined blocks'
-                        : `Workshop ${Math.round(gameState.workshopDistance)}m away · east of base`}
-                    </div>
-                    {gameState.workshopDistance <= WORKSHOP_REACH && (
-                      <div className="text-xs text-gray-400 mt-1 border-t border-gray-700 pt-1">
-                        Press G to build a jeep · {JEEP_COST} blocks (max {JEEP_TEAM_LIMIT} per team)
+                    {gameState.workshopDistance <= WORKSHOP_REACH ? (
+                      <>
+                        <div className={`mt-1 text-xs font-semibold ${gameState.workshopStock >= gameState.workshopCapacity
+                          ? 'text-rose-300'
+                          : gameState.depositable > 0 ? 'text-amber-200' : 'text-gray-400'}`}>
+                          {gameState.workshopStock >= gameState.workshopCapacity
+                            ? 'Workshop full — spend team stock before depositing'
+                            : gameState.depositable > 0
+                              ? `Press E to deposit ${gameState.depositable} mined block${gameState.depositable === 1 ? '' : 's'}`
+                              : 'No mined blocks yet — harvest with the pickaxe (4), then press E here'}
+                        </div>
+                        <div className="text-xs text-gray-400 mt-1 border-t border-gray-700 pt-1">
+                          Press G to build a jeep · {JEEP_COST} blocks (max {JEEP_TEAM_LIMIT} per team)
+                        </div>
+                      </>
+                    ) : (
+                      <div className="text-xs text-gray-400 mt-1">
+                        Workshop {Math.round(gameState.workshopDistance)}m away · east of base
+                        {gameState.depositable > 0 ? ` — carrying ${gameState.depositable} to deposit` : ''}
                       </div>
                     )}
                   </div>
@@ -1801,6 +1814,18 @@ function App() {
                 <div className="absolute bottom-64 left-1/2 -translate-x-1/2 z-20 bg-gray-900/90 border border-sky-500/50 rounded-xl px-4 py-2 text-sm text-white text-center">
                   BLUEPRINT BENCH · {gameState.workshopStock} blocks in team stock · Press B to craft
                   {craftedSlotKeys.length > 0 ? ` · Press ${craftedSlotKeys.join('/')} to place` : ''}
+                </div>
+              )}
+
+              {/* Standing at the workshop with mined blocks: the one action that
+                  pays the team, called out like the jeep and gun prompts. */}
+              {fieldSystems && !gameState.isDead && !gameState.isSpectating && !gameState.jeepDriving
+                && gameState.workshopDistance !== null && gameState.workshopDistance <= WORKSHOP_REACH
+                && gameState.depositable > 0 && (
+                <div className="absolute bottom-[19rem] left-1/2 -translate-x-1/2 z-20 bg-gray-900/95 border border-amber-400/70 rounded-xl px-4 py-2 text-sm text-white text-center shadow-lg">
+                  🏭 WORKSHOP · {gameState.workshopStock >= gameState.workshopCapacity
+                    ? 'team stock is full — spend blocks before depositing'
+                    : <>Press <b>E</b> to deposit <b>{gameState.depositable}</b> mined block{gameState.depositable === 1 ? '' : 's'}</>}
                 </div>
               )}
 

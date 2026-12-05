@@ -49,7 +49,7 @@ import {
   emplacementSpec, emplacementDismantleRefund, EMPLACEMENTS, EMPLACEMENT_DISMANTLE_SECONDS, type EmplacementKind, type BlueprintSlots, type BlueprintCounts, type EmplacementSnapshot,
   MANNED_EMPLACEMENTS, EMPLACEMENT_MOUNT_REACH, EMPLACEMENT_SHELL_GRAVITY,
   emplacementTeamLimit, emplacementAmmoCap, AMMO_CACHE_RADIUS, EMPLACEMENT_LABELS,
-  EMPLACEMENT_USE_REACH, EMPLACEMENT_MAX_PITCH, emplacedShotDirection,
+  EMPLACEMENT_USE_REACH, EMPLACEMENT_MAX_PITCH, EMPLACEMENT_GUN_HEIGHT, emplacedShotDirection,
   emplacementMgSpread, roundStrikesBody,
   CANNON_BLAST_RADIUS, MORTAR_BLAST_RADIUS, CANNON_BLAST_DAMAGE, MORTAR_BLAST_DAMAGE,
   SUPPLY_CRATE_CAPACITY, SUPPLY_CRATE_DRAW, SPOTTING_POST_RADIUS,
@@ -2274,7 +2274,7 @@ export class Game {
   private findNestTarget(nest: EmplacementSnapshot, team: Team): { x: number; y: number; z: number } | null {
     const spec = emplacementSpec(nest.kind);
     if (!spec) return null;
-    const origin = new THREE.Vector3(nest.position.x, nest.position.y + 1.15, nest.position.z);
+    const origin = new THREE.Vector3(nest.position.x, nest.position.y + EMPLACEMENT_GUN_HEIGHT, nest.position.z);
     const candidates: Array<{ x: number; y: number; z: number; distance: number }> = [];
     const consider = (x: number, y: number, z: number) => {
       const dx = x - origin.x, dy = y + 1.0 - origin.y, dz = z - origin.z;
@@ -2332,7 +2332,7 @@ export class Game {
         const pivot = this.emplacementMeshes.get(nest.id)?.getObjectByName('gunPivot');
         if (pivot) pivot.rotation.y = nest.yaw - nest.baseYaw;
         const pitch = Math.max(-EMPLACEMENT_MAX_PITCH, Math.min(EMPLACEMENT_MAX_PITCH,
-          Math.atan2(enemy.y + 1.0 - (nest.position.y + 1.15), Math.max(0.1, dist))));
+          Math.atan2(enemy.y + 1.0 - (nest.position.y + EMPLACEMENT_GUN_HEIGHT), Math.max(0.1, dist))));
         const last = this.localEmplacementFireAt.get(nest.id);
         if (last === undefined || this.localTime - last >= spec.fireInterval) {
           this.localEmplacementFireAt.set(nest.id, this.localTime);
@@ -2483,7 +2483,7 @@ export class Game {
     const aim = emplacedShotDirection(emplacement.yaw, pitch, 0);
     const probeOrigin = new THREE.Vector3(
       emplacement.position.x + aim.x * 0.9,
-      emplacement.position.y + 1.2,
+      emplacement.position.y + EMPLACEMENT_GUN_HEIGHT,
       emplacement.position.z + aim.z * 0.9,
     );
     const probeDirection = new THREE.Vector3(aim.x, aim.y, aim.z);
@@ -2491,9 +2491,12 @@ export class Game {
     const direction = emplacedShotDirection(emplacement.yaw, pitch, emplacementMgSpread(engagement, spec.maxRange));
     const origin = {
       x: emplacement.position.x + direction.x * 0.9,
-      y: emplacement.position.y + 1.2,
+      y: emplacement.position.y + EMPLACEMENT_GUN_HEIGHT,
       z: emplacement.position.z + direction.z * 0.9,
     };
+    // The round's path starts on the gun line even though the flash hangs on
+    // the lower barrel model, so a 1-block wall in front is cleared.
+    const shotOrigin = new THREE.Vector3(origin.x, origin.y, origin.z);
     const muzzle = new THREE.Vector3(origin.x, origin.y, origin.z);
     // Hang the flash on the barrel the player can see, not on the nest centre.
     const gunMesh = this.emplacementMeshes.get(emplacement.id);
@@ -2503,7 +2506,7 @@ export class Game {
       muzzleMarker.getWorldPosition(muzzle);
     }
     const rayDir = new THREE.Vector3(direction.x, direction.y, direction.z);
-    const terrainHit = this.world.raycast(muzzle, rayDir, spec.maxRange);
+    const terrainHit = this.world.raycast(shotOrigin, rayDir, spec.maxRange);
     const maxDist = terrainHit ? terrainHit.distance : spec.maxRange;
 
     type NestTarget =
@@ -2662,6 +2665,9 @@ export class Game {
         emplacement.position.z + forward.z * fallback,
       );
     }
+    // The cannon model's barrel sits low on its carriage; the round leaves on
+    // the gun line instead, clearing a 1-block wall in front of the build.
+    if (!isMortar) position.y = emplacement.position.y + EMPLACEMENT_GUN_HEIGHT;
     const solved = isMortar && aim
       ? ballisticVelocity(position, aim, MORTAR_SHELL_SPEED, EMPLACEMENT_SHELL_GRAVITY, 'high')
       : null;
@@ -5851,7 +5857,7 @@ export class Game {
     const muzzleOffset = isMortar ? 1.0 : 1.6;
     const origin = {
       x: mounted.position.x + forward.x * muzzleOffset,
-      y: mounted.position.y + 1.2,
+      y: mounted.position.y + (isMortar ? 1.2 : EMPLACEMENT_GUN_HEIGHT),
       z: mounted.position.z + forward.z * muzzleOffset,
     };
     const pitch = Math.max(-EMPLACEMENT_MAX_PITCH, Math.min(EMPLACEMENT_MAX_PITCH, this.player.pitch));
@@ -9695,7 +9701,10 @@ export class Game {
         maxHp: this.player.maxHp,
         equipment: this.equipment,
         inventory: this.inventory + (this.gameMode === 'online' ? this.depositable : 0),
-        depositable: this.depositable,
+        // Offline the deposit key banks the whole carried stack, so the HUD
+        // count has to read the inventory; online it is the server's mined-only
+        // tally, which excludes free respawn blocks.
+        depositable: this.gameMode === 'online' ? this.depositable : this.inventory,
         workshopStock: this.workshops?.[this.playerTeam].stock ?? 0,
         workshopCapacity: this.workshops?.[this.playerTeam].capacity ?? 0,
         workshopIncomePerSecond: this.serverWorkshopIncome ?? WORKSHOP_TRICKLE_PER_SECOND,

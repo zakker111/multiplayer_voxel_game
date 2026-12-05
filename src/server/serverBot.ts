@@ -37,6 +37,7 @@ import {
   WORLD_SIZE,
   CHUNK_SIZE,
   EMPLACEMENT_MOUNT_REACH,
+  EMPLACEMENT_GUN_HEIGHT,
   emplacementSpec,
   EMPLACEMENTS,
   isWorkshopProtectedCell,
@@ -1493,7 +1494,7 @@ export class ServerBot extends ServerPlayer {
 
     // Aim from the nest's own muzzle at the target's torso. The server clamps
     // the yaw to the gun's arc and reads the pitch when the round leaves.
-    const origin = { x: seated.position.x, y: seated.position.y + 1.15, z: seated.position.z };
+    const origin = { x: seated.position.x, y: seated.position.y + EMPLACEMENT_GUN_HEIGHT, z: seated.position.z };
     const aim = { x: enemy.position.x, y: enemy.position.y + 1.0, z: enemy.position.z };
     const dx = aim.x - origin.x;
     const dz = aim.z - origin.z;
@@ -1521,7 +1522,7 @@ export class ServerBot extends ServerPlayer {
    *  are exactly the checks the shot itself would face, so the AI never holds a
    *  seat it cannot shoot from. */
   private gunCanBear(seat: BotGunSeat, enemy: BotTargetInfo, ctx: BotContext): boolean {
-    const origin = { x: seat.position.x, y: seat.position.y + 1.15, z: seat.position.z };
+    const origin = { x: seat.position.x, y: seat.position.y + EMPLACEMENT_GUN_HEIGHT, z: seat.position.z };
     const aim = { x: enemy.position.x, y: enemy.position.y + 1.0, z: enemy.position.z };
     const dx = aim.x - origin.x;
     const dz = aim.z - origin.z;

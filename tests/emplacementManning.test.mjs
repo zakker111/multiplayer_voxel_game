@@ -209,7 +209,7 @@ test('the nest reaches its long band past the old 90m cap', () => {
   // only thing that can end it early is the range cap.
   const pitch = 0.4;
   const dir = { x: 0, y: Math.sin(pitch), z: -Math.cos(pitch) };
-  const origin = { x: nest.position.x, y: nest.position.y + 1.15, z: nest.position.z - 0.9 };
+  const origin = { x: nest.position.x, y: nest.position.y + 1.5, z: nest.position.z - 0.9 };
   const range = 105;
   const red = join(game, 'red');
   red.player.position = {

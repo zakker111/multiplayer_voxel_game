@@ -67,7 +67,7 @@ const placeNest = (game, bot, spot) => {
 
 /** Pick a spot around the nest with a clear line of fire and the yaw to it. */
 const findShot = (game, gun) => {
-  const origin = { x: gun.position.x, y: gun.position.y + 1.15, z: gun.position.z };
+  const origin = { x: gun.position.x, y: gun.position.y + 1.5, z: gun.position.z };
   // Keep the target beyond the close-contact distance where the bot prefers
   // its rifle over walking to a nest.
   for (const radius of [12, 14, 16, 20]) {

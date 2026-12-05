@@ -59,15 +59,15 @@ const mulberry32 = (seed) => {
 };
 
 // A lane is only counted as open when every ray the burst itself can take is
-// clear: the server starts a nest round 0.9 m ahead at 1.15 m, while the Beta
-// client starts it at the barrel marker (2.08 m ahead, 1.23 m up), so both
-// origins are checked. Each origin is checked at torso and head height and at
-// both edges of the spread cone, and a terrain hit anywhere before the sample
-// point blocks the lane. The old check looked only along the centre line and
-// forgave a hit up to 0.6 m short of the target, so it counted lanes as clear
-// while the cone was eating a bank a few metres in front of the target.
+// clear: both the server and the client start a nest round 0.9 m ahead on the
+// shared gun line (1.5 m up), so both origins are checked. Each origin is
+// checked at torso and head height and at both edges of the spread cone, and a
+// terrain hit anywhere before the sample point blocks the lane. The old check
+// looked only along the centre line and forgave a hit up to 0.6 m short of the
+// target, so it counted lanes as clear while the cone was eating a bank a few
+// metres in front of the target.
 const LANE_CLEARANCE = 0.05;
-const LANE_ORIGINS = [{ forward: 0.9, up: 1.15 }, { forward: 2.08, up: 1.23 }];
+const LANE_ORIGINS = [{ forward: 0.9, up: 1.5 }, { forward: 2.08, up: 1.5 }];
 const laneOpen = (game, spot, target, yaw, range) => {
   const dir = { x: -Math.sin(yaw), z: -Math.cos(yaw) };
   const side = { x: -dir.z, z: dir.x };
@@ -456,7 +456,7 @@ test('the nest cone opens with the distance the burst has to cover', () => {
     target.player.isDead = false;
     gun.ammo = emplacementSpec('mgNest').ammo;
     game.emplacementFireAt.clear();
-    const pitch = Math.atan2(target.player.position.y + 1.0 - (gun.position.y + 1.15), range);
+    const pitch = Math.atan2(target.player.position.y + 1.0 - (gun.position.y + 1.5), range);
     gunner.player.rotation = { yaw: lane.yaw, pitch };
     // Measured from the aim line, whichever way the lane happens to run.
     const cosPitch = Math.cos(pitch);
@@ -526,7 +526,7 @@ test('an 88m burst still kills a 130 HP bot inside the 200-round belt', () => {
   gun.baseYaw = lane.yaw;
   gunner.player.rotation = {
     yaw: lane.yaw,
-    pitch: Math.atan2(lane.target.y + 1.0 - (gun.position.y + 1.15), 88),
+    pitch: Math.atan2(lane.target.y + 1.0 - (gun.position.y + 1.5), 88),
   };
 
   // Several seeded bursts: the same cone every run, sampled widely enough to
@@ -584,7 +584,7 @@ test('the cannon preview ring bursts on the jeep it draws the arc through', () =
   // trusting a torso-height ray.
   const previewFrom = (spot, yaw) => {
     const forward = { x: -Math.sin(yaw), z: -Math.cos(yaw) };
-    const origin = { x: spot.x + forward.x * 1.6, y: spot.y + 1.2, z: spot.z + forward.z * 1.6 };
+    const origin = { x: spot.x + forward.x * 1.6, y: spot.y + 1.5, z: spot.z + forward.z * 1.6 };
     const velocity = { x: forward.x * CANNON_SHELL_SPEED, y: 0, z: forward.z * CANNON_SHELL_SPEED };
     return shellArc(origin, velocity, {
       gravity: EMPLACEMENT_SHELL_GRAVITY,
@@ -636,10 +636,11 @@ test('the cannon preview ring bursts on the jeep it draws the arc through', () =
   jeep.position = { x: gun.position.x + forward.x * 12, y: gun.position.y, z: gun.position.z + forward.z * 12 };
 
   // Exactly what `updateShellPreview` draws for a cannon: muzzle 1.6 m ahead
-  // and 1.2 m up, flat look, shared speed, gravity and stop rule.
+  // and 1.5 m up on the gun line, flat look, shared speed, gravity and stop
+  // rule.
   const origin = {
     x: gun.position.x + forward.x * 1.6,
-    y: gun.position.y + 1.2,
+    y: gun.position.y + 1.5,
     z: gun.position.z + forward.z * 1.6,
   };
   const velocity = { x: forward.x * CANNON_SHELL_SPEED, y: 0, z: forward.z * CANNON_SHELL_SPEED };
@@ -867,5 +868,30 @@ test('cannon and mortar blasts damage players, vehicles, structures and voxels',
     assert.ok(jeep.wreck || jeep.hp < jeepSpec.maxHp, `${kind} hurts a vehicle`);
     assert.ok(structure.hp < nestSpec.maxHp, `${kind} hurts a structure`);
     assert.equal(game.world.isSolid(10, 30, 10), false, `${kind} breaks a voxel`);
+  }
+});
+
+test('cannon and nest rounds leave on the gun line, above a 1-block wall in front', () => {
+  for (const kind of ['mgNest', 'cannon']) {
+    const game = new ServerGame();
+    const { gun, gunner } = manGun(game, kind);
+    const forward = { x: -Math.sin(gun.yaw), z: -Math.cos(gun.yaw) };
+    // One block standing on the ground in the cell directly in front of the gun.
+    const wx = Math.round(gun.position.x + forward.x * 2);
+    const wz = Math.round(gun.position.z + forward.z * 2);
+    const wallY = Math.round(groundTop(game, wx, wz) - 0.5) + 1;
+    game.world.setVoxel(wx, wallY, wz, VOXEL_STONE, VOXEL_MAX_DURABILITY);
+    const wallTop = wallY + 0.5;
+
+    game.handleMessage(gunner.id, { type: 'fireEmplacement' });
+
+    const start = kind === 'cannon'
+      ? [...game.shells.values()][0]?.position
+      : gunner.frames.filter((f) => f.type === 'playerShot' && f.weapon === 'mgNest').at(-1)?.origin;
+    assert.ok(start, `${kind} fired`);
+    assert.ok(
+      start.y >= wallTop + 0.3,
+      `${kind} round starts above the 1-block wall (${start.y.toFixed(2)} vs top ${wallTop.toFixed(2)})`,
+    );
   }
 });

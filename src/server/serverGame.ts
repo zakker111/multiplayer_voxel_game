@@ -129,7 +129,7 @@ import {
   emplacementAmmoCap, emplacementDismantleRefund, EMPLACEMENT_DISMANTLE_SECONDS,
   EMPLACEMENT_DISMANTLE_HOLD_GRACE,
   emplacementTeamLimit, AMMO_CACHE_RADIUS, EMPLACEMENT_LABELS,
-  EMPLACEMENT_FIRE_INTERVAL, EMPLACEMENT_ROUND_DAMAGE, EMPLACEMENT_MAX_PITCH, emplacedShotDirection,
+  EMPLACEMENT_FIRE_INTERVAL, EMPLACEMENT_ROUND_DAMAGE, EMPLACEMENT_MAX_PITCH, EMPLACEMENT_GUN_HEIGHT, emplacedShotDirection,
   emplacementMgSpread, roundStrikesBody,
   EMPLACEMENT_SHELL_GRAVITY, CANNON_BLAST_RADIUS, CANNON_BLAST_DAMAGE, MORTAR_BLAST_RADIUS, MORTAR_BLAST_DAMAGE,
   type Footprint, type EmplacementSpec, type EmplacementSnapshot, type BlueprintSlots, type BlueprintCounts, type SpotContact,
@@ -1059,14 +1059,14 @@ export class ServerGame {
     const aim = emplacedShotDirection(yaw, pitch, 0);
     const probeOrigin = {
       x: emplacement.position.x + aim.x * 0.9,
-      y: emplacement.position.y + 1.15,
+      y: emplacement.position.y + EMPLACEMENT_GUN_HEIGHT,
       z: emplacement.position.z + aim.z * 0.9,
     };
     const engagement = this.nestEngagementRange(probeOrigin, aim, spec.maxRange, emplacement);
     const direction = emplacedShotDirection(yaw, pitch, emplacementMgSpread(engagement, spec.maxRange));
     const origin = {
       x: emplacement.position.x + direction.x * 0.9,
-      y: emplacement.position.y + 1.15,
+      y: emplacement.position.y + EMPLACEMENT_GUN_HEIGHT,
       z: emplacement.position.z + direction.z * 0.9,
     };
 
@@ -1190,11 +1190,13 @@ export class ServerGame {
     const speed = isMortar ? MORTAR_SHELL_SPEED : CANNON_SHELL_SPEED;
     const launchPitch = isMortar ? Math.max(pitch, Math.PI / 4) : pitch;
     const cosPitch = Math.cos(launchPitch);
-    // Start clear of the barrel so the shell cannot explode on its own nest.
+    // Start clear of the barrel so the shell cannot explode on its own nest,
+    // and from the gun line so a 1-block wall in front is cleared by the round
+    // instead of stopping it at the muzzle.
     const muzzle = isMortar ? 1.0 : 1.6;
     const position = {
       x: emplacement.position.x + forward.x * muzzle,
-      y: emplacement.position.y + 1.2,
+      y: emplacement.position.y + (isMortar ? 1.2 : EMPLACEMENT_GUN_HEIGHT),
       z: emplacement.position.z + forward.z * muzzle,
     };
     const solved = isMortar && aim
@@ -2283,7 +2285,7 @@ export class ServerGame {
         const dz = point.z - gun.position.z;
         const yaw = Math.atan2(-dx, -dz);
         const flat = Math.hypot(dx, dz) || 1;
-        const pitch = Math.atan2(point.y - (gun.position.y + 1.15), flat);
+        const pitch = Math.atan2(point.y - (gun.position.y + EMPLACEMENT_GUN_HEIGHT), flat);
         bot.rotation.yaw = yaw;
         bot.rotation.pitch = pitch;
         this.aimEmplacement(bot.id, yaw, pitch);

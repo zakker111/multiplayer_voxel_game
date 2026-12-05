@@ -466,6 +466,12 @@ export const EMPLACEMENTS: Record<EmplacementKind, EmplacementSpec> = {
   ammoCache: { kind: 'ammoCache', cost: 100, maxHp: 120, teamLimit: 2, halfWidth: 0.8, halfLength: 0.8, height: 1.0, arc: 0, fireInterval: 0, ammo: 0, minRange: 0, maxRange: 0 },
 };
 
+/** Height above the build's ground where cannon and MG nest rounds leave the
+ *  gun. The models are shorter, but firing from this line clears a 1-block wall
+ *  placed directly in front instead of bursting on its top face. Mortar rounds
+ *  keep their own lobbed origin. */
+export const EMPLACEMENT_GUN_HEIGHT = 1.5;
+
 /** Player-facing names for the builds. One table so the bench rows, the craft
  *  refusals and the HUD all name a build the same way. */
 export const EMPLACEMENT_LABELS: Record<EmplacementKind, string> = {
