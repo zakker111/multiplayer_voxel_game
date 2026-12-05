@@ -338,7 +338,7 @@ function App() {
     shellPacks: 0, shellGunNearby: false,
     jeepNearby: false, jeepDriving: false, jeepRiding: false, jeepHp: 0, jeepSpeed: 0,
     isDead: false, respawnTimer: 0, hitMarker: false, targetInfo: '',
-    message: '', messageTimer: 0, buildMode: false, buildValid: true,
+    message: '', buildMode: false, buildValid: true,
     blueKills: 0, redKills: 0, blueCaptures: 0, redCaptures: 0, isAiming: false,
     currentAmmo: 10, magazineSize: 10, ammoReserve: 0, ammoCost: 3, isReloading: false,
     playerCarryingFlag: false, flagCarrierName: '',
@@ -2117,7 +2117,7 @@ function App() {
           )}
 
           {/* Message */}
-          {gameState.message && gameState.messageTimer > 0 && (
+          {gameState.message && (
             <div className="absolute top-1/3 left-1/2 -translate-x-1/2 z-10 pointer-events-none">
               <div className="bg-gray-900/80 backdrop-blur-sm rounded-xl px-6 py-3 border border-gray-700">
                 <p className="text-white font-medium text-center">{gameState.message}</p>

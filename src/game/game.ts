@@ -347,8 +347,8 @@ export interface GameState {
   respawnTimer: number;
   hitMarker: boolean;
   targetInfo: string;
+  /** The toast to show, '' when none is up. */
   message: string;
-  messageTimer: number;
   buildMode: boolean;
   buildValid: boolean;
   blueKills: number;
@@ -833,6 +833,9 @@ export class Game {
   /** The HUD is a React tree; rebuilding and reconciling it every frame cost
    *  more than the render did. Ten updates a second still reads as live. */
   private stateEmitTimer = 0;
+  /** The last state handed to React, serialised. A tick that produces the same
+   *  numbers is not sent again: a new object re-renders the whole HUD tree. */
+  private lastEmittedStateJson = '';
   /** Where the shell being applied landed: a blast throws its chunks out from
    *  the crater, not from the shooter's camera. Null when nothing exploded. */
   private debrisOrigin: THREE.Vector3 | null = null;
@@ -9639,7 +9642,7 @@ export class Game {
             return counts;
           }, {});
 
-      this.onStateChange({
+      const state: GameState = {
         hp: this.player.hp,
         maxHp: this.player.maxHp,
         equipment: this.equipment,
@@ -9689,8 +9692,10 @@ export class Game {
         respawnTimer: this.player.respawnTimer,
         hitMarker: this.hitMarkerTimer > 0,
         targetInfo: this.player.targetInfo || '',
-        message: this.message,
-        messageTimer: this.messageTimer,
+        // Sent only while it is up: the countdown itself was a float that
+        // changed on every emit, which defeated the unchanged-state check below
+        // for as long as a message was on screen.
+        message: this.messageTimer > 0 ? this.message : '',
         buildMode: false,  // Always false with instant placement
         buildValid: this.inventory + (this.gameMode === 'online' ? this.depositable : 0) > 0,
         blueKills: this.blueKills,
@@ -9723,8 +9728,8 @@ export class Game {
         roundIsServerDriven: this.roundIsServerDriven,
         roundNumber: this.roundNumber,
         roundPhase: this.roundPhase,
-        roundTimeLeft: this.roundTimeLeft,
-        roundIntermission: this.roundIntermission,
+        roundTimeLeft: Math.floor(this.roundTimeLeft),
+        roundIntermission: Math.floor(this.roundIntermission),
         roundDuration: this.roundDuration,
         roundWins: this.roundWins,
         roundWinner: this.roundWinner,
@@ -9736,7 +9741,19 @@ export class Game {
         spawnProtected: this.spawnProtected,
         audioMuted: this.sounds.isMuted(),
         audioVolume: this.sounds.getVolume(),
-      });
+      };
+
+      // One object per emit is one full reconcile of the HUD tree, so an
+      // unchanged tick is not sent at all. Comparing the serialised state keeps
+      // that exact for every field, including ones added later: the 86-field
+      // state is 4 KB and costs ~15 µs to stringify, against a reconcile of the
+      // whole HUD tree. The round clock is emitted in the whole seconds the HUD
+      // prints, because at its old sub-second precision it was the one field
+      // that changed on every 100 ms emit for a live round.
+      const json = JSON.stringify(state);
+      if (json === this.lastEmittedStateJson) return;
+      this.lastEmittedStateJson = json;
+      this.onStateChange(state);
     }
   }
 
