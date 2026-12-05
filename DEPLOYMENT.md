@@ -491,7 +491,7 @@ curl https://<your-url>.onrender.com/api/status
   "serverTime": 1795174981254,
   "connectedPlayers": 0,
   "tickRate": 20,
-  "version": "2.1.6",
+  "version": "2.2.0",
   "roster": { "red": 12, "blue": 12, "total": 24, "humans": 0, "bots": 24 },
   "maxPlayers": 12,
   "private": false,
