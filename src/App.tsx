@@ -1433,10 +1433,17 @@ function App() {
               </div>
             </div>
           )}
-          {/* Scoreboard - only in multiplayer */}
+          {/* Scoreboard - only in multiplayer. It sits below the top-left
+              toolbar row: at top-4 the volume control and the DEV MODE badge
+              overlapped the score card and clipped its team labels. */}
           {fieldSystems && (
-            <div className="absolute top-4 left-1/2 -translate-x-1/2 z-10">
+            <div className="absolute top-16 left-1/2 -translate-x-1/2 z-10">
               <div className="flex flex-col items-center gap-2">
+                {gameMode === 'dev' && (
+                  <div className="bg-emerald-900/80 rounded-xl px-4 py-1 border-2 border-emerald-600 shadow">
+                    <span className="text-emerald-200 font-bold text-xs">🧪 DEV MODE — 15v15 BOTS</span>
+                  </div>
+                )}
                 {/* Round clock: server-driven only (offline modes have no rounds) */}
                 {gameState.roundIsServerDriven && (
                   <div
@@ -1573,18 +1580,10 @@ function App() {
             </div>
           )}
           
-          {/* Dev Mode indicator */}
-          {gameMode === 'dev' && (
-            <div className="absolute top-4 left-1/2 -translate-x-1/2 z-10">
-              <div className="bg-emerald-900/80 rounded-xl px-6 py-2 border-2 border-emerald-600">
-                <span className="text-emerald-200 font-bold text-sm">🧪 DEV MODE — 15v15 BOTS</span>
-              </div>
-            </div>
-          )}
-
-          {/* Singleplayer mode indicator */}
+          {/* Singleplayer mode indicator (no scoreboard in this mode, so it
+              keeps its own row and clears the top-left toolbar) */}
           {gameMode === 'singleplayer' && (
-            <div className="absolute top-4 left-1/2 -translate-x-1/2 z-10">
+            <div className="absolute top-16 left-1/2 -translate-x-1/2 z-10">
               <div className="bg-blue-900/80 rounded-xl px-6 py-2 border-2 border-blue-600">
                 <span className="text-blue-200 font-bold text-sm">🧪 SINGLEPLAYER MODE</span>
               </div>
@@ -1827,7 +1826,7 @@ function App() {
               )}
 
               {fieldSystems && gameState.manningEmplacement && (
-                <div className="absolute bottom-28 left-1/2 -translate-x-1/2 z-20 bg-gray-900/90 border border-sky-500/50 rounded-xl px-4 py-2 text-sm text-white text-center">
+                <div className="absolute bottom-28 left-1/2 -translate-x-1/2 z-20 max-w-lg bg-gray-900/90 border border-sky-500/50 rounded-xl px-4 py-2 text-sm text-white text-center">
                   {(gameState.manningKind ? EMPLACEMENT_LABELS[gameState.manningKind] : 'GUN').toUpperCase()} · {gameState.manningAmmo ?? 0} rounds ·{' '}
                   {gameState.manningKind === 'mortar'
                     ? 'aim the landing ring, click to fire · right-click zoom · F to step out'
@@ -1846,7 +1845,7 @@ function App() {
               )}
 
               {fieldSystems && !gameState.manningEmplacement && gameState.emplacementNearby && (
-                <div className="absolute bottom-28 left-1/2 -translate-x-1/2 z-20 bg-gray-900/90 border border-sky-500/50 rounded-xl px-4 py-2 text-sm text-white text-center">
+                <div className="absolute bottom-28 left-1/2 -translate-x-1/2 z-20 max-w-lg bg-gray-900/90 border border-sky-500/50 rounded-xl px-4 py-2 text-sm text-white text-center">
                   Press F to man the gun
                   {gameState.shellGunNearby ? ` · R loads a shell pack (${SHELL_PACK_COST} blocks)` : ''}
                 </div>
@@ -1904,7 +1903,7 @@ function App() {
                 && gameState.depositable > 0 && (
                 <div className="absolute bottom-[19rem] left-1/2 -translate-x-1/2 z-20 bg-gray-900/95 border border-amber-400/70 rounded-xl px-4 py-2 text-sm text-white text-center shadow-lg">
                   🏭 WORKSHOP · {gameState.workshopStock >= gameState.workshopCapacity
-                    ? 'team stock is full — spend blocks before depositing'
+                    ? 'Workshop full — spend team stock before depositing'
                     : <>Press <b>E</b> to deposit <b>{gameState.depositable}</b> mined block{gameState.depositable === 1 ? '' : 's'}</>}
                 </div>
               )}
