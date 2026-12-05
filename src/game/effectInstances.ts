@@ -28,6 +28,48 @@ import * as THREE from 'three';
 /** One slot limit per family. A burst cap keeps the live list bounded anyway. */
 export const MAX_EFFECT_INSTANCES = 512;
 
+/**
+ * Live-particle caps for the two families that grow fastest in a firefight.
+ *
+ * A burst spawns effects faster than they expire, so the tracer list and the
+ * sparks held inside each muzzle flash would otherwise grow with the shot rate:
+ * 163 spark bits were alive in one measured snapshot. Past the cap the oldest
+ * part of the effect is dropped instead of the frame budget, which nothing at
+ * normal range can see.
+ *
+ * The policy lives here rather than in `game.ts` so `measure:client` can run the
+ * real functions headlessly (`measureSustainedFire`) and a regression in the cap
+ * fails a test instead of quietly costing frames.
+ */
+export const MAX_LIVE_TRACERS = 96;
+export const MAX_LIVE_SPARKS = 64;
+
+/** Append `item`, retiring the oldest entry first when the list is at `cap`. */
+export function pushRetiringOldest<T>(list: T[], item: T, cap: number): void {
+  while (list.length >= cap) list.shift();
+  list.push(item);
+}
+
+/**
+ * Hold the sparks carried by `flashes` at `cap` in total. Sparks live inside
+ * their flash, so the oldest flashes give ups theirs first and the burst that
+ * just fired is drawn whole.
+ */
+export function trimSparksToCap(
+  flashes: ReadonlyArray<{ sparks: unknown[] }>,
+  cap: number = MAX_LIVE_SPARKS,
+): void {
+  let total = 0;
+  for (const flash of flashes) total += flash.sparks.length;
+  for (const flash of flashes) {
+    if (total <= cap) break;
+    const drop = Math.min(flash.sparks.length, total - cap);
+    if (drop <= 0) continue;
+    flash.sparks.splice(0, drop);
+    total -= drop;
+  }
+}
+
 /** Plain +Z: the axis `lookAt` aims, and the long axis of a tracer. */
 export const EFFECT_FORWARD = new THREE.Vector3(0, 0, 1);
 export const EFFECT_ONE = new THREE.Vector3(1, 1, 1);

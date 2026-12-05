@@ -25,7 +25,8 @@ import {
 } from '../../src/game/bodyParts';
 import { createBotRig } from '../../src/game/botRig';
 import {
-  EFFECT_FAMILIES, EFFECT_NO_ROTATION, EFFECT_ONE, EffectWriter, createEffectBatch,
+  EFFECT_FAMILIES, EFFECT_NO_ROTATION, EFFECT_ONE, EffectWriter, MAX_LIVE_SPARKS, MAX_LIVE_TRACERS,
+  createEffectBatch, pushRetiringOldest, trimSparksToCap,
   type EffectFamily,
 } from '../../src/game/effectInstances';
 
@@ -389,6 +390,79 @@ export function measureEffectScene(options: EffectPerfOptions = {}): EffectPerfR
   };
 }
 
-// The batch primitives, so tests can pin the per-instance alpha and the
-// one-material-per-family rule directly instead of only through the counts.
-export { EFFECT_FAMILIES, EffectWriter, createEffectBatch } from '../../src/game/effectInstances';
+/**
+ * Sustained fire through the real live-effect budget: shots arrive faster than
+ * their effects expire, so the tracer list and the sparks held inside flashes
+ * must stay at their caps instead of growing with the shot rate.
+ *
+ * Nothing here is re-implemented: it calls the same `pushRetiringOldest` and
+ * `trimSparksToCap` that `createBulletTracer` and `createMuzzleFlash` call, with
+ * the lives the game gives them (a muzzle flash lives 70 ms, a tracer covers its
+ * 350 m at 280 m/s). The peaks are what a regression moves: they should sit on
+ * the caps no matter how long the fire lasts.
+ */
+export function measureSustainedFire(options: {
+  frames?: number;
+  shotsPerFrame?: number;
+  sparksPerShot?: number;
+  flashFrames?: number;
+  tracerFrames?: number;
+} = {}): {
+  shots: number;
+  frames: number;
+  tracers: { cap: number; peak: number; final: number };
+  sparks: { cap: number; peak: number; final: number; oldestFlash: number; newestFlash: number };
+} {
+  const frames = options.frames ?? 600;
+  const shotsPerFrame = options.shotsPerFrame ?? 4;
+  const sparksPerShot = options.sparksPerShot ?? 6;
+  // 70 ms at 60 Hz, as in `game.ts` (MUZZLE_FLASH_SECONDS).
+  const flashFrames = options.flashFrames ?? Math.round(0.07 * 60);
+  // 350 m at 280 m/s, the tracer's default range and speed.
+  const tracerFrames = options.tracerFrames ?? Math.round((350 / 280) * 60);
+
+  type Tracer = { fired: number; bornFrame: number };
+  type Flash = { bornFrame: number; sparks: Array<{ fired: number }> };
+
+  const tracers: Tracer[] = [];
+  const flashes: Flash[] = [];
+  let fired = 0;
+  let tracerPeak = 0;
+  let sparkPeak = 0;
+  const liveSparks = (): number => flashes.reduce((total, flash) => total + flash.sparks.length, 0);
+
+  for (let frame = 0; frame < frames; frame++) {
+    // What the game's step loop retires: a flash when its 70 ms are up, a
+    // tracer when it has reached its target.
+    while (flashes.length > 0 && frame - flashes[0].bornFrame >= flashFrames) flashes.shift();
+    while (tracers.length > 0 && frame - tracers[0].bornFrame >= tracerFrames) tracers.shift();
+
+    for (let shot = 0; shot < shotsPerFrame; shot++) {
+      fired++;
+      pushRetiringOldest(tracers, { fired, bornFrame: frame }, MAX_LIVE_TRACERS);
+      flashes.push({ bornFrame: frame, sparks: Array.from({ length: sparksPerShot }, () => ({ fired })) });
+      trimSparksToCap(flashes);
+    }
+
+    tracerPeak = Math.max(tracerPeak, tracers.length);
+    sparkPeak = Math.max(sparkPeak, liveSparks());
+  }
+
+  return {
+    shots: fired,
+    frames,
+    tracers: { cap: MAX_LIVE_TRACERS, peak: tracerPeak, final: tracers.length },
+    sparks: {
+      cap: MAX_LIVE_SPARKS,
+      peak: sparkPeak,
+      final: liveSparks(),
+      oldestFlash: flashes[0]?.sparks.length ?? 0,
+      newestFlash: flashes[flashes.length - 1]?.sparks.length ?? 0,
+    },
+  };
+}
+
+// The batch primitives, so tests can pin the per-instance alpha, the
+// one-material-per-family rule and the live-effect caps directly instead of only
+// through the counts.
+export { EFFECT_FAMILIES, MAX_LIVE_SPARKS, MAX_LIVE_TRACERS, EffectWriter, createEffectBatch } from '../../src/game/effectInstances';

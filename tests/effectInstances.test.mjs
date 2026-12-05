@@ -6,7 +6,8 @@ import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
 const {
-  measureEffectScene, createEffectBatch, EffectWriter, EFFECT_FAMILIES,
+  measureEffectScene, measureSustainedFire, createEffectBatch, EffectWriter, EFFECT_FAMILIES,
+  MAX_LIVE_TRACERS, MAX_LIVE_SPARKS,
 } = require('../dist/tests/clientPerf.cjs');
 const THREE = require('three');
 
@@ -46,6 +47,30 @@ test('each instance carries its own colour and alpha on the shared material', ()
   assert.equal(typeof material.customProgramCacheKey, 'function');
   assert.equal(material.customProgramCacheKey(), 'voxel-instanced-opacity',
     'every family shares one program');
+});
+
+// Sustained fire is the case the caps exist for: shots arrive faster than their
+// effects expire, so the live lists must stop at their caps rather than grow with
+// the shot rate. The harness runs the real push/trim functions the game calls.
+test('sustained fire holds the tracer and spark lists at their caps', () => {
+  const fire = measureSustainedFire({ frames: 600, shotsPerFrame: 4, sparksPerShot: 6 });
+
+  assert.equal(MAX_LIVE_TRACERS, 96, 'the tracer cap is 96');
+  assert.equal(MAX_LIVE_SPARKS, 64, 'the spark cap is 64');
+  assert.ok(fire.shots > MAX_LIVE_TRACERS * 10,
+    `expected sustained fire, got only ${fire.shots} shots`);
+  assert.equal(fire.tracers.peak, MAX_LIVE_TRACERS,
+    `the tracer list peaked at ${fire.tracers.peak}, not its ${MAX_LIVE_TRACERS} cap`);
+  assert.equal(fire.tracers.final, MAX_LIVE_TRACERS,
+    `the tracer list is ${fire.tracers.final} while the fire continues`);
+  assert.equal(fire.sparks.peak, MAX_LIVE_SPARKS,
+    `the spark list peaked at ${fire.sparks.peak}, not its ${MAX_LIVE_SPARKS} cap`);
+  assert.ok(fire.sparks.final <= MAX_LIVE_SPARKS,
+    `the spark list ended at ${fire.sparks.final}`);
+  // Oldest first: the burst that just fired is drawn whole, the oldest has given
+  // up all of its sparks.
+  assert.equal(fire.sparks.newestFlash, 6, 'the newest burst keeps its sparks');
+  assert.equal(fire.sparks.oldestFlash, 0, 'the oldest burst gives its sparks up first');
 });
 
 test('a batch with nothing live draws nothing', () => {

@@ -6,7 +6,7 @@ import { RagdollSystem } from './ragdoll';
 import { createBotRig } from './botRig';
 import { INSTANCE_COLOR_KEY, INSTANCE_EMISSIVE_KEY, MAX_BOT_PART_INSTANCES, MAX_PROP_PART_INSTANCES, bakePartSources, collectPartEntries, createPartBatch, type PartBatch, type PartSource } from './bodyParts';
 import { NameTagBatch, type NameTagHandle } from './nameTags';
-import { EFFECT_FAMILIES, EFFECT_FORWARD, EFFECT_NO_ROTATION, EFFECT_ONE, EffectWriter, createEffectBatch, type EffectFamily } from './effectInstances';
+import { EFFECT_FAMILIES, EFFECT_FORWARD, EFFECT_NO_ROTATION, EFFECT_ONE, EffectWriter, MAX_LIVE_TRACERS, createEffectBatch, pushRetiringOldest, trimSparksToCap, type EffectFamily } from './effectInstances';
 import { Player } from './player';
 import { vehicleClear, vehicleExitSpot, vehicleGround, vehicleRectsOverlap, type ClearanceBodies } from '../shared/vehiclePhysics';
 import { SoundManager } from './sounds';
@@ -94,6 +94,10 @@ const KILLFEED_SECONDS = 8;
 const MUZZLE_FLASH_SECONDS = 0.07;
 const MUZZLE_LIGHT_INTENSITY = 5;
 const MAX_MUZZLE_FLASHES = 32;
+/** Landing bursts alive at once; the oldest is retired to make room. The
+ *  per-family caps for tracers and sparks live in `effectInstances.ts`, where
+ *  the client render probe asserts them (`measureSustainedFire`). */
+const MAX_IMPACT_BURSTS = 60;
 /** Hit feedback on a build. At the old 180 ms/0.6 peak the glow spent most of
  *  its life near white and flattened the nest into a silhouette, so it now
  *  peaks lower and clears sooner while staying unmistakable at night. */
@@ -7140,7 +7144,7 @@ export class Game {
 
     this.impactBursts.push({ position: centre, surface, ringQuaternion, chips, life: 0, maxLife: 1.0 });
     // A long firefight must not grow the effect list without bound.
-    if (this.impactBursts.length > 60) this.impactBursts.shift();
+    while (this.impactBursts.length > MAX_IMPACT_BURSTS) this.impactBursts.shift();
   }
 
   /** One writer per family, created the first time that family draws: an idle
@@ -7290,6 +7294,7 @@ export class Game {
       life: 0,
       maxLife: MUZZLE_FLASH_SECONDS,
     });
+    trimSparksToCap(this.muzzleFlashes);
   }
 
   private createBulletTracer(origin: THREE.Vector3, direction: THREE.Vector3, maxDistance: number = 350, speed: number = 280): void {
@@ -7303,7 +7308,9 @@ export class Game {
     const velocity = direction.clone().multiplyScalar(speed);
     const maxLife = clampedDist / speed;
 
-    this.bulletTracers.push({
+    // Tracers outlive the shot that made them, so a sustained firefight can
+    // have more in the air than the frame should pay for; the oldest goes.
+    pushRetiringOldest(this.bulletTracers, {
       position: origin.clone(),
       quaternion,
       velocity,
@@ -7313,7 +7320,7 @@ export class Game {
       hasImpacted: false,
       targetDistance: maxDistance,
       startPos: origin.clone()
-    });
+    }, MAX_LIVE_TRACERS);
   }
 
     private createBulletShell(origin: THREE.Vector3, direction: THREE.Vector3, isBot: boolean = false, botRight?: THREE.Vector3): void {
