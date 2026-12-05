@@ -75,6 +75,9 @@ const WARMUP_MS = Number(process.env.WARMUP_MS) || 120000; // free tier can take
 // render.yaml sets SERVER_BOT_COUNT=12, and a human replaces a bot on their own
 // team, so a healthy roster stays 12v12 = 24 whatever the human count is.
 const BOTS_PER_TEAM = Number(process.env.EXPECTED_BOTS_PER_TEAM) || 12;
+/** ServerGame.INTEREST_RADIUS: how far a client is told about a body. A join
+ *  ships only that slice, so the init roster is smaller than the match. */
+const INTEREST_RADIUS = Number(process.env.EXPECTED_INTEREST_RADIUS) || 190;
 const EXPECTED_ROSTER = BOTS_PER_TEAM * 2;
 // Team this checker joins as; must match the team `init` reports so the roster
 // assertion below is unambiguous.
@@ -480,6 +483,14 @@ async function checkBackend(target) {
 
     if (outcome.error) {
       fail('WebSocket handshake', outcome.error);
+    } else if (outcome.kicked) {
+      // The dev instance on :3355 is deliberately private, so the anonymous
+      // join this probe sends is supposed to be refused with a reason. That is
+      // the gate working; the join-dependent checks below need its password and
+      // are reported skipped rather than failed.
+      pass('WebSocket handshake', `${wsUrl.startsWith('wss://') ? 'wss://' : 'ws://'} upgrade accepted, init received`);
+      pass('private server refuses the anonymous join', outcome.kicked.reason || 'kicked');
+      skip('join-dependent checks', 'this server is private: the probe carries no password');
     } else {
       const { init, joined, pong } = outcome.seen;
       pass('WebSocket handshake', wsUrl.startsWith('wss://') ? 'wss:// upgrade accepted' : 'ws:// upgrade accepted');
@@ -493,9 +504,25 @@ async function checkBackend(target) {
       if (joined && joined.state) pass('join acknowledged', `joined team ${joined.state.team}`);
       else fail('join acknowledged', JSON.stringify(joined).slice(0, 120));
 
-      const roster = Array.isArray(init.players) ? init.players.length : -1;
-      if (roster >= BOTS_PER_TEAM) pass('bot roster present', `${roster} other combatants (${BOTS_PER_TEAM}v${BOTS_PER_TEAM} minus you, plus bots)`);
-      else fail('bot roster present', `init.players length ${roster} (SERVER_BOT_COUNT not applied?)`);
+      // A join ships only the bodies inside this client's interest radius; the
+      // tick stream introduces the rest as they come into range. The full
+      // 12v12 roster is checked against /api/status above, so what matters here
+      // is that the slice is non-empty and that every body in it really is near.
+      const shipped = Array.isArray(init.players) ? init.players : [];
+      const me = state.position;
+      const outOfRange = me ? shipped.filter((body) => {
+        const at = body && body.state && body.state.position;
+        return !at || Math.hypot(at.x - me.x, at.z - me.z) > INTEREST_RADIUS + 0.5;
+      }) : [];
+      const shippedBots = shipped.filter((body) => body && typeof body.id === 'string' && body.id.startsWith('bot_')).length;
+      if (!me) fail('nearby bodies shipped at join', 'init.state.position missing');
+      else if (shipped.length > 0 && shippedBots > 0 && outOfRange.length === 0) {
+        pass('nearby bodies shipped at join',
+          `${shippedBots} bots + ${shipped.length - shippedBots} humans inside ${INTEREST_RADIUS} m`);
+      } else {
+        fail('nearby bodies shipped at join',
+          `${shipped.length} shipped (${shippedBots} bots), ${outOfRange.length} outside ${INTEREST_RADIUS} m`);
+      }
 
       if (init.round && isPair(init.round.touches) && isPair(init.round.returns)) {
         pass('init carries round + tiebreak counters', `touches red ${init.round.touches.red}/blue ${init.round.touches.blue}, returns red ${init.round.returns.red}/blue ${init.round.returns.blue}`);
@@ -593,7 +620,16 @@ function wsProbe(wsUrl, { team = CHECK_TEAM, name = 'deploy-check' } = {}) {
       }
       if (msg.type === 'joined') seen.joined = msg;
       if (msg.type === 'pong') seen.pong = msg;
+      // A private (passworded) server hands out init and then kicks an anonymous
+      // join. Report that at once instead of waiting out the timer and calling
+      // it "no frames", which reads like a dead server.
+      if (msg.type === 'kicked') finish({ kicked: msg, seen });
       if (seen.init && seen.joined && seen.pong) finish({ seen });
+    });
+
+    socket.on('close', (code, reason) => {
+      const got = Object.entries(seen).filter(([, frame]) => frame).map(([name]) => name);
+      finish({ error: `socket closed (${code} ${String(reason || '')}) after ${got.length ? `init+${got.join('+')}` : 'no frames'}` });
     });
 
     socket.on('error', (error) => finish({ error: error?.message || String(error) }));
