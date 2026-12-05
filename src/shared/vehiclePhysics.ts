@@ -20,6 +20,51 @@ export interface VehicleBody {
   yaw: number;
 }
 
+/** The box a round has to cross to count as a body hit. */
+export interface VehicleExtent {
+  halfWidth: number;
+  halfLength: number;
+  height: number;
+}
+
+/**
+ * Distance along a normalized ray to the near face of a vehicle's rotated box,
+ * or null when the ray misses it or the box is past `maxDistance`.
+ *
+ * One implementation for both sides: the server's `hitJeep` and the offline
+ * Beta's small-arms hit test call this, so a round that stops on an online jeep
+ * stops on the offline one at the same point (and a jeep behind the shooter is
+ * never hit).
+ */
+export function rayVehicleDistance(
+  origin: Position,
+  direction: Position,
+  vehicle: { position: Position; yaw: number },
+  extent: VehicleExtent,
+  maxDistance: number,
+): number | null {
+  const cos = Math.cos(vehicle.yaw), sin = Math.sin(vehicle.yaw);
+  const dx = origin.x - vehicle.position.x, dz = origin.z - vehicle.position.z;
+  const localX = cos * dx - sin * dz, localZ = sin * dx + cos * dz;
+  const localDirX = cos * direction.x - sin * direction.z, localDirZ = sin * direction.x + cos * direction.z;
+  let near = 0, far = maxDistance;
+  const slabs = [
+    [localX, localDirX, -extent.halfWidth, extent.halfWidth],
+    [origin.y, direction.y, vehicle.position.y, vehicle.position.y + extent.height],
+    [localZ, localDirZ, -extent.halfLength, extent.halfLength],
+  ] as const;
+  for (const [o, d, low, high] of slabs) {
+    if (Math.abs(d) < 1e-8) {
+      if (o < low || o > high) return null;
+      continue;
+    }
+    const a = (low - o) / d, b = (high - o) / d;
+    near = Math.max(near, Math.min(a, b));
+    far = Math.min(far, Math.max(a, b));
+  }
+  return near <= far && near <= maxDistance ? near : null;
+}
+
 /** An infantry body taking part in a clearance test. */
 export interface InfantryBody {
   id: string;

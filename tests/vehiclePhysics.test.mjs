@@ -7,6 +7,7 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const {
   vehicleGround, vehicleClear, vehicleExitSpot, vehicleRectsOverlap, projectVehicle, projectedRectsOverlap,
+  rayVehicleDistance,
 } = require('../dist/tests/vehiclePhysics.cjs');
 
 const JEEP = { halfWidth: 1.3, halfLength: 2, height: 2 };
@@ -19,6 +20,31 @@ function terrain(top, cells = []) {
 
 const at = (x, y, z) => ({ x, y, z });
 const jeep = (x = 0, z = 0, y = 0.5, yaw = 0) => ({ id: 'jeep-1', kind: 'jeep', position: at(x, y, z), yaw });
+
+/* ---------- rounds vs bodywork ---------- */
+
+// The shot ray starts at the shooter and points away: a jeep in front of it is
+// a hit, one behind it is not. The sign of that origin was the bug this test
+// pins — the offline test used to be built from jeep-to-camera.
+test('a round hits the jeep it is aimed at, not the one behind it', () => {
+  const ahead = rayVehicleDistance(at(0, 1, 10), at(0, 0, -1), jeep(), JEEP, 100);
+  assert.ok(Math.abs(ahead - 8) < 1e-9, `expected 8 m to the near face, got ${ahead}`);
+  assert.equal(rayVehicleDistance(at(0, 1, -10), at(0, 0, -1), jeep(), JEEP, 100), null,
+    'a jeep behind the shooter is not in the ray');
+});
+
+test('the slab test respects the body sides, the roof and the range', () => {
+  assert.equal(rayVehicleDistance(at(0, 1, 10), at(0, 0, -1), jeep(), JEEP, 5), null,
+    'a jeep past maxDistance is not hit');
+  assert.equal(rayVehicleDistance(at(0, 5, 10), at(0, 0, -1), jeep(), JEEP, 100), null,
+    'a round passing over the roof misses');
+  assert.equal(rayVehicleDistance(at(0, 2.4, 10), at(0, 0, -1), jeep(), JEEP, 100) !== null, true,
+    'a round at roof height still meets the body');
+  assert.equal(rayVehicleDistance(at(10, 1, 0), at(0, 0, -1), jeep(), JEEP, 100), null,
+    'a jeep beside the lane is missed lengthwise');
+  const turned = rayVehicleDistance(at(10, 1, 0), at(-1, 0, 0), jeep(0, 0, 0.5, Math.PI / 2), JEEP, 100);
+  assert.ok(Math.abs(turned - 8) < 1e-9, `a yawed jeep is hit on its long side (got ${turned})`);
+});
 
 /* ---------- ground ---------- */
 

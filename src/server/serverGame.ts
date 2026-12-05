@@ -134,7 +134,7 @@ import {
   EMPLACEMENT_SHELL_GRAVITY, CANNON_BLAST_RADIUS, CANNON_BLAST_DAMAGE, MORTAR_BLAST_RADIUS, MORTAR_BLAST_DAMAGE,
   type Footprint, type EmplacementSpec, type EmplacementSnapshot, type BlueprintSlots, type BlueprintCounts, type SpotContact,
 } from '../shared/types';
-import { surfaceGround, vehicleClear, vehicleExitSpot, vehicleGround, vehicleRectsOverlap } from '../shared/vehiclePhysics';
+import { rayVehicleDistance, surfaceGround, vehicleClear, vehicleExitSpot, vehicleGround, vehicleRectsOverlap } from '../shared/vehiclePhysics';
 import { CANNON_SHELL_SPEED, MORTAR_SHELL_SPEED, SHELL_IMPACT_SAMPLE, ballisticVelocity, blastBuildHits, blastDistance, blastFalloff, blastVoxelHits, mortarImpactPoint, shellStopsAt, type ShellObstacle } from '../shared/ballistics';
 
 export interface GameConnection {
@@ -1674,18 +1674,10 @@ export class ServerGame {
     let best: { jeep: ServerJeep; distance: number } | null = null;
     for (const jeep of this.jeeps.values()) {
       if (jeep.wreck || jeep.team === team) continue;
-      let near = 0, far = maxDist;
-      const dx = origin.x - jeep.position.x, dz = origin.z - jeep.position.z;
-      const cos = Math.cos(jeep.yaw), sin = Math.sin(jeep.yaw);
-      const localX = cos * dx - sin * dz, localZ = sin * dx + cos * dz;
-      const localDirX = cos * direction.x - sin * direction.z, localDirZ = sin * direction.x + cos * direction.z;
-      const spec = vehicleSpec(jeep.kind);
-      for (const [o, d, low, high] of [[localX, localDirX, -spec.halfWidth, spec.halfWidth], [origin.y, direction.y, jeep.position.y, jeep.position.y + spec.height], [localZ, localDirZ, -spec.halfLength, spec.halfLength]]) {
-        if (Math.abs(d) < 1e-8) { if (o < low || o > high) { far = -1; break; } continue; }
-        const a = (low - o) / d, b = (high - o) / d;
-        near = Math.max(near, Math.min(a, b)); far = Math.min(far, Math.max(a, b));
-      }
-      if (near <= far && near <= maxDist && (!best || near < best.distance)) best = { jeep, distance: near };
+      // The offline Beta runs the same shared slab test, so the two sides
+      // cannot disagree about what bodywork stops a round.
+      const near = rayVehicleDistance(origin, direction, jeep, vehicleSpec(jeep.kind), maxDist);
+      if (near !== null && (!best || near < best.distance)) best = { jeep, distance: near };
     }
     return best;
   }

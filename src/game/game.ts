@@ -9,7 +9,7 @@ import { NameTagBatch, type NameTagHandle } from './nameTags';
 import { frameProfile } from './frameProfile';
 import { EFFECT_FAMILIES, EFFECT_FORWARD, EFFECT_NO_ROTATION, EFFECT_ONE, EffectWriter, MAX_LIVE_TRACERS, createEffectBatch, pushRetiringOldest, trimSparksToCap, type EffectFamily } from './effectInstances';
 import { Player } from './player';
-import { vehicleClear, vehicleExitSpot, vehicleGround, vehicleRectsOverlap, type ClearanceBodies } from '../shared/vehiclePhysics';
+import { rayVehicleDistance, vehicleClear, vehicleExitSpot, vehicleGround, vehicleRectsOverlap, type ClearanceBodies } from '../shared/vehiclePhysics';
 import { SoundManager } from './sounds';
 import { NetworkClient } from './networkClient';
 import { spotPostCoverage, type SpotPostCoverage } from '../shared/spotting';
@@ -6718,31 +6718,10 @@ export class Game {
     for (const jeep of this.localJeeps) {
       if (jeep.wreck || jeep.team === this.playerTeam) continue;
       const spec = vehicleSpec(jeep.kind);
-      const cos = Math.cos(jeep.yaw), sin = Math.sin(jeep.yaw);
-      const dx = jeep.position.x - cameraPos.x, dz = jeep.position.z - cameraPos.z;
-      const localX = cos * dx - sin * dz, localZ = sin * dx + cos * dz;
-      const localDirX = cos * dir.x - sin * dir.z, localDirZ = sin * dir.x + cos * dir.z;
-      // Near/far slab intersection in the jeep's local space, with a grounded
-      // body: the vertical slab spans the jeep's bodybox, and the top is nudged
-      // so an eyeball grazing the roof still counts (terrain already occluded).
-      let near = 0, far = closestTargetDist;
-      const verticalScrap = [
-        [cameraPos.y - jeep.position.y, dir.y, 0, spec.height],
-      ];
-      const xScrap = [localX, localDirX, -spec.halfWidth, spec.halfWidth] as const;
-      const zScrap = [localZ, localDirZ, -spec.halfLength, spec.halfLength] as const;
-      const scrap = [xScrap, zScrap, verticalScrap[0]];
-      let missed = false;
-      for (const [o, d, low, high] of scrap) {
-        if (Math.abs(d) < 1e-8) {
-          if (o < low || o > high) { missed = true; break; }
-          continue;
-        }
-        const a = (low - o) / d, b = (high - o) / d;
-        near = Math.max(near, Math.min(a, b));
-        far = Math.min(far, Math.max(a, b));
-      }
-      if (missed || near > far || near <= 0.3) continue;
+      // The shared slab test, so this and the server's hitJeep agree on what
+      // the bodywork stops (and a jeep behind the shooter is not a hit).
+      const near = rayVehicleDistance(cameraPos, dir, jeep, spec, closestTargetDist);
+      if (near === null || near <= 0.3) continue;
       hitLocalJeep = jeep;
       closestTargetDist = near;
       actualImpactPoint = new THREE.Vector3(
