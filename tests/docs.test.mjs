@@ -323,7 +323,12 @@ test('bot bodies are drawn as instanced batches, not one mesh each', () => {
   assert.match(read('src/game/bodyParts.ts'), /export const MAX_BOT_PART_INSTANCES = \d+;/,
     'the batches need a cap');
   assert.match(game, /private syncBotPartBatches\(\): void/, 'the batches need one per-frame sync');
-  assert.match(game, /this\.syncBotPartBatches\(\);\s*\n\s*this\.nameTags\.update\([^)]*\);\s*\n\s*this\.renderEffects\(\);\s*\n\s*this\.renderer\.render\(/,
+  // The optional marks are the opt-in frame profiler (`?profile=1`); the order
+  // of the three real calls is what this check is about.
+  const mark = '(?:\\s*const \\w+ = profile \\? profile\\.mark\\(\\) : 0;)?';
+  assert.match(game, new RegExp(
+    'this\\.syncBotPartBatches\\(\\);' + mark + '\\s*\\n\\s*this\\.nameTags\\.update\\([^)]*\\);' + mark +
+    '\\s*\\n\\s*this\\.renderEffects\\(\\);' + mark + '\\s*\\n\\s*this\\.renderer\\.render\\('),
     'the batch bake, the label atlas update and the effect write must all run before the frame renders');
   assert.doesNotMatch(body, /new THREE\.Sprite\b/,
     'no Sprite may be built per bot: labels go through the shared atlas');

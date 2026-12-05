@@ -6,6 +6,7 @@ import { RagdollSystem } from './ragdoll';
 import { createBotRig } from './botRig';
 import { INSTANCE_COLOR_KEY, INSTANCE_EMISSIVE_KEY, MAX_BOT_PART_INSTANCES, MAX_PROP_PART_INSTANCES, bakePartSources, collectPartEntries, createPartBatch, type PartBatch, type PartSource } from './bodyParts';
 import { NameTagBatch, type NameTagHandle } from './nameTags';
+import { frameProfile } from './frameProfile';
 import { EFFECT_FAMILIES, EFFECT_FORWARD, EFFECT_NO_ROTATION, EFFECT_ONE, EffectWriter, MAX_LIVE_TRACERS, createEffectBatch, pushRetiringOldest, trimSparksToCap, type EffectFamily } from './effectInstances';
 import { Player } from './player';
 import { vehicleClear, vehicleExitSpot, vehicleGround, vehicleRectsOverlap, type ClearanceBodies } from '../shared/vehiclePhysics';
@@ -15,6 +16,13 @@ import { spotPostCoverage, type SpotPostCoverage } from '../shared/spotting';
 import { liftCameraOverSightLine } from '../shared/spectatorCamera';
 import { PlayerState, Position, PlayerStats, Workshops, JeepSnapshot, WorkshopSnapshot } from '../shared/types';
 import { LatencyTracker } from '../shared/latency';
+// Dev Mode and dev-server inventory numbers (shared with the server).
+import {
+  DEV_MODE_BOTS_PER_TEAM,
+  DEV_MODE_PLAYER_BLOCKS,
+  DEV_MODE_BOT_BLOCKS,
+} from '../shared/types';
+
 // Local copies previously drifted from the server (shared/types) values;
 // now sourced from the shared module so client and server agree on spawns/flags.
 import {
@@ -23,9 +31,6 @@ import {
   RED_SPAWN_Z_MIN,
   RED_SPAWN_Z_MAX,
   SPAWN_X_RANGE,
-  DEV_MODE_BOTS_PER_TEAM,
-  DEV_MODE_PLAYER_BLOCKS,
-  DEV_MODE_BOT_BLOCKS,
   STARTING_BUILD_BLOCKS,
   BLUE_FLAG_POS,
   RED_FLAG_POS,
@@ -727,7 +732,7 @@ export class Game {
   muzzleFlash: THREE.PointLight;
   /** Seconds of glow left on that shared light. */
   private muzzleLightLife: number = 0;
-  /** One instanced draw per body-part kind: 24 online players, 30 dev bots, a
+  /** One instanced draw per body-part kind: 24 online players, 30 dev bots (DEV_MODE_BOT_BLOCKS=100), a
    *  corpse or two, plus the local body and a reconnect in flight. */
   private botPartBatches = new Map<string, PartBatch>();
   /** Every overhead label in the match, drawn from one atlas in one call. */
@@ -7484,6 +7489,10 @@ export class Game {
   private animate = (): void => {
     if (!this.running) return;
     this.animationFrame = requestAnimationFrame(this.animate);
+    // Opt-in profiler: without `?profile=1`, `profile` is null and every mark
+    // below is a skipped branch — no clock read, no allocation, no call.
+    const profile = frameProfile.enabled ? frameProfile : null;
+    const profileStart = profile ? profile.frameStart() : 0;
     const dt = Math.min(this.clock.getDelta(), 0.05);
 
     // Ask the server for a safe spawn while dead, carrying the spot we are at.
@@ -7584,7 +7593,9 @@ export class Game {
     // right against the seat camera), so hide it in first person and let the
     // arc and landing ring stay in view.
     for (const [id, mesh] of this.emplacementMeshes) mesh.visible = id !== this.mountedEmplacementId;
+    const profileTerrainStart = profile ? profile.mark() : 0;
     this.world.update();
+    const profileTerrainEnd = profile ? profile.mark() : 0;
     for (const smoke of this.wreckSmoke.values()) smoke.update(dt);
     // An abandoned jeep in its last seconds hisses a warning before it blows.
     this.updateScuttleWarnings();
@@ -8098,12 +8109,22 @@ export class Game {
     // placed: the spectator camera is moved near the end of the frame and can
     // swing to a different firefight, so culling earlier hid the terrain around
     // the new view for a frame.
+    const profileUpdateEnd = profile ? profile.mark() : 0;
     this.world.cull(this.player.camera.position.x, this.player.camera.position.z, WORLD_RENDER_RADIUS);
     // After every bot moved this frame, so the batched bodies match the camera.
     this.syncBotPartBatches();
+    const profileBakeEnd = profile ? profile.mark() : 0;
     this.nameTags.update(this.player.camera);
     this.renderEffects();
     this.renderer.render(this.scene, this.player.camera);
+    profile?.endFrame({
+      start: profileStart,
+      terrainStart: profileTerrainStart,
+      terrainEnd: profileTerrainEnd,
+      updateEnd: profileUpdateEnd,
+      bakeEnd: profileBakeEnd,
+      calls: this.renderer.info.render.calls,
+    });
   };
 
   /** Terrain line of sight from a bot's eyes to a target point: the ray the
