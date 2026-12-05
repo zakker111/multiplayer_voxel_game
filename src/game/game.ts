@@ -6705,26 +6705,46 @@ export class Game {
     }
 
     // An enemy workshop jeep takes the round too, crewed or not: every build
-    // that comes out of the workshop is destructible in the offline Beta.
+    // that comes out of the workshop is destructible in the offline Beta. Unlike
+    // the 2D radius check the round previously slid through, this is a 3D ray vs
+    // the rotated jeep box, the same slab test the server's hitJeep uses, so the
+    // offline Beta and an online round agree on what the bodywork stops.
     let hitLocalJeep: JeepSnapshot | null = null;
     for (const jeep of this.localJeeps) {
       if (jeep.wreck || jeep.team === this.playerTeam) continue;
       const spec = vehicleSpec(jeep.kind);
-      const horizDirSq = dir.x * dir.x + dir.z * dir.z;
-      if (horizDirSq <= 0.0001) continue;
-      const dx = jeep.position.x - cameraPos.x;
-      const dz = jeep.position.z - cameraPos.z;
-      const t = (dx * dir.x + dz * dir.z) / horizDirSq;
-      if (t <= 0.3 || t >= closestTargetDist) continue;
-      const rayX = cameraPos.x + dir.x * t;
-      const rayY = cameraPos.y + dir.y * t;
-      const rayZ = cameraPos.z + dir.z * t;
-      if (Math.hypot(rayX - jeep.position.x, rayZ - jeep.position.z) > Math.hypot(spec.halfWidth, spec.halfLength)) continue;
-      const vertical = rayY - jeep.position.y;
-      if (vertical < -0.1 || vertical > spec.height + 0.2) continue;
+      const cos = Math.cos(jeep.yaw), sin = Math.sin(jeep.yaw);
+      const dx = jeep.position.x - cameraPos.x, dz = jeep.position.z - cameraPos.z;
+      const localX = cos * dx - sin * dz, localZ = sin * dx + cos * dz;
+      const localDirX = cos * dir.x - sin * dir.z, localDirZ = sin * dir.x + cos * dir.z;
+      // Near/far slab intersection in the jeep's local space, with a grounded
+      // body: the vertical slab spans the jeep's bodybox, and the top is nudged
+      // so an eyeball grazing the roof still counts (terrain already occluded).
+      let near = 0, far = closestTargetDist;
+      const verticalScrap = [
+        [cameraPos.y - jeep.position.y, dir.y, 0, spec.height],
+      ];
+      const xScrap = [localX, localDirX, -spec.halfWidth, spec.halfWidth] as const;
+      const zScrap = [localZ, localDirZ, -spec.halfLength, spec.halfLength] as const;
+      const scrap = [xScrap, zScrap, verticalScrap[0]];
+      let missed = false;
+      for (const [o, d, low, high] of scrap) {
+        if (Math.abs(d) < 1e-8) {
+          if (o < low || o > high) { missed = true; break; }
+          continue;
+        }
+        const a = (low - o) / d, b = (high - o) / d;
+        near = Math.max(near, Math.min(a, b));
+        far = Math.min(far, Math.max(a, b));
+      }
+      if (missed || near > far || near <= 0.3) continue;
       hitLocalJeep = jeep;
-      closestTargetDist = t;
-      actualImpactPoint = new THREE.Vector3(rayX, rayY, rayZ);
+      closestTargetDist = near;
+      actualImpactPoint = new THREE.Vector3(
+        cameraPos.x + dir.x * near,
+        cameraPos.y + dir.y * near,
+        cameraPos.z + dir.z * near,
+      );
       hitBot = null; // the bodywork stopped the round before any body behind it
     }
     if (hitLocalJeep) {
