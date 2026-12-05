@@ -896,16 +896,30 @@ export const SPAWN_X_RANGE = 150;
  * Both are the "test the game properly" setup: a full 15v15 to play against
  * alone. The landing page's Dev Mode button spawns them offline in the client
  * (this constant feeds `spawnTeamBots`), and the dev server runs the same build
- * with `SERVER_BOT_COUNT` set to the same number, so the two stay a mirror. The
- * value lives here, in the module client and server already share, rather than
- * in each side's own file. */
+ * with `SERVER_BOT_COUNT` set to the same number, so the two stay a mirror.
+ *
+ * Inventory is the one thing Dev Mode decides on the client rather than the
+ * server: a joining player carries `DEV_MODE_PLAYER_BLOCKS` (200) and each bot
+ * builds with `DEV_MODE_BOT_BLOCKS` (100). The dev server on :3355 mirrors that
+ * exact pair as `SERVER_STARTING_BLOCKS=200` / `SERVER_BOT_BLOCKS=100`.
+ *
+ * The value lives here, in the module client and server already share, rather
+ * than in each side's own file. */
 export const DEV_MODE_BOTS_PER_TEAM = 15;
 
 /** Build blocks the offline Dev Mode match hands out. The joining player gets
- *  what the dev server's `SERVER_STARTING_BLOCKS` gives a tester, and its bots
- *  get a larger building budget than the standard bot match, because Dev Mode is
+ *  what the dev server's `SERVER_STARTING_BLOCKS` gives a tester (200), and its bots
+ *  get a smaller building budget — `DEV_MODE_BOT_BLOCKS` (100) — not 200. Dev Mode is
  *  the page-side twin of that server. These two numbers are the only thing Dev
  *  Mode decides on the client; every other rule, and both numbers on the public
- *  server, come from the server. */
+ *  server, come from the server.
+ *
+ * The two numbers are the same mirror, but they are not the same number: the
+ * dev human client starts with `DEV_MODE_PLAYER_BLOCKS` (200) and its bots start
+ * with `DEV_MODE_BOT_BLOCKS` (100). The dev server on :3355 passes the identical
+ * pair as `SERVER_STARTING_BLOCKS=200` / `SERVER_BOT_BLOCKS=100`.
+ *
+ * The value lives here, in the module client and server already share, rather
+ * than in each side's own file. */
 export const DEV_MODE_PLAYER_BLOCKS = 200;
 export const DEV_MODE_BOT_BLOCKS = 100;
