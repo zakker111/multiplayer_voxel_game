@@ -17,7 +17,7 @@ function mine(game, id, x, type) {
   game.handleMessage(id, { type: 'useTool', tool: 'pickaxe', target: { x, y: 18, z: 0 } });
 }
 
-test('team workshops enforce resource provenance, proximity, protection and lifecycle', () => {
+test('team workshops enforce proximity, protection, capacity and lifecycle', () => {
   const game = new ServerGame();
   const blueFrames = [], redFrames = [];
   const blue = game.addPlayer(connection(blueFrames));
@@ -86,21 +86,25 @@ test('team workshops enforce resource provenance, proximity, protection and life
   assert.equal(game.workshopStock.blue, WORKSHOP_START_STOCK);
   assert.equal(game.depositableBlocks.get(blue), 1);
 
+  // Every carried block is bankable now: the mined block plus the 21 free
+  // spawn/respawn blocks the player joined with.
   game.handleMessage(blue, { type: 'depositWorkshop', team: 'blue' });
-  assert.equal(game.workshopStock.blue, WORKSHOP_START_STOCK + 1);
+  assert.equal(game.workshopStock.blue, WORKSHOP_START_STOCK + 22);
   assert.equal(game.workshopStock.red, WORKSHOP_START_STOCK);
-  assert.equal(game.depositableBlocks.get(blue), 0);
-  assert.equal(redFrames.filter(frame => frame.type === 'workshopsUpdated').at(-1).workshops.blue.stock, WORKSHOP_START_STOCK + 1);
+  assert.equal(game.depositableBlocks.get(blue), 0, 'mined blocks leave first');
+  assert.equal(game.inventories.get(blue), 0, 'the free stack follows them in');
+  assert.equal(redFrames.filter(frame => frame.type === 'workshopsUpdated').at(-1).workshops.blue.stock, WORKSHOP_START_STOCK + 22);
   const late = [];
   game.addPlayer(connection(late));
-  assert.equal(late[0].workshops.blue.stock, WORKSHOP_START_STOCK + 1);
+  assert.equal(late[0].workshops.blue.stock, WORKSHOP_START_STOCK + 22);
 
   game.depositableBlocks.set(red, 4);
   r.position = { ...game.getWorkshops().red.position };
   game.workshopStock.red = WORKSHOP_CAPACITY - 1;
   game.handleMessage(red, { type: 'depositWorkshop', team: 'red' });
   assert.equal(game.workshopStock.red, WORKSHOP_CAPACITY);
-  assert.equal(game.depositableBlocks.get(red), 3);
+  assert.equal(game.depositableBlocks.get(red), 3, 'only one block fitted; mined goes first');
+  assert.equal(game.inventories.get(red), 20, 'the free stack is untouched while mined blocks remain');
 
   // Building spends free blocks first; only then does it consume mined stock.
   game.inventories.set(blue, 0);

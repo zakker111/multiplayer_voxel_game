@@ -1964,11 +1964,24 @@ export class ServerGame {
     if (!player || player.isDead || player.isSpectating || !isTeam(team) || player.team !== team) return;
     const position = this.getWorkshops()[team].position;
     if (Math.hypot(player.position.x - position.x, player.position.y - position.y, player.position.z - position.z) > WORKSHOP_REACH) return;
-    const amount = Math.min(this.depositableBlocks.get(playerId) ?? 0, WORKSHOP_CAPACITY - this.workshopStock[team]);
+    // Every carried block can be banked: mined natural blocks first (they have
+    // no other use), then the free spawn/respawn stack, so "deposit" never
+    // leaves blocks the host cannot turn into team stock.
+    const mined = this.depositableBlocks.get(playerId) ?? 0;
+    const free = this.inventories.get(playerId) ?? 0;
+    const amount = Math.min(mined + free, WORKSHOP_CAPACITY - this.workshopStock[team]);
     if (amount <= 0) return;
-    this.depositableBlocks.set(playerId, (this.depositableBlocks.get(playerId) ?? 0) - amount);
+    const fromMined = Math.min(mined, amount);
+    const fromFree = amount - fromMined;
+    if (fromMined > 0) {
+      this.depositableBlocks.set(playerId, mined - fromMined);
+      this.sendToPlayer(playerId, { type: 'resourcesUpdated', depositable: mined - fromMined });
+    }
+    if (fromFree > 0) {
+      this.inventories.set(playerId, free - fromFree);
+      this.sendToPlayer(playerId, { type: 'inventoryUpdated', inventory: free - fromFree });
+    }
     this.workshopStock[team] += amount;
-    this.sendToPlayer(playerId, { type: 'resourcesUpdated', depositable: this.depositableBlocks.get(playerId)! });
     this.broadcastWorkshops();
   }
 
