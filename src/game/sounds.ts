@@ -14,6 +14,9 @@ const COLLAPSE_AUDIBLE_DISTANCE = 150;
  *  back and save it. */
 const SCUTTLE_HISS_AUDIBLE_DISTANCE = 60;
 
+/** A round ringing off a hull carries to nearby infantry, not across the map. */
+const JEEP_HULL_AUDIBLE_DISTANCE = 60;
+
 /** Linear falloff shared by world-positioned sounds: full volume at the
  *  listener, silent at and past `maxDistance`. Gunshots already fade this way. */
 export function distanceGain(distance: number, maxDistance: number): number {
@@ -296,6 +299,18 @@ export class SoundManager {
     if (gain < 0.05) return;
     this.playNoise(0.5, 0.4 * gain, pan);
     this.playTone(100, 0.3, 0.3 * gain, 'sawtooth', pan);
+  }
+
+  /** A rifle round ringing off a jeep's hull. The noise transient plus two
+   *  inharmonic partials reads as sheet metal rather than a wooden thud; both
+   *  layers go through the same panned master path as every other world sound.
+   *  At the crew's distance (0) it is full volume; infantry nearby hear it fade. */
+  jeepHullHit(distance: number, pan: number = 0) {
+    const gain = distanceGain(distance, JEEP_HULL_AUDIBLE_DISTANCE);
+    if (gain < 0.05) return;
+    this.playNoise(0.035, 0.20 * gain, pan);
+    this.playTone(1850, 0.045, 0.15 * gain, 'square', pan);
+    this.playTone(710, 0.10, 0.13 * gain, 'triangle', pan);
   }
 
   /** One beat of the scuttle warning: `urgency` runs 0 (the warning just

@@ -236,6 +236,9 @@ export class ServerWorld {
 
   damageVoxel(x: number, y: number, z: number, damage: number): boolean {
     if (isWorkshopProtectedCell(x, z)) return false;
+    // Bedrock: the bottom layer is immune to tools, rounds and blasts, so no
+    // shaft can ever open the world underneath it.
+    if (y <= WORLD_FLOOR_Y) return false;
     const index = this.indexOf(x, y, z);
     if (index < 0 || this.types[index] === VOXEL_AIR) return false;
 

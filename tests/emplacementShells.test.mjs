@@ -670,6 +670,7 @@ test('the cannon preview ring bursts on the jeep it draws the arc through', () =
   assert.ok(impact, 'the round came down');
   const miss = Math.hypot(impact.position.x - preview.impact.x, impact.position.z - preview.impact.z);
   assert.ok(miss < 0.05, `the live round burst ${miss.toFixed(3)}m from the preview ring`);
+  assert.equal(jeep.wreck, true, 'a direct cannon hit wrecks the jeep in one round');
 });
 
 test('the mortar aim snaps to the ground under the mark, not the gun level', () => {
@@ -831,6 +832,32 @@ test('a mortar scatters around the mark while a cannon fires exactly where aimed
   assert.deepEqual(first.position, second.position, 'and leave from the same muzzle point');
   assert.ok(Math.abs(first.velocity.x) < 1e-9, 'the round leaves down the gun line, not off to a side');
   assert.ok(first.velocity.z < 0, 'yaw 0 fires down -z');
+});
+
+test('a direct cannon or mortar hit wrecks a jeep in one round, while splash keeps falloff', () => {
+  for (const kind of ['cannon', 'mortar']) {
+    const game = new ServerGame();
+    const jeepSpec = vehicleSpec('jeep');
+    const impact = { x: 10, y: 30, z: 10 };
+    const jeepAt = (id, x) => ({
+      id, kind: 'jeep', team: 'red', position: { x, y: 29, z: 10 }, yaw: 0,
+      speed: 0, hp: jeepSpec.maxHp, driverId: null, passengerId: null, wreck: false,
+      throttle: 0, steering: 0, brake: false, lastInput: 0, wreckUntil: 0,
+    });
+    const direct = jeepAt('direct-jeep', 10);
+    const splash = jeepAt('splash-jeep', 14);
+    game.jeeps.set(direct.id, direct);
+    game.jeeps.set(splash.id, splash);
+
+    game.explodeShell({
+      id: `direct-${kind}`, kind, team: 'blue', ownerId: null,
+      position: { ...impact }, velocity: { x: 0, y: 0, z: 1 }, firedAt: 0,
+    }, impact);
+
+    assert.equal(direct.wreck, true, `${kind} wrecks the directly hit jeep in one round`);
+    assert.equal(splash.wreck, false, `${kind} splash does not one-shot a nearby jeep`);
+    assert.ok(splash.hp > 0 && splash.hp < jeepSpec.maxHp, `${kind} splash still damages it`);
+  }
 });
 
 test('cannon and mortar blasts damage players, vehicles, structures and voxels', () => {

@@ -7,7 +7,8 @@ import { createBotRig } from './botRig';
 import { INSTANCE_COLOR_KEY, INSTANCE_EMISSIVE_KEY, MAX_BOT_PART_INSTANCES, MAX_PROP_PART_INSTANCES, bakePartSources, collectPartEntries, createPartBatch, type PartBatch, type PartSource } from './bodyParts';
 import { NameTagBatch, type NameTagHandle } from './nameTags';
 import { frameProfile } from './frameProfile';
-import { EFFECT_FAMILIES, EFFECT_FORWARD, EFFECT_NO_ROTATION, EFFECT_ONE, EFFECT_X_AXIS, EffectWriter, MAX_LIVE_TRACERS, createEffectBatch, pushRetiringOldest, trimSparksToCap, type EffectFamily } from './effectInstances';
+import { EFFECT_FAMILIES, EFFECT_FORWARD, EFFECT_NO_ROTATION, EFFECT_ONE, EFFECT_X_AXIS, EffectWriter, MAX_LIVE_TRACERS, createEffectBatch, pushRetiringOldest, type EffectFamily } from './effectInstances';
+import { MuzzleFlashPool, type MuzzleFlash } from './muzzleFlashPool';
 import { Player } from './player';
 import { rayVehicleDistance, vehicleClear, vehicleExitSpot, vehicleGround, vehicleRectsOverlap, type ClearanceBodies } from '../shared/vehiclePhysics';
 import { SoundManager } from './sounds';
@@ -16,6 +17,7 @@ import { spotPostCoverage, type SpotPostCoverage } from '../shared/spotting';
 import { liftCameraOverSightLine } from '../shared/spectatorCamera';
 import { PlayerState, Position, PlayerStats, Workshops, JeepSnapshot, WorkshopSnapshot } from '../shared/types';
 import { LatencyTracker } from '../shared/latency';
+import { explainRound, roundOutcome, roundResultNote } from '../shared/roundResult';
 // Dev Mode and dev-server inventory numbers (shared with the server).
 import {
   DEV_MODE_BOTS_PER_TEAM,
@@ -41,10 +43,10 @@ import {
   DEFAULT_RESPAWN_SECONDS,
   INTERMISSION_SECONDS,
   relativeBearingDegrees,
-  WORKSHOP_REACH, JEEP_ENTER_REACH, BENCH_REACH, BENCH_OFFSET, benchPosition,
-  WORKSHOP_CENTERS, WORKSHOP_CAPACITY, WORKSHOP_TRICKLE_PER_SECOND, CAPTURE_BLOCK_REWARD,
+  WORKSHOP_REACH, JEEP_ENTER_REACH, BENCH_REACH, BENCH_OFFSET, benchPosition, TOOLS,
+  WORKSHOP_CENTERS, WORKSHOP_START_STOCK, WORKSHOP_CAPACITY, WORKSHOP_TRICKLE_PER_SECOND, CAPTURE_BLOCK_REWARD,
   CAPTURE_ESCAPE_SECONDS,
-  WORLD_HALF, vehicleSpec, WRECK_LIFETIME_SECONDS, JEEP_IDLE_LIFETIME_SECONDS, JEEP_SCUTTLE_WARNING_SECONDS, isOutOfWorld,
+  WORLD_HALF, applyWorldSize, DEFAULT_WORLD_SIZE, vehicleSpec, WRECK_LIFETIME_SECONDS, JEEP_IDLE_LIFETIME_SECONDS, JEEP_SCUTTLE_WARNING_SECONDS, isOutOfWorld,
   VOXEL_AIR, VOXEL_DIRT, VOXEL_GRASS, GROUND_LEVEL, WORLD_FLOOR_Y,
   VOXEL_MAX_DURABILITY, VOXEL_SHOT_DAMAGE,
   emplacementSpec, emplacementDismantleRefund, EMPLACEMENTS, EMPLACEMENT_DISMANTLE_SECONDS, type EmplacementKind, type BlueprintSlots, type BlueprintCounts, type EmplacementSnapshot,
@@ -157,6 +159,11 @@ const LOCAL_EMPLACEMENT_WORKSHOP_CLEARANCE = 8;
 const LOCAL_EMPLACEMENT_SEPARATION = 0.5;
 const LOCAL_EMPLACEMENT_PREVIEW_INTERVAL = 120;
 
+/** Dev Mode's named guest: blue's first body answers to this, so an offline
+ *  match always has one bot a viewer can pick out and follow by name. Every
+ *  other body keeps the dev server's `bot1…botN` numbering. */
+const DEV_MODE_SPECIAL_BOT_NAME = 'eppo';
+
 /** Separating-axis test for two oriented footprints on the XZ plane, the same
  *  rectangle test the server uses, so different build sizes compare correctly. */
 function localRectsOverlap(
@@ -189,6 +196,36 @@ type BotTarget = {
 };
 
 
+/** One offline miner's supply trip: dig a carry, then bank it. */
+interface BotLogisticsTask {
+  phase: 'gather' | 'return';
+  target: { x: number; y: number; z: number } | null;
+  nextMineAt: number;
+  carried: number;
+  /** Columns this trip already took, so a miner scrapes across the ground
+   *  instead of digging a shaft beside itself. */
+  mined: Set<string>;
+}
+
+/** Offline workshop logistics, sized like the server's: two miners a team on a
+ *  real roster, 12-block carries, and a 110-block watermark, which is what the
+ *  server's own bots keep the shop stocked to. */
+const BOT_LOGISTICS_PER_TEAM = 2;
+const BOT_LOGISTICS_CAPACITY = 12;
+const BOT_LOGISTICS_MIN_STOCK = 110;
+const BOT_LOGISTICS_MINE_RADIUS = 8;
+
+/** What the offline shop can spend a team's stock on. */
+type LocalPurchase = EmplacementKind | 'jeep';
+/** The offline shop's spending order (see localSpendTurnIs). The opening turn
+ *  is the MG nest, so the 80-block start stock arms the line before a jeep or
+ *  a crate can spend it. */
+const LOCAL_SPEND_ORDER: LocalPurchase[] = ['mgNest', 'jeep', 'supplyCrate'];
+/** A turn that has not bought in this long is skipped: long enough for any one
+ *  purchase to be funded from the 0.4 blocks/s trickle (the nest's 70 takes
+ *  175 s) plus spot retries, short enough that a dead engineer or a blocked
+ *  crate spot cannot stop the shop for the rest of the round. */
+const LOCAL_SPEND_TURN_TIMEOUT_SECONDS = 240;
 /** Offline Beta runs one bot jeep errand per team at a time, like the server. */
 const BOT_JEEP_MAX_DRIVERS_PER_TEAM = 1;
 /** Wheel radius used for both the jeep model and its rolling speed. */
@@ -391,8 +428,8 @@ export interface GameState {
   isNetworkConnected?: boolean;
   transportName?: string;
   localPlayerId?: string | null;
-  // Round HUD (online play only; `roundIsServerDriven` gates the display)
-  roundIsServerDriven: boolean;
+  // Round HUD: online the server reports the clock, a local match runs it here.
+  roundsEnabled: boolean;
   roundNumber: number;
   roundPhase: RoundPhase;
   roundTimeLeft: number;
@@ -400,6 +437,10 @@ export interface GameState {
   roundDuration: number;
   roundWins: { red: number; blue: number };
   roundWinner: RoundWinner | null;
+  /** Why the round was won, in the server's rung order: which tiebreak decided
+   *  it. Null when the client cannot tell (a live round, or an online result
+   *  whose deciding tally the server did not send). */
+  roundWinnerNote: string | null;
   blueFlagStatus?: 'at_base' | 'carried' | 'dropped' | 'captured';
   redFlagStatus?: 'at_base' | 'carried' | 'dropped' | 'captured';
   blueFlagTimer?: number;
@@ -442,6 +483,9 @@ interface Bot {
   grounded: boolean;
   team: Team;
   name: string;
+  /** Dev Mode's named guest (`eppo`): its tag wears gold instead of the team
+   *  colour, so the one bot with a name of its own reads apart. */
+  isDevGuest: boolean;
   role: 'attacker' | 'defender' | 'flanker' | 'support';
   laneOffset: number;
   /** Anchor the atlas draws this bot's label at. */
@@ -524,6 +568,9 @@ interface Bot {
   lastDrawnState?: string;
   // Bot archetype, voice radio & breaching capabilities
   archetype: 'assault' | 'marksman' | 'breacher' | 'engineer';
+  /** Separate workshop-logistics assignment: the offline stand-in for the
+   *  server's miners, so the shop has an income above the HQ trickle. */
+  logistics: boolean;
   speechText?: string;
   speechTimer: number;
   combatJumpCooldown: number;
@@ -654,6 +701,11 @@ export class Game {
   /** Offline Beta builds and their shells, owned by the client like the jeeps. */
   private localEmplacements: EmplacementSnapshot[] = [];
   private localEmplacementSeq = 0;
+  /** Each team's turn in the offline shop's spend rotation (localSpendTurnIs). */
+  private localSpendTurn: Record<Team, LocalPurchase> = { red: 'mgNest', blue: 'mgNest' };
+  /** Local clock when the current turn was handed out, so one stuck kind (a
+   *  dead engineer, a crowded crate spot) cannot freeze the shop. */
+  private localSpendTurnAt: Record<Team, number> = { red: 0, blue: 0 };
   private localEmplacementFireAt = new Map<string, number>();
   private localShells: Array<{
     id: string; kind: 'cannon' | 'mortar'; team: Team; mesh: THREE.Mesh;
@@ -663,6 +715,8 @@ export class Game {
   /** Bot jeep errands, keyed by bot name, plus a per-team cooldown between them. */
   private botJeepMissions = new Map<string, BotJeepMission>();
   private botJeepTeamReadyAt = new Map<Team, number>();
+  /** Offline mining trips, keyed by bot name. */
+  private botLogistics = new Map<string, BotLogisticsTask>();
   /** Seconds of local match time; the only clock the offline errands need. */
   private localTime = 0;
 
@@ -882,20 +936,9 @@ export class Game {
     groundBounces?: number;
   }> = [];
 
-  muzzleFlashes: Array<{
-    /** The flash's fixed parts (core, flame, four blades), wound once at spawn. */
-    parts: Array<{
-      family: EffectFamily;
-      position: THREE.Vector3;
-      quaternion: THREE.Quaternion;
-      scale: THREE.Vector3;
-      color: number;
-      opacity: number;
-    }>;
-    sparks: Array<{ position: THREE.Vector3; velocity: THREE.Vector3 }>;
-    life: number;
-    maxLife: number;
-  }> = [];
+  /** Pooled parts and sparks: a sustained firefight reuses these objects. */
+  muzzleFlashes: MuzzleFlash[] = [];
+  private readonly muzzleFlashPool = new MuzzleFlashPool(MAX_MUZZLE_FLASHES);
 
   captureFireworks: Array<{
     position: THREE.Vector3;
@@ -960,6 +1003,8 @@ export class Game {
   tabHeld = false;
   private lastScoreboardJson = '';
   private cachedScoreboard: ScoreboardData | undefined = undefined;
+  /** Last frame's death flag, so an offline death is tallied exactly once. */
+  private playerWasDead = false;
   private boundBlur: () => void;
   private boundContextMenu: (e: Event) => void;
   localPlayerId: string | null = null;
@@ -970,9 +1015,10 @@ export class Game {
   lastInputSendTime: number = 0;
   inputSendRate: number = 50;
 
-  // ---- Round state (online: the server owns this clock) ----
-  /** Set once the server reports rounds, so offline modes keep the old HUD. */
-  roundIsServerDriven: boolean = false;
+  // ---- Round state (online the server owns this clock; local matches run it here) ----
+  /** Set once a server reports rounds, and by a local match that runs its own
+   *  clock, so the HUD shows rounds wherever they are actually happening. */
+  roundsEnabled: boolean = false;
   roundNumber: number = 1;
   roundPhase: RoundPhase = 'live';
   roundTimeLeft: number = DEFAULT_ROUND_MINUTES * 60;
@@ -980,7 +1026,14 @@ export class Game {
   roundDuration: number = DEFAULT_ROUND_MINUTES * 60;
   roundWins: { red: number; blue: number } = { red: 0, blue: 0 };
   roundWinner: RoundWinner | null = null;
-  roundWinnerTimer: number = 0;
+  roundWinnerNote: string | null = null;
+  /** Per-round scoring tallies for the winner chain, mirroring the server's
+   *  `captures`/`flagTouches`/`flagReturns`/`roundKills`, which all start over
+   *  every round. The team kill totals are not in here: like the server's
+   *  `scores`, they run for the session. */
+  private localFlagTouches: { red: number; blue: number } = { red: 0, blue: 0 };
+  private localFlagReturns: { red: number; blue: number } = { red: 0, blue: 0 };
+  private roundKillBase: { red: number; blue: number } = { red: 0, blue: 0 };
 
   private boundResize: () => void;
   private boundMouseDown: (e: MouseEvent) => void;
@@ -1032,8 +1085,12 @@ export class Game {
     return this.betaDev || this.serverBetaRules;
   }
 
-  constructor(canvas: HTMLCanvasElement, mode: GameMode = 'multiplayer', team: Team = 'blue', serverUrl?: string, playerName?: string, serverPassword?: string) {
+  constructor(canvas: HTMLCanvasElement, mode: GameMode = 'multiplayer', team: Team = 'blue', serverUrl?: string, playerName?: string, serverPassword?: string, mapSize?: number) {
     try {
+    // Before any field touches a map position: the client builds the same
+    // arena the server advertises, so a resized host generates identical
+    // terrain instead of a 640 m world behind a bigger playfield.
+    applyWorldSize(typeof mapSize === 'number' ? mapSize : DEFAULT_WORLD_SIZE);
     this.canvas = canvas;
     this.clock = new THREE.Clock();
     this.sounds = new SoundManager();
@@ -1500,11 +1557,14 @@ export class Game {
       const center = WORKSHOP_CENTERS[team];
       return {
         position: { x: center.x, y: GROUND_LEVEL + 0.5, z: center.z },
-        stock: WORKSHOP_CAPACITY,
+        stock: WORKSHOP_START_STOCK,
         capacity: WORKSHOP_CAPACITY,
       };
     };
     this.workshops = { blue: snapshot('blue'), red: snapshot('red') };
+    this.localSpendTurn = { red: 'mgNest', blue: 'mgNest' };
+    this.localSpendTurnAt = { red: 0, blue: 0 };
+    this.botLogistics.clear();
     this.renderWorkshops(this.workshops);
   }
 
@@ -1896,6 +1956,119 @@ export class Game {
     if (refund <= 0) return 0;
     workshop.stock += refund;
     return refund;
+  }
+
+  /** Offline stand-in for the server's workshop miners. Two bots a side (one on
+   *  a small roster) walk to natural ground near the shop, dig a 12-block carry
+   *  with the same pickaxe rules a player uses, and bank it until the stock is
+   *  back at the server's 110-block watermark. That trip is the income nests,
+   *  crates and jeeps need above the HQ trickle, which stops at 80. */
+  private assignBotLogisticsTasks(): void {
+    if (!this.workshops || this.roundPhase !== 'live') return;
+    for (const team of ['blue', 'red'] as const) {
+      if (this.workshops[team].stock >= BOT_LOGISTICS_MIN_STOCK) continue;
+      const active = [...this.botLogistics.keys()]
+        .filter(name => this.bots.find(bot => bot.name === name)?.team === team).length;
+      if (active >= BOT_LOGISTICS_PER_TEAM) continue;
+      const candidate = this.bots.find(bot => bot.team === team && bot.logistics && !bot.isDead &&
+        !bot.carryingFlag && !bot.nestId && !this.botJeepMissions.has(bot.name) && !this.botLogistics.has(bot.name));
+      if (!candidate) continue;
+      this.botLogistics.set(candidate.name, { phase: 'gather', target: null, nextMineAt: 0, carried: 0, mined: new Set() });
+    }
+  }
+
+  /** One miner's turn: dig a natural block, walk the carry home, bank it. Like a
+   *  jeep errand it owns the frame, and it gives the trip up when the enemy is
+   *  close or the shop no longer needs blocks. */
+  private updateBotLogistics(bot: Bot, dt: number): boolean {
+    const task = this.botLogistics.get(bot.name);
+    if (!task) return false;
+    if (!this.workshops || this.roundPhase !== 'live' || bot.carryingFlag) {
+      this.botLogistics.delete(bot.name);
+      return false;
+    }
+    if (bot.isDead) { this.botLogistics.delete(bot.name); return false; }
+    // A gun seat owns the body; the carry waits until the bot steps out.
+    if (bot.nestId) return false;
+    const workshop = this.workshops[bot.team];
+    const threat = this.bots.some(other => !other.isDead && other.team !== bot.team &&
+      Math.hypot(other.position.x - bot.position.x, other.position.z - bot.position.z) < 18) ||
+      (this.playerTeam !== bot.team && !this.player.isDead &&
+        Math.hypot(this.player.position.x - bot.position.x, this.player.position.z - bot.position.z) < 18);
+    if (threat) {
+      if (task.carried > 0) { task.phase = 'return'; task.target = { ...workshop.position }; }
+      else { this.botLogistics.delete(bot.name); return false; }
+    }
+    if (task.carried === 0 && workshop.stock >= BOT_LOGISTICS_MIN_STOCK) {
+      this.botLogistics.delete(bot.name);
+      return false;
+    }
+    if (task.carried >= BOT_LOGISTICS_CAPACITY ||
+      (task.carried > 0 && workshop.stock >= BOT_LOGISTICS_MIN_STOCK)) {
+      task.phase = 'return';
+      task.target = { ...workshop.position };
+    }
+
+    if (task.phase === 'return') {
+      if (Math.hypot(bot.position.x - workshop.position.x, bot.position.z - workshop.position.z) > WORKSHOP_REACH) {
+        this.walkBotToward(bot, workshop.position.x, workshop.position.z, 6.2, dt);
+        return true;
+      }
+      const deposited = this.refundLocalWorkshop(bot.team, task.carried);
+      task.carried -= deposited;
+      if (task.carried === 0 || deposited === 0) this.botLogistics.delete(bot.name);
+      return true;
+    }
+
+    if (!task.target) {
+      // The server's natural-terrain rule: the top solid cell of a column within
+      // 8 m, never a placed block and never the protected garage pad.
+      const bx = Math.round(bot.position.x), bz = Math.round(bot.position.z);
+      let best: { x: number; y: number; z: number } | null = null;
+      let bestDistance = Infinity;
+      for (let dx = -BOT_LOGISTICS_MINE_RADIUS; dx <= BOT_LOGISTICS_MINE_RADIUS; dx++) {
+        for (let dz = -BOT_LOGISTICS_MINE_RADIUS; dz <= BOT_LOGISTICS_MINE_RADIUS; dz++) {
+          if (Math.hypot(dx, dz) > BOT_LOGISTICS_MINE_RADIUS) continue;
+          // Never the column the miner stands on: mining it dropped the bot into
+          // a 12-block shaft it could not walk out of. And one cell per column
+          // per trip keeps the dig a surface scrape, not a pit.
+          if (dx === 0 && dz === 0) continue;
+          const x = bx + dx, z = bz + dz;
+          if (isWorkshopProtectedCell(x, z) || task.mined.has(`${x},${z}`)) continue;
+          // The client's ground height is the half-block top face (7.5), so the
+          // cell holding the surface block is its floor — not floor - 1, which
+          // is the empty cell above it and made every trip find no target.
+          const y = Math.floor(this.world.getGroundHeight(x, z));
+          const voxel = this.world.getVoxel(x, y, z);
+          if (!voxel || voxel.type === VOXEL_AIR || voxel.type === VOXEL_BUILT) continue;
+          const distance = Math.hypot(x - bot.position.x, z - bot.position.z);
+          if (distance < bestDistance) { best = { x, y, z }; bestDistance = distance; }
+        }
+      }
+      if (!best) { this.botLogistics.delete(bot.name); return false; }
+      task.target = best;
+    }
+
+    const target = task.target;
+    if (Math.hypot(target.x - bot.position.x, target.z - bot.position.z) > 2.8) {
+      this.walkBotToward(bot, target.x, target.z, 5.2, dt);
+      return true;
+    }
+    bot.mesh.rotation.y = Math.atan2(-(target.x - bot.position.x), -(target.z - bot.position.z));
+    if (this.localTime < task.nextMineAt) return true;
+    const voxel = this.world.getVoxel(target.x, target.y, target.z);
+    if (!voxel || voxel.type === VOXEL_BUILT || voxel.type === VOXEL_AIR) { task.target = null; return true; }
+    // The player's own pickaxe path, block for block: dig the cell without a
+    // chip, then let anything it was holding up fall.
+    const result = this.world.damageVoxel(target.x, target.y, target.z, TOOLS.pickaxe.damage, false);
+    task.nextMineAt = this.localTime + TOOLS.pickaxe.cooldown;
+    if (result.destroyed) {
+      this.world.collapseDisconnected(target.x, target.y, target.z);
+      task.carried += 1;
+      task.mined.add(`${target.x},${target.z}`);
+      task.target = null;
+    }
+    return true;
   }
 
   /** A build being taken apart with X: which one, and how long it still needs.
@@ -2360,6 +2533,11 @@ export class Game {
 
     if (bot.isDead || bot.carryingFlag || bot.nestCooldown > 0) return false;
 
+    // A forward engineer equips the line before taking a seat. The offline AI
+    // cannot crew a cannon or mortar, but a supply crate needs no crew: it is
+    // the same 20-block forward store the server's engineers place.
+    if (this.botBuildsSupplyCrate(bot)) return true;
+
     // A free friendly nest within a few strides is worth climbing into.
     const free = this.localEmplacements.find(e => !e.wreck && e.kind === 'mgNest' && e.team === bot.team && !e.gunnerId && e.ammo > 0
       && Math.abs(e.position.y - bot.position.y) < 2
@@ -2386,21 +2564,35 @@ export class Game {
       && Math.hypot(e.position.x - bot.position.x, e.position.z - bot.position.z) < nestSpacing)) return false;
     const spec = emplacementSpec('mgNest');
     const workshop = this.workshops[bot.team];
+    // The shop funds one kind per turn; a nest is built only on the nest turn.
+    if (!this.localSpendTurnIs(bot.team, 'mgNest')) return false;
     if (!spec || workshop.stock < spec.cost) { bot.buildCooldown = 8; return false; }
     const yaw = Math.atan2(-(enemyFlag.x - bot.position.x), -(enemyFlag.z - bot.position.z));
     const x = Math.round(bot.position.x), z = Math.round(bot.position.z);
     const verdict = this.localEmplacementSpot('mgNest', { x, y: this.world.getGroundHeight(x, z), z }, yaw, bot.team);
     if (!verdict.ok) { bot.buildCooldown = 4; return false; }
     workshop.stock -= spec.cost;
+    const built = this.addLocalEmplacement(spec, bot.team, verdict.spot, verdict.rotation, spec.ammo);
+    this.advanceLocalSpendTurn(bot.team);
+    this.mountBotNest(bot, built);
+    this.updateBotNameTag(bot, '🏗️ SETTING UP MG NEST', '#ffd166');
+    return true;
+  }
+
+  /** Put a bot-built emplacement into the offline world, and drop any team
+   *  blueprint the new team count just made unplaceable. */
+  private addLocalEmplacement(
+    spec: EmplacementSpec, team: Team, spot: Position, rotation: number, ammo: number,
+  ): EmplacementSnapshot {
     const built: EmplacementSnapshot = {
       id: `local_emp_${++this.localEmplacementSeq}`,
-      kind: 'mgNest',
-      team: bot.team,
-      position: verdict.spot,
-      yaw: verdict.rotation,
-      baseYaw: verdict.rotation,
+      kind: spec.kind,
+      team,
+      position: spot,
+      yaw: rotation,
+      baseYaw: rotation,
       hp: spec.maxHp,
-      ammo: spec.ammo,
+      ammo,
       stock: 0,
       gunnerId: null,
       wreck: false,
@@ -2408,9 +2600,90 @@ export class Game {
     this.localEmplacements.push(built);
     this.applyEmplacements(this.localEmplacements);
     this.releaseUnplaceableLocalBlueprints();
-    this.mountBotNest(bot, built);
-    this.updateBotNameTag(bot, '🏗️ SETTING UP MG NEST', '#ffd166');
-    return true;
+    return built;
+  }
+
+  /** Whether this buyer holds the team's next spending turn. Offline income is
+   *  one slow trickle, capped back at the 80-block floor, so the shop buys one
+   *  kind at a time and rotates. Without the rotation whichever buyer runs most
+   *  often spends every refill — jeeps at 40 every ~100 s, crates at 20 every
+   *  ~50 s — and the 70-block MG nest is never funded. The rotation opens on the
+   *  nest, which is what keeps the 80-block opening stock pointed at the line. */
+  private localSpendTurnIs(team: Team, buyer: LocalPurchase): boolean {
+    this.skipUnusableLocalSpendTurns(team);
+    return this.localSpendTurn[team] === buyer;
+  }
+
+  /** Skip a turn the team cannot use: the kind is at its team cap, or the turn
+   *  has not bought within the timeout. Keeping one stuck kind from stopping
+   *  the shop is what lets a dead engineer's nest turn give way to a jeep. */
+  private skipUnusableLocalSpendTurns(team: Team): void {
+    for (let step = 0; step < LOCAL_SPEND_ORDER.length; step++) {
+      const turn = this.localSpendTurn[team];
+      const usable = turn === 'jeep'
+        ? this.localJeeps.filter(jeep => !jeep.wreck && jeep.team === team).length < vehicleSpec('jeep').teamLimit
+        : this.localEmplacements.filter(e => !e.wreck && e.team === team && e.kind === turn).length
+          < emplacementTeamLimit(turn, this.betaRules);
+      if (usable && this.localTime - this.localSpendTurnAt[team] < LOCAL_SPEND_TURN_TIMEOUT_SECONDS) return;
+      this.localSpendTurn[team] = LOCAL_SPEND_ORDER[(LOCAL_SPEND_ORDER.indexOf(turn) + 1) % LOCAL_SPEND_ORDER.length];
+      this.localSpendTurnAt[team] = this.localTime;
+    }
+  }
+
+  /** After a purchase, hand the turn to the next kind the team can still field. */
+  private advanceLocalSpendTurn(team: Team): void {
+    const turn = this.localSpendTurn[team];
+    this.localSpendTurn[team] = LOCAL_SPEND_ORDER[(LOCAL_SPEND_ORDER.indexOf(turn) + 1) % LOCAL_SPEND_ORDER.length];
+    this.localSpendTurnAt[team] = this.localTime;
+    this.skipUnusableLocalSpendTurns(team);
+  }
+
+  /** Offline counterpart of the server engineer's crate pick: an engineer
+   *  places a forward supply crate charged to the team stock, under the shared
+   *  team limit and the same spot rules a player's placement gets. */
+  private botBuildsSupplyCrate(bot: Bot): boolean {
+    // updateBotNest has already skipped dead bots and flag carriers.
+    if (bot.archetype !== 'engineer' || bot.buildCooldown > 0 || !this.workshops) return false;
+    if (bot.isBuilding || bot.isDigging) return false;
+    const spec = emplacementSpec('supplyCrate');
+    const workshop = this.workshops[bot.team];
+    if (!spec || workshop.stock < spec.cost) return false;
+
+    // The shop buys one kind per turn; a crate spends only on the crate turn.
+    if (!this.localSpendTurnIs(bot.team, 'supplyCrate')) return false;
+
+    // A forward store, not a second stockpile at the stand: hold the crate
+    // until the engineer is 25 m out, on the way to the line.
+    const ownFlag = bot.team === 'blue' ? BLUE_FLAG_POS : RED_FLAG_POS;
+    const enemyFlag = bot.team === 'blue' ? RED_FLAG_POS : BLUE_FLAG_POS;
+    if (Math.hypot(bot.position.x - ownFlag.x, bot.position.z - ownFlag.z) < 25) return false;
+
+    const crates = this.localEmplacements.filter(e => !e.wreck && e.team === bot.team && e.kind === 'supplyCrate');
+    if (crates.length >= emplacementTeamLimit('supplyCrate', this.betaRules)) return false;
+    const spacing = this.betaRules ? 24 : 40;
+    if (crates.some(e => Math.hypot(e.position.x - bot.position.x, e.position.z - bot.position.z) < spacing)) return false;
+
+    const yaw = Math.atan2(-(enemyFlag.x - bot.position.x), -(enemyFlag.z - bot.position.z));
+    const fx = -Math.sin(yaw);
+    const fz = -Math.cos(yaw);
+    for (const radius of [2, 3, 4, 5, 6]) {
+      for (const turn of [0, 0.4, -0.4, 0.8, -0.8, 1.2, -1.2, 1.6, -1.6]) {
+        const cos = Math.cos(turn);
+        const sin = Math.sin(turn);
+        const x = Math.round(bot.position.x + (fx * cos - fz * sin) * radius);
+        const z = Math.round(bot.position.z + (fx * sin + fz * cos) * radius);
+        const verdict = this.localEmplacementSpot('supplyCrate', { x, y: this.world.getGroundHeight(x, z), z }, yaw, bot.team);
+        if (!verdict.ok) continue;
+        workshop.stock -= spec.cost;
+        this.addLocalEmplacement(spec, bot.team, verdict.spot, verdict.rotation, 0);
+        this.advanceLocalSpendTurn(bot.team);
+        bot.buildCooldown = 20;
+        this.updateBotNameTag(bot, '📦 PLACING SUPPLY CRATE', '#a3e635');
+        return true;
+      }
+    }
+    bot.buildCooldown = 4;
+    return false;
   }
 
   /** Pop visual debris for a removed block. Visual only: debris lives outside
@@ -2598,7 +2871,10 @@ export class Game {
     this.createImpactSparks(impact);
     const damage = shooterDamage('nestRound', null, best.distance, best.headshot);
     if (best.kind === 'bot') {
-      this.damageLocalBot(best.bot, damage, best.headshot, { team: emplacement.team, announce: gunnerIsPlayer });
+      this.damageLocalBot(best.bot, damage, best.headshot, {
+        team: emplacement.team,
+        killer: gunnerIsPlayer ? 'you' : emplacement.gunnerId,
+      });
     } else {
       this.damageLocalPlayerFromNest(emplacement, damage, best.headshot);
     }
@@ -2671,13 +2947,12 @@ export class Game {
       const fallback = isMortar ? 1.0 : 1.6;
       position = new THREE.Vector3(
         emplacement.position.x + forward.x * fallback,
-        emplacement.position.y + 1.2,
+        emplacement.position.y + (isMortar ? 1.2 : EMPLACEMENT_GUN_HEIGHT),
         emplacement.position.z + forward.z * fallback,
       );
     }
-    // The cannon model's barrel sits low on its carriage; the round leaves on
-    // the gun line instead, clearing a 1-block wall in front of the build.
-    if (!isMortar) position.y = emplacement.position.y + EMPLACEMENT_GUN_HEIGHT;
+    // The cannon barrel and this marker share the 1.5 gun line, which also
+    // clears a 1-block wall in front of the build.
     const solved = isMortar && aim
       ? ballisticVelocity(position, aim, MORTAR_SHELL_SPEED, EMPLACEMENT_SHELL_GRAVITY, 'high')
       : null;
@@ -2718,8 +2993,12 @@ export class Game {
       this.localTime,
       { bots: this.bots, jeeps: this.localJeeps, builds: this.localEmplacements },
       {
-        damageBot: (bot, damage) => this.damageLocalBot(bot, damage, false),
-        damageJeep: (jeep, damage) => this.damageLocalJeep(jeep, damage),
+        // Offline artillery only ever fires from the player's own build, so
+        // its blast kills belong on the human's row.
+        damageBot: (bot, damage) => this.damageLocalBot(bot, damage, false, {
+          team: this.playerTeam, killer: 'you',
+        }),
+        damageJeep: (jeep, damage) => this.damageLocalJeep(jeep, damage, 'blast'),
         damageBuild: (build, damage) => this.damageLocalEmplacement(build.id, damage),
         onExplode: (shell, impact, radius) => {
           this.explodeLocalShell(shell, impact, radius);
@@ -2778,10 +3057,14 @@ export class Game {
   }
 
   /** Damage a client-owned jeep. At zero HP it wrecks and puts its crew out. */
-  private damageLocalJeep(jeep: JeepSnapshot, damage: number): void {
+  private damageLocalJeep(jeep: JeepSnapshot, damage: number, cause: 'gunfire' | 'blast' = 'gunfire'): void {
     if (jeep.wreck || !(damage > 0)) return;
     // Vehicles keep whole HP, so a fractional hit is rounded once here.
     jeep.hp = Math.max(0, jeep.hp - Math.max(1, Math.round(damage)));
+    if (cause === 'gunfire') {
+      const { distance, pan } = this.soundsAt(jeep.position);
+      this.sounds.jeepHullHit(distance, pan);
+    }
     if (jeep.hp > 0) { this.applyJeeps(this.localJeeps); return; }
 
     jeep.wreck = true;
@@ -2842,15 +3125,22 @@ export class Game {
   /** Shots from a build land like player shots: hp, flinch, hit marker, and the
    *  scoring team's kill counter plus the flag drop when the target goes down.
    *  A bot-manned nest passes its own team and silences the player's HUD cue. */
+  /** Damage a local bot and, if the hit kills it, tally the kill. `credit`
+   *  names who gets it and whose team counter moves; a null killer is an
+   *  unattributed death. It is required, so no call site can forget the
+   *  credit the way the scoreboard rows once forgot the tallies. */
   private damageLocalBot(
     bot: Bot, damage: number, headshot: boolean,
-    credit: { team: Team; announce: boolean } = { team: this.playerTeam, announce: true },
+    credit: { team: Team; killer: string | null },
   ): void {
+    // `'you'` is the human's row key, so the killer id also says whether this
+    // kill is the player's to be told about: no separate flag can disagree.
+    const byPlayer = credit.killer === 'you';
     if (bot.isDead) return;
     bot.hp -= damage;
     bot.lastDamageTime = Date.now();
     bot.flinchTimer = 0.22;
-    if (credit.announce) {
+    if (byPlayer) {
       this.hitMarkerTimer = 0.25;
       this.sounds.hitMarker();
       if (headshot) this.sounds.headshot();
@@ -2878,8 +3168,10 @@ export class Game {
       }
       bot.carryingFlag = false;
     }
+    if (credit.killer) this.bumpLocalStat(credit.killer, 'kills');
+    this.bumpLocalStat(bot.name, 'deaths');
     if (credit.team === 'blue') this.blueKills++; else this.redKills++;
-    if (credit.announce) {
+    if (byPlayer) {
       this.sounds.killSound();
       this.showMessage(`🎯 Your emplacement killed ${bot.name}${headshot ? ' (HEADSHOT!)' : ''}`);
     }
@@ -2909,6 +3201,9 @@ export class Game {
       }
       this.player.carryingFlag = false;
     }
+    // The player's own death is tallied by the frame that observes it; this is
+    // the gunner's kill.
+    if (nest.gunnerId && nest.gunnerId !== this.localPlayerId) this.bumpLocalStat(nest.gunnerId, 'kills');
     if (nest.team === 'blue') this.blueKills++; else this.redKills++;
     this.sounds.killSound();
     this.showMessage(`☠️ A ${nest.team} MG nest eliminated you!`);
@@ -2955,7 +3250,10 @@ export class Game {
         Math.hypot(jeep.position.x - this.player.position.x, jeep.position.z - this.player.position.z) > 12);
       const spec = vehicleSpec('jeep');
       const live = this.localJeeps.filter(jeep => jeep.team === team && !jeep.wreck).length;
-      if (!waiting && (this.workshops[team].stock < spec.cost || live >= spec.teamLimit)) continue;
+      // A new jeep is bought only on the team's jeep turn; boarding a parked
+      // one costs nothing and stays available on any turn.
+      const canBuy = this.localSpendTurnIs(team, 'jeep');
+      if (!waiting && (!canBuy || this.workshops[team].stock < spec.cost || live >= spec.teamLimit)) continue;
       const candidates = this.bots.filter(bot => bot.team === team && !bot.isDead && !bot.carryingFlag &&
         !this.botJeepMissions.has(bot.name) && Math.hypot(bot.position.x - workshop.x, bot.position.z - workshop.z) < 140);
       if (candidates.length === 0) continue;
@@ -3013,6 +3311,7 @@ export class Game {
         }
         jeep = this.spawnLocalJeep(bot.team) ?? undefined;
         if (!jeep) { this.abandonBotJeepMission(bot); return; }
+        this.advanceLocalSpendTurn(bot.team);
         mission.jeepId = jeep.id;
         mission.phase = 'board';
       }
@@ -3792,13 +4091,18 @@ export class Game {
           const distToHome = Math.hypot(carrierPos.x - homeBase.x, carrierPos.z - homeBase.z);
           const baseGroundY = this.world.getGroundHeight(homeBase.x, homeBase.z);
 
-          if (distToHome < 7.0 && Math.abs(carrierPos.y - baseGroundY) < 6.5) {
+          // Scoring is a live-round action, as it is on the server: a flag run
+          // that finishes during the intermission waits for the next round (the
+          // flags go back to their stands at round start anyway).
+          if (this.roundPhase === 'live' && distToHome < 7.0 && Math.abs(carrierPos.y - baseGroundY) < 6.5) {
             // CAPTURE OCCURRED!
             // This branch is the offline match (online returns above and lets the
             // server own the stockpile, which reports its reward in its own
             // frame), so the local workshop pays the capture bonus.
             const reward = this.refundLocalWorkshop(carrierTeam!, CAPTURE_BLOCK_REWARD);
             const rewardNote = reward > 0 ? ` · +${reward} team blocks` : '';
+            if (carrier.isPlayer) this.bumpLocalStat('you', 'captures');
+            if (carrier.bot) this.bumpLocalStat(carrier.bot.name, 'captures');
             if (carrierTeam! === 'blue') {
               this.blueCaptures++;
               this.showMessage(`🎉 BLUE TEAM (${carrier.name}) CAPTURED THE RED FLAG!${rewardNote} Flag respawns in 8s...`);
@@ -3863,11 +4167,13 @@ export class Game {
               flag.isDropped = false;
               flag.mesh.visible = false;
               this.player.carryingFlag = true;
+              this.localFlagTouches[this.playerTeam]++;
               this.sounds.capture();
               this.showMessage(`🚩 YOU TOOK THE ${flag.team.toUpperCase()} FLAG! Bring it to base! (${CAPTURE_ESCAPE_SECONDS}s escape)`);
             } else if (flag.isDropped) {
               // Friendly dropped flag - return it to base!
               this.resetFlagToBase(flag);
+              this.localFlagReturns[this.playerTeam]++;
               this.sounds.respawn();
               this.showMessage(`🛡️ YOU RETURNED THE ${flag.team.toUpperCase()} FLAG TO BASE!`);
             }
@@ -3887,6 +4193,7 @@ export class Game {
                 flag.isDropped = false;
                 flag.mesh.visible = false;
                 bot.carryingFlag = true;
+                this.localFlagTouches[bot.team]++;
                 if (bot.flagMesh) bot.flagMesh.visible = true;
                 bot.tacticalState = 'returning';
                 bot.tacticalStateTimer = 999;
@@ -3896,6 +4203,7 @@ export class Game {
               } else if (flag.isDropped) {
                 // Friendly bot returns dropped flag!
                 this.resetFlagToBase(flag);
+                this.localFlagReturns[bot.team]++;
                 this.sounds.respawn();
                 this.showMessage(`🛡️ ${bot.name} returned the ${flag.team.toUpperCase()} flag!`);
                 break;
@@ -3914,13 +4222,16 @@ export class Game {
   private spawnTeamBots(team: Team, count: number): void {
     for (let i = 0; i < count; i++) {
       const pos = this.getSafeSpawnPos(team);
+      // Dev Mode's named guest: blue's first body, pushing the flag so there
+      // is always one bot to follow into the fight by name.
+      const devGuest = this.devMode && team === 'blue' && i === 0;
 
       // Aggressive CTF roles: 75% attackers pushing for the flag, 15% flankers, 10% base defender
       let role: 'attacker' | 'defender' | 'flanker' | 'support';
       let archetype: Bot['archetype'];
 
       if (i === 0) {
-        role = 'defender';
+        role = devGuest ? 'attacker' : 'defender';
         archetype = 'engineer'; // Base fortifier
       } else if (i === 1) {
         role = 'flanker';
@@ -3970,10 +4281,12 @@ export class Game {
       botMesh.add(backpackFlagGroup);
 
       // Dev Mode numbers bots the way the dev server does (`bot1`, `bot2`, …),
-      // continuing across teams so no two bodies share a name.
-      const botName = this.devMode
-        ? `bot${this.bots.length + 1}`
-        : `${team === 'blue' ? 'Blue' : 'Red'} Bot ${i + 1}`;
+      // continuing across teams so no two bodies share a name. The guest drops
+      // the number and is the one bot a viewer can call by name.
+      let botName: string;
+      if (devGuest) botName = DEV_MODE_SPECIAL_BOT_NAME;
+      else if (this.devMode) botName = `bot${this.bots.length + 1}`;
+      else botName = `${team === 'blue' ? 'Blue' : 'Red'} Bot ${i + 1}`;
       const { anchor: nameTag, tag: nameTagTag } = this.createBotNameTag();
       nameTag.position.y = 2.65;
       botMesh.add(nameTag);
@@ -3994,15 +4307,16 @@ export class Game {
         burstRemaining: 0,
         burstTimer: 0,
         headY: 1.8, grounded: false,
-        team, name: botName, role, laneOffset,
+        team, name: botName, isDevGuest: devGuest, role, laneOffset,
         nameTag,
         isCrouching: false, crouchTimer: 0,
         behaviorState: role === 'attacker' ? 'rushFlag' : (role === 'flanker' ? 'flanking' : 'defend'),
         behaviorTimer: 2 + Math.random() * 3,
         strafeDirection: Math.random() > 0.5 ? 1 : -1,
         stuckTimer: 0, lastPos: pos.clone(),
-        jumpCooldown: 0, skill: archetype === 'marksman' ? 0.9 : (0.65 + Math.random() * 0.3),
-        aggression: archetype === 'assault' ? 0.95 : (0.6 + Math.random() * 0.4),
+        jumpCooldown: 0,
+        skill: devGuest ? 0.95 : (archetype === 'marksman' ? 0.9 : (0.65 + Math.random() * 0.3)),
+        aggression: devGuest ? 0.95 : (archetype === 'assault' ? 0.95 : (0.6 + Math.random() * 0.4)),
         lastDamageTime: 0, dodgeTimer: 1.5 + Math.random(), coverTimer: 0,
         weapon,
         weaponMesh: parts.weaponGroup,
@@ -4051,6 +4365,8 @@ export class Game {
         nameTagTag,
         lastDrawnState: '',
         archetype,
+        // Two miners a side, like the server, kept off the firebase engineers.
+        logistics: count >= 6 ? i >= count - 2 : i === 1,
         speechText: undefined,
         speechTimer: 0,
         combatJumpCooldown: 1.0 + Math.random() * 2,
@@ -4243,7 +4559,10 @@ export class Game {
     ctx.textAlign = 'center';
     ctx.shadowColor = 'rgba(0, 0, 0, 0.95)';
     ctx.shadowBlur = 5;
-    ctx.fillStyle = bot.team === 'blue' ? '#60a5fa' : '#f87171';
+    // The named guest wears gold, so it reads apart from the numbered roster.
+    ctx.fillStyle = bot.isDevGuest
+      ? '#ffd166'
+      : (bot.team === 'blue' ? '#60a5fa' : '#f87171');
     ctx.fillText(`${bot.name} ${archetypeLabel}`, 128, bot.speechText ? 52 : 36);
 
     // 3. Dynamic Health Bar (140px wide)
@@ -4329,6 +4648,21 @@ export class Game {
 
     // Handle full init message
     this.networkClient.onMessage('init', (msg: any) => {
+      // /api/status supplied the size before the world was built; this is the
+      // server's own confirmation. If the probe failed or a proxy answered for
+      // another deploy, the client already built the wrong arena: refuse the
+      // session rather than dropping the player into a mismatched map.
+      if (typeof msg.mapSize === 'number' && msg.mapSize !== WORLD_SIZE) {
+        const reason = `Arena size mismatch: this server uses ${msg.mapSize} blocks, but this client built ${WORLD_SIZE}. Reload the page to re-detect the map, or update the client.`;
+        console.error(reason);
+        this.onKicked?.(reason);
+        try {
+          this.networkClient?.disconnect();
+        } catch {
+          /* already closing */
+        }
+        return;
+      }
       this.localPlayerId = msg.playerId;
       this.serverBetaRules = msg.betaRules === true;
       if (typeof msg.respawnSeconds === 'number' && msg.respawnSeconds >= 0) {
@@ -4777,6 +5111,20 @@ export class Game {
     this.networkClient.onMessage('jeepsUpdated', (msg: any) => {
       if (Array.isArray(msg.jeeps)) this.applyJeeps(msg.jeeps as JeepSnapshot[]);
     });
+    // Rounds ringing off a hull: the crew is sitting at the impact point, so
+    // the shared world-sound falloff gives them full volume; nearby infantry
+    // get the same clank, panned and faded by distance.
+    this.networkClient.onMessage('jeepDamaged', (msg: any) => {
+      if (!msg.position) return;
+      const { distance, pan } = this.soundsAt(msg.position);
+      this.sounds.jeepHullHit(distance, pan);
+      // The shooter still gets the body-style hit marker, but through this
+      // dedicated vehicle event rather than a fake player hit.
+      if (msg.shooterId === this.localPlayerId) {
+        this.hitMarkerTimer = 0.25;
+        this.sounds.hitMarker();
+      }
+    });
     this.networkClient.onMessage('emplacementPreview', (msg: any) => {
       if (!this.ghost) return;
       this.ghostValid = msg.ok === true;
@@ -5041,14 +5389,22 @@ export class Game {
     });
 
     this.networkClient.onMessage('roundEnded', (msg: any) => {
-      this.roundIsServerDriven = true;
+      this.roundsEnabled = true;
       if (msg.captures) {
         this.blueCaptures = msg.captures.blue || 0;
         this.redCaptures = msg.captures.red || 0;
       }
       if (msg.wins) this.roundWins = { red: msg.wins.red || 0, blue: msg.wins.blue || 0 };
       this.roundWinner = (msg.winner || 'draw') as RoundWinner;
-      this.roundWinnerTimer = 5;
+      // `roundEnded` carries captures, touches and returns but not the round's
+      // kills: name the first rung it can verify and stop short of a margin it
+      // was not told, rather than guessing.
+      this.roundWinnerNote = roundResultNote(explainRound({
+        winner: this.roundWinner,
+        captures: { red: this.redCaptures, blue: this.blueCaptures },
+        touches: msg.touches,
+        returns: msg.returns,
+      }));
       const label = this.roundWinner === 'draw'
         ? 'ROUND DRAWN'
         : `${String(this.roundWinner).toUpperCase()} TAKES ROUND ${msg.round}`;
@@ -5095,6 +5451,12 @@ export class Game {
   private startLocalMatch(): void {
     this.gameMode = this.devMode ? 'dev' : 'multiplayer';
     this.player.serverAuthoritativeRespawn = false;
+    // A local match runs the standard round clock itself (there is no server to
+    // run it), from the round state this Game opens with. The board starts
+    // empty so the rows report the match, never tallies left on the instance.
+    this.roundsEnabled = true;
+    this.resetLocalRoundTallies();
+    this.statsById.clear();
     // A bot match owns the standard field systems offline too: the client builds
     // the sites the server would describe and drives its own jeeps. Free Sandbox
     // never reaches this method, so no mode check is needed here.
@@ -5119,6 +5481,73 @@ export class Game {
       this.spawnTeamBots('red', 7);
       this.showMessage('🏭 Mine blocks, bank them at your workshop (E), craft at the bench (B). G builds a jeep, F mans a gun.');
     }
+  }
+
+  /** Start a round's tiebreak tallies from zero. A round's kills are the growth
+   *  of the cumulative team totals since this mark, so the session totals stay
+   *  intact while the round still has its own kill count. */
+  private resetLocalRoundTallies(): void {
+    this.localFlagTouches = { red: 0, blue: 0 };
+    this.localFlagReturns = { red: 0, blue: 0 };
+    this.roundKillBase = { red: this.redKills, blue: this.blueKills };
+  }
+
+  /** Offline round end: the server's winner chain — captures, then enemy-flag
+   *  touches, then own-flag returns, then the round's kills — a 20 s
+   *  intermission, and both flags back on their stands. Session kills never
+   *  decide a round: they only grow, so they would make the first round's lead
+   *  permanent. The terrain is left alone — Dev Mode is where players dig and
+   *  build, and regenerating the arena under them is the one server reset that
+   *  would cost them their work. */
+  private endLocalRound(): void {
+    const captures = { red: this.redCaptures, blue: this.blueCaptures };
+    const result = roundOutcome({
+      captures,
+      touches: this.localFlagTouches,
+      returns: this.localFlagReturns,
+      kills: {
+        red: this.redKills - this.roundKillBase.red,
+        blue: this.blueKills - this.roundKillBase.blue,
+      },
+    });
+    const winner = result.winner;
+    if (winner !== 'draw') this.roundWins[winner]++;
+    this.roundPhase = 'intermission';
+    this.roundIntermission = INTERMISSION_SECONDS;
+    this.roundWinner = winner;
+    this.roundWinnerNote = roundResultNote(result);
+    if (this.blueFlag) this.resetFlagToBase(this.blueFlag);
+    if (this.redFlag) this.resetFlagToBase(this.redFlag);
+    const label = winner === 'draw' ? 'Round drawn' : `${winner.toUpperCase()} took the round`;
+    this.showMessage(`🏁 ${label} — ${captures.blue}:${captures.red} captures · next round in ${INTERMISSION_SECONDS}s`, 4);
+  }
+
+  /** Offline round start: the HUD board and the scoreboard rows report this
+   *  round, so the captures, the round's tiebreak tallies and the per-player
+   *  rows start over. The team kill totals stay cumulative, exactly as the
+   *  server's `scores` do. Bodies are left where they are: the 20 s intermission
+   *  already outlasts every respawn timer, so the round opens with everyone up.
+   *  The battlefield is kept as well: the server's `startNextRound()` regenerates
+   *  the terrain and clears builds, jeeps, emplacements and workshop stock through
+   *  `worldReset`, but offline there is no server world to regenerate and a
+   *  tester's map is worth more than a virgin one. The README's "Dev Mode"
+   *  section states the difference and the parity test pins it. */
+  private startNextLocalRound(): void {
+    this.roundNumber++;
+    this.roundPhase = 'live';
+    this.roundTimeLeft = this.roundDuration;
+    this.roundIntermission = 0;
+    this.roundWinner = null;
+    this.roundWinnerNote = null;
+    this.blueCaptures = 0;
+    this.redCaptures = 0;
+    // Team kills stay cumulative, exactly as the server's `scores` do; only the
+    // round's own mark and the flag tiebreaks restart.
+    this.resetLocalRoundTallies();
+    this.statsById.clear();
+    if (this.blueFlag) this.resetFlagToBase(this.blueFlag);
+    if (this.redFlag) this.resetFlagToBase(this.redFlag);
+    this.showMessage(`🔁 ROUND ${this.roundNumber} — scoreboard reset`, 3);
   }
 
   private addRemotePlayer(id: string, state: PlayerState): void {
@@ -5161,6 +5590,14 @@ export class Game {
       this.statsById.set(id, s);
     }
     return s;
+  }
+
+  /** Add one tally to a scoreboard row. Offline rows are keyed by the bot's
+   *  name and `'you'` for the human — local play has no server ids — which is
+   *  exactly what the local branch of buildScoreboard reads, so the tally and
+   *  the row cannot drift apart. Online, `init`/`statsUpdate` own the map. */
+  private bumpLocalStat(id: string, tally: 'kills' | 'deaths' | 'captures'): void {
+    this.statFor(id)[tally]++;
   }
 
   /** Build the full scoreboard payload: both teams, all players and bots,
@@ -5581,9 +6018,11 @@ export class Game {
       box(group, 0.28, 0.85, 0.85, -1.0, 0.15, 0.35, true);
       box(group, 0.28, 0.85, 0.85, 1.0, 0.15, 0.35, true);
       box(pivot, 1.7, 0.9, 0.14, 0, 0.35, -0.75, true);
-      box(pivot, 0.55, 0.55, 0.7, 0, 0.75, 0.05, true);
-      box(pivot, 0.28, 0.28, 2.2, 0, 0.9, -1.25, true);
-      muzzle(1.04, -2.35);
+      // The breech reaches the raised barrel; the barrel's centre is on the
+      // 1.5 gun line so the visible muzzle and the shell share one origin.
+      box(pivot, 0.55, 0.55, 0.7, 0, 0.8, 0.05, true);
+      box(pivot, 0.28, 0.28, 2.2, 0, 1.36, -1.25, true);
+      muzzle(1.5, -2.35);
     } else if (kind === 'mortar') {
       box(group, 1.3, 0.18, 1.3, 0, 0, 0);
       box(group, 0.12, 0.85, 0.12, -0.45, 0.15, -0.25, true);
@@ -6801,6 +7240,8 @@ export class Game {
           hitBot.carryingFlag = false;
         }
 
+        this.bumpLocalStat('you', 'kills');
+        this.bumpLocalStat(hitBot.name, 'deaths');
         if (this.playerTeam === 'blue') this.blueKills++; else this.redKills++;
         this.sounds.killSound();
         this.showMessage(`🎯 You killed ${hitBot.name} ${hitBotHeadshot ? '(HEADSHOT!)' : ''}`);
@@ -7204,8 +7645,8 @@ export class Game {
       }
       // A spark never rotates: write its identity transform straight into the
       // instance buffer instead of composing a matrix per bit.
-      for (const spark of flash.sparks) {
-        this.effectWriter('spark').pushFlat(spark.position, 0xffdd44, 0.95);
+      for (let s = 0; s < flash.sparkCount; s++) {
+        this.effectWriter('spark').pushFlat(flash.sparks[s].position, 0xffdd44, 0.95);
       }
     }
 
@@ -7274,58 +7715,23 @@ export class Game {
    *  The newest flash moves the one light instead, and the flash list is capped
    *  so a stalled loop cannot pile up mesh groups either. */
   private createMuzzleFlash(position: THREE.Vector3, direction: THREE.Vector3): void {
-    while (this.muzzleFlashes.length >= MAX_MUZZLE_FLASHES) this.muzzleFlashes.shift();
+    while (this.muzzleFlashes.length >= MAX_MUZZLE_FLASHES) {
+      const retired = this.muzzleFlashes.shift();
+      if (retired) this.muzzleFlashPool.release(retired);
+    }
     this.muzzleFlash.position.copy(position);
     this.muzzleFlash.intensity = MUZZLE_LIGHT_INTENSITY;
     this.muzzleLightLife = MUZZLE_FLASH_SECONDS;
 
     // The flash used to be a group of meshes turned to face the shot. Its parts
     // are fixed relative to that group, so they are wound once here into world
-    // transforms and every frame after this only writes instances.
-    const quaternion = new THREE.Quaternion().setFromUnitVectors(EFFECT_FORWARD, direction.clone().normalize());
-    const blade = new THREE.Quaternion().setFromEuler(new THREE.Euler(-Math.PI / 2, 0, 0));
-    const part = (
-      family: EffectFamily, offset: THREE.Vector3, local: THREE.Quaternion, scale: THREE.Vector3,
-      color: number, opacity: number,
-    ) => ({
-      family,
-      position: position.clone().add(offset.clone().applyQuaternion(quaternion)),
-      quaternion: quaternion.clone().multiply(local),
-      scale,
-      color,
-      opacity,
-    });
-    const parts = [
-      // Hot bright white-yellow inner core spark
-      part('flashCore', new THREE.Vector3(0, 0, 0.04), new THREE.Quaternion(), new THREE.Vector3(1, 1, 1), 0xffffff, 1),
-      // Forward flame burst cone projecting from the barrel
-      part('flashFlame', new THREE.Vector3(0, 0, 0.12), blade, new THREE.Vector3(1, 1, 1), 0xffaa00, 0.85),
-      // Star-burst spark blades: one unit box, scaled along the axis it spans
-      part('flashBar', new THREE.Vector3(0, 0, 0.06), new THREE.Quaternion(), new THREE.Vector3(0.24, 0.015, 0.015), 0xffea00, 0.9),
-      part('flashBar', new THREE.Vector3(0, 0, 0.06), new THREE.Quaternion(), new THREE.Vector3(0.015, 0.24, 0.015), 0xffea00, 0.9),
-    ];
-
-    // Flying incandescent sparks spraying from the barrel opening
-    const sparks: Array<{ position: THREE.Vector3; velocity: THREE.Vector3 }> = [];
+    // transforms and every frame after this only writes instances. The pool owns
+    // those vectors: spawning a shot reuses them instead of allocating garbage.
     const sparkCount = 4 + Math.floor(Math.random() * 3);
-    for (let s = 0; s < sparkCount; s++) {
-      sparks.push({
-        position: position.clone(),
-        velocity: direction.clone().multiplyScalar(9 + Math.random() * 9).add(new THREE.Vector3(
-          (Math.random() - 0.5) * 6,
-          (Math.random() - 0.5) * 6,
-          (Math.random() - 0.5) * 6
-        )),
-      });
-    }
-
-    this.muzzleFlashes.push({
-      parts,
-      sparks,
-      life: 0,
-      maxLife: MUZZLE_FLASH_SECONDS,
-    });
-    trimSparksToCap(this.muzzleFlashes);
+    this.muzzleFlashes.push(
+      this.muzzleFlashPool.spawn(position, direction, sparkCount, MUZZLE_FLASH_SECONDS),
+    );
+    this.muzzleFlashPool.trimSparks(this.muzzleFlashes);
   }
 
   private createBulletTracer(origin: THREE.Vector3, direction: THREE.Vector3, maxDistance: number = 350, speed: number = 280): void {
@@ -7553,6 +7959,13 @@ export class Game {
       }
       this.player.velocity.set(0, 0, 0);
     } else this.player.update(dt);
+    // An offline death lands on the human's row exactly once: every path that
+    // kills the player (a bot's rifle, an enemy nest, falling out of the world)
+    // ends in `isDead`. Online, the server's tallies own the map instead.
+    if (this.gameMode !== 'online') {
+      if (this.player.isDead && !this.playerWasDead) this.bumpLocalStat('you', 'deaths');
+      this.playerWasDead = this.player.isDead;
+    }
     // The underground is generated on demand, so keep the columns around the
     // player loaded: a shaft always has stone walls and a floor under it.
     this.world.prepareDeepAt(this.player.position.x, this.player.position.z);
@@ -7686,13 +8099,22 @@ export class Game {
       flash.life += dt;
 
       // Animate flying incandescent sparks
-      for (const sp of flash.sparks) {
+      for (let s = 0; s < flash.sparkCount; s++) {
+        const sp = flash.sparks[s];
         sp.position.addScaledVector(sp.velocity, dt);
         sp.velocity.multiplyScalar(0.92);
       }
 
       // Nothing to dispose: the flash is data, drawn by the spark/flash batches.
-      if (flash.life >= flash.maxLife) this.muzzleFlashes.splice(i, 1);
+      // Return its pooled parts, then remove it without the array `splice`
+      // allocates for its result.
+      if (flash.life >= flash.maxLife) {
+        this.muzzleFlashPool.release(flash);
+        for (let j = i; j < this.muzzleFlashes.length - 1; j++) {
+          this.muzzleFlashes[j] = this.muzzleFlashes[j + 1];
+        }
+        this.muzzleFlashes.pop();
+      }
     }
 
     // The shared light fades out with the newest flash. If the loop was stalled
@@ -8091,10 +8513,14 @@ export class Game {
     } else if (seatedJeep) {
       // Chase camera behind the jeep. The player is pinned to the jeep origin
       // while seated, so a first-person camera here would sit inside the hull.
-      const state = seatedJeep.state;
-      const back = new THREE.Vector3(Math.sin(state.yaw), 0, Math.cos(state.yaw));
-      this.player.camera.position.set(state.position.x + back.x * 7, state.position.y + 4, state.position.z + back.z * 7);
-      this.player.camera.lookAt(state.position.x - back.x * 3, state.position.y + 1.4, state.position.z - back.z * 3);
+      // Follow the smoothed mesh rather than the raw snapshot: online snapshots
+      // arrive at 10 Hz, and reading them directly made the camera step while
+      // the hull glided. The mesh is also what the screen shows, so camera and
+      // body stay locked together over block steps and around corners.
+      const mesh = seatedJeep.mesh;
+      const back = new THREE.Vector3(Math.sin(mesh.rotation.y), 0, Math.cos(mesh.rotation.y));
+      this.player.camera.position.set(mesh.position.x + back.x * 7, mesh.position.y + 4, mesh.position.z + back.z * 7);
+      this.player.camera.lookAt(mesh.position.x - back.x * 3, mesh.position.y + 1.4, mesh.position.z - back.z * 3);
     } else if (seatedPassenger && this.betaDev) {
       // Beta: sit in the second seat and look where the passenger looks. The mesh
       // transform is used, not the raw snapshot, because the mesh is what the
@@ -8115,14 +8541,17 @@ export class Game {
       if (this.messageTimer <= 0) this.message = '';
     }
 
-    // Round clock: tick locally between server syncs so the HUD is smooth.
-    if (this.roundIsServerDriven) {
+    // Round clock: tick locally between server syncs so the HUD is smooth, and
+    // for a local match run the whole cycle here — no server means this tick is
+    // what ends the round and starts the next one.
+    if (this.roundsEnabled) {
       if (this.roundPhase === 'live') {
         this.roundTimeLeft = Math.max(0, this.roundTimeLeft - dt);
+        if (this.roundTimeLeft <= 0 && this.gameMode !== 'online') this.endLocalRound();
       } else {
         this.roundIntermission = Math.max(0, this.roundIntermission - dt);
+        if (this.roundIntermission <= 0 && this.gameMode !== 'online') this.startNextLocalRound();
       }
-      if (this.roundWinnerTimer > 0) this.roundWinnerTimer = Math.max(0, this.roundWinnerTimer - dt);
     }
 
     // Offline HQ trickle: the server runs the same income for online matches,
@@ -8273,6 +8702,8 @@ export class Game {
   private updateBots(dt: number): void {
     const friendlyFlag = (team: Team) => team === 'blue' ? this.blueFlag : this.redFlag;
     const enemyFlag = (team: Team) => team === 'blue' ? this.redFlag : this.blueFlag;
+    // One assignment pass for both teams; the tasks themselves run below.
+    this.assignBotLogisticsTasks();
 
     for (let i = 0; i < this.bots.length; i++) {
       const bot = this.bots[i];
@@ -8352,6 +8783,7 @@ export class Game {
         bot.isDead = true;
         bot.mesh.visible = false;
         bot.respawnTimer = 2; // Rapid recovery if fell into void
+        this.bumpLocalStat(bot.name, 'deaths');
         if (bot.carryingFlag) {
           const carriedFlag = bot.team === 'blue' ? this.redFlag : this.blueFlag;
           if (carriedFlag) {
@@ -8370,6 +8802,10 @@ export class Game {
       // MG post duty: a bot manning a nest spends the frame shooting from it,
       // and one standing by a free nest climbs in. Both skip the foot AI.
       if (this.updateBotNest(bot, dt)) continue;
+
+      // Workshop logistics: a miner walking natural ground and hauling its
+      // carry also owns the frame, the way a jeep errand does.
+      if (this.updateBotLogistics(bot, dt)) continue;
 
       const eFlag = enemyFlag(bot.team);
       const fFlag = friendlyFlag(bot.team);
@@ -9435,6 +9871,7 @@ export class Game {
             }
             this.player.carryingFlag = false;
           }
+          this.bumpLocalStat(bot.name, 'kills');
           if (bot.team === 'red') this.redKills++; else this.blueKills++;
           this.sounds.killSound();
           this.showMessage(`☠️ You were eliminated by ${bot.name}!`);
@@ -9469,6 +9906,8 @@ export class Game {
             if (target.bot.flagMesh) target.bot.flagMesh.visible = false;
           }
 
+          this.bumpLocalStat(bot.name, 'kills');
+          this.bumpLocalStat(target.bot.name, 'deaths');
           if (bot.team === 'blue') this.blueKills++; else this.redKills++;
           this.showMessage(`🎯 ${bot.name} eliminated ${target.bot.name}!`);
         }
@@ -9503,9 +9942,18 @@ export class Game {
 
   /** Mirror the authoritative round state into the HUD state. */
   private applyRoundSnapshot(round: RoundSnapshot): void {
-    this.roundIsServerDriven = true;
+    this.roundsEnabled = true;
     if (round.round) this.roundNumber = round.round;
-    if (round.phase) this.roundPhase = round.phase;
+    if (round.phase) {
+      this.roundPhase = round.phase;
+      // The winner banner lives exactly as long as the intermission. The local
+      // clock clears it when it starts the next round; online this snapshot is
+      // the only signal that the round has gone live again.
+      if (round.phase === 'live') {
+        this.roundWinner = null;
+        this.roundWinnerNote = null;
+      }
+    }
     if (typeof round.timeLeft === 'number') this.roundTimeLeft = round.timeLeft;
     if (typeof round.intermission === 'number') this.roundIntermission = round.intermission;
     if (typeof round.duration === 'number' && round.duration > 0) this.roundDuration = round.duration;
@@ -9807,7 +10255,7 @@ export class Game {
         radioLog: this.radioLog,
         scoreboard: this.getCachedScoreboard(),
         showScoreboard: this.tabHeld,
-        roundIsServerDriven: this.roundIsServerDriven,
+        roundsEnabled: this.roundsEnabled,
         roundNumber: this.roundNumber,
         roundPhase: this.roundPhase,
         roundTimeLeft: Math.floor(this.roundTimeLeft),
@@ -9815,6 +10263,7 @@ export class Game {
         roundDuration: this.roundDuration,
         roundWins: this.roundWins,
         roundWinner: this.roundWinner,
+        roundWinnerNote: this.roundWinnerNote,
         killfeed: this.killfeed,
         damageIndicators,
         spotContacts: this.spotContactsForHud(),

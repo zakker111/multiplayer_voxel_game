@@ -267,12 +267,23 @@ test('a muzzle flash reuses one shared light instead of adding one per shot', ()
   assert.match(body, /MAX_MUZZLE_FLASHES/, 'createMuzzleFlash must enforce that cap');
 });
 
-// A quick tunnel's hostname changes on every cloudflared restart, so a chat
-// message or bookmark with the hostname baked in dies with the tunnel. The
-// address players keep is the Pages site, which reads the advertised server
-// list; this script is what keeps that list pointing at the live tunnel.
-test('refresh-links advertises the newest tunnel in the served server list', async () => {
+// The fixed named tunnel keeps one domain in tunnel.config.json; a quick tunnel
+// is the fallback while that value is empty. Either way the address players keep
+// is the Pages site, which reads the advertised server list, and this script is
+// what keeps that list pointing at the live host.
+test('refresh-links advertises the configured tunnel in the served server list', async () => {
   const { latestTunnelUrl, serverUrlOf, serverListJson, playLink } = await import('../scripts/refresh-links.mjs');
+  const { tunnelHosts, publicTunnelUrl } = await import('../scripts/tunnel-config.mjs');
+  assert.deepEqual(tunnelHosts('example.com'), {
+    publicHost: 'voxel.example.com',
+    devHost: 'dev.voxel.example.com',
+  }, 'the one apex domain derives both fixed hosts');
+  assert.deepEqual(tunnelHosts(''), { publicHost: '', devHost: '' },
+    'an empty config keeps the quick-tunnel fallback');
+  assert.equal(publicTunnelUrl('example.com'), 'https://voxel.example.com',
+    'the public tunnel origin is derived from the same value');
+  assert.equal(publicTunnelUrl('https://example.com/'), 'https://voxel.example.com',
+    'a pasted scheme or trailing slash is normalized');
   const log = [
     'INF https://older-words.trycloudflare.com is up',
     'INF https://newest-words.trycloudflare.com is up',

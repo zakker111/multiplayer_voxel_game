@@ -1,5 +1,6 @@
 {
   "port": 3000,
+  "mapSize": 640,
   "maxPlayers": 12,
   "bots": {
     "enabled": true,

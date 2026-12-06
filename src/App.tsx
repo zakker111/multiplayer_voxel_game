@@ -35,11 +35,6 @@ function httpOriginOf(raw: string): string {
   return protocol + trimmed;
 }
 
-/** The form NetworkClient takes: ws:// or wss://, matching the page protocol. */
-function wsAddressOf(raw: string): string {
-  return httpOriginOf(raw).replace(/^http/i, 'ws');
-}
-
 /** Port the private dev server listens on beside the game server. */
 const DEV_SERVER_PORT = '3355';
 
@@ -151,6 +146,8 @@ type ServerProbe = {
   /** Private servers answer only with the right password. */
   requiresPassword?: boolean;
   maxPlayers?: number;
+  /** Arena side length the server generates; absent on servers too old to send it. */
+  mapSize?: number;
   /** Version the server reported on /api/status; absent on servers too old to send it. */
   version?: string;
 };
@@ -158,7 +155,7 @@ type ServerProbe = {
 /** Ask one server's /api/status what it is: state, live socket count and the
  *  build it runs. Shared by the lobby's discovery sweep and the address field,
  *  so a pasted server shows its version without joining it first. */
-const probeServer = async (origin: string): Promise<Pick<ServerProbe, 'state' | 'players' | 'requiresPassword' | 'maxPlayers' | 'version'>> => {
+const probeServer = async (origin: string): Promise<Pick<ServerProbe, 'state' | 'players' | 'requiresPassword' | 'maxPlayers' | 'mapSize' | 'version'>> => {
   if (window.location.protocol === 'https:' && origin.startsWith('http:')) return { state: 'blocked' };
   try {
     const response = await fetch(`${origin}/api/status`, { cache: 'no-store', signal: AbortSignal.timeout(2000) });
@@ -166,10 +163,11 @@ const probeServer = async (origin: string): Promise<Pick<ServerProbe, 'state' | 
     const status = await response.json();
     const players = typeof status?.connectedPlayers === 'number' ? status.connectedPlayers : undefined;
     const maxPlayers = typeof status?.maxPlayers === 'number' ? status.maxPlayers : undefined;
+    const mapSize = typeof status?.mapSize === 'number' ? status.mapSize : undefined;
     // The server already advertises its build; show it so a player can tell
     // a matching server from an old or newer one before deploying.
     const version = typeof status?.version === 'string' && status.version.trim() ? status.version.trim() : undefined;
-    return { state: 'online', players, maxPlayers, requiresPassword: status?.requiresPassword === true, version };
+    return { state: 'online', players, maxPlayers, mapSize, requiresPassword: status?.requiresPassword === true, version };
   } catch {
     // No answer inside 2s or no JSON: down, or not a game server.
     return { state: 'offline' };
@@ -344,6 +342,103 @@ function AudioControl({ muted, volume, onToggleMute, onVolumeChange, className =
   );
 }
 
+const SCOREBOARD_COLUMNS = 'grid grid-cols-[1.3rem_1fr_2.1rem_2.1rem_2.1rem_2.6rem] items-center gap-1 px-3';
+/** Panel and row colours per side, so the human's highlighted row reads in its
+ *  own team's colour. */
+const SCOREBOARD_TEAM_STYLES = {
+  blue: {
+    panel: 'border-blue-600/60 bg-blue-950/80',
+    head: 'text-blue-200',
+    columns: 'text-blue-200/60',
+    you: 'bg-blue-500/25 text-white ring-1 ring-inset ring-blue-400/50',
+  },
+  red: {
+    panel: 'border-red-600/60 bg-red-950/80',
+    head: 'text-red-200',
+    columns: 'text-red-200/60',
+    you: 'bg-red-500/25 text-white ring-1 ring-inset ring-red-400/50',
+  },
+} as const;
+
+/** Tab-held scoreboard: the rows the game builds — server-authoritative online,
+ *  locally tallied per round offline — own team first because the game orders
+ *  the panels. The panel displays the payload rather than deriving anything;
+ *  the only thing it states is which scope each number has, because a row's
+ *  per-round kills sit beside the match's cumulative team kills. */
+function ScoreboardPanel({ data, rowsScope }: {
+  data: NonNullable<GameState['scoreboard']>;
+  /** What the rows count: the local round's kills, or an online session's. */
+  rowsScope: 'round' | 'session';
+}) {
+  return (
+    <div className="absolute inset-0 z-30 flex items-start justify-center bg-black/60 backdrop-blur-sm pt-10 pointer-events-none">
+      {/* Two panels fit most screens side by side; a narrow or short one stacks
+          them, so the stack is capped to the viewport and scrolls instead of
+          running off the bottom. Only the panel takes the pointer: the HUD
+          behind it stays click-through. */}
+      <div className="max-h-[calc(100vh-5rem)] w-[min(1040px,94vw)] overflow-y-auto pr-1 pointer-events-auto">
+        <div className="mb-0.5 flex items-baseline justify-between px-1">
+          <h2 className="text-sm font-bold uppercase tracking-[0.25em] text-gray-100">Scoreboard</h2>
+          <span className="font-mono text-[11px] text-gray-400">
+            {data.leadingTeam ? `${data.leadingTeam.toUpperCase()} leads` : 'Teams level'}
+            {data.topCapturerName ? ` · 🏅 ${data.topCapturerName}` : ''}
+            <span className="text-gray-600"> · release Tab to close</span>
+          </span>
+        </div>
+        {/* The rows and the team totals beside them count different spans, so
+            say which: a fresh row of 0 beside 41 team kills is correct, not a
+            broken tally. */}
+        <div className="mb-2 px-1 text-[10px] uppercase tracking-[0.15em] text-gray-500">
+          Rows: {rowsScope === 'session' ? 'this session' : 'this round'} · team kills for the match
+        </div>
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+          {data.teams.map((team) => {
+            const tone = SCOREBOARD_TEAM_STYLES[team.team];
+            return (
+              <section key={team.team} className={`overflow-hidden rounded-xl border-2 shadow-2xl ${tone.panel}`}>
+                <header className={`flex items-baseline justify-between bg-black/30 px-3 py-1 ${tone.head}`}>
+                  <span className="text-xs font-bold uppercase tracking-[0.2em]">{team.team}</span>
+                  <span className="flex items-baseline gap-3 font-mono text-[11px] text-gray-300">
+                    <span title="Flag captures">{team.points} flags</span>
+                    <span title="Kills">{team.killPoints} kills</span>
+                  </span>
+                </header>
+                <div className={`${SCOREBOARD_COLUMNS} py-0.5 text-[10px] uppercase tracking-wider ${tone.columns}`}>
+                  <span>#</span>
+                  <span>Player</span>
+                  <span className="text-right">K</span>
+                  <span className="text-right">D</span>
+                  <span className="text-right">C</span>
+                  <span className="text-right">K/D</span>
+                </div>
+                <ol className="pb-1">
+                  {team.rows.map((row, index) => (
+                    <li
+                      key={row.id}
+                      className={`${SCOREBOARD_COLUMNS} py-px font-mono text-[11px] ${row.isLocalPlayer ? tone.you : 'text-gray-200'}`}
+                    >
+                      <span className="text-gray-500">{index + 1}</span>
+                      <span className="truncate" title={row.name}>
+                        {row.name}
+                        {row.isLocalPlayer && <span className="ml-1 text-[9px] font-bold text-emerald-300">YOU</span>}
+                        {row.isTopCapturer && <span className="ml-1" title="Most flag captures">🏅</span>}
+                      </span>
+                      <span className="text-right">{row.kills}</span>
+                      <span className="text-right">{row.deaths}</span>
+                      <span className="text-right">{row.captures}</span>
+                      <span className="text-right text-gray-400">{row.kd}</span>
+                    </li>
+                  ))}
+                </ol>
+              </section>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function App() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const gameRef = useRef<Game | null>(null);
@@ -368,7 +463,7 @@ function App() {
     isSpectating: false,
     spectatorMode: 'action',
     spectatorTrackedName: '',
-    roundIsServerDriven: false,
+    roundsEnabled: false,
     roundNumber: 1,
     roundPhase: 'live',
     roundTimeLeft: 0,
@@ -376,6 +471,7 @@ function App() {
     roundDuration: 1800,
     roundWins: { red: 0, blue: 0 },
     roundWinner: null,
+    roundWinnerNote: null,
     killfeed: [],
     damageIndicators: [],
     spotContacts: [],
@@ -419,23 +515,36 @@ function App() {
   const [copiedServer, setCopiedServer] = useState('');
   const [serverProbes, setServerProbes] = useState<ServerProbe[]>([]);
   /** The typed address when it is not one of the listed rows; asked directly so
-   *  a pasted server shows its build (and player count) before Deploy. */
-  const [typedProbe, setTypedProbe] = useState<ServerProbe | null>(null);
+   *  a pasted server shows its build (and player count) before Deploy. It has no
+   *  row name: the address is the only label this probe needs. */
+  const [typedProbe, setTypedProbe] = useState<Omit<ServerProbe, 'name'> | null>(null);
   const [probeRound, setProbeRound] = useState(0);
   const pageOrigin = typeof window !== 'undefined' ? window.location.origin : '';
   // The server Connect & Deploy will use: this page's own origin unless an
   // address was typed. Drives which row in the list is highlighted.
-  const chosenOrigin = customServerUrl.trim() ? httpOriginOf(customServerUrl) : pageOrigin;
+  const typedAddress = customServerUrl.trim();
+  const typedOrigin = typedAddress ? httpOriginOf(typedAddress) : '';
+  const chosenOrigin = typedOrigin || pageOrigin;
   // Ask for a password only when the selected server reports one is needed. An
   // address that has not been probed might be private, so ask there too.
   const chosenProbe = serverProbes.find((probe) => probe.origin === chosenOrigin);
-  const passwordNeeded = chosenProbe ? chosenProbe.requiresPassword === true : customServerUrl.trim().length > 0;
+  const typedOriginIsListed = typedOrigin !== '' && serverProbes.some((probe) => probe.origin === typedOrigin);
+  const passwordNeeded = chosenProbe
+    ? chosenProbe.requiresPassword === true
+    : typedProbe?.origin === chosenOrigin && typedProbe.state === 'online'
+      ? typedProbe.requiresPassword === true
+      : typedAddress.length > 0;
   // The build belongs to the selected server whether it came from the list or
   // was typed in; ask before Deploy, not after a join that arrives with
   // missing or extra fields.
   const versionProbe = chosenProbe ?? (typedProbe?.origin === chosenOrigin ? typedProbe : undefined);
   const chosenVersionMismatch = versionProbe?.state === 'online'
     && !!versionProbe.version && versionProbe.version !== GAME_VERSION;
+  /** A server owns this match: Online always dials one, Beta only when an
+   *  address was given. The boot path waits for that connection and the
+   *  scoreboard's rows are then the server's session tally, so both read this
+   *  one value rather than each spelling the rule out again. */
+  const serverBacked = gameMode === 'online' || (gameMode === 'beta' && !!serverUrl?.trim());
 
   // Auto-launch support for automated previewing and AI testing via URL query parameters (?mode=spectator, ?mode=bots, ?mode=online)
   useEffect(() => {
@@ -552,20 +661,21 @@ function App() {
       setTypedProbe(null);
       return;
     }
-    const typed = customServerUrl.trim();
-    const origin = typed ? httpOriginOf(typed) : '';
-    if (!origin || origin === pageOrigin || serverProbes.some((probe) => probe.origin === origin)) {
+    if (!typedOrigin || typedOrigin === pageOrigin || typedOriginIsListed) {
       setTypedProbe(null);
       return;
     }
     let cancelled = false;
-    setTypedProbe({ origin, name: 'Typed server', state: 'checking' });
+    setTypedProbe({ origin: typedOrigin, state: 'checking' });
+    // Depend on the origin and whether it is listed, not on the whole probe
+    // list: a discovery refresh that only changes row states must not tear down
+    // this timer and flash Checking again.
     const timer = setTimeout(async () => {
-      const result = await probeServer(origin);
-      if (!cancelled) setTypedProbe({ origin, name: 'Typed server', ...result });
+      const result = await probeServer(typedOrigin);
+      if (!cancelled) setTypedProbe({ origin: typedOrigin, ...result });
     }, 350);
     return () => { cancelled = true; clearTimeout(timer); };
-  }, [showMultiplayerModal, customServerUrl, pageOrigin, serverProbes]);
+  }, [showMultiplayerModal, typedOrigin, pageOrigin, typedOriginIsListed]);
 
   useEffect(() => {
     if (!canvasRef.current || gameRef.current || !gameMode) return;
@@ -609,6 +719,14 @@ function App() {
           setGameMode(null);
           return;
         }
+        // The client builds its own terrain, so it has to know the arena size
+        // before the Game constructor runs. Ask /api/status in parallel with
+        // the engine download; a failed probe falls back to the default 640
+        // and the init message reports the size for diagnosis.
+        const mapSizeProbe = serverBacked
+          ? probeServer(httpOriginOf(serverUrl ?? '') || window.location.origin)
+          : Promise.resolve(null);
+
         await nextPaint();
         if (cancelled) return;
 
@@ -618,7 +736,9 @@ function App() {
         const { Game } = await import('./game/game');
         if (cancelled) return;
 
-        const game = new Game(canvas, gameMode, selectedTeam, serverUrl, playerName, serverPassword);
+        const probedMapSize = (await mapSizeProbe)?.mapSize;
+        if (cancelled) return;
+        const game = new Game(canvas, gameMode, selectedTeam, serverUrl, playerName, serverPassword, probedMapSize);
         game.onStateChange = (state) => setGameState(state);
         // A refused join (wrong password, ban) ends the connection for good, so
         // waiting for it here would hold the player on DEPLOYING forever. Drop
@@ -642,7 +762,7 @@ function App() {
         // connection while the client keeps retrying, and only if nothing
         // answers at all say so here rather than leaving the player on
         // DEPLOYING with no error and no way out.
-        if (gameMode === 'online' || (gameMode === 'beta' && !!serverUrl?.trim())) {
+        if (serverBacked) {
           const connected = await waitForServerConnection(game, {
             noticeMs: ONLINE_NOTICE_MS,
             giveUpMs: ONLINE_GIVE_UP_MS,
@@ -786,6 +906,16 @@ function App() {
   const canBuyShellPack = sessionOnline
     && gameState.shellPacks < SHELL_PACK_LIMIT
     && gameState.workshopStock >= SHELL_PACK_COST;
+  // A deposit banks only what fits: with less room than carried blocks, part of
+  // the stack moves. The prompts name that part instead of promising the lot.
+  const depositAmount = Math.min(
+    gameState.depositable,
+    Math.max(0, gameState.workshopCapacity - gameState.workshopStock),
+  );
+  const depositCount = depositAmount < gameState.depositable
+    ? `${depositAmount} of ${gameState.depositable}`
+    : `${depositAmount}`;
+  const depositPlural = depositAmount === gameState.depositable && depositAmount === 1 ? '' : 's';
   // The HUD slot keys (5/6/7) that already hold a crafted blueprint, so the
   // bench prompt can name the keys that place them, not just the one that
   // opens the bench.
@@ -1041,7 +1171,7 @@ function App() {
                     <button
                       type="button"
                       disabled={blocked}
-                      onClick={() => setCustomServerUrl(probe.origin === pageOrigin ? '' : wsAddressOf(probe.origin))}
+                      onClick={() => setCustomServerUrl(probe.origin === pageOrigin ? '' : probe.origin)}
                       title={blocked ? `This https page cannot reach ${probe.origin}` : probe.origin}
                       className={`flex min-w-0 flex-1 items-center gap-2 text-left ${blocked ? 'cursor-default opacity-60' : 'cursor-pointer'}`}
                     >
@@ -1444,8 +1574,9 @@ function App() {
                     <span className="text-emerald-200 font-bold text-xs">🧪 DEV MODE — 15v15 BOTS</span>
                   </div>
                 )}
-                {/* Round clock: server-driven only (offline modes have no rounds) */}
-                {gameState.roundIsServerDriven && (
+                {/* Round clock: from the server online, from the local match
+                    clock offline, so both show rounds where they happen. */}
+                {gameState.roundsEnabled && (
                   <div
                     className="flex items-center gap-3 px-4 py-1.5 bg-gray-900/90 rounded-xl border border-gray-700 text-xs font-semibold"
                     title="Round clock and rounds won this session"
@@ -1467,11 +1598,25 @@ function App() {
                     <span className="text-red-300">{gameState.roundWins.red} RED</span>
                   </div>
                 )}
-                {gameState.roundIsServerDriven && gameState.roundWinner && (
-                  <div className="px-4 py-1 rounded-lg bg-amber-900/80 border border-amber-500 text-amber-100 text-xs font-bold tracking-wide">
-                    {gameState.roundWinner === 'draw'
-                      ? 'ROUND DRAWN — NO WINNER'
-                      : `${gameState.roundWinner.toUpperCase()} WINS THE ROUND`}
+                {/* Round result: it stays up for the whole intermission — the
+                    clock above is its countdown — and the next live round
+                    clears it. Nothing else writes over it, unlike the center
+                    message, which the next kill replaces. The clause after it
+                    names the tiebreak that decided the round, so a 0-capture
+                    result explains itself instead of looking arbitrary. */}
+                {gameState.roundsEnabled && gameState.roundWinner && (
+                  <div className="flex items-baseline gap-3 px-5 py-1.5 rounded-xl border-2 border-amber-400 bg-amber-950/90 text-amber-100 shadow-lg">
+                    <span className="text-sm font-black uppercase tracking-[0.15em]">
+                      {gameState.roundWinner === 'draw'
+                        ? 'ROUND DRAWN'
+                        : `${gameState.roundWinner.toUpperCase()} WINS THE ROUND`}
+                    </span>
+                    {gameState.roundWinnerNote && (
+                      <span className="text-xs font-semibold text-amber-200/90">· {gameState.roundWinnerNote}</span>
+                    )}
+                    <span className="font-mono text-[11px] font-bold text-amber-300/90">
+                      BLUE {gameState.blueCaptures} – {gameState.redCaptures} RED
+                    </span>
                   </div>
                 )}
                 {gameMode === 'beta' && (
@@ -1658,7 +1803,9 @@ function App() {
                   covered the health bar on narrow screens. */}
               <div className="absolute bottom-8 left-8 z-10 flex flex-col items-start gap-2">
                 {fieldSystems && gameState.workshopDistance !== null && (
-                  <div className="bg-gray-900/90 rounded-xl px-4 py-3 border border-amber-500/50 text-sm text-gray-200 max-w-xs">
+                  <div className={`bg-gray-900/90 rounded-xl px-4 py-3 border border-amber-500/50 text-sm text-gray-200 max-w-xs ${gameState.manningEmplacement ? 'hidden xl:block' : ''}`}>
+                    {/* The mounted-gun bar is bottom-center; below xl it would sit on
+                        this panel, so the gunner HUD wins that corner. */}
                     <div className="font-bold text-amber-300">{selectedTeam.toUpperCase()} WORKSHOP</div>
                     <div>Team stock: {gameState.workshopStock} / {gameState.workshopCapacity}</div>
                     <div className={gameState.depositable > 0 ? 'font-semibold text-amber-200' : 'text-gray-400'}>
@@ -1675,7 +1822,7 @@ function App() {
                           {gameState.workshopStock >= gameState.workshopCapacity
                             ? 'Workshop full — spend team stock before depositing'
                             : gameState.depositable > 0
-                              ? `Press E to deposit ${gameState.depositable} mined block${gameState.depositable === 1 ? '' : 's'}`
+                              ? `Press E to deposit ${depositCount} mined block${depositPlural}`
                               : 'No mined blocks yet — harvest with the pickaxe (4), then press E here'}
                         </div>
                         <div className="text-xs text-gray-400 mt-1 border-t border-gray-700 pt-1">
@@ -1685,7 +1832,11 @@ function App() {
                     ) : (
                       <div className="text-xs text-gray-400 mt-1">
                         Workshop {Math.round(gameState.workshopDistance)}m away · east of base
-                        {gameState.depositable > 0 ? ` — carrying ${gameState.depositable} to deposit` : ''}
+                        {gameState.depositable > 0
+                          ? gameState.workshopStock >= gameState.workshopCapacity
+                            ? ' — workshop full; spend stock before depositing'
+                            : ` — carrying ${depositCount} to deposit`
+                          : ''}
                       </div>
                     )}
                   </div>
@@ -1875,7 +2026,11 @@ function App() {
                 </div>
               )}
 
-              {fieldSystems && (gameState.jeepDriving || gameState.jeepRiding || gameState.jeepNearby) && (
+              {/* While manning, F steps out of the gun, not into a jeep. Keep the
+                  boarding prompt out of the mounted-gun bar's bottom-center slot,
+                  the same way the nearby-gun and crate prompts are gated. */}
+              {fieldSystems && !gameState.manningEmplacement
+                && (gameState.jeepDriving || gameState.jeepRiding || gameState.jeepNearby) && (
                 <div className="absolute bottom-28 left-1/2 -translate-x-1/2 z-20 bg-gray-900/90 border border-amber-500/50 rounded-xl px-4 py-2 text-sm text-white text-center">
                   {gameState.jeepDriving
                     ? `JEEP ${Math.ceil(gameState.jeepHp)}/${JEEP_MAX_HP} HP · ${Math.round(Math.abs(gameState.jeepSpeed))} m/s · WASD drive · Space brake · F exit`
@@ -1904,7 +2059,7 @@ function App() {
                 <div className="absolute bottom-[19rem] left-1/2 -translate-x-1/2 z-20 bg-gray-900/95 border border-amber-400/70 rounded-xl px-4 py-2 text-sm text-white text-center shadow-lg">
                   🏭 WORKSHOP · {gameState.workshopStock >= gameState.workshopCapacity
                     ? 'Workshop full — spend team stock before depositing'
-                    : <>Press <b>E</b> to deposit <b>{gameState.depositable}</b> mined block{gameState.depositable === 1 ? '' : 's'}</>}
+                    : <>Press <b>E</b> to deposit <b>{depositCount}</b> mined block{depositPlural}</>}
                 </div>
               )}
 
@@ -2251,6 +2406,16 @@ function App() {
                 </button>
               </div>
             </div>
+          )}
+          {/* Tab-held per-player scoreboard, drawn after the death screen so
+              the same rows are readable while waiting to respawn. Online rows
+              are the server's session tally; a local match resets them with
+              its round, and beta follows whichever host answered. */}
+          {gameState.showScoreboard && gameState.scoreboard && (
+            <ScoreboardPanel
+              data={gameState.scoreboard}
+              rowsScope={serverBacked ? 'session' : 'round'}
+            />
           )}
         </>
       )}

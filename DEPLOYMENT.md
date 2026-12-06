@@ -21,6 +21,7 @@ How to get the game live for developers and playtesters. **Render is the primary
 | :--- | :--- | :--- |
 | `PORT` | `3000` | Bind port (Render injects its own automatically) |
 | `NODE_ENV` | `development` | Set `production` when hosted |
+| `SERVER_MAP_SIZE` | `640` | Square arena side in blocks (`320`-`1280`, multiple of 32); the client reads it from `/api/status` |
 | `SERVER_BOT_COUNT` | `12` | Bots per team at startup & rebalance target |
 | `SERVER_BOT_HP` | `130` | Bot max health |
 | `SERVER_BOT_BLOCKS` | `36` | Bot build budget per life |
@@ -208,7 +209,13 @@ prints the shutdown summary.
     What still differs is access and convenience, not the battle: the dev server
     is server-authoritative and passworded (`SERVER_PRIVATE=1`), allows
     `MAX_PLAYERS=6` so a couple of LAN friends can join, and its
-    `SERVER_STARTING_BLOCKS=200` saves the tester the first mining run. Set those
+    `SERVER_STARTING_BLOCKS=200` saves the tester the first mining run. Both open
+    their workshops at the shared 80-block `WORKSHOP_START_STOCK`, and both place
+    the same 20-block forward supply crate under the 3-per-team cap. Offline bots also mine: two logistics bots a side dig natural ground and bank
+    12-block carries up to the same 110-block watermark the server's miners keep,
+    so Dev Mode's shop has real income above the HQ trickle. Both spend that
+    stock in the same rotation — MG nest, then a jeep, then a crate — so the
+    opening nest is funded first and the jeeps and crates each get a share. Set those
     back to the defaults (or drop the lines) for a byte-for-byte dev-mode match.
 
 #### TLS in front of both servers (Cloudflare tunnels)
@@ -223,17 +230,70 @@ This machine has no DuckDNS name configured and no ports 80/443 reachable from
 the internet, so **Cloudflare Tunnel** is what fits here: Cloudflare terminates
 TLS at its edge, and `cloudflared` dials *out* from the machine — no port
 forwarding, no inbound firewall rule, no certificate to renew and no privilege to
-bind a low port. Two user units keep one tunnel per server:
+bind a low port.
+
+##### Fixed names (named tunnel)
+
+Fill the one `domain` value in [`tunnel.config.json`](tunnel.config.json) with
+the apex domain that is active in Cloudflare, for example:
+
+```json
+{ "domain": "example.com" }
+```
+
+The link scripts derive both hosts from that value — `voxel.example.com` for the
+public server and `dev.voxel.example.com` for the dev server — so the domain is
+never copied into `servers.json`, a unit file or this guide. Leave it empty
+until Cloudflare authorization is complete; the quick tunnel below keeps working
+in the meantime. Commit the one-value config change before running
+`links:refresh`: the publisher deliberately leaves a checkout with uncommitted
+changes alone, so the timer publishes after the commit.
+
+After `cloudflared tunnel login` has authorized this machine, create one named
+tunnel and route both names to it:
+
+```bash
+cloudflared tunnel create voxel
+cloudflared tunnel route dns voxel voxel.<domain>
+cloudflared tunnel route dns voxel dev.voxel.<domain>
+```
+
+Put both hostnames in that tunnel's config (`~/.cloudflared/config.yml`):
+
+```yaml
+tunnel: <tunnel-id>
+credentials-file: /home/<user>/.cloudflared/<tunnel-id>.json
+ingress:
+  - hostname: voxel.<domain>
+    service: http://127.0.0.1:3333
+  - hostname: dev.voxel.<domain>
+    service: http://127.0.0.1:3355
+  - service: http_status:404
+```
+
+Point the existing user units at `cloudflared tunnel run voxel` instead of the
+quick-tunnel `--url` command; both units can run the same tunnel, whose ingress
+covers both hostnames. A named tunnel needs no per-restart URL: the two names,
+the certificate and the DNS routes stay put, and the game still speaks plain
+HTTP/WS on loopback behind the edge.
+
+```bash
+systemctl --user enable --now voxel-tunnel.service voxel-tunnel-dev.service
+npm run tunnel:url     # fixed public/dev hosts, each checked against /api/health
+```
+
+`tunnel:url` reads `domain` from `tunnel.config.json`; once it is filled it asks
+`https://voxel.<domain>/api/health` and `https://dev.voxel.<domain>/api/health`
+and exits non-zero if either name is missing or silent.
+
+##### Quick tunnel (fallback until the named tunnel is authorized)
+
+Two user units keep one quick tunnel per server while the fixed domain is empty:
 
 | Unit | In front of | Where its URL is logged |
 | :--- | :--- | :--- |
 | `voxel-tunnel.service` | public server `:3333` | `~/voxel-fps/logs/tunnel.log` |
 | `voxel-tunnel-dev.service` | private dev server `:3355` | `~/voxel-fps/logs/tunnel-dev.log` |
-
-```bash
-systemctl --user enable --now voxel-tunnel.service voxel-tunnel-dev.service
-npm run tunnel:url     # both current URLs, each checked against /api/health
-```
 
 The helper reads the last `https://<words>.trycloudflare.com` in each log
 (override the paths with `TUNNEL_LOG` / `TUNNEL_DEV_LOG`), then asks each host for
@@ -247,36 +307,37 @@ grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' ~/voxel-fps/logs/tunnel.log | 
 grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' ~/voxel-fps/logs/tunnel-dev.log | tail -1  # dev
 ```
 
-**A link that survives the hostname change.** A shared `?server=wss://…` URL
-(and any bookmark) goes stale as soon as `cloudflared` restarts. The lobby
-already reads `public/servers.json` from its own origin and probes every entry,
-and the Pages build publishes that file, so the stable address is the Pages site
-itself:
+**A stable play link.** A shared `?server=wss://…` URL (and any bookmark) goes
+stale as soon as a quick tunnel restarts. The lobby already reads
+`public/servers.json` from its own origin and probes every entry, and the Pages
+build publishes that file, so the stable address is the Pages site itself:
 
 - `https://<owner>.github.io/<repo>/` — the lobby lists the live public server,
 - `https://<owner>.github.io/<repo>/links.html` — one **Play now** button that
   prints the current hostname.
 
-`scripts/refresh-links.mjs` keeps the list current. It reads the newest URL from
-the public tunnel log, requires it to answer `/api/health`, and waits until the
-same hostname has held for a whole timer interval (so a tunnel flapping through
-a network drop cannot write a run of commits). Then it commits only
-`public/servers.json` and pushes `main`; the Pages build advertises it within a
-minute or two. A checkout with uncommitted changes, or with commits of its own,
-is left alone.
+`scripts/refresh-links.mjs` keeps that list current. When `tunnel.config.json`
+has a domain, it derives `wss://voxel.<domain>`, requires it to answer
+`/api/health`, and writes it to `public/servers.json`. A fixed name does not
+flap, so no debounce is needed. While `domain` is empty, the script keeps the
+old quick-tunnel path: read the newest URL from the public tunnel log, require
+health, and wait for the same hostname on two timer runs. Either way it commits
+only `public/servers.json` and pushes `main`; the Pages build advertises it
+within a minute or two. A checkout with uncommitted changes, or with commits of
+its own, is left alone.
 
 ```bash
-npm run links:refresh                 # publish if the tunnel changed
-npm run links:refresh -- --print      # the current join/link URLs
+npm run links:refresh                 # publish the fixed (or current quick) address
+npm run links:refresh -- --print      # domain, public/dev hosts and join links
 npm run links:refresh -- --dry-run    # what it would advertise
 systemctl --user enable --now voxel-links.timer   # every two minutes, as your user
 ```
 
-On the Pages build, put the public tunnel hostname (bare, no scheme) in the
-lobby's address field; or open the dev tunnel URL directly — it serves the dev
-client *same-origin*, so it needs no `ALLOWED_ORIGINS` entry, and its join
-password travels over TLS. Past either tunnel the game still speaks plain
-HTTP/WS on `127.0.0.1`; only the edge is public.
+On the Pages build, put the public hostname (bare, no scheme) in the lobby's
+address field; or open the dev hostname directly — it serves the dev client
+*same-origin*, so it needs no `ALLOWED_ORIGINS` entry, and its join password
+travels over TLS. Past either tunnel the game still speaks plain HTTP/WS on
+`127.0.0.1`; only the edge is public.
 
 **Behind a tunnel the admin API is not "local".** `cloudflared` connects from
 127.0.0.1, so every relayed request has a loopback socket; without a fix a tunnel
@@ -300,26 +361,18 @@ player instead of 127.0.0.1 for everyone behind the tunnel.
 
 **What a quick tunnel does not give you:** the hostname is generated per start
 (it changes on every restart or reboot — re-run `npm run tunnel:url` and share the
-new link), Cloudflare rate-limits quick tunnels and offers no uptime promise. When that matters, two upgrades — both need something
-from you:
+new link), Cloudflare rate-limits quick tunnels and offers no uptime promise.
+Once the named tunnel is authorized, fill the one `domain` value and the fixed
+hosts take over. Another option if you do not own a domain:
 
-1. **Cloudflare named tunnel (recommended if you own a domain).** Create a
-   Cloudflare account, add the domain there, then on this machine run
-   `cloudflared tunnel login` (it opens a browser you authorize),
-   `cloudflared tunnel create voxel`, route `voxel.<domain>` and
-   `dev.voxel.<domain>` to it with `cloudflared tunnel route dns`, and put the
-   ingress rules (`3333` → `http://127.0.0.1:3333`, `3355` →
-   `http://127.0.0.1:3355`) in its config. Stable names, your certificate, still
-   no ports to open; the units then run `cloudflared tunnel run voxel`.
-2. **Caddy with a DuckDNS name.** Costs nothing, but you must: create the DuckDNS
-   subdomain and put `DUCKDNS_DOMAIN`/`DUCKDNS_TOKEN` in
-   `~/.config/voxel-fps/ddns.env` so `voxel-ddns.timer` keeps the A record
-   current; forward TCP 80 and 443 on the router to this machine and allow them
-   through its firewall; and let Caddy bind those ports (root, or
-   `setcap cap_net_bind_service=+ep` once). Caddy then serves
-   `https://<name>.duckdns.org` with a Let's Encrypt certificate and proxies to
-   `:3333` — and the lobby/`ALLOWED_ORIGINS` point at that name instead of a
-   tunnel.
+**Caddy with a DuckDNS name.** Costs nothing, but you must: create the DuckDNS
+subdomain and put `DUCKDNS_DOMAIN`/`DUCKDNS_TOKEN` in
+`~/.config/voxel-fps/ddns.env` so `voxel-ddns.timer` keeps the A record current;
+forward TCP 80 and 443 on the router to this machine and allow them through its
+firewall; and let Caddy bind those ports (root, or
+`setcap cap_net_bind_service=+ep` once). Caddy then serves
+`https://<name>.duckdns.org` with a Let's Encrypt certificate and proxies to
+`:3333` — and the lobby/`ALLOWED_ORIGINS` point at that name instead of a tunnel.
 
 For a server that must survive logouts and reboots, use Option 4 (VPS +
 PM2/Nginx); the PM2 boot hook needs root, which is why this option stops at a
@@ -492,9 +545,10 @@ curl https://<your-url>.onrender.com/api/status
   "serverTime": 1795174981254,
   "connectedPlayers": 0,
   "tickRate": 20,
-  "version": "2.2.0",
+  "version": "2.2.1",
   "roster": { "red": 12, "blue": 12, "total": 24, "humans": 0, "bots": 24 },
   "maxPlayers": 12,
+  "mapSize": 640,
   "private": false,
   "requiresPassword": false,
   "transport": {

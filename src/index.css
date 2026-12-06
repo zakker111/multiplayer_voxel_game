@@ -4,7 +4,7 @@
    zeroes margins/padding and makes canvas a block element, so the only reset
    this app needs is its own shell. An extra unlayered `* { margin: 0 }` used
    to live here, and because unlayered rules beat every cascade layer it
-   silently cancelled each p-*/m-* utility in the app. */
+   silently cancelled each p-* and m-* utility in the app. */
 @layer base {
   html, body, #root {
     width: 100%;

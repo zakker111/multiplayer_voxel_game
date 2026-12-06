@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const { NetworkClient, httpAddressBlockReason } = require('../dist/tests/networkClient.cjs');
+const { NetworkClient, httpAddressBlockReason, websocketUrlOf } = require('../dist/tests/networkClient.cjs');
+const { DEFAULT_WORLD_SIZE } = require('../dist/tests/sharedTypes.cjs');
 
 test('an https page names the plain-http address it cannot open', () => {
   const message = httpAddressBlockReason('http://84.249.14.158:3333', 'https:');
@@ -24,6 +25,26 @@ test('an https page names the plain-http address it cannot open', () => {
   assert.equal(httpAddressBlockReason('http://127.0.0.1:3000', 'https:'), null);
   assert.equal(httpAddressBlockReason('', 'https:'), null);
   assert.equal(httpAddressBlockReason(undefined, 'https:'), null);
+});
+
+test('a pasted address becomes a WebSocket URL, never ws://http//host', () => {
+  // The invite link `?server=` and the lobby field can both carry an address
+  // typed or pasted with a scheme. An explicit scheme keeps its TLS choice;
+  // a bare host:port speaks the page's protocol.
+  assert.equal(websocketUrlOf('http://127.0.0.1:3377', 'http:'), 'ws://127.0.0.1:3377');
+  assert.equal(websocketUrlOf('HTTP://127.0.0.1:3377/', 'http:'), 'ws://127.0.0.1:3377');
+  assert.equal(websocketUrlOf('https://voxel.example.com', 'https:'), 'wss://voxel.example.com');
+  assert.equal(websocketUrlOf('https://voxel.example.com', 'http:'), 'wss://voxel.example.com',
+    'an explicit https address does not downgrade on an http page');
+  assert.equal(websocketUrlOf('ws://127.0.0.1:3377', 'http:'), 'ws://127.0.0.1:3377');
+  assert.equal(websocketUrlOf('wss://voxel.example.com/play', 'http:'), 'wss://voxel.example.com/play');
+  assert.equal(websocketUrlOf('  127.0.0.1:3377  ', 'http:'), 'ws://127.0.0.1:3377');
+  assert.equal(websocketUrlOf('127.0.0.1:3377', 'https:'), 'wss://127.0.0.1:3377');
+
+  // The client normalizes at construction, which is the only place a server
+  // address becomes the socket URL (the reported failure dialled ws://http//…).
+  const client = new NetworkClient('http://127.0.0.1:3377', 'blue', 'Tester');
+  assert.equal(client.serverUrl, 'ws://127.0.0.1:3377');
 });
 
 /**
@@ -118,7 +139,7 @@ test('a reconnect re-sends join with the new session token', () => {
   assert.equal(posted.length, 1, 'join is sent exactly once for the first session');
   assert.deepEqual(posted[0], {
     token: 'tok-1',
-    message: { type: 'join', team: 'blue', name: 'Tester' },
+    message: { type: 'join', team: 'blue', name: 'Tester', mapSize: DEFAULT_WORLD_SIZE },
   });
 
   // The stream reconnects: the server opens a new session with a new token.
@@ -126,7 +147,7 @@ test('a reconnect re-sends join with the new session token', () => {
   assert.equal(posted.length, 2, 'the reconnected session is joined again, exactly once');
   assert.deepEqual(posted[1], {
     token: 'tok-2',
-    message: { type: 'join', team: 'blue', name: 'Tester' },
+    message: { type: 'join', team: 'blue', name: 'Tester', mapSize: DEFAULT_WORLD_SIZE },
   });
   assert.notEqual(posted[0].token, posted[1].token, 'the re-join must use the new token');
 

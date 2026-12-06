@@ -155,9 +155,27 @@ test('jeep construction, authority, terrain, exits, damage and lifecycle', () =>
   enemy.position = { x: jeep.position.x, y: jeep.position.y, z: jeep.position.z + 8 };
   enemy.changeEquipment('rifle');
   game.lastShootTime.delete(enemyId);
+  enemyFrames.length = 0;
   game.handleMessage(enemyId, { type: 'shoot', origin: { x: enemy.position.x, y: enemy.position.y + 1.6, z: enemy.position.z }, direction: { x: 0, y: 0, z: -1 } });
   assert.ok(jeep.hp < JEEP_MAX_HP, 'enemy gunfire damages the vehicle');
   assert.equal(p.hp, 100, 'vehicle absorbs shots to its occupant');
+  const jeepHit = enemyFrames.find((frame) => frame.type === 'jeepDamaged' && frame.jeepId === jeep.id);
+  assert.ok(jeepHit, 'the jeep hit is a dedicated jeepDamaged event, not a body hit');
+  assert.equal(jeepHit.shooterId, enemyId, 'the event names the shooter for the hit marker');
+  assert.ok(jeepHit.damage > 0, 'the event carries the damage dealt');
+  assert.ok(
+    !enemyFrames.some((frame) => frame.type === 'hitConfirmed' && frame.targetId === jeep.id),
+    'a jeep no longer masquerades as a player hitConfirmed target',
+  );
+  assert.ok(
+    frames.some((frame) => frame.type === 'jeepDamaged' && frame.jeepId === jeep.id && frame.position),
+    'the crew hears the hull impact through the spatial sound path',
+  );
+  // Unattributed damage (a bot round, or blast splash) must not ring the hull
+  // or claim a shooter.
+  frames.length = 0;
+  game.damageJeep(jeep, 1);
+  assert.ok(!frames.some((frame) => frame.type === 'jeepDamaged'), 'bot/splash damage stays silent');
   game.damageJeep(jeep, JEEP_MAX_HP);
   assert.equal(jeep.wreck, true);
   assert.equal(jeep.driverId, null);

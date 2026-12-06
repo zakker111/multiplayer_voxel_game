@@ -398,11 +398,12 @@ export function measureEffectScene(options: EffectPerfOptions = {}): EffectPerfR
  * their effects expire, so the tracer list and the sparks held inside flashes
  * must stay at their caps instead of growing with the shot rate.
  *
- * Nothing here is re-implemented: it calls the same `pushRetiringOldest` and
- * `trimSparksToCap` that `createBulletTracer` and `createMuzzleFlash` call, with
- * the lives the game gives them (a muzzle flash lives 70 ms, a tracer covers its
- * 350 m at 280 m/s). The peaks are what a regression moves: they should sit on
- * the caps no matter how long the fire lasts.
+ * Nothing here is re-implemented: it calls the same `pushRetiringOldest` the
+ * tracer uses and applies the spark cap (`MuzzleFlashPool.trimSparks` enforces
+ * the same cap in the game), with the lives the game gives them (a muzzle flash
+ * lives 70 ms, a tracer covers its 350 m at 280 m/s). The peaks are what a
+ * regression moves: they should sit on the caps no matter how long the fire
+ * lasts.
  */
 export function measureSustainedFire(options: {
   frames?: number;

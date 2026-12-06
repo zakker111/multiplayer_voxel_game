@@ -159,6 +159,8 @@ async function startServer() {
       connectedPlayers: wss.clients.size,
       tickRate: 20,
       version: GAME_VERSION,
+      // Arena side length, so a client can size its own world before joining.
+      mapSize: activeSettings.mapSize,
       // Live head-count (bots included): `connectedPlayers` is sockets only, so
       // an active bot match would otherwise look empty to monitoring.
       roster: game.getRosterCounts(),

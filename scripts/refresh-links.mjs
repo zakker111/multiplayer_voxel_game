@@ -1,26 +1,30 @@
 #!/usr/bin/env node
 /**
- * Keep the advertised public server address current, so a saved link keeps
- * working after `cloudflared` restarts and the quick tunnel gets a new hostname.
+ * Keep the advertised public server address current. Once the Cloudflare
+ * named tunnel is authorized, the fixed hostname comes from the one `domain`
+ * value in tunnel.config.json; until then the script falls back to the newest
+ * quick-tunnel URL in the public tunnel log, exactly as it did before.
  *
  * The client lobby already fetches `servers.json` from its own origin and probes
  * each entry, and the GitHub Pages build publishes `public/servers.json`. So the
- * one permanent address is the Pages site: this script reads the current public
- * tunnel URL from the tunnel log, checks that it answers `/api/health`, and —
- * when it differs from what the repo advertises — commits that single file and
- * pushes it to `main`. Pages then rebuilds and every player's lobby lists the
- * live server again.
+ * one permanent address is the Pages site: this script resolves the public
+ * tunnel origin, checks that it answers `/api/health`, and — when it differs
+ * from what the repo advertises — commits that single file and pushes it to
+ * `main`. Pages then rebuilds and every player's lobby lists the live server
+ * again.
  *
- *   npm run links:refresh            # publish if the tunnel changed
+ *   npm run links:refresh            # publish if the address changed
  *   npm run links:refresh -- --print # just print the current links
  *   npm run links:refresh -- --dry-run
  *
- * A hostname must answer health and stay the same across two runs (the timer
- * runs every two minutes) before it is published, so a tunnel that is flapping
- * during a network drop never writes a chain of commits. A checkout with
- * uncommitted changes, or with commits of its own, is left untouched.
+ * A quick hostname must answer health and stay the same across two runs (the
+ * timer runs every two minutes) before it is published, so a tunnel that is
+ * flapping during a network drop never writes a chain of commits. A fixed name
+ * is already stable, so it publishes as soon as it answers health. A checkout
+ * with uncommitted changes, or with commits of its own, is left untouched.
  *
- * env: TUNNEL_LOG, REFRESH_LINKS_REPO, REFRESH_LINKS_STATE, PAGES_BASE, GIT
+ * env: TUNNEL_CONFIG, TUNNEL_LOG, REFRESH_LINKS_REPO, REFRESH_LINKS_STATE,
+ *      PAGES_BASE, GIT
  * Exit: 0 published / already current / printed; 1 tunnel or publish failed.
  */
 import { execFileSync } from 'node:child_process';
@@ -28,6 +32,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { readTunnelConfig, tunnelHosts } from './tunnel-config.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const REPO = path.resolve(process.env.REFRESH_LINKS_REPO || ROOT);
@@ -40,11 +45,11 @@ const GIT_ENV = { ...process.env, GIT_EXEC_PATH: process.env.GIT_EXEC_PATH || ''
 const TIMEOUT_MS = 8000;
 const URL_PATTERN = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/g;
 const COMMIT_MESSAGE = [
-  'Publish the current public tunnel address',
+  'Publish the current public server address',
   '',
-  'A Cloudflare quick tunnel gets a new hostname whenever cloudflared restarts,',
-  'so the lobby advertises it from the tunnel log (health-checked and',
-  'debounced) instead of leaving a dead address in servers.json.',
+  'The lobby advertises the fixed named-tunnel hostname from',
+  'tunnel.config.json, or the current quick-tunnel hostname while that config is',
+  'empty. The address is health-checked before it is committed.',
 ].join('\n');
 
 /** The newest tunnel hostname cloudflared logged, or null. */
@@ -137,20 +142,36 @@ function publish(fileText) {
 
 async function main() {
   const args = new Set(process.argv.slice(2));
+  const configPath = process.env.TUNNEL_CONFIG || path.join(REPO, 'tunnel.config.json');
 
-  let log;
+  let config;
   try {
-    log = fs.readFileSync(LOG, 'utf8');
+    config = readTunnelConfig(configPath);
   } catch (error) {
-    console.error(`refresh-links: cannot read ${LOG} (${error.code || error.message})`);
+    console.error(`refresh-links: cannot read ${configPath} (${error.code || error.message})`);
     process.exitCode = 1;
     return;
   }
-  const tunnelUrl = latestTunnelUrl(log);
-  if (!tunnelUrl) {
-    console.error(`refresh-links: no tunnel URL in ${LOG} yet`);
-    process.exitCode = 1;
-    return;
+  const { publicHost, devHost } = tunnelHosts(config.domain);
+  let tunnelUrl;
+
+  if (publicHost) {
+    tunnelUrl = `https://${publicHost}`;
+  } else {
+    let log;
+    try {
+      log = fs.readFileSync(LOG, 'utf8');
+    } catch (error) {
+      console.error(`refresh-links: cannot read ${LOG} (${error.code || error.message})`);
+      process.exitCode = 1;
+      return;
+    }
+    tunnelUrl = latestTunnelUrl(log);
+    if (!tunnelUrl) {
+      console.error(`refresh-links: no tunnel URL in ${LOG} yet`);
+      process.exitCode = 1;
+      return;
+    }
   }
   const publicUrl = serverUrlOf(tunnelUrl);
 
@@ -163,7 +184,13 @@ async function main() {
         // Printed below as unknown; still useful locally.
       }
     }
-    console.log(`tunnel  ${tunnelUrl}`);
+    if (publicHost) {
+      console.log(`domain  ${config.domain}  (${config.file})`);
+      console.log(`public  ${tunnelUrl}`);
+      console.log(`dev     https://${devHost}`);
+    } else {
+      console.log(`tunnel  ${tunnelUrl}`);
+    }
     console.log(`server  ${publicUrl}`);
     if (base) {
       console.log(`join    ${playLink(base, publicUrl)}`);
@@ -173,7 +200,14 @@ async function main() {
   }
 
   if (!(await healthy(tunnelUrl))) {
-    console.error(`refresh-links: ${tunnelUrl} is not answering /api/health yet`);
+    if (publicHost) {
+      console.error(
+        `refresh-links: ${tunnelUrl} is not answering /api/health yet — check ` +
+        `\`cloudflared tunnel run voxel\` and the DNS route for ${publicHost}`,
+      );
+    } else {
+      console.error(`refresh-links: ${tunnelUrl} is not answering /api/health yet`);
+    }
     process.exitCode = 1;
     return;
   }
@@ -192,13 +226,16 @@ async function main() {
     return;
   }
 
-  // Publish a hostname only after a full timer interval passed with the same
-  // one answering: a tunnel reconnecting in a loop must not spam commits.
-  const state = readState();
-  if (state.url !== tunnelUrl) {
-    writeState({ url: tunnelUrl, seenAt: new Date().toISOString() });
-    console.log(`refresh-links: ${tunnelUrl} is new; publishing on the next run if it holds`);
-    return;
+  // A quick hostname is published only after a full timer interval passed with
+  // the same one answering: a tunnel reconnecting in a loop must not spam
+  // commits. A named tunnel's hostname is fixed, so it needs no debounce.
+  if (!publicHost) {
+    const state = readState();
+    if (state.url !== tunnelUrl) {
+      writeState({ url: tunnelUrl, seenAt: new Date().toISOString() });
+      console.log(`refresh-links: ${tunnelUrl} is new; publishing on the next run if it holds`);
+      return;
+    }
   }
 
   try {

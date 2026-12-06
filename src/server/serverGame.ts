@@ -123,7 +123,7 @@ import {
   isWorkshopProtectedCell,
   Workshops,
   JeepSnapshot,
-  WORLD_HALF, vehicleSpec, emplacementSpec, EMPLACEMENTS, BENCH_REACH, benchPosition, EmplacementKind,
+  WORLD_HALF, WORLD_SIZE, applyWorldSize, DEFAULT_WORLD_SIZE, vehicleSpec, emplacementSpec, EMPLACEMENTS, BENCH_REACH, benchPosition, EmplacementKind,
   MANNED_EMPLACEMENTS, EMPLACEMENT_MOUNT_REACH, EMPLACEMENT_USE_REACH,
   SUPPLY_CRATE_CAPACITY, SUPPLY_CRATE_DRAW, SPOTTING_POST_RADIUS, STARTING_BUILD_BLOCKS,
   SHELL_PACK_COST, SHELL_PACK_LIMIT, SHELL_PACK_ROUNDS, WRECK_LIFETIME_SECONDS, JEEP_IDLE_LIFETIME_SECONDS,
@@ -136,7 +136,7 @@ import {
   type Footprint, type EmplacementSpec, type EmplacementSnapshot, type BlueprintSlots, type BlueprintCounts, type SpotContact,
 } from '../shared/types';
 import { rayVehicleDistance, surfaceGround, vehicleClear, vehicleExitSpot, vehicleGround, vehicleRectsOverlap } from '../shared/vehiclePhysics';
-import { CANNON_SHELL_SPEED, MORTAR_SHELL_SPEED, SHELL_IMPACT_SAMPLE, ballisticVelocity, blastBuildHits, blastDistance, blastFalloff, blastVoxelHits, mortarImpactPoint, shellStopsAt, type ShellObstacle } from '../shared/ballistics';
+import { CANNON_SHELL_SPEED, MORTAR_SHELL_SPEED, SHELL_IMPACT_SAMPLE, ballisticVelocity, blastBuildHits, blastDistance, blastFalloff, blastVoxelHits, mortarImpactPoint, shellHitsObstacle, shellStopsAt, type ShellObstacle } from '../shared/ballistics';
 
 export interface GameConnection {
   send(data: string): void;
@@ -1094,7 +1094,7 @@ export class ServerGame {
       this.damageEmplacement(structureHit.emplacement.id, EMPLACEMENT_ROUND_DAMAGE);
     } else if (vehicleHit) {
       limit = vehicleHit.distance;
-      this.damageJeep(vehicleHit.jeep, EMPLACEMENT_ROUND_DAMAGE);
+      this.damageJeep(vehicleHit.jeep, EMPLACEMENT_ROUND_DAMAGE, playerId);
     }
 
     // Nearest enemy body intersecting the round; torso and head are sampled so a
@@ -1319,6 +1319,16 @@ export class ServerGame {
     }
     for (const jeep of this.jeeps.values()) {
       if (jeep.wreck || jeep.team === shell.team) continue;
+      // A shell that burst on the vehicle itself is a direct hit. Both the
+      // cannon and the mortar wreck a jeep in one round; a nearby burst keeps
+      // the ordinary distance falloff.
+      const direct = shellHitsObstacle(position, shell.team, {
+        kind: 'footprint', team: jeep.team, position: jeep.position, footprint: vehicleSpec(jeep.kind),
+      });
+      if (direct) {
+        this.damageJeep(jeep, jeep.hp);
+        continue;
+      }
       const distance = blastDistance(position, { x: jeep.position.x, y: jeep.position.y + 1, z: jeep.position.z }, shell.velocity);
       if (distance > radius) continue;
       this.damageJeep(jeep, blastFalloff(maxDamage, radius, distance));
@@ -1561,9 +1571,19 @@ export class ServerGame {
 
   /** Vehicles keep whole HP: a fractional weapon or blast hit is rounded once,
    *  here, so the synced number never shows a part point of damage. */
-  private damageJeep(jeep: ServerJeep, damage: number): void {
+  private damageJeep(jeep: ServerJeep, damage: number, shooterId?: string): void {
     if (jeep.wreck || !(damage > 0)) return;
-    jeep.hp = Math.max(0, jeep.hp - Math.max(1, Math.round(damage)));
+    const applied = Math.max(1, Math.round(damage));
+    jeep.hp = Math.max(0, jeep.hp - applied);
+    // Only attributed fire (a player's round or an MG nest they fired) gets a
+    // damage event. Bots and blast splash stay silent, as they have no shooter
+    // to credit and no hull-impact feedback to send.
+    if (shooterId) {
+      this.broadcast({
+        type: 'jeepDamaged', jeepId: jeep.id, damage: applied, shooterId,
+        position: { ...jeep.position },
+      });
+    }
     if (jeep.hp === 0) {
       // The driver's exit also puts the passenger out: a jeep cannot carry a
       // passenger without a driver.
@@ -1982,8 +2002,11 @@ export class ServerGame {
   }
   
   // Flag positions (must match client)
-  private readonly BLUE_FLAG_POS = BLUE_FLAG_POS;
-  private readonly RED_FLAG_POS = RED_FLAG_POS;
+  // Getters, not field initializers: the constructor applies the host's map
+  // size before anything derives a position, and a captured field would keep
+  // the 640 m stand coordinates on a resized arena.
+  private get BLUE_FLAG_POS() { return BLUE_FLAG_POS; }
+  private get RED_FLAG_POS() { return RED_FLAG_POS; }
   private readonly CAPTURE_DISTANCE = 7.0; // Pickup radius (matches client)
   /** Distance from home base that scores. One rule for the automatic and the
    *  client-driven path; they used to disagree (6.5 vs 7.0). */
@@ -2019,6 +2042,11 @@ export class ServerGame {
   private readonly logDeaths: boolean = process.env.LOG_DEATHS === '1';
 
   constructor() {
+    // settingsBoot.ts has already put the resolved SERVER_MAP_SIZE in the
+    // environment before this module's first game is constructed. Both the
+    // world array and every scaled flag/spawn/workshop position read it here.
+    const requestedMapSize = Number(process.env.SERVER_MAP_SIZE);
+    applyWorldSize(Number.isFinite(requestedMapSize) && requestedMapSize > 0 ? requestedMapSize : DEFAULT_WORLD_SIZE);
     this.world = new ServerWorld();
     this.bans.loadFromDisk();
     log.info(`initialized (ban file: ${this.bans.filePath}, bans active: ${this.bans.list().length})`);
@@ -3353,6 +3381,9 @@ export class ServerGame {
     this.sendToPlayer(playerId, {
       type: 'init',
       playerId,
+      // The client picks this up before it builds its own world, so a resized
+      // host generates exactly the terrain the server did.
+      mapSize: WORLD_SIZE,
       sessionToken: this.issueSessionToken(playerId),
       state: player.getState(),
       players: existingPlayersList,
@@ -3644,6 +3675,24 @@ export class ServerGame {
     switch (message.type) {
       case 'join':
         if (this.joinedPlayers.has(playerId)) break;
+        // The client built its arena before this session from /api/status. If
+        // that probe failed it fell back to 640, and an old client does not
+        // send a size at all; both are unsafe on a resized host. Refuse before
+        // taking a seat, with a reason the lobby can show.
+        {
+          const clientSize = typeof message.mapSize === 'number' && Number.isFinite(message.mapSize)
+            ? message.mapSize
+            : DEFAULT_WORLD_SIZE;
+          if (clientSize !== WORLD_SIZE) {
+            const clientDetail = typeof message.mapSize === 'number'
+              ? `uses ${clientSize}`
+              : `did not report a size (old client, assumed ${DEFAULT_WORLD_SIZE})`;
+            const reason = `Arena size mismatch: this server uses ${WORLD_SIZE} blocks, but the client ${clientDetail}. Reload the page to re-detect the map, or update the client.`;
+            log.warn(`join refused: ${reason} id=${playerId} ip=${player.ip ?? 'unknown'}`);
+            this.kickPlayer(playerId, reason, false);
+            return;
+          }
+        }
         // Host policy from server-settings.json. Seats count humans only: a
         // refused client is told why, and never takes a slot or retires a bot.
         {
@@ -4162,7 +4211,7 @@ export class ServerGame {
     }
 
     if (vehicleHit && (!confirmedTarget || vehicleHit.distance < confirmedTarget.distance)) {
-      this.damageJeep(vehicleHit.jeep, weaponDamage(weapon, false, vehicleHit.distance));
+      this.damageJeep(vehicleHit.jeep, weaponDamage(weapon, false, vehicleHit.distance), playerId);
       return;
     }
 

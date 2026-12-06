@@ -26,6 +26,21 @@ test('a server with no settings file runs on the defaults', () => {
   assert.equal(result.settings.logFile, 'logs/server.log');
 });
 
+test('mapSize defaults to the current 640 arena and can be changed on the 32-block grid', () => {
+  assert.equal(DEFAULT_SETTINGS.mapSize, 640);
+  assert.equal(loadServerSettings({ file: fileIn('map.json', { mapSize: 960 }), env: {} }).settings.mapSize, 960);
+  assert.equal(loadServerSettings({ cwd: dir, env: { SERVER_MAP_SIZE: '1280' } }).settings.mapSize, 1280);
+  assert.throws(
+    () => loadServerSettings({ file: fileIn('map-small.json', { mapSize: 100 }), env: {} }),
+    /"mapSize" must be a whole number between 320 and 1280/,
+  );
+  assert.throws(
+    () => loadServerSettings({ file: fileIn('map-odd.json', { mapSize: 650 }), env: {} }),
+    /"mapSize" must be a multiple of 32/,
+  );
+  assert.throws(() => loadServerSettings({ cwd: dir, env: { SERVER_MAP_SIZE: 'big' } }), /SERVER_MAP_SIZE/);
+});
+
 test('server-settings.json in the working directory is picked up', () => {
   const cwd = mkdtempSync(path.join(dir, 'cwd-'));
   writeFileSync(path.join(cwd, 'server-settings.json'), JSON.stringify({ port: 3100, maxPlayers: 4 }));
@@ -136,6 +151,7 @@ test('applyServerSettings maps the resolved values onto the environment', () => 
       maxPlayers: 3,
       bots: { enabled: false, perTeam: 5, hp: 90 },
       roundMinutes: 12,
+      mapSize: 960,
       private: true,
       password: 'pw',
       logFile: null,
@@ -149,6 +165,7 @@ test('applyServerSettings maps the resolved values onto the environment', () => 
   assert.equal(env.SERVER_BOT_COUNT, '0');
   assert.equal(env.SERVER_BOT_HP, '90');
   assert.equal(env.ROUND_MINUTES, '12');
+  assert.equal(env.SERVER_MAP_SIZE, '960');
   assert.equal(env.RESPAWN_SECONDS, '6');
   assert.equal(env.SERVER_PRIVATE, '1');
   assert.equal(env.SERVER_PASSWORD, 'pw');
@@ -158,6 +175,7 @@ test('applyServerSettings maps the resolved values onto the environment', () => 
 
 test('describeSettings reads like the banner', () => {
   const lines = describeSettings({ ...DEFAULT_SETTINGS, private: true, password: 'x', bots: { enabled: false, perTeam: 10, hp: 130 } });
+  assert.ok(lines.some((line) => line.includes('map') && line.includes('640 x 640')));
   assert.ok(lines.some((line) => line.includes('bots') && line.includes('off')));
   assert.ok(lines.some((line) => line.includes('private') && line.includes('password')));
 });

@@ -48,6 +48,7 @@ export function serverBanner(input: BannerInput): string {
   }
   lines.push('');
   const bots = settings.bots.enabled ? `${settings.bots.perTeam} per team` : 'off';
+  lines.push(`  Arena              ${settings.mapSize} x ${settings.mapSize} blocks`);
   lines.push(`  Players            ${settings.maxPlayers} seats · bots ${bots} · rounds ${settings.roundMinutes} min`);
   lines.push(`  Respawn            ${settings.respawnSeconds}s after death`);
   lines.push(`  Access             ${settings.private ? 'private — a password is required to join' : 'open to anyone who can reach the port'}`);

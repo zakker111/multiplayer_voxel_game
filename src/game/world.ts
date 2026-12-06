@@ -2,6 +2,10 @@ import * as THREE from 'three';
 import {
   WORLD_SIZE,
   WORLD_HALF,
+  DEFAULT_WORLD_SIZE,
+  MIN_WORLD_SIZE,
+  MAX_WORLD_SIZE,
+  applyWorldSize,
   GROUND_LEVEL,
   WORLD_FLOOR_Y,
   MAX_BUILD_UP,
@@ -17,7 +21,7 @@ import {
 } from '../shared/types';
 import { cellKeyString, collectUnsupported, hasSupport, type CellTypeAt } from '../shared/support';
 
-export { WORLD_SIZE, WORLD_HALF, GROUND_LEVEL, WORLD_FLOOR_Y, MAX_BUILD_UP, MAX_DIG_DOWN, CHUNK_SIZE, VOXEL_AIR, VOXEL_DIRT, VOXEL_STONE, VOXEL_GRASS, VOXEL_BUILT };
+export { WORLD_SIZE, WORLD_HALF, DEFAULT_WORLD_SIZE, MIN_WORLD_SIZE, MAX_WORLD_SIZE, applyWorldSize, GROUND_LEVEL, WORLD_FLOOR_Y, MAX_BUILD_UP, MAX_DIG_DOWN, CHUNK_SIZE, VOXEL_AIR, VOXEL_DIRT, VOXEL_STONE, VOXEL_GRASS, VOXEL_BUILT };
 
 /** Milliseconds one frame may spend rebuilding dirty chunks (see `update`).
  *  Four rebuilds in one frame were measured at up to 15 ms; two milliseconds is
@@ -148,8 +152,10 @@ export class VoxelWorld {
   private readonly batches: Array<RegionBatch | undefined> = [];
   /** 8 chunks = 128 m: ~30k faces per region, so one draw per visible region. */
   private static readonly CHUNKS_PER_BATCH = 8;
-  /** Chunk coords run -20..20, so six 8-chunk squares cover the map and its rim. */
-  private static readonly BATCHES_PER_EDGE = 6;
+  /** Ten 8-chunk squares cover the largest allowed arena (80 chunks a side).
+   *  The default 640 map only ever creates the 5x5 it uses, so the extra batch
+   *  ids cost nothing until a host actually asks for a bigger map. */
+  private static readonly BATCHES_PER_EDGE = 10;
   /** Spare slots a chunk keeps, so a rebuild can grow a little in place. */
   private static readonly SLOT_SLACK = 64;
   /** First size of a region's instance buffer; growth starts from here. */
@@ -482,6 +488,9 @@ export class VoxelWorld {
   damageVoxel(
     x: number, y: number, z: number, damage: number, collapse = true,
   ): { destroyed: boolean; collapsed: number; collapsedVoxels: Array<{ x: number; y: number; z: number; type: number }> } {
+    // The bottom layer is bedrock: gunfire and shells can carve everything above
+    // it, but never the floor the whole column stands on.
+    if (y <= WORLD_FLOOR_Y) return { destroyed: false, collapsed: 0, collapsedVoxels: [] };
     const v = this.getVoxel(x, y, z);
     if (!v) return { destroyed: false, collapsed: 0, collapsedVoxels: [] };
     

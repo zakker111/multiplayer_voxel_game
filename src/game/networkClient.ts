@@ -1,4 +1,4 @@
-import { ClientMessage, ServerMessage, PlayerInput, Position } from '../shared/types';
+import { ClientMessage, ServerMessage, PlayerInput, Position, WORLD_SIZE } from '../shared/types';
 
 /**
  * Why a typed address cannot be opened from this page, or null when it can.
@@ -24,6 +24,25 @@ export function httpAddressBlockReason(raw: string | undefined, pageProtocol: st
   if (hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1' || hostname.endsWith('.localhost')) return null;
   const address = typed.replace(/^(http|ws):\/\//i, '');
   return `This page is https, so the browser blocks a plain-http server — ${address} can't be opened from here. Open http://${address} in this browser instead, or use an https address for the game.`;
+}
+
+/** The WebSocket URL for a server address however it was typed or pasted.
+ *
+ *  Accepts `http://host:port`, `https://host`, `ws://…`, `wss://…` and a bare
+ *  `host:port`. The WebSocket constructor takes only ws/wss, so prefixing an
+ *  explicit `http://` address produced `ws://http//host` — a hostname no browser
+ *  can resolve — and an invite link with a pasted or typed http address could
+ *  never connect. An explicit scheme keeps its TLS choice (http → ws,
+ *  https → wss); a bare address speaks the page's protocol. */
+export function websocketUrlOf(raw: string, pageProtocol: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  const scheme = /^(wss?|https?):\/\//i.exec(trimmed);
+  const name = scheme?.[1].toLowerCase();
+  // Not "ends with s": that reads plain `ws` as secure and would upgrade it.
+  const secure = name ? name === 'https' || name === 'wss' : pageProtocol === 'https:';
+  const address = scheme ? trimmed.slice(scheme[0].length) : trimmed;
+  return `${secure ? 'wss:' : 'ws:'}//${address}`;
 }
 
 export class NetworkClient {
@@ -68,19 +87,16 @@ export class NetworkClient {
     this.name = name;
     this.password = password;
 
-    if (serverUrl && serverUrl.trim()) {
-      let url = serverUrl.trim();
-      if (!url.startsWith('ws://') && !url.startsWith('wss://')) {
-        const protocol = typeof window !== 'undefined' && window.location.protocol === 'https:' ? 'wss://' : 'ws://';
-        url = `${protocol}${url}`;
-      }
-      this.serverUrl = url;
-    } else if (typeof window !== 'undefined') {
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      this.serverUrl = `${protocol}//${window.location.host}`;
-    } else {
-      this.serverUrl = 'ws://localhost:3000';
-    }
+    // Every address reaches the socket through websocketUrlOf: an invite link's
+    // `&server=`, the lobby field and a discovered server were each typed,
+    // pasted or advertised in whatever form they had. No address named means
+    // the page's own host serves the game; with no page (a test, a headless
+    // import) there is nobody to ask, so dial the local server.
+    const page = typeof window !== 'undefined' ? window.location : null;
+    this.serverUrl = websocketUrlOf(
+      serverUrl?.trim() || (page ? page.host : 'localhost:3000'),
+      page ? page.protocol : 'http:',
+    );
 
     // Initialize BroadcastChannel for instant zero-latency multi-tab/window mesh sync
     this.initBroadcastChannel();
@@ -545,6 +561,9 @@ export class NetworkClient {
       type: 'join',
       team: this.team,
       name: this.name,
+      // The arena was already built from /api/status before this session, so
+      // name its size here: the server refuses a client whose world differs.
+      mapSize: WORLD_SIZE,
       ...(this.password ? { password: this.password } : {}),
     });
   }

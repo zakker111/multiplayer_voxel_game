@@ -12,7 +12,7 @@
  */
 import fs from 'fs';
 import path from 'path';
-import { DEFAULT_RESPAWN_SECONDS } from '../shared/types';
+import { DEFAULT_RESPAWN_SECONDS, DEFAULT_WORLD_SIZE, MAX_WORLD_SIZE, MIN_WORLD_SIZE, WORLD_SIZE_STEP } from '../shared/types';
 
 export interface BotSettings {
   /** `false` keeps the servers human-only (no AI roster at all). */
@@ -23,6 +23,9 @@ export interface BotSettings {
 
 export interface ServerSettings {
   port: number;
+  /** Side length of the square arena in blocks. Both server and client generate
+   *  terrain from it, and the flag/spawn/workshop layout scales with it. */
+  mapSize: number;
   /** Human seats. Bots never count against this. */
   maxPlayers: number;
   bots: BotSettings;
@@ -43,6 +46,7 @@ export interface ServerSettings {
 
 export const DEFAULT_SETTINGS: ServerSettings = {
   port: 3000,
+  mapSize: DEFAULT_WORLD_SIZE,
   maxPlayers: 12,
       bots: { enabled: true, perTeam: 12, hp: 130 },
   roundMinutes: 30,
@@ -68,7 +72,7 @@ export interface LoadResult {
   warnings: string[];
 }
 
-const KNOWN_KEYS = ['port', 'maxPlayers', 'bots', 'roundMinutes', 'respawnSeconds', 'private', 'password', 'logFile', 'logDeaths', 'beta'];
+const KNOWN_KEYS = ['port', 'mapSize', 'maxPlayers', 'bots', 'roundMinutes', 'respawnSeconds', 'private', 'password', 'logFile', 'logDeaths', 'beta'];
 
 function fail(source: string, message: string): never {
   throw new Error(`${source}: ${message}`);
@@ -78,6 +82,16 @@ function readInt(source: string, name: string, value: unknown, min: number, max:
   const n = typeof value === 'string' && value.trim() !== '' ? Number(value) : value;
   if (typeof n !== 'number' || !Number.isInteger(n) || n < min || n > max) {
     return fail(source, `"${name}" must be a whole number between ${min} and ${max} (got ${JSON.stringify(value)})`);
+  }
+  return n;
+}
+
+/** Arena side length: whole blocks on the 32-block grid, so the half-extent
+ *  lands on the chunk grid and the scaled spawn/flag layout stays aligned. */
+function readMapSize(source: string, name: string, value: unknown): number {
+  const n = readInt(source, name, value, MIN_WORLD_SIZE, MAX_WORLD_SIZE);
+  if (n % WORLD_SIZE_STEP !== 0) {
+    return fail(source, `"${name}" must be a multiple of ${WORLD_SIZE_STEP} (got ${n})`);
   }
   return n;
 }
@@ -155,6 +169,7 @@ export function loadServerSettings(options: LoadOptions = {}): LoadResult {
     }
 
     if (data.port !== undefined) settings.port = readInt(label, 'port', data.port, 1, 65535);
+    if (data.mapSize !== undefined) settings.mapSize = readMapSize(label, 'mapSize', data.mapSize);
     if (data.maxPlayers !== undefined) settings.maxPlayers = readInt(label, 'maxPlayers', data.maxPlayers, 1, 64);
     if (data.roundMinutes !== undefined) settings.roundMinutes = readInt(label, 'roundMinutes', data.roundMinutes, 1, 600);
     if (data.respawnSeconds !== undefined) {
@@ -186,6 +201,9 @@ export function loadServerSettings(options: LoadOptions = {}): LoadResult {
   // the real number for its banner and invite links, so it falls back instead.
   if (env.PORT !== undefined && env.PORT !== '' && env.PORT !== '0') {
     settings.port = envInt('PORT', env.PORT, 1, 65535);
+  }
+  if (env.SERVER_MAP_SIZE !== undefined && env.SERVER_MAP_SIZE !== '') {
+    settings.mapSize = readMapSize('environment variable SERVER_MAP_SIZE', 'SERVER_MAP_SIZE', env.SERVER_MAP_SIZE);
   }
   if (env.MAX_PLAYERS !== undefined && env.MAX_PLAYERS !== '') {
     settings.maxPlayers = envInt('MAX_PLAYERS', env.MAX_PLAYERS, 1, 64);
@@ -237,6 +255,7 @@ export function applyServerSettings(
   env: Record<string, string | undefined> = process.env,
 ): Record<string, string | undefined> {
   env.PORT = String(settings.port);
+  env.SERVER_MAP_SIZE = String(settings.mapSize);
   env.MAX_PLAYERS = String(settings.maxPlayers);
   env.SERVER_BOT_COUNT = String(settings.bots.enabled ? settings.bots.perTeam : 0);
   env.SERVER_BOT_HP = String(settings.bots.hp);
@@ -256,6 +275,7 @@ export function describeSettings(settings: ServerSettings): string[] {
   const bots = settings.bots.enabled ? `${settings.bots.perTeam} per team @ ${settings.bots.hp} HP` : 'off';
   return [
     `port          ${settings.port}`,
+    `map           ${settings.mapSize} x ${settings.mapSize} blocks`,
     `max players   ${settings.maxPlayers} human seats`,
     `bots          ${bots}`,
     `round         ${settings.roundMinutes} minutes`,

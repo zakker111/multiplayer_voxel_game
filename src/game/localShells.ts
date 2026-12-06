@@ -7,9 +7,9 @@
 import {
   CANNON_BLAST_DAMAGE, CANNON_BLAST_RADIUS, EMPLACEMENT_SHELL_GRAVITY,
   MORTAR_BLAST_DAMAGE, MORTAR_BLAST_RADIUS,
-  type Position,
+  vehicleSpec, type Position, type VehicleKind,
 } from '../shared/types';
-import { SHELL_IMPACT_SAMPLE, blastBuildHits, blastDistance, blastFalloff, shellStopsAt, type ShellObstacle } from '../shared/ballistics';
+import { SHELL_IMPACT_SAMPLE, blastBuildHits, blastDistance, blastFalloff, shellHitsObstacle, shellStopsAt, type ShellObstacle } from '../shared/ballistics';
 
 /** Fixed integration step: a cannon round covers 2.1m per 0.025s. */
 export const SHELL_STEP = 0.025;
@@ -36,7 +36,9 @@ export interface OfflineBotTarget {
 
 export interface OfflineJeepTarget {
   team: 'red' | 'blue';
+  kind: VehicleKind;
   position: Position;
+  hp: number;
   wreck: boolean;
 }
 
@@ -150,6 +152,16 @@ function applyOfflineBlast<T extends OfflineShell, B extends OfflineBotTarget, J
 
   for (const jeep of targets.jeeps) {
     if (jeep.wreck || jeep.team === shell.team) continue;
+    // A round that burst on the vehicle itself is a direct hit: both the cannon
+    // and the mortar wreck a jeep in one, while a nearby burst still uses the
+    // ordinary distance falloff.
+    const direct = shellHitsObstacle(impact, shell.team, {
+      kind: 'footprint', team: jeep.team, position: jeep.position, footprint: vehicleSpec(jeep.kind),
+    });
+    if (direct) {
+      handlers.damageJeep(jeep, jeep.hp);
+      continue;
+    }
     const distance = blastDistance(impact, { x: jeep.position.x, y: jeep.position.y + 1, z: jeep.position.z }, shell.velocity);
     if (distance > radius) continue;
     handlers.damageJeep(jeep, splash(distance));

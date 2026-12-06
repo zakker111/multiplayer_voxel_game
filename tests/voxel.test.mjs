@@ -5,6 +5,8 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { ServerWorld } = require('../dist/tests/serverWorld.cjs');
 const { VoxelWorld: ClientWorld } = require('../dist/tests/world.cjs');
+const sharedTypes = require('../dist/tests/sharedTypes.cjs');
+const { GROUND_LEVEL, WORLD_FLOOR_Y, MAX_DIG_DOWN } = sharedTypes;
 
 function freshWorld() { return new ServerWorld(); }
 
@@ -44,6 +46,50 @@ test('placement above build height limit is rejected', () => {
 test('occupied cell cannot be built into', () => {
   const w = freshWorld();
   assert.strictEqual(w.canBuild(20, 7, 20), false); // natural ground
+});
+
+test('a host map size rescales the arena layout and stays on the chunk grid', () => {
+  const shared = sharedTypes;
+  try {
+    assert.equal(shared.applyWorldSize(1280), 1280);
+    assert.equal(shared.WORLD_HALF, 640);
+    assert.deepEqual(shared.BLUE_FLAG_POS, { x: 0, z: -350 });
+    assert.deepEqual(shared.RED_FLAG_POS, { x: 0, z: 350 });
+    assert.equal(shared.BLUE_SPAWN_Z_MIN, -600);
+    assert.equal(shared.RED_SPAWN_Z_MAX, 600);
+    assert.equal(shared.SPAWN_X_RANGE, 300);
+    assert.deepEqual(shared.WORKSHOP_CENTERS.blue, { x: 112, z: -462 });
+    assert.equal(shared.applyWorldSize(650), 640, 'snaps to the 32-block grid');
+    assert.equal(shared.applyWorldSize(9999), 1280, 'clamps to the maximum');
+    assert.equal(shared.applyWorldSize(1), 320, 'clamps to the minimum');
+  } finally {
+    shared.applyWorldSize(shared.DEFAULT_WORLD_SIZE);
+  }
+});
+
+test('the underground gained at least four layers and still ends in bedrock', () => {
+  assert.ok(MAX_DIG_DOWN >= 44, 'the dig range must be at least four layers deeper than 40');
+  assert.equal(WORLD_FLOOR_Y, GROUND_LEVEL - MAX_DIG_DOWN, 'the floor sits at the bottom of the dig range');
+});
+
+test('the bedrock floor survives tools, rounds and blasts', () => {
+  const w = freshWorld();
+  assert.ok(w.isSolid(20, WORLD_FLOOR_Y, 20), 'the bottom layer is solid');
+  assert.equal(w.canDig(20, WORLD_FLOOR_Y, 20), false, 'a tool cannot mine bedrock');
+  assert.equal(w.canDig(20, WORLD_FLOOR_Y + 1, 20), true, 'the layer above bedrock is mineable');
+  for (let i = 0; i < 20; i++) {
+    assert.equal(w.damageVoxel(20, WORLD_FLOOR_Y, 20, 100), false, 'no amount of damage breaks bedrock');
+  }
+  assert.ok(w.isSolid(20, WORLD_FLOOR_Y, 20), 'bedrock is still there after heavy damage');
+});
+
+test('the client refuses to damage its own bedrock layer', () => {
+  const w = new ClientWorld();
+  w.prepareDeepAt(20, 20, 0);
+  assert.ok(w.getVoxel(20, WORLD_FLOOR_Y, 20), 'deep generation fills the floor');
+  const result = w.damageVoxel(20, WORLD_FLOOR_Y, 20, 1000);
+  assert.equal(result.destroyed, false);
+  assert.ok(w.getVoxel(20, WORLD_FLOOR_Y, 20), 'the client keeps its bedrock too');
 });
 
 test('ground voxel can be mined with tool damage', () => {

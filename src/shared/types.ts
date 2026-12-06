@@ -4,7 +4,7 @@
  * The build version shown in the HUD and `/api/status`. One home on purpose:
  * `package.json` mirrors it and `tests/integrity.test.mjs` fails when they drift.
  */
-export const GAME_VERSION = '2.2.0';
+export const GAME_VERSION = '2.2.1';
 
 export interface Position {
   x: number;
@@ -98,7 +98,10 @@ export type ClientMessage =
   // while manning) a friendly cannon or mortar.
   | { type: 'craftShellPack' }
   | { type: 'loadShellPack'; emplacementId: string }
-  | { type: 'join'; team: 'red' | 'blue'; position?: Position; name?: string; password?: string }
+  // `mapSize` was added after the first online builds. A client that omits it
+  // is an old build, which the server treats as the original 640-block arena;
+  // a resized host refuses that join instead of seating it in the wrong world.
+  | { type: 'join'; team: 'red' | 'blue'; position?: Position; name?: string; password?: string; mapSize?: number }
   | { type: 'playerInput'; input: PlayerInput }
   | { type: 'shoot'; origin: Position; direction: Position; targetId?: string; isHeadshot?: boolean; /** The shooter's measured round trip, so the server can rewind the target to where it was drawn. */ latencyMs?: number }
   | { type: 'useTool'; tool: 'pickaxe' | 'spade'; target: Position }
@@ -204,7 +207,7 @@ export interface JeepSnapshot {
 export type BlueprintCounts = Partial<Record<EmplacementKind, number>>;
 
 export type ServerMessage =
-  | { type: 'init'; playerId: string; sessionToken?: string; state: PlayerState; players: Array<{ id: string; state: PlayerState }>; scores: { red: number; blue: number }; captures: { red: number; blue: number }; stats?: Record<string, PlayerStats>; inventory?: number; depositable?: number; workshops?: Workshops;   jeeps?: JeepSnapshot[]; emplacements?: EmplacementSnapshot[]; voxelChanges?: VoxelChange[]; flags?: { blue: FlagSnapshot; red: FlagSnapshot }; round?: RoundSnapshot; blueprints?: BlueprintSlots; teamBlueprints?: BlueprintCounts; workshopIncomePerSecond?: number; /** Seconds a dead player waits before respawning (the server's RESPAWN_SECONDS). */ respawnSeconds?: number; /** The server runs the beta ruleset (cap 4, ammo cache): the client mirrors it. */ betaRules?: boolean; /** False when this server keeps the spectator camera for admins only. */ canSpectate?: boolean }
+  | { type: 'init'; playerId: string; mapSize?: number; sessionToken?: string; state: PlayerState; players: Array<{ id: string; state: PlayerState }>; scores: { red: number; blue: number }; captures: { red: number; blue: number }; stats?: Record<string, PlayerStats>; inventory?: number; depositable?: number; workshops?: Workshops;   jeeps?: JeepSnapshot[]; emplacements?: EmplacementSnapshot[]; voxelChanges?: VoxelChange[]; flags?: { blue: FlagSnapshot; red: FlagSnapshot }; round?: RoundSnapshot; blueprints?: BlueprintSlots; teamBlueprints?: BlueprintCounts; workshopIncomePerSecond?: number; /** Seconds a dead player waits before respawning (the server's RESPAWN_SECONDS). */ respawnSeconds?: number; /** The server runs the beta ruleset (cap 4, ammo cache): the client mirrors it. */ betaRules?: boolean; /** False when this server keeps the spectator camera for admins only. */ canSpectate?: boolean }
   | { type: 'roundUpdate'; round: RoundSnapshot }
   | { type: 'roundEnded'; round: number; winner: RoundWinner; captures: { red: number; blue: number }; touches?: { red: number; blue: number }; returns?: { red: number; blue: number }; wins: { red: number; blue: number } }
   | { type: 'gameState'; state: GameState }
@@ -233,6 +236,7 @@ export type ServerMessage =
   | { type: 'emplacementsUpdated'; emplacements: EmplacementSnapshot[] }
   | { type: 'spotReport'; contacts: SpotContact[] }
   | { type: 'emplacementDamaged'; emplacementId: string; damage: number; hp: number; maxHp: number }
+  | { type: 'jeepDamaged'; jeepId: string; position: Position; damage: number; shooterId: string }
   | { type: 'emplacementPreview'; ok: boolean; reason?: string; position?: Position; yaw?: number }
   | { type: 'emplacementMessage'; message: string }
   | { type: 'ammoMessage'; message: string }
@@ -262,13 +266,24 @@ export interface GameState {
 // Constants (shared between client and server)
 // NOTE: single source of truth for map size. The client voxel world
 // (src/game/world.ts) imports this value — do not re-declare it there.
-export const WORLD_SIZE = 640; // 40 chunks of CHUNK_SIZE(16); keeps half=320 aligned to chunk grid
+// The host may set `mapSize` in server-settings.json (SERVER_MAP_SIZE);
+// `applyWorldSize()` resizes the arena and every layout position derived from
+// it. The default is the original 640 m battlefield, so an unconfigured server
+// is unchanged.
+export const DEFAULT_WORLD_SIZE = 640; // 40 chunks of CHUNK_SIZE(16); keeps half=320 aligned to chunk grid
+/** Bounds a host may pick. The size must stay a multiple of CHUNK_SIZE*2 so the
+ *  half-extent lands on the chunk grid and every gameplay position keeps its
+ *  proportion of the arena. */
+export const MIN_WORLD_SIZE = 320;
+export const MAX_WORLD_SIZE = 1280;
+export const WORLD_SIZE_STEP = 32;
+export let WORLD_SIZE = DEFAULT_WORLD_SIZE;
 export const CHUNK_SIZE = 16;
 
 /** Half-extent of the playable map. Derived from WORLD_SIZE so that resizing
  *  the map can never again leave the spawn zones outside the \"fell out of the
  *  world\" bounds (a hardcoded 124 here made every spawn self-eliminate). */
-export const WORLD_HALF = WORLD_SIZE / 2;
+export let WORLD_HALF = WORLD_SIZE / 2;
 
 /** Below this Y a player has fallen out of the world. Sits under the terrain
  *  floor so a deep mine shaft is a fight, not an instant void death. */
@@ -285,11 +300,11 @@ export function isOutOfWorld(pos: { x: number; y: number; z: number }): boolean 
 
 export const GROUND_LEVEL = 8;
 export const MAX_BUILD_UP = 20;
-/** The deepest terrain layer. Solid stone, and the one layer digging cannot
- *  remove, so a full-depth shaft always has a floor under it. */
-export const WORLD_FLOOR_Y = -32;
+/** The deepest terrain layer. Solid stone, and the one layer neither digging
+ *  nor blasts can remove, so a full-depth shaft always has a floor under it. */
+export const WORLD_FLOOR_Y = -36;
 /** How far below GROUND_LEVEL a player may mine. Reaches the floor layer. */
-export const MAX_DIG_DOWN = 40;
+export const MAX_DIG_DOWN = 44;
 export const VOXEL_SIZE = 1;
 
 export const VOXEL_AIR = 0;
@@ -315,10 +330,10 @@ export const VOXEL_DURABILITY_EPSILON = 1e-9;
 
 // The garage is a protected visual structure, not a destructible voxel entity.
 // A fixed footprint keeps its floor and future vehicle pad clear of edits.
-export const WORKSHOP_CENTERS = {
+export let WORKSHOP_CENTERS = {
   blue: { x: 56, z: -231 },
   red: { x: 56, z: 231 },
-} as const;
+};
 
 /** Blocks each team can spend before anyone has mined. It has to cover the MG
  *  nest (70): that is the build the whole bench exists for, and a round that
@@ -467,7 +482,8 @@ export const EMPLACEMENTS: Record<EmplacementKind, EmplacementSpec> = {
 };
 
 /** Height above the build's ground where cannon and MG nest rounds leave the
- *  gun. The models are shorter, but firing from this line clears a 1-block wall
+ *  gun. The cannon's barrel and muzzle marker sit on this line; the MG nest
+ *  model is shorter, but firing from the line still clears a 1-block wall
  *  placed directly in front instead of bursting on its top face. Mortar rounds
  *  keep their own lobbed origin. */
 export const EMPLACEMENT_GUN_HEIGHT = 1.5;
@@ -887,19 +903,57 @@ export const TOOLS = {
 // of the spawn band, so a defender was back on the flag seconds after dying and
 // no steal survived; the nearest spawn is now 70m away (tests/spawnBounds.test.mjs
 // enforces ≥60m).
-export const BLUE_FLAG_POS = { x: 0, z: -175 };
-export const RED_FLAG_POS = { x: 0, z: 175 };
+export let BLUE_FLAG_POS = { x: 0, z: -175 };
+export let RED_FLAG_POS = { x: 0, z: 175 };
 
 // Spawns are placed behind the base flag and spread in x so teams do not all
 // start in one lane. The band is far enough back that a team still has to cross
 // most of the map to reach the enemy flag, and far enough from its own stand
-// that dying on defence costs a real run back. If the map is enlarged later,
-// keep spawns well inside the playable half and recheck spawnBounds.test.mjs.
-export const BLUE_SPAWN_Z_MIN = -300;
-export const BLUE_SPAWN_Z_MAX = -262;
-export const RED_SPAWN_Z_MIN = 262;
-export const RED_SPAWN_Z_MAX = 300;
-export const SPAWN_X_RANGE = 150;
+// that dying on defence costs a real run back. These are the 640 m layout;
+// `applyWorldSize()` scales them with the arena, and tests/spawnBounds.test.mjs
+// rechecks the proportions at the default size.
+export let BLUE_SPAWN_Z_MIN = -300;
+export let BLUE_SPAWN_Z_MAX = -262;
+export let RED_SPAWN_Z_MIN = 262;
+export let RED_SPAWN_Z_MAX = 300;
+export let SPAWN_X_RANGE = 150;
+
+/**
+ * Resize the arena and every gameplay position laid out from it.
+ *
+ * The server calls this once before creating its world, and the client calls it
+ * from the constructor with the size the server advertised, so both generate
+ * the same terrain. A host setting must be a multiple of 32 between 320 and
+ * 1280; anything else is clamped to that grid here as a last line of defence
+ * (serverSettings.ts rejects it with the field named first).
+ *
+ * Flag stands, spawn bands and workshops keep their proportion of the arena
+ * rather than staying at fixed metres, so a larger map is a larger battlefield
+ * instead of the same bases with empty ground outside. Returns the applied size.
+ */
+export function applyWorldSize(size: number): number {
+  const requested = Number.isFinite(size) ? size : DEFAULT_WORLD_SIZE;
+  const snapped = Math.round(requested / WORLD_SIZE_STEP) * WORLD_SIZE_STEP;
+  const next = Math.max(MIN_WORLD_SIZE, Math.min(MAX_WORLD_SIZE, snapped));
+  const scale = next / DEFAULT_WORLD_SIZE;
+  WORLD_SIZE = next;
+  WORLD_HALF = next / 2;
+  // Workshop centres are voxel coordinates: keep them whole so the leveling
+  // loops address real cells (a fractional index is silently dropped by the
+  // packed terrain array).
+  WORKSHOP_CENTERS = {
+    blue: { x: Math.round(56 * scale), z: Math.round(-231 * scale) },
+    red: { x: Math.round(56 * scale), z: Math.round(231 * scale) },
+  };
+  BLUE_FLAG_POS = { x: 0, z: Math.round(-175 * scale) };
+  RED_FLAG_POS = { x: 0, z: Math.round(175 * scale) };
+  BLUE_SPAWN_Z_MIN = Math.round(-300 * scale);
+  BLUE_SPAWN_Z_MAX = Math.round(-262 * scale);
+  RED_SPAWN_Z_MIN = Math.round(262 * scale);
+  RED_SPAWN_Z_MAX = Math.round(300 * scale);
+  SPAWN_X_RANGE = Math.round(150 * scale);
+  return next;
+}
 
 /** Bots per side in Dev Mode, and the roster the dev server on :3355 fields.
  *

@@ -43,7 +43,9 @@ test('an offline round damages a directly hit build exactly once, at full power'
   const friendly = build('friendly', 'blue', 10);
   const shells = [flyingShell()];
   const bot = { team: 'red', position: { x: 8, y: 7, z: 0 }, isDead: false };
-  const jeep = { team: 'red', position: { x: 8, y: 7, z: 0.5 }, wreck: false };
+  // Clear of the struck build's footprint: this jeep is in the splash, not a
+  // direct hit, so it must take falloff rather than the whole health pool.
+  const jeep = { team: 'red', kind: 'jeep', position: { x: 8, y: 7, z: 3 }, hp: 250, wreck: false };
 
   const buildDamage = [];
   const botDamage = [];
@@ -89,6 +91,36 @@ test('an offline round damages a directly hit build exactly once, at full power'
   assert.equal(explosions[0].radius, CANNON_BLAST_RADIUS);
   assert.ok(Math.hypot(explosions[0].impact.x - struck.position.x, explosions[0].impact.z - struck.position.z)
     < Math.hypot(1.2, 1.6), 'it bursts on the struck build');
+});
+
+test('a direct cannon or mortar hit wrecks a jeep in one round, while splash only damages it', () => {
+  for (const kind of ['cannon', 'mortar']) {
+    const direct = { team: 'red', kind: 'jeep', position: { x: 10, y: 7, z: 0 }, wreck: false, hp: 250 };
+    const splash = { team: 'red', kind: 'jeep', position: { x: 14, y: 7, z: 0 }, wreck: false, hp: 250 };
+    const shells = [flyingShell({ kind })];
+    const jeepDamage = [];
+
+    stepOfflineShells(
+      shells,
+      1,
+      flatWorld,
+      [footprintObstacle(direct)],
+      0,
+      { bots: [], jeeps: [direct, splash], builds: [] },
+      {
+        damageBot: () => {},
+        damageJeep: (target, damage) => jeepDamage.push({ target, damage }),
+        damageBuild: () => {},
+        onExplode: () => {},
+      },
+    );
+
+    const directHit = jeepDamage.find((hit) => hit.target === direct);
+    const splashHit = jeepDamage.find((hit) => hit.target === splash);
+    assert.equal(directHit?.damage, direct.hp, `${kind} direct hit takes the whole jeep health pool`);
+    assert.ok(splashHit && splashHit.damage > 0 && splashHit.damage < splash.hp,
+      `${kind} splash damages a nearby jeep without one-shotting it`);
+  }
 });
 
 test('a round that hits the ground near a build damages it once with falloff', () => {

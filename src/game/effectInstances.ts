@@ -54,6 +54,9 @@ export function pushRetiringOldest<T>(list: T[], item: T, cap: number): void {
  * Hold the sparks carried by `flashes` at `cap` in total. Sparks live inside
  * their flash, so the oldest flashes give ups theirs first and the burst that
  * just fired is drawn whole.
+ *
+ * The drop uses `copyWithin` rather than `splice`, because a splice allocates
+ * the array it returns on every shot once the list is at its cap.
  */
 export function trimSparksToCap(
   flashes: ReadonlyArray<{ sparks: unknown[] }>,
@@ -65,7 +68,8 @@ export function trimSparksToCap(
     if (total <= cap) break;
     const drop = Math.min(flash.sparks.length, total - cap);
     if (drop <= 0) continue;
-    flash.sparks.splice(0, drop);
+    flash.sparks.copyWithin(0, drop);
+    flash.sparks.length -= drop;
     total -= drop;
   }
 }
