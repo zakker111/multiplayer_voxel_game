@@ -745,11 +745,11 @@ const LEGACY_CULL_EDGE_MARGIN = 8;
  * streamed at the edge is a cull. A body streamed while nearby and then left
  * behind by a respawn or round teleport is the viewer moving away, not the
  * body leaving — the cull can arrive at any distance then. A body that never
- * streamed at all (it came only in `init`) cannot be culled, so its
- * `playerLeft` is always a real leave.
+ * streamed (it came only in `init` or `playerJoined`) has no last stream
+ * distance, so its `playerLeft` is always a real leave.
  */
-export function isLegacyInterestCull(lastViewerDistance: number, currentViewerDistance: number, streamed: boolean): boolean {
-  if (!streamed) return false;
+export function isLegacyInterestCull(lastViewerDistance: number | null, currentViewerDistance: number): boolean {
+  if (lastViewerDistance === null) return false;
   return lastViewerDistance >= INTEREST_RADIUS - LEGACY_CULL_EDGE_MARGIN
     || currentViewerDistance > INTEREST_RADIUS;
 }

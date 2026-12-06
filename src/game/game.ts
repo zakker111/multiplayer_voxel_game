@@ -995,10 +995,9 @@ export class Game {
   remotePlayers: Map<string, {
     mesh: THREE.Group; state: PlayerState; targetPosition: THREE.Vector3; targetRotation: THREE.Euler;
     lastShootingTime: number; flagMesh?: THREE.Group; damageFlashTimer: number;
-    /** Whether this body was ever in the interest stream (not only init/join). */
-    streamed: boolean;
-    /** Viewer distance when it was last streamed; an old server's cull check. */
-    lastViewerDistance: number;
+    /** Viewer distance when it last streamed; null until it joins the stream.
+     *  An old server's cull check reads this. */
+    lastViewerDistance: number | null;
   }> = new Map();
   /** Every body in the server's match, by id, whether or not interest streaming
    *  currently draws it. The Tab scoreboard and the "Live" count read this:
@@ -1036,6 +1035,9 @@ export class Game {
   roundIntermission: number = 0;
   roundDuration: number = DEFAULT_ROUND_MINUTES * 60;
   roundWins: { red: number; blue: number } = { red: 0, blue: 0 };
+  /** Dev Mode's round-clock multiplier: 1 normally, 60 with the fast clock on.
+   *  Only the live round is scaled; the intermission keeps real time. */
+  devClockSpeed: number = 1;
   roundWinner: RoundWinner | null = null;
   roundWinnerNote: string | null = null;
   /** Per-round scoring tallies for the winner chain, mirroring the server's
@@ -4850,9 +4852,7 @@ export class Game {
     });
 
     // Out of the interest radius: the mesh goes, the scoreboard row stays.
-    // Receiving one also proves this server is new enough for the split.
     this.networkClient.onMessage('playerHidden', (msg: any) => {
-      this.serverHidesWithPlayerHidden = true;
       this.hideRemotePlayer(msg.playerId);
     });
 
@@ -4866,7 +4866,7 @@ export class Game {
           remote.state.position.x - this.player.position.x,
           remote.state.position.z - this.player.position.z,
         );
-        if (isLegacyInterestCull(remote.lastViewerDistance, currentDistance, remote.streamed)) {
+        if (isLegacyInterestCull(remote.lastViewerDistance, currentDistance)) {
           this.hideRemotePlayer(msg.playerId);
           return;
         }
@@ -4922,7 +4922,6 @@ export class Game {
         remote.targetRotation.set(0, nextState.rotation.yaw, 0, 'YXZ');
         // Interest streaming, not just a join: an old server's `playerLeft` can
         // now be told apart from its cull (see isLegacyInterestCull).
-        remote.streamed = true;
         remote.lastViewerDistance = Math.hypot(
           nextState.position.x - this.player.position.x,
           nextState.position.z - this.player.position.z,
@@ -5549,11 +5548,42 @@ export class Game {
   private tickRoundClock(dt: number): void {
     if (!this.roundsEnabled) return;
     if (this.roundPhase === 'live') {
-      this.roundTimeLeft = Math.max(0, this.roundTimeLeft - dt);
+      // Dev Mode's fast clock hurries only the live round: the intermission's
+      // 20 s stays real time so its result banner can actually be read.
+      const clockDt = this.devMode ? dt * (this.devClockSpeed || 1) : dt;
+      this.roundTimeLeft = Math.max(0, this.roundTimeLeft - clockDt);
       if (this.roundTimeLeft <= 0 && this.gameMode !== 'online') this.endLocalRound();
     } else {
       this.roundIntermission = Math.max(0, this.roundIntermission - dt);
       if (this.roundIntermission <= 0 && this.gameMode !== 'online') this.startNextLocalRound();
+    }
+  }
+
+  /** Dev Mode only: hand the round over now rather than wait out the 30-minute
+   *  clock or the 20 s pause, so the round banner and the scoreboard reset can
+   *  be checked from the page. A live round takes the whistle (`endLocalRound`)
+   *  and an intermission opens the next round; both are the same paths the
+   *  clock runs, so a forced hand-off cannot drift from a natural one. A Bot
+   *  Match and online play keep their own clocks: online rounds are the
+   *  server's, and the key is only bound in Dev Mode. */
+  private forceRoundHandoff(): void {
+    if (!this.devMode || this.gameMode === 'online' || !this.roundsEnabled) return;
+    if (this.roundPhase === 'live') this.endLocalRound();
+    else this.startNextLocalRound();
+  }
+
+  /** Dev Mode only: run the live round clock at 60×, or back to real time. The
+   *  hand-off itself is unchanged, just sooner, so a full round can be watched
+   *  end to end without waiting 30 minutes. Online rounds are the server's and
+   *  a Bot Match keeps its own clock, so the key is refused there. */
+  private toggleDevClockSpeed(): void {
+    if (!this.devMode || this.gameMode === 'online' || !this.roundsEnabled) return;
+    this.devClockSpeed = this.devClockSpeed === 1 ? 60 : 1;
+    if (this.devClockSpeed === 1) {
+      this.showMessage('🕒 Dev clock back to real time', 3);
+    } else {
+      const secondsLeft = Math.max(1, Math.ceil(this.roundTimeLeft / this.devClockSpeed));
+      this.showMessage(`⏩ Dev clock 60× — this round ends in about ${secondsLeft}s`, 4);
     }
   }
 
@@ -5654,11 +5684,7 @@ export class Game {
       targetRotation: new THREE.Euler(0, state.rotation.yaw, 0, 'YXZ'),
       lastShootingTime: 0,
       damageFlashTimer: 0,
-      streamed: false,
-      lastViewerDistance: Math.hypot(
-        state.position.x - this.player.position.x,
-        state.position.z - this.player.position.z,
-      ),
+      lastViewerDistance: null,
     });
     this.showMessage(`🎮 Player ${id.slice(-4)} (${state.team.toUpperCase()}) joined!`);
   }
@@ -6754,6 +6780,19 @@ export class Game {
     // M mutes/unmutes all game audio; works in spectator mode too.
     if (e.code === 'KeyM' && !e.repeat) {
       this.sounds.toggleMuted();
+      return;
+    }
+    // Dev Mode's round hand-off. It sits before the bench/spectator key
+    // owners so the tester can hand over while a menu is up, and it is the
+    // only caller: online rounds belong to the server (see the method).
+    if (this.devMode && !e.repeat && e.code === 'KeyN') {
+      this.forceRoundHandoff();
+      return;
+    }
+    // Dev Mode's clock speed, beside it: K hurries the live round to 60× and
+    // back, so the clock, the banner and the hand-off can all be watched.
+    if (this.devMode && !e.repeat && e.code === 'KeyK') {
+      this.toggleDevClockSpeed();
       return;
     }
 

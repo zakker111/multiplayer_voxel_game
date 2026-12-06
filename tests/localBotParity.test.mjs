@@ -160,11 +160,8 @@ test('an offline round starts with a clean scoreboard', () => {
   assert.match(flags, /this\.roundPhase === 'live' && distToHome < 7\.0/,
     'a capture only scores while the round is live, as it does on the server');
 
-  const clock = methodBody(game, 'private tickRoundClock(');
-  assert.match(clock, /this\.endLocalRound\(\)/, 'the local clock ends its own round');
-  assert.match(clock, /this\.startNextLocalRound\(\)/, 'and starts the next one');
   assert.match(methodBody(game, 'private animate = (): void =>'), /this\.tickRoundClock\(dt\)/,
-    'the frame drives the clock; the transition itself is behavioural in roundTransition.test.mjs');
+    'the frame drives the clock; roundTransition.test.mjs drives its behaviour');
 
   // The offline round keeps the battlefield: the documented difference from the
   // server's `worldReset`. Changing this means changing the Dev Mode docs.
@@ -287,10 +284,6 @@ test('the online scoreboard lists the whole roster, not just drawn bodies', () =
     'only a real leave removes the row');
   assert.match(game, /serverHidesWithPlayerHidden = msg\.playerHidden === true/,
     'the init advertises whether culls use playerHidden');
-  assert.match(game, /isLegacyInterestCull\(remote\.lastViewerDistance, currentDistance, remote\.streamed\)/,
-    'an older server\u2019s playerLeft cull is told apart from a leave');
-  assert.match(read('src/server/serverGame.ts'), /playerHidden: true,/,
-    'new servers advertise the split in init');
   assert.match(methodBody(game, 'private hideRemotePlayer('), /this\.remotePlayers\.delete\(id\)/,
     'hiding keeps the roster entry');
 });

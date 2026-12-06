@@ -1570,8 +1570,11 @@ function App() {
             <div className="absolute top-16 left-1/2 -translate-x-1/2 z-10">
               <div className="flex flex-col items-center gap-2">
                 {gameMode === 'dev' && (
-                  <div className="bg-emerald-900/80 rounded-xl px-4 py-1 border-2 border-emerald-600 shadow">
-                    <span className="text-emerald-200 font-bold text-xs">🧪 DEV MODE — 15v15 BOTS</span>
+                  <div
+                    className="bg-emerald-900/80 rounded-xl px-4 py-1 border-2 border-emerald-600 shadow"
+                    title="N hands the round over now (end the live round, or start the next one during the intermission). K runs the live round clock at 60× and back; the intermission stays real time."
+                  >
+                    <span className="text-emerald-200 font-bold text-xs">🧪 DEV MODE — 15v15 BOTS · N HAND-OFF · K 60×</span>
                   </div>
                 )}
                 {/* Round clock: from the server online, from the local match
