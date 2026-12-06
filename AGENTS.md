@@ -378,7 +378,14 @@ point inside `MORTAR_DISPERSION` (2.5m), clamps it back into the range band and
 snaps it to the ground, so consecutive rounds at one aim point do not crater the
 same tile. The blast ring is the target; the round lands inside it. The server
 and offline Beta both call that helper. The hand weapon is hidden while manning
-any build, and a jeep draws team-coloured crew figures in both seats.
+any build, and a jeep draws team-coloured crew figures in both seats. Jeep
+bodywork is solid to a walking body: `vehicleBlocksStep()` in
+`src/shared/vehiclePhysics.ts` is the one padded-footprint test the server's bot
+context and the client call. The client routes both the local player and the
+offline bots through `Game.infantryBlockedByVehicle()`, which checks the server
+snapshots (`jeeps`) and an offline match's `localJeeps`; it skips a bot's own
+seat and does not check `wreck`, so a destroyed jeep blocks until it is towed
+and nobody walks through the husk.
 
 Bot jeeps take their own flank lane (`BotJeepTask.lane`, stable from the bot id)
 to a staging point ~115m short of the enemy stand and only then run in, instead
@@ -604,12 +611,18 @@ The single source of truth is `ClientMessage` in `src/shared/types.ts`.
   car seat, and gets its init), and `isRosterBody` keeps it out of this list, out
   of `broadcastState()`'s `playerUpdated` stream and out of `listPlayers()` — so
   `/api/admin/players` no longer lists it as an 'unnamed' body and the HUD's
-  "Live: N Players" (`remotePlayers.size + 1`) matches the roster, which already
-  counted seated humans only.
+  "Live: N Players" (`onlineRoster.size + 1`) matches the roster, which already
+  counted seated humans only. `onlineRoster` is the client's match identity
+  list, filled from `init.players` and `playerJoined`; the Tab scoreboard builds
+  its rows from it, **not** from `remotePlayers`, because interest streaming
+  hides far bodies' meshes. Rows therefore stay put across a round's respawns.
 - `playerJoined` / `playerUpdated` / `playerLeft`: roster and per-player state
   (positions, rotation, HP, equipment, magazine + pouch ammo, `carryingFlag`,
   `spawnProtected`, `isBot`). Reloads draw from `reserveAmmo`, which only bench
   purchases (or the bot armoury, from the same team stock) refill.
+- `playerHidden`: `{ playerId }` — the body left this client's 190 m interest
+  radius, so drop its mesh only. It is still in the match; `playerLeft` alone
+  removes the roster row.
 - `playerShot`: `{ playerId, origin, direction, weapon }` for tracers/muzzle flash.
 - `hitConfirmed`: `{ targetId, damage, isHeadshot }` sent to the **shooter** only.
   `targetId` may name a player or a jeep: a round that lands on bodywork gives

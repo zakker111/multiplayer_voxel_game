@@ -10,7 +10,7 @@ import { frameProfile } from './frameProfile';
 import { EFFECT_FAMILIES, EFFECT_FORWARD, EFFECT_NO_ROTATION, EFFECT_ONE, EFFECT_X_AXIS, EffectWriter, MAX_LIVE_TRACERS, createEffectBatch, pushRetiringOldest, type EffectFamily } from './effectInstances';
 import { MuzzleFlashPool, type MuzzleFlash } from './muzzleFlashPool';
 import { Player } from './player';
-import { rayVehicleDistance, vehicleClear, vehicleExitSpot, vehicleGround, vehicleRectsOverlap, type ClearanceBodies } from '../shared/vehiclePhysics';
+import { rayVehicleDistance, vehicleBlocksStep, vehicleClear, vehicleExitSpot, vehicleGround, type ClearanceBodies } from '../shared/vehiclePhysics';
 import { SoundManager } from './sounds';
 import { NetworkClient } from './networkClient';
 import { spotPostCoverage, type SpotPostCoverage } from '../shared/spotting';
@@ -76,9 +76,6 @@ import {
   botRoundRecipient, buildBlocksStep, mannedNestEngageTarget,
   MANNED_NEST_ENGAGE_RANGE, nearestBuildTarget, rayCastBuilds, shooterDamage,
 } from './localCombat';
-
-/** A walking bot's footprint for vehicle avoidance: its 0.4m movement cylinder. */
-const BOT_VEHICLE_FOOTPRINT: Footprint = { halfWidth: 0.4, halfLength: 0.4, height: 1.9 };
 
 /** Step height reported for a build in the movement probe: taller than any wall a
  *  bot climbs, so the existing 45-degree steering turns it around the build. */
@@ -996,6 +993,10 @@ export class Game {
    *  frame (RESPAWN_SECONDS). Offline play keeps the shared 4 s default. */
   private respawnSeconds = DEFAULT_RESPAWN_SECONDS;
   remotePlayers: Map<string, { mesh: THREE.Group; state: PlayerState; targetPosition: THREE.Vector3; targetRotation: THREE.Euler; lastShootingTime: number; flagMesh?: THREE.Group; damageFlashTimer: number }> = new Map();
+  /** Every body in the server's match, by id, whether or not interest streaming
+   *  currently draws it. The Tab scoreboard and the "Live" count read this:
+   *  a body outside the 190 m radius is off screen, not out of the match. */
+  private onlineRoster = new Map<string, { name: string; team: 'blue' | 'red'; isBot: boolean }>();
 
   // ---- Tab-held scoreboard state ----
   /** Authoritative (online) or locally tallied (singleplayer) K/D/captures. */
@@ -1155,6 +1156,9 @@ export class Game {
     this.player.yaw = team === 'blue' ? Math.PI : 0;
     this.player.updateCamera();
     this.player.onRespawn = () => this.handlePlayerRespawn();
+    // Jeep bodywork is solid to the local player too. The same hitbox the bots
+    // probe covers both the server's snapshots and a local match's jeeps.
+    this.player.vehicleBlocked = (x, z, y) => this.infantryBlockedByVehicle(x, z, y);
     // Online mode: the server owns death & respawn timing. Without this flag
     // the client's local countdown fires onRespawn() right after the server's
     // playerRespawned message, respawning twice ("die immediately" bug).
@@ -4664,6 +4668,9 @@ export class Game {
         return;
       }
       this.localPlayerId = msg.playerId;
+      // A fresh session's roster replaces whatever the last server listed; it
+      // is filled below from the init snapshot's full body list.
+      this.onlineRoster.clear();
       this.serverBetaRules = msg.betaRules === true;
       if (typeof msg.respawnSeconds === 'number' && msg.respawnSeconds >= 0) {
         this.respawnSeconds = msg.respawnSeconds;
@@ -4723,12 +4730,14 @@ export class Game {
         this.blueKills = msg.scores.blue || 0;
         this.redKills = msg.scores.red || 0;
       }
-      // Add existing players
+      // Add existing players. The init list is the whole roster (bodies, not
+      // connections), so every id gets a scoreboard row even when its mesh is
+      // later hidden by the interest radius.
       if (msg.players && Array.isArray(msg.players)) {
         for (const p of msg.players) {
-          if (p.id !== this.localPlayerId) {
-            this.addRemotePlayer(p.id, p.state);
-          }
+          if (!p?.state || p.id === this.localPlayerId) continue;
+          this.rememberRosterBody(p.id, p.state);
+          this.addRemotePlayer(p.id, p.state);
         }
       }
       if (typeof msg.inventory === 'number') {
@@ -4821,14 +4830,22 @@ export class Game {
       if (typeof state.shellPacks === 'number') this.shellPacks = state.shellPacks;
     });
 
-    // Handle player joined
+    // Handle player joined: a join is a roster event, broadcast to every
+    // client regardless of distance (only the state stream is radius-limited).
     this.networkClient.onMessage('playerJoined', (msg: any) => {
-      if (msg.playerId === this.localPlayerId) return;
+      if (msg.playerId === this.localPlayerId || !msg.state) return;
+      this.rememberRosterBody(msg.playerId, msg.state);
       this.addRemotePlayer(msg.playerId, msg.state);
     });
 
-    // Handle player left
+    // Out of the interest radius: the mesh goes, the scoreboard row stays.
+    this.networkClient.onMessage('playerHidden', (msg: any) => {
+      this.hideRemotePlayer(msg.playerId);
+    });
+
+    // Handle player left: this one is a real leave, so the row goes too.
     this.networkClient.onMessage('playerLeft', (msg: any) => {
+      this.onlineRoster.delete(msg.playerId);
       this.removeRemotePlayer(msg.playerId);
     });
 
@@ -4854,6 +4871,7 @@ export class Game {
         // A body this client has not seen before always arrives as a full state;
         // a delta with no position cannot build a mesh, so it is dropped.
         if (!msg.state || !msg.state.position) return;
+        this.rememberRosterBody(msg.playerId, msg.state);
         this.addRemotePlayer(msg.playerId, msg.state);
         remote = this.remotePlayers.get(msg.playerId);
       }
@@ -5550,6 +5568,28 @@ export class Game {
     this.showMessage(`🔁 ROUND ${this.roundNumber} — scoreboard reset`, 3);
   }
 
+  /** Record a body's match identity (name, side, bot flag) for the scoreboard
+   *  and the Live count. Kept apart from `remotePlayers`, which interest
+   *  streaming empties as bodies leave the draw radius. */
+  private rememberRosterBody(id: string, state: PlayerState): void {
+    this.onlineRoster.set(id, {
+      name: state.name || `Player ${id.slice(-4)}`,
+      team: state.team === 'red' ? 'red' : 'blue',
+      isBot: !!state.isBot,
+    });
+    // Create the tally now so a body that was out of range when the server's
+    // statsUpdate arrived still has a zeroed row rather than none.
+    this.statFor(id);
+  }
+
+  /** The interest radius stopped drawing a body: drop the mesh only. */
+  private hideRemotePlayer(id: string): void {
+    const remote = this.remotePlayers.get(id);
+    if (!remote) return;
+    this.scene.remove(remote.mesh);
+    this.remotePlayers.delete(id);
+  }
+
   private addRemotePlayer(id: string, state: PlayerState): void {
     if (this.remotePlayers.has(id)) return;
     const { group: mesh } = this.createBotMesh(state.team as Team);
@@ -5574,8 +5614,7 @@ export class Game {
   private removeRemotePlayer(id: string): void {
     const remote = this.remotePlayers.get(id);
     if (remote) {
-      this.scene.remove(remote.mesh);
-      this.remotePlayers.delete(id);
+      this.hideRemotePlayer(id);
       this.showMessage(`Player ${id.slice(-4)} left the game.`);
     }
   }
@@ -5608,18 +5647,21 @@ export class Game {
     const entries: Entry[] = [];
 
     if (online) {
-      // Server-authoritative rows: every connected player + server bot.
-      for (const [id, remote] of this.remotePlayers) {
+      // Server-authoritative rows: the full roster, not just the bodies whose
+      // meshes are inside the interest radius. Building rows from
+      // `remotePlayers` made the Tab list shrink to whoever was nearby and
+      // reshuffle at every round respawn.
+      for (const [id, body] of this.onlineRoster) {
         const st = this.statFor(id);
         entries.push({
           id,
-          name: remote.state.name || `Player ${id.slice(-4)}`,
-          isBot: !!remote.state.isBot,
+          name: body.name,
+          isBot: body.isBot,
           kills: st.kills, deaths: st.deaths, captures: st.captures,
           kd: st.deaths > 0 ? Math.round((st.kills / st.deaths) * 100) / 100 : st.kills,
           isLocalPlayer: false,
           isTopCapturer: false,
-          team: remote.state.team === 'red' ? 'red' : 'blue',
+          team: body.team,
         });
       }
       const meSt = this.statFor(this.localPlayerId || 'me');
@@ -7410,6 +7452,22 @@ export class Game {
     return true;
   }
 
+  /** The jeep hitbox for a walking body. Online the server's snapshots live in
+   *  `jeeps`; offline this client owns `localJeeps`. Both are tested, and a
+   *  wreck keeps the same footprint until it is towed away. `rider` names a bot
+   *  whose own seat is ignored — a seated bot is pinned to that jeep. */
+  private infantryBlockedByVehicle(x: number, z: number, y: number, rider?: string): boolean {
+    for (const { state } of this.jeeps.values()) {
+      if (rider && (state.driverId === rider || state.passengerId === rider)) continue;
+      if (vehicleBlocksStep(x, z, y, state)) return true;
+    }
+    for (const jeep of this.localJeeps) {
+      if (rider && (jeep.driverId === rider || jeep.passengerId === rider)) continue;
+      if (vehicleBlocksStep(x, z, y, jeep)) return true;
+    }
+    return false;
+  }
+
   // 3D Voxel Collision check for bot movement cylinder
   private checkBotVoxelCollision(x: number, y: number, z: number, botName?: string, radius = 0.38): boolean {
     const yChecks = [
@@ -7440,16 +7498,9 @@ export class Game {
         }
       }
     }
-    // Live vehicles are solid to a walking bot: probe the same cylinder against
-    // each jeep footprint so the AI walks around the bodywork instead of
-    // grinding into it (its own seat is excluded).
-    for (const { state } of this.jeeps.values()) {
-      if (botName && (state.driverId === botName || state.passengerId === botName)) continue;
-      const spec = vehicleSpec(state.kind);
-      if (Math.abs(state.position.y - y) >= spec.height) continue;
-      if (vehicleRectsOverlap(x, z, 0, BOT_VEHICLE_FOOTPRINT,
-        state.position.x, state.position.z, state.yaw, spec)) return true;
-    }
+    // Vehicles are solid to a walking bot, wreck or not: the player's jeep
+    // hitbox minus the bot's own seat, over the same two jeep lists.
+    if (this.infantryBlockedByVehicle(x, z, y, botName)) return true;
     // A placed build is solid to a walking bot too: the server's blockedBy keeps
     // every footprint clear, so an offline bot routes around a structure instead
     // of walking into it — into a manned nest's pad above all. A bot a build was
@@ -10244,7 +10295,7 @@ export class Game {
         spectatorMode: this.spectatorMode,
         spectatorTrackedName: this.spectatorTrackedName,
         isOnline: this.gameMode === 'online',
-        connectedPlayersCount: this.remotePlayers.size + 1,
+        connectedPlayersCount: this.onlineRoster.size + 1,
         isNetworkConnected: this.networkClient ? this.networkClient.isConnected() : false,
         transportName: this.networkClient ? this.networkClient.getTransport() : 'Local',
         localPlayerId: this.localPlayerId,

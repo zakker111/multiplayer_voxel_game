@@ -146,7 +146,8 @@ The wire format is a small JSON schema defined once in
 or duplicate it: add a variant there and both sides type-check.
 
 Server → client highlights: `init` (full snapshot incl. round state),
-`playerJoined` / `playerUpdated` / `playerLeft`, `playerShot`,
+`playerJoined` / `playerUpdated` / `playerLeft` (`playerHidden` when a body
+leaves the interest radius — it stays on the roster), `playerShot`,
 `hitConfirmed`, `playerDamaged` / `playerDied` (with `weapon` + `isHeadshot`),
 `playerRespawned`, `voxelChanged`, `inventoryUpdated`, `scoreUpdate`,
 `statsUpdate`, `flagPickedUp` / `flagDropped` / `flagReturned` / `flagCaptured`,

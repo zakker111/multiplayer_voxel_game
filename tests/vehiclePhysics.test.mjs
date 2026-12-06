@@ -7,7 +7,7 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const {
   vehicleGround, vehicleClear, vehicleExitSpot, vehicleRectsOverlap, projectVehicle, projectedRectsOverlap,
-  rayVehicleDistance,
+  rayVehicleDistance, vehicleBlocksStep,
 } = require('../dist/tests/vehiclePhysics.cjs');
 
 const JEEP = { halfWidth: 1.3, halfLength: 2, height: 2 };
@@ -44,6 +44,28 @@ test('the slab test respects the body sides, the roof and the range', () => {
     'a jeep beside the lane is missed lengthwise');
   const turned = rayVehicleDistance(at(10, 1, 0), at(-1, 0, 0), jeep(0, 0, 0.5, Math.PI / 2), JEEP, 100);
   assert.ok(Math.abs(turned - 8) < 1e-9, `a yawed jeep is hit on its long side (got ${turned})`);
+});
+
+/* ---------- walking bodies vs bodywork ---------- */
+
+// The simple hitbox infantry uses, shared by the local player and both bot
+// hosts. Jeep at (0, 0, 0.5) yaw 0: 1.3 m half-width across X, 2 m half-length
+// along Z, 2 m tall, plus the 0.45 m walking pad.
+test('a jeep footprint keeps a walking body out, wreck or not', () => {
+  assert.equal(vehicleBlocksStep(0, 0, 0.5, jeep()), true, 'the centre of the jeep is solid');
+  assert.equal(vehicleBlocksStep(1.7, 0, 0.5, jeep()), true, 'a body at the side face is held');
+  assert.equal(vehicleBlocksStep(1.8, 0, 0.5, jeep()), false, 'a body clear of the side may pass');
+  assert.equal(vehicleBlocksStep(0, 2.4, 0.5, jeep()), true, 'a body at the nose is held');
+  assert.equal(vehicleBlocksStep(0, 2.5, 0.5, jeep()), false, 'a body past the nose may pass');
+  assert.equal(vehicleBlocksStep(0, 0, 3, jeep()), false, 'a body above the roof is not inside');
+  // A destroyed jeep is still debris the size of the jeep: nobody walks through
+  // the husk before it is towed.
+  const wreck = { ...jeep(), wreck: true };
+  assert.equal(vehicleBlocksStep(0, 0, 0.5, wreck), true, 'a wreck blocks the same footprint');
+  // Yaw turns the long axis onto X, so the box has to rotate with it.
+  const turned = jeep(0, 0, 0.5, Math.PI / 2);
+  assert.equal(vehicleBlocksStep(2.4, 0, 0.5, turned), true, 'a yawed jeep is long along X');
+  assert.equal(vehicleBlocksStep(0, 1.8, 0.5, turned), false, 'and narrow along Z');
 });
 
 /* ---------- ground ---------- */

@@ -241,3 +241,50 @@ test('offline kills, deaths and captures reach the scoreboard rows', () => {
   assert.match(game, /if \(carrier\.bot\) this\.bumpLocalStat\(carrier\.bot\.name, 'captures'\)/,
     'the capturing bot gets the capture');
 });
+
+test('jeeps block walking bodies identically offline and on the server', () => {
+  // The jeep hitbox is one shared rule (`vehicleBlocksStep`). These checks pin
+  // the wiring, because a bot list is easy to miss: the client's walking bots
+  // used to probe only the server-owned `jeeps` map, which is empty offline, so
+  // they walked through the client's own `localJeeps`.
+  const game = read('src/game/game.ts');
+  const player = read('src/game/player.ts');
+  const serverGame = read('src/server/serverGame.ts');
+
+  assert.match(methodBody(game, 'private infantryBlockedByVehicle('), /vehicleBlocksStep\(x, z, y, state\)/,
+    'the client hitbox checks the server snapshot list');
+  assert.match(methodBody(game, 'private infantryBlockedByVehicle('), /vehicleBlocksStep\(x, z, y, jeep\)/,
+    'and the offline jeep list');
+  assert.match(methodBody(game, 'private checkBotVoxelCollision('), /this\.infantryBlockedByVehicle\(x, z, y, botName\)/,
+    'bots reuse the same hitbox, over the jeeps the local match actually owns');
+  assert.match(methodBody(game, 'private infantryBlockedByVehicle('),
+    /jeep\.driverId === rider \|\| jeep\.passengerId === rider/,
+    'a bot is not blocked by the jeep it is riding in');
+  assert.match(game, /this\.player\.vehicleBlocked = \(x, z, y\) => this\.infantryBlockedByVehicle\(x, z, y\)/,
+    'the local player uses the same hitbox');
+  assert.match(player, /if \(xVoxelHit \|\| this\.blockedByVehicle\(newPos\)\)/, 'the player X step is blocked by a jeep');
+  assert.match(player, /if \(zVoxelHit \|\| this\.blockedByVehicle\(newPos\)\)/, 'and the Z step too');
+  assert.match(methodBody(serverGame, 'private getBotContext('), /vehicleBlocksStep\(x, z, y, jeep\)/,
+    'the server bots route around the same hitbox');
+});
+
+test('the online scoreboard lists the whole roster, not just drawn bodies', () => {
+  // Interest streaming drops far bodies' meshes with `playerHidden`; the Tab
+  // scoreboard used to be built from those meshes, so it shrank to whoever was
+  // nearby and reshuffled at every round respawn.
+  const game = read('src/game/game.ts');
+  const board = methodBody(game, 'private buildScoreboard(');
+  assert.match(game, /private onlineRoster = new Map/, 'the client keeps a match roster');
+  assert.match(board, /for \(const \[id, body\] of this\.onlineRoster\)/,
+    'online rows come from the roster');
+  assert.doesNotMatch(board, /for \(const \[id, remote\] of this\.remotePlayers\)/,
+    'not from the interest-limited mesh map');
+  assert.match(game, /connectedPlayersCount: this\.onlineRoster\.size \+ 1/,
+    'the Live count is the roster, not the drawn bodies');
+  assert.match(game, /onMessage\('playerHidden'[\s\S]*?this\.hideRemotePlayer\(msg\.playerId\)/,
+    'an out-of-range body hides its mesh');
+  assert.match(game, /onMessage\('playerLeft'[\s\S]*?this\.onlineRoster\.delete\(msg\.playerId\)/,
+    'only a real leave removes the row');
+  assert.match(methodBody(game, 'private hideRemotePlayer('), /this\.remotePlayers\.delete\(id\)/,
+    'hiding keeps the roster entry');
+});

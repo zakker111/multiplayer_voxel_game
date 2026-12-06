@@ -214,6 +214,9 @@ export type ServerMessage =
   | { type: 'joined'; state: PlayerState }
   | { type: 'playerJoined'; playerId: string; state: PlayerState }
   | { type: 'playerLeft'; playerId: string }
+  /** A body left this client's interest radius: drop its mesh, but it is still
+   *  in the match (and on the Tab scoreboard). Only `playerLeft` is a leave. */
+  | { type: 'playerHidden'; playerId: string }
   | { type: 'playerUpdated'; playerId: string; state: PlayerState }
   | { type: 'playerShot'; playerId: string; origin: Position; direction: Position; weapon: string }
   | { type: 'voxelChanged'; change: VoxelChange }

@@ -262,6 +262,35 @@ export function vehicleRectsOverlap(
   return projectedRectsOverlap(SCRATCH_A, SCRATCH_B);
 }
 
+/** How far outside a vehicle's box a walking body is kept: a body's half-width
+ *  plus a little margin, one value for players and bots on both hosts. */
+const INFANTRY_CLEARANCE = 0.45;
+
+/**
+ * True when a walking body's feet at (x, z) may not step into this vehicle.
+ *
+ * The simple hitbox infantry uses: the vehicle's rotated rectangle, padded by
+ * the body's half-width. Height is compared against the vehicle's own height,
+ * so a body on a different level is not held by a Jeep it stands above. The
+ * vehicle's `wreck` flag is deliberately not consulted — a destroyed jeep is
+ * debris the size of the jeep and stays solid until it is towed away. One test
+ * for the server's bot context and the client (local player and offline bots),
+ * so a step is refused in the same places online and offline.
+ */
+export function vehicleBlocksStep(
+  x: number, z: number, y: number,
+  vehicle: Pick<VehicleBody, 'kind' | 'position' | 'yaw'>,
+): boolean {
+  const spec = vehicleSpec(vehicle.kind);
+  if (Math.abs(vehicle.position.y - y) >= spec.height) return false;
+  const cos = Math.cos(vehicle.yaw), sin = Math.sin(vehicle.yaw);
+  const dx = x - vehicle.position.x, dz = z - vehicle.position.z;
+  const localWidth = cos * dx - sin * dz;
+  const localLength = sin * dx + cos * dz;
+  return Math.abs(localWidth) <= spec.halfWidth + INFANTRY_CLEARANCE
+    && Math.abs(localLength) <= spec.halfLength + INFANTRY_CLEARANCE;
+}
+
 /**
  * Surface a vehicle body would rest on: the highest cell under its footprint,
  * provided the whole footprint is within one voxel of level and within one

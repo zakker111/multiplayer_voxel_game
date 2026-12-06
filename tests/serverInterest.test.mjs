@@ -1,5 +1,5 @@
 // What a client is actually sent each tick: bodies inside its interest radius,
-// deltas once it has a full state, a playerLeft when a body drops out of range,
+// deltas once it has a full state, a playerHidden when a body drops out of range,
 // and a full state on every keyframe. These are the rules the bandwidth numbers
 // rest on, so they are pinned against the real ServerGame rather than a model.
 import { test } from 'node:test';
@@ -70,15 +70,20 @@ test('a body outside the interest radius is dropped once and announced', () => {
   otherPlayer.position.z = viewerPlayer.position.z;
   assert.equal(updates(game.tickMessagesFor(viewer), other).length, 1, 'in range to start with');
 
+  const rosterBefore = game.getRosterCounts().total;
   otherPlayer.position.x = viewerPlayer.position.x + 400;
   const leaving = parse(game.tickMessagesFor(viewer));
-  const left = leaving.filter((m) => m.type === 'playerLeft' && m.playerId === other);
-  assert.equal(left.length, 1, 'the client is told the ghost is gone');
+  assert.equal(game.getRosterCounts().total, rosterBefore,
+    'a hidden body is still in the match, so the scoreboard roster does not lose it');
+  const hidden = leaving.filter((m) => m.type === 'playerHidden' && m.playerId === other);
+  assert.equal(hidden.length, 1, 'the client is told the ghost is off screen');
+  assert.equal(leaving.filter((m) => m.type === 'playerLeft').length, 0,
+    'going out of range is not leaving the match: the scoreboard keeps the row');
   assert.equal(leaving.filter((m) => m.type === 'playerUpdated' && m.playerId === other).length, 0);
   assert.equal(
-    parse(game.tickMessagesFor(viewer)).filter((m) => m.type === 'playerLeft' && m.playerId === other).length,
+    parse(game.tickMessagesFor(viewer)).filter((m) => m.type === 'playerHidden' && m.playerId === other).length,
     0,
-    'the removal is sent once, not every tick',
+    'the hide is sent once, not every tick',
   );
 
   otherPlayer.position.x = viewerPlayer.position.x + 5;

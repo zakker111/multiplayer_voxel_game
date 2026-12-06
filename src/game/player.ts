@@ -27,6 +27,10 @@ export class Player {
   // Set by the Game class in online mode so the server stays authoritative
   // over death/respawn timing (prevents double-respawn "die immediately" bug).
   serverAuthoritativeRespawn: boolean = false;
+  /** Set by the Game class: true when a walking body may not step to this spot.
+   *  This is the jeep hitbox, wrecks included, so vehicle bodywork is solid to
+   *  the local player in every mode. */
+  vehicleBlocked?: (x: number, z: number, y: number) => boolean;
   targetInfo: string = '';
   team: 'red' | 'blue' = 'blue';
   onRespawn?: () => void;
@@ -236,6 +240,16 @@ export class Player {
     return false;
   }
 
+  /** A vehicle blocks a walking step. A body already inside one — spawned in,
+   *  or left there as the vehicle around it was towed — may step out instead of
+   *  freezing in place. */
+  private blockedByVehicle(pos: THREE.Vector3): boolean {
+    const blocked = this.vehicleBlocked;
+    if (!blocked) return false;
+    if (blocked(this.position.x, this.position.z, this.position.y)) return false;
+    return blocked(pos.x, pos.z, pos.y);
+  }
+
   // Check if player is standing on ground (feet touching solid)
   private isOnGround(pos: THREE.Vector3): boolean {
     const r = this.radius * 0.8;
@@ -379,11 +393,14 @@ export class Player {
 
     const newPos = this.position.clone();
 
-    // Move X axis with collision detection and step-up
+    // Move X axis with collision detection and step-up. A vehicle's hitbox is
+    // checked separately and never steppable: you walk around a jeep, not over
+    // it.
     newPos.x += this.velocity.x * dt;
-    if (this.checkCollisionAt(newPos)) {
+    const xVoxelHit = this.checkCollisionAt(newPos);
+    if (xVoxelHit || this.blockedByVehicle(newPos)) {
       // Try to step up over 1-voxel obstacle
-      if (this.isGrounded && this.canStepUp(this.position, newPos)) {
+      if (xVoxelHit && this.isGrounded && this.canStepUp(this.position, newPos)) {
         newPos.y = this.position.y + 1.0;
       } else {
         newPos.x = this.position.x;
@@ -393,9 +410,10 @@ export class Player {
 
     // Move Z axis with collision detection and step-up
     newPos.z += this.velocity.z * dt;
-    if (this.checkCollisionAt(newPos)) {
+    const zVoxelHit = this.checkCollisionAt(newPos);
+    if (zVoxelHit || this.blockedByVehicle(newPos)) {
       // Try to step up over 1-voxel obstacle
-      if (this.isGrounded && this.canStepUp(this.position, newPos)) {
+      if (zVoxelHit && this.isGrounded && this.canStepUp(this.position, newPos)) {
         newPos.y = this.position.y + 1.0;
       } else {
         newPos.z = this.position.z;

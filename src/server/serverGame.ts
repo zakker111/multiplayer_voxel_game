@@ -135,7 +135,7 @@ import {
   EMPLACEMENT_SHELL_GRAVITY, CANNON_BLAST_RADIUS, CANNON_BLAST_DAMAGE, MORTAR_BLAST_RADIUS, MORTAR_BLAST_DAMAGE,
   type Footprint, type EmplacementSpec, type EmplacementSnapshot, type BlueprintSlots, type BlueprintCounts, type SpotContact,
 } from '../shared/types';
-import { rayVehicleDistance, surfaceGround, vehicleClear, vehicleExitSpot, vehicleGround, vehicleRectsOverlap } from '../shared/vehiclePhysics';
+import { rayVehicleDistance, surfaceGround, vehicleBlocksStep, vehicleClear, vehicleExitSpot, vehicleGround, vehicleRectsOverlap } from '../shared/vehiclePhysics';
 import { CANNON_SHELL_SPEED, MORTAR_SHELL_SPEED, SHELL_IMPACT_SAMPLE, ballisticVelocity, blastBuildHits, blastDistance, blastFalloff, blastVoxelHits, mortarImpactPoint, shellHitsObstacle, shellStopsAt, type ShellObstacle } from '../shared/ballistics';
 
 export interface GameConnection {
@@ -183,8 +183,6 @@ const BOT_LOGISTICS_CAPACITY = 12;
 // (cannon, cost 90). Lower values starve emplacements; higher values waste
 // mining trips on stock the bots cannot spend on their own.
 const BOT_LOGISTICS_MIN_STOCK = 110;
-/** A walking bot's footprint for vehicle avoidance: its 0.45m capsule. */
-const BOT_VEHICLE_FOOTPRINT: Footprint = { halfWidth: 0.45, halfLength: 0.45, height: 1.9 };
 const BOT_LOGISTICS_MINE_RADIUS = 8;
 
 // Emplacement placement rules (Phase 4). Your own base may be fortified, but
@@ -2403,14 +2401,11 @@ export class ServerGame {
           const localZ = sin * dx + cos * dz;
           if (Math.abs(localX) <= spec.halfWidth + 0.5 && Math.abs(localZ) <= spec.halfLength + 0.5) return true;
         }
-        // A vehicle is terrain to a walking bot too: probe its rotated
-        // footprint so the AI routes around a parked or moving jeep instead of
-        // grinding into its side and calling itself stuck.
+        // A vehicle is terrain to a walking bot too: the shared jeep hitbox
+        // keeps the AI off a parked or moving jeep, and off its wreck until the
+        // husk is towed.
         for (const jeep of this.jeeps.values()) {
-          const spec = vehicleSpec(jeep.kind);
-          if (Math.abs(jeep.position.y - y) >= spec.height) continue;
-          if (vehicleRectsOverlap(x, z, 0, BOT_VEHICLE_FOOTPRINT,
-            jeep.position.x, jeep.position.z, jeep.yaw, spec)) return true;
+          if (vehicleBlocksStep(x, z, y, jeep)) return true;
         }
         return false;
       },
@@ -5095,8 +5090,9 @@ export class ServerGame {
 
   /**
    * One client's tick, as the messages it would be sent: bodies inside its
-   * interest radius, deltas once a full state has gone out, a `playerLeft` when
-   * a body drops out of range, and a full state on every keyframe.
+   * interest radius, deltas once a full state has gone out, a `playerHidden`
+   * when a body drops out of range (it is still on the roster, so the
+   * scoreboard keeps its row), and a full state on every keyframe.
    *
    * `broadcastState` sends exactly this and `measure:tick` measures exactly
    * this, so the number the probe reports is the number the wire carries.
@@ -5113,11 +5109,13 @@ export class ServerGame {
       if (playerId === recipientId) continue;
       if (!this.isRosterBody(playerId, player)) continue;
       if (viewer && !this.withinInterest(viewer, player)) {
-        // Out of range: the ghost leaves the client once, and its next full
-        // state is sent when it comes back rather than as a delta.
+        // Out of range: the ghost leaves the client's screen once, and its next
+        // full state is sent when it comes back rather than as a delta. This is
+        // `playerHidden`, not `playerLeft`: the body is still in the match, and
+        // the client's roster (the Tab scoreboard) must keep its row.
         if (visible.delete(playerId)) {
           sent.delete(playerId);
-          messages.push(JSON.stringify({ type: 'playerLeft', playerId }));
+          messages.push(JSON.stringify({ type: 'playerHidden', playerId }));
         }
         continue;
       }
