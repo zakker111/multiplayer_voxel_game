@@ -46,7 +46,9 @@ import { WebSocket } from 'ws';
  *  coordinates (the 512m layout moved the stands from ±160 to ±140). */
 const SHARED_TYPES = readFileSync(new URL('../src/shared/types.ts', import.meta.url), 'utf8');
 const flagStandZ = (name) => {
-  const match = SHARED_TYPES.match(new RegExp(`export const ${name} = \\{ x: [^,]+, z: (-?[0-9.]+) \\}`));
+  // `applyWorldSize()` rewrites the stands, so they are `let` bindings; accept
+  // either keyword and keep reading the 640m literal written beside it.
+  const match = SHARED_TYPES.match(new RegExp(`export (?:const|let) ${name} = \\{ x: [^,]+, z: (-?[0-9.]+) \\}`));
   if (!match) throw new Error(`could not read ${name} from src/shared/types.ts`);
   return Number(match[1]);
 };
