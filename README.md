@@ -149,7 +149,7 @@ can come from.
 | `mapSize` | `640` | Square arena side in blocks (`SERVER_MAP_SIZE`). Multiple of 32, `320`-`1280`; flag stands, spawn bands and workshops scale with it. The client reads it from `/api/status` and generates the same terrain. Larger maps cost client memory and load time; `1280` measured ~0.56 GB of client heap and ~4.9 s to generate in Node |
 | `maxPlayers` | `12` | Human seats. Bots never count against it; a join past it is refused with "Server full" |
 | `bots.enabled` | `true` | `false` runs a humans-only server |
-| `bots.perTeam` | `12` | Bots per team at startup (`SERVER_BOT_COUNT`) |
+| `bots.perTeam` | `12` | Bots per team at startup (`SERVER_BOT_COUNT`); `0` runs humans-only. The shipped example keeps 12, so copying it does not change the roster. Read at startup — restart to apply |
 | `bots.hp` | `130` | Bot max health (`SERVER_BOT_HP`) |
 | `roundMinutes` | `30` | Round length (`ROUND_MINUTES`) |
 | `respawnSeconds` | `4` | Seconds a dead player waits before respawning, `0`-`120` (`RESPAWN_SECONDS`); the death-screen countdown shows this value |

@@ -3,7 +3,7 @@
 // server ignoring the host.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -118,6 +118,30 @@ test('environment variables beat the file', () => {
   assert.equal(settings.password, 'env');
   assert.equal(settings.logDeaths, true);
   assert.equal(settings.respawnSeconds, 7, 'RESPAWN_SECONDS beats the file value');
+});
+
+test('the bot count is a setting, and the shipped template keeps the default', () => {
+  // The roster the game actually runs with is the settings file's value, so the
+  // template must not quietly change it: copying the example is how a host
+  // starts, and it used to say 10 per team while the default was 12.
+  assert.equal(DEFAULT_SETTINGS.bots.perTeam, 12, 'no settings file means 12v12');
+  const example = JSON.parse(readFileSync(new URL('../server-settings.example.json', import.meta.url), 'utf8'));
+  assert.equal(example.bots.perTeam, DEFAULT_SETTINGS.bots.perTeam,
+    'the example template keeps the current 12 per team');
+  assert.equal(example.bots.enabled, DEFAULT_SETTINGS.bots.enabled);
+  assert.equal(example.bots.hp, DEFAULT_SETTINGS.bots.hp);
+
+  // Changing the file changes the number the game reads from the environment.
+  const file = fileIn('bots.json', { bots: { enabled: true, perTeam: 6, hp: 130 } });
+  const { settings } = loadServerSettings({ file, env: {} });
+  const env = applyServerSettings(settings, {});
+  assert.equal(settings.bots.perTeam, 6);
+  assert.equal(env.SERVER_BOT_COUNT, '6', 'the resolved roster reaches the bot spawner');
+
+  // 0 turns the roster off entirely rather than spawning an empty team loop.
+  const off = loadServerSettings({ file: fileIn('bots-off.json', { bots: { perTeam: 0 } }), env: {} });
+  assert.equal(off.settings.bots.enabled, false);
+  assert.equal(applyServerSettings(off.settings, {}).SERVER_BOT_COUNT, '0');
 });
 
 test('respawnSeconds is a validated setting with a 4 s default', () => {
