@@ -32,6 +32,10 @@ export interface ServerSettings {
   roundMinutes: number;
   /** Seconds a dead player waits before respawning (`RESPAWN_SECONDS`). */
   respawnSeconds: number;
+  /** Build blocks a human gets back on respawn (`SERVER_RESPAWN_BLOCKS`).
+   *  `null` follows the spawn budget (`SERVER_STARTING_BLOCKS`), which is the
+   *  historical behaviour: join and respawn hand out the same stack. */
+  respawnBlocks: number | null;
   /** Private servers refuse every join without the right password. */
   private: boolean;
   password: string;
@@ -51,6 +55,7 @@ export const DEFAULT_SETTINGS: ServerSettings = {
       bots: { enabled: true, perTeam: 12, hp: 130 },
   roundMinutes: 30,
   respawnSeconds: DEFAULT_RESPAWN_SECONDS,
+  respawnBlocks: null,
   private: false,
   password: '',
   logFile: 'logs/server.log',
@@ -72,7 +77,7 @@ export interface LoadResult {
   warnings: string[];
 }
 
-const KNOWN_KEYS = ['port', 'mapSize', 'maxPlayers', 'bots', 'roundMinutes', 'respawnSeconds', 'private', 'password', 'logFile', 'logDeaths', 'beta'];
+const KNOWN_KEYS = ['port', 'mapSize', 'maxPlayers', 'bots', 'roundMinutes', 'respawnSeconds', 'respawnBlocks', 'private', 'password', 'logFile', 'logDeaths', 'beta'];
 
 function fail(source: string, message: string): never {
   throw new Error(`${source}: ${message}`);
@@ -175,6 +180,11 @@ export function loadServerSettings(options: LoadOptions = {}): LoadResult {
     if (data.respawnSeconds !== undefined) {
       settings.respawnSeconds = readInt(label, 'respawnSeconds', data.respawnSeconds, 0, 120);
     }
+    if (data.respawnBlocks !== undefined) {
+      settings.respawnBlocks = data.respawnBlocks === null
+        ? null
+        : readInt(label, 'respawnBlocks', data.respawnBlocks, 0, 500);
+    }
     if (data.private !== undefined) settings.private = readPrivateFlag(label, data.private);
     if (data.password !== undefined) settings.password = readString(label, 'password', data.password);
     if (data.logFile !== undefined) {
@@ -222,6 +232,9 @@ export function loadServerSettings(options: LoadOptions = {}): LoadResult {
   if (env.RESPAWN_SECONDS !== undefined && env.RESPAWN_SECONDS !== '') {
     settings.respawnSeconds = envInt('RESPAWN_SECONDS', env.RESPAWN_SECONDS, 0, 120);
   }
+  if (env.SERVER_RESPAWN_BLOCKS !== undefined && env.SERVER_RESPAWN_BLOCKS !== '') {
+    settings.respawnBlocks = envInt('SERVER_RESPAWN_BLOCKS', env.SERVER_RESPAWN_BLOCKS, 0, 500);
+  }
   if (env.SERVER_PRIVATE !== undefined && env.SERVER_PRIVATE !== '') {
     settings.private = envBool('SERVER_PRIVATE', env.SERVER_PRIVATE);
   }
@@ -261,6 +274,8 @@ export function applyServerSettings(
   env.SERVER_BOT_HP = String(settings.bots.hp);
   env.ROUND_MINUTES = String(settings.roundMinutes);
   env.RESPAWN_SECONDS = String(settings.respawnSeconds);
+  if (settings.respawnBlocks === null) delete env.SERVER_RESPAWN_BLOCKS;
+  else env.SERVER_RESPAWN_BLOCKS = String(settings.respawnBlocks);
   env.SERVER_PRIVATE = settings.private ? '1' : '0';
   env.SERVER_PASSWORD = settings.password;
   env.LOG_DEATHS = settings.logDeaths ? '1' : '0';
@@ -279,7 +294,7 @@ export function describeSettings(settings: ServerSettings): string[] {
     `max players   ${settings.maxPlayers} human seats`,
     `bots          ${bots}`,
     `round         ${settings.roundMinutes} minutes`,
-    `respawn       ${settings.respawnSeconds}s after death`,
+    `respawn       ${settings.respawnSeconds}s after death · ${settings.respawnBlocks === null ? 'same blocks as spawn' : `${settings.respawnBlocks} blocks`}`,
     `private       ${settings.private ? 'yes (password required)' : 'no'}`,
     `beta rules    ${settings.beta ? 'on (cap 4, ammo cache, 50-block bots)' : 'off'}`,
     `log file      ${settings.logFile ?? 'terminal only'}`,

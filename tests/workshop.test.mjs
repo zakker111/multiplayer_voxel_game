@@ -128,3 +128,45 @@ test('team workshops enforce resource provenance, proximity, protection and life
   game.removePlayer(blue);
   assert.equal(game.depositableBlocks.has(blue), false);
 });
+
+test('respawn blocks are a server setting, defaulting to the spawn budget', () => {
+  const saved = {
+    START: process.env.SERVER_STARTING_BLOCKS,
+    RESPAWN: process.env.SERVER_RESPAWN_BLOCKS,
+    BOTS: process.env.SERVER_BOT_COUNT,
+  };
+  try {
+    process.env.SERVER_STARTING_BLOCKS = '30';
+    delete process.env.SERVER_RESPAWN_BLOCKS;
+    process.env.SERVER_BOT_COUNT = '0';
+    const game = new ServerGame();
+    const frames = [];
+    const id = game.addPlayer(connection(frames));
+    game.handleMessage(id, { type: 'join', team: 'blue' });
+    assert.equal(game.inventories.get(id), 30, 'joining uses SERVER_STARTING_BLOCKS');
+    const player = game.players.get(id);
+
+    player.isDead = true;
+    game.handleMessage(id, { type: 'requestRespawn' });
+    assert.equal(game.inventories.get(id), 30, 'an unset override respawns with the spawn budget');
+
+    process.env.SERVER_RESPAWN_BLOCKS = '0';
+    player.isDead = true;
+    game.handleMessage(id, { type: 'requestRespawn' });
+    assert.equal(game.inventories.get(id), 0, '0 respawns empty-handed');
+
+    process.env.SERVER_RESPAWN_BLOCKS = '5';
+    player.isDead = true;
+    game.handleMessage(id, { type: 'requestRespawn' });
+    assert.equal(game.inventories.get(id), 5, 'the host\'s respawn stack is what comes back');
+  } finally {
+    for (const [key, value] of [
+      ['SERVER_STARTING_BLOCKS', saved.START],
+      ['SERVER_RESPAWN_BLOCKS', saved.RESPAWN],
+      ['SERVER_BOT_COUNT', saved.BOTS],
+    ]) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});

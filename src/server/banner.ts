@@ -50,7 +50,7 @@ export function serverBanner(input: BannerInput): string {
   const bots = settings.bots.enabled ? `${settings.bots.perTeam} per team` : 'off';
   lines.push(`  Arena              ${settings.mapSize} x ${settings.mapSize} blocks`);
   lines.push(`  Players            ${settings.maxPlayers} seats · bots ${bots} · rounds ${settings.roundMinutes} min`);
-  lines.push(`  Respawn            ${settings.respawnSeconds}s after death`);
+  lines.push(`  Respawn            ${settings.respawnSeconds}s after death · ${settings.respawnBlocks === null ? 'same blocks as spawn' : `${settings.respawnBlocks} blocks`}`);
   lines.push(`  Access             ${settings.private ? 'private — a password is required to join' : 'open to anyone who can reach the port'}`);
   lines.push(`  Log                ${settings.logFile ?? 'terminal only'}`);
   lines.push(`  Bans               bans.json (console: ban <ip|name> [reason])`);

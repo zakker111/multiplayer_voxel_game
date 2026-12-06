@@ -144,6 +144,31 @@ test('the bot count is a setting, and the shipped template keeps the default', (
   assert.equal(applyServerSettings(off.settings, {}).SERVER_BOT_COUNT, '0');
 });
 
+test('respawnBlocks is a validated server setting that follows spawn by default', () => {
+  assert.equal(DEFAULT_SETTINGS.respawnBlocks, null, 'null means "the same stack as spawn"');
+  assert.equal(loadServerSettings({ cwd: dir, env: {} }).settings.respawnBlocks, null);
+  assert.equal(loadServerSettings({ file: fileIn('rb-zero.json', { respawnBlocks: 0 }), env: {} }).settings.respawnBlocks, 0);
+  assert.equal(
+    loadServerSettings({ file: fileIn('rb-env.json', { respawnBlocks: 25 }), env: { SERVER_RESPAWN_BLOCKS: '8' } }).settings.respawnBlocks,
+    8,
+    'SERVER_RESPAWN_BLOCKS beats the file',
+  );
+  assert.throws(
+    () => loadServerSettings({ file: fileIn('rb-high.json', { respawnBlocks: 501 }), env: {} }),
+    /"respawnBlocks" must be a whole number between 0 and 500/,
+  );
+  assert.throws(
+    () => loadServerSettings({ cwd: dir, env: { SERVER_RESPAWN_BLOCKS: '-1' } }),
+    /SERVER_RESPAWN_BLOCKS/,
+  );
+  const applied = applyServerSettings({ ...DEFAULT_SETTINGS, respawnBlocks: 0 }, {});
+  assert.equal(applied.SERVER_RESPAWN_BLOCKS, '0', '0 is a real value, not "unset"');
+  const env = { SERVER_RESPAWN_BLOCKS: '9' };
+  applyServerSettings(DEFAULT_SETTINGS, env);
+  assert.equal(env.SERVER_RESPAWN_BLOCKS, undefined, 'null clears an inherited override');
+  assert.match(describeSettings(DEFAULT_SETTINGS).join('\n'), /same blocks as spawn/);
+});
+
 test('respawnSeconds is a validated setting with a 4 s default', () => {
   assert.equal(DEFAULT_SETTINGS.respawnSeconds, 4);
   const file = fileIn('respawn.json', { respawnSeconds: 12 });

@@ -64,6 +64,7 @@ settings keys. The build version shown in the HUD and `/api/status` is
 | `SERVER_BOT_BLOCKS` | `36` | Bot build budget per life (`50` when `SERVER_BETA=1`) |
 | `SERVER_BETA` | `0` | Beta development rules: every structure caps at 4 per team, the ammo-cache blueprint can be crafted and placed, and bots spawn with 50 blocks |
 | `ROUND_MINUTES` | `30` | Round length in minutes |
+| `SERVER_RESPAWN_BLOCKS` | *(spawn budget)* | Build blocks a human gets on respawn (`0`-`500`, `0` = none); unset follows `SERVER_STARTING_BLOCKS` |
 | `MAX_PLAYERS` | `12` | Human seats; bots never count against it |
 | `SERVER_PRIVATE` / `SERVER_PASSWORD` | `0` / *(empty)* | Require a join password |
 | `SERVER_SETTINGS` | `server-settings.json` | Settings file to read (working directory by default) |

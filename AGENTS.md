@@ -780,17 +780,23 @@ single reader: `src/server/serverSettings.ts`.
   `server.ts` imports it **first**, so module-level constants in `serverBot.ts`
   never capture defaults before the file is read.
 - Keys: `port`, `maxPlayers`, `bots.{enabled,perTeam,hp}`, `roundMinutes`,
-  `respawnSeconds`, `private`, `password`, `logFile` (`null` = terminal only),
-  `logDeaths`. Environment equivalents: `PORT`, `MAX_PLAYERS`,
-  `SERVER_BOT_COUNT` (`0` turns bots off), `SERVER_BOT_HP`, `ROUND_MINUTES`,
-  `RESPAWN_SECONDS`, `SERVER_PRIVATE`, `SERVER_PASSWORD`, `LOG_FILE`,
-  `LOG_DEATHS`.
+  `respawnSeconds`, `respawnBlocks` (`null` = same stack as spawn), `private`,
+  `password`, `logFile` (`null` = terminal only), `logDeaths`. Environment
+  equivalents: `PORT`, `MAX_PLAYERS`, `SERVER_BOT_COUNT` (`0` turns bots off),
+  `SERVER_BOT_HP`, `ROUND_MINUTES`, `RESPAWN_SECONDS`,
+  `SERVER_RESPAWN_BLOCKS` (`0`-`500`, unset follows `SERVER_STARTING_BLOCKS`),
+  `SERVER_PRIVATE`, `SERVER_PASSWORD`, `LOG_FILE`, `LOG_DEATHS`.
 - **Respawn delay**: `RESPAWN_SECONDS` (default 4, 0-120) is read once in the
   `ServerGame` constructor into `respawnSeconds` and used for every death timer
   (damage, fall and hitscan kill paths). The same value rides the `init` frame
   and `/api/status`, and the client's death-screen countdown uses it; offline
   modes use the shared `DEFAULT_RESPAWN_SECONDS`. A dead player's
   `requestRespawn` cannot shortcut a pending timer.
+- **Respawn blocks**: every respawn path (request, death timer, spectator
+  return, round restart) reads `ServerGame.respawnBlocks()`:
+  `SERVER_RESPAWN_BLOCKS` when set, else `startingBlocks()`. Unset therefore
+  keeps the historical join-equals-respawn stack; the joining inventory still
+  uses `startingBlocks()` directly.
 - `--print-config` prints the resolved settings as JSON (the banner prints its own
   summary); `describeSettings()` is the plain-text summary the settings tests
   cover. `tests/serverSettings.test.mjs` covers the file, the environment and

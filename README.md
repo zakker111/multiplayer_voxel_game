@@ -153,6 +153,7 @@ can come from.
 | `bots.hp` | `130` | Bot max health (`SERVER_BOT_HP`) |
 | `roundMinutes` | `30` | Round length (`ROUND_MINUTES`) |
 | `respawnSeconds` | `4` | Seconds a dead player waits before respawning, `0`-`120` (`RESPAWN_SECONDS`); the death-screen countdown shows this value |
+| `respawnBlocks` | `null` | Build blocks a human gets back on respawn, `0`-`500` (`SERVER_RESPAWN_BLOCKS`); `null` follows the spawn budget (`SERVER_STARTING_BLOCKS`), so join and respawn keep handing out the same stack. Applies to round restarts too |
 | `private` | `false` | Requires the password to join (`SERVER_PRIVATE=1`) |
 | `password` | `""` | Join password; required when `private` is on (`SERVER_PASSWORD`) |
 | `logFile` | `logs/server.log` | Log destination, `null` = terminal only (`LOG_FILE`). Rotates at 5 MB to `.1` |
@@ -323,6 +324,7 @@ host's environment (Render/dashboard, `docker compose`, or `export`); a local
 | `SERVER_BOT_HP` | `130` | Bot max health |
 | `ROUND_MINUTES` | `30` | Round length in minutes (clock + reset between rounds) |
 | `RESPAWN_SECONDS` | `4` | Seconds a dead player waits before respawning (`0`-`120`, read at startup; also mirrored in `/api/status` and the death-screen countdown) |
+| `SERVER_RESPAWN_BLOCKS` | *(spawn budget)* | Build blocks a human gets on respawn, `0`-`500` (`0` = empty-handed); unset follows `SERVER_STARTING_BLOCKS` (default 20) |
 | `TRUST_PROXY` | `0` | Set `1` only behind a reverse proxy, so per-IP caps/bans see the real client address |
 | `WS_MAX_CLIENTS` / `WS_MAX_PER_IP` | `14` / `13` at 12 seats | Global / per-address WebSocket caps: a full lobby plus its reconnects, sized from `MAX_PLAYERS` |
 | `WS_MSG_RATE` / `WS_MSG_BURST` | `60` / `120` | Message budget (sustained / burst): per socket on WebSocket, per session on the HTTP fallback |

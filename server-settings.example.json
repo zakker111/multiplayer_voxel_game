@@ -9,6 +9,7 @@
   },
   "roundMinutes": 30,
   "respawnSeconds": 4,
+  "respawnBlocks": null,
   "private": false,
   "password": "",
   "logFile": "logs/server.log",

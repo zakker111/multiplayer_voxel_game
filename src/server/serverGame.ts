@@ -310,6 +310,15 @@ export class ServerGame {
     const raw = Number(process.env.SERVER_STARTING_BLOCKS);
     return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : STARTING_BUILD_BLOCKS;
   }
+  /** Build blocks a human gets back on respawn (and at a round restart):
+   *  SERVER_RESPAWN_BLOCKS when set (0 = respawn empty-handed), otherwise the
+   *  spawn budget, so a host that never touches it keeps the old behaviour. */
+  private static respawnBlocks(): number {
+    const raw = process.env.SERVER_RESPAWN_BLOCKS;
+    if (raw === undefined || raw.trim() === '') return ServerGame.startingBlocks();
+    const n = Number(raw);
+    return Number.isFinite(n) && n >= 0 ? Math.floor(n) : ServerGame.startingBlocks();
+  }
   /** Natural blocks carried for deposit (and optionally ordinary building). */
   private depositableBlocks = new Map<string, number>();
   private joinedPlayers = new Set<string>();
@@ -2192,10 +2201,10 @@ export class ServerGame {
     const spawnPos = this.getSpawnPosition(player.team);
     player.respawn(spawnPos);
     this.grantSpawnProtection(player.id);
-    this.inventories.set(player.id, ServerGame.startingBlocks());
+    this.inventories.set(player.id, ServerGame.respawnBlocks());
     this.resetResources(player.id);
     this.broadcast({ type: 'playerRespawned', playerId: player.id, position: spawnPos });
-    this.sendToPlayer(player.id, { type: 'inventoryUpdated', inventory: ServerGame.startingBlocks() });
+    this.sendToPlayer(player.id, { type: 'inventoryUpdated', inventory: ServerGame.respawnBlocks() });
     log.info(`player ${player.id} left spectator mode — retired its stand-in${standIn ? ` ${standIn}` : ''}`);
   }
 
@@ -2863,10 +2872,10 @@ export class ServerGame {
       const spawnPos = this.getSpawnPosition(player.team);
       player.respawn(spawnPos);
       this.grantSpawnProtection(player.id);
-      this.inventories.set(player.id, ServerGame.startingBlocks());
+      this.inventories.set(player.id, ServerGame.respawnBlocks());
       if (player instanceof ServerBot) player.refillBlocks();
       this.broadcast({ type: 'playerRespawned', playerId: player.id, position: spawnPos });
-      this.sendToPlayer(player.id, { type: 'inventoryUpdated', inventory: ServerGame.startingBlocks() });
+      this.sendToPlayer(player.id, { type: 'inventoryUpdated', inventory: ServerGame.respawnBlocks() });
     }
   }
 
@@ -4022,7 +4031,7 @@ export class ServerGame {
           // Clear any pending respawn timer so the scheduled respawn doesn't
           // fire redundantly on top of this one.
           this.respawnTimers.delete(playerId);
-          this.inventories.set(playerId, ServerGame.startingBlocks());
+          this.inventories.set(playerId, ServerGame.respawnBlocks());
           this.resetResources(playerId);
           this.broadcast({
             type: 'playerRespawned',
@@ -4031,7 +4040,7 @@ export class ServerGame {
           });
           this.sendToPlayer(playerId, {
             type: 'inventoryUpdated',
-            inventory: ServerGame.startingBlocks(),
+            inventory: ServerGame.respawnBlocks(),
           });
           this.broadcast({
             type: 'playerUpdated',
@@ -4894,8 +4903,9 @@ export class ServerGame {
             const spawnPos = this.getSpawnPosition(player.team);
             player.respawn(spawnPos);
             this.grantSpawnProtection(playerId);
-            // Restore build inventory on respawn (matches join-time value)
-            this.inventories.set(playerId, ServerGame.startingBlocks());
+            // Restore build inventory on respawn: the host's respawn budget
+            // (SERVER_RESPAWN_BLOCKS), else the join-time value.
+            this.inventories.set(playerId, ServerGame.respawnBlocks());
             this.resetResources(playerId);
             if (player instanceof ServerBot) {
               player.refillBlocks();
@@ -4907,7 +4917,7 @@ export class ServerGame {
             });
             this.sendToPlayer(playerId, {
               type: 'inventoryUpdated',
-              inventory: ServerGame.startingBlocks(),
+              inventory: ServerGame.respawnBlocks(),
             });
           }
         } else {
