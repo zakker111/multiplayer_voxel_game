@@ -28,11 +28,13 @@ export class LatencyTracker {
   private sampledAt: number | null = null;
 
   /** Take one pong. `sentAt` is the timestamp the server echoed back; returns
-   *  whether the sample was plausible enough to keep. */
+   *  whether the sample was plausible enough to keep. A same-machine round trip
+   *  can round to 0 ms, and 0 is also what "no sample" reads as, so a kept
+   *  sample is never below 1: the HUD keys the badge off a non-zero readout. */
   sample(sentAt: number, now: number): boolean {
     const rtt = now - sentAt;
     if (!Number.isFinite(rtt) || rtt < 0 || rtt > LATENCY_SAMPLE_MAX_MS) return false;
-    this.rttMs = Math.round(rtt);
+    this.rttMs = Math.max(1, Math.round(rtt));
     this.sampledAt = now;
     return true;
   }

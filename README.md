@@ -50,8 +50,9 @@ A high-performance, full-stack 3D voxel first-person shooter with Red vs Blue Ca
 | **Build** | `Right Click` | Places exactly ONE block per click (tool equipped); toggles iron sights with rifle/SMG. Never shoots or mines. |
 | **Weapons / Tools** | `1`, `2`, `3`, `4` | 1: Rifle, 2: SMG, 3: Spade, 4: Pickaxe (or Mouse Wheel) |
 | **Reload** | `R` | Reloads magazine with animation |
-| **Workshop deposit** | `E` | Deposit mined blocks while near your team's garage |
+| **Workshop deposit** | `E` | Deposit every carried block while near your team's garage |
 | **Build jeep** | `G` | At your workshop; costs 40 team blocks |
+| **Throw grenade** | `G` | Dev Mode only, 3 per life. At the workshop or a supply crate G keeps its contextual action |
 | **Dismantle / scuttle** | `X` (hold 5 s for a build; releasing resets it) | Tears down a friendly emplacement (crewing it is no obstacle — the gunner steps out) or scuttles a friendly jeep in reach (the crew steps out); the cost (plus any crate contents) returns to the workshop |
 | **Enter / exit jeep** | `F` | Team jeep only, either seat; exit requires clear space |
 | **Drive / brake** | `WASD` / `Space` | Accelerate, reverse, steer / brake while driving |

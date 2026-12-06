@@ -140,11 +140,14 @@ suspended. The HUD mirrors the state from `GameState.audioMuted` /
 The gear in the top-right corner opens a settings panel that renders that same
 control: one `AudioControl` component is used by the HUD bar and the panel, so a
 change to its markup or its write path lands in both and the copies cannot
-drift. The panel's other setting is **Show FPS**, which stores
-`voxel-fps.show-fps` (its own key, not the audio one) and mounts a badge beside
-the gear that samples `requestAnimationFrame` every 500 ms while a session is
-started — it counts frames, not game ticks, and reads 0 while the browser is not
-producing frames. `KEY_BINDINGS` in `App.tsx` is hand-written prose over
+drift. The panel's display settings are **Show FPS** and **Show ping**, each
+with its own key: `voxel-fps.show-fps` (off by default) and
+`voxel-fps.show-ping` (on by default). The FPS badge samples
+`requestAnimationFrame` every 500 ms while a session is started — it counts
+frames, not game ticks, and reads 0 while the browser is not producing frames.
+The ping chip renders only when the session is server-backed (`online`, or
+`beta` with a server URL), connected and holding a fresh `GameState.pingMs`
+sample, so offline modes never show a stale latency. `KEY_BINDINGS` in `App.tsx` is hand-written prose over
 `game.ts`'s handlers; keep it to keys the HUD does not already prompt (bench and
 workshop prompts, the spectator banner), because nothing derives it.
 

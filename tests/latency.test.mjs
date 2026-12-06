@@ -22,6 +22,15 @@ test('a prompt pong reads back as the round trip', () => {
   assert.equal(tracker.read(10_042 + LATENCY_READOUT_MAX_AGE_MS), 42, 'a sample at the age limit still shows');
 });
 
+test('a same-machine round trip still shows a badge', () => {
+  const tracker = new LatencyTracker();
+  assert.equal(tracker.sample(10_000, 10_000), true, 'a 0 ms round trip is a real sample');
+  assert.equal(tracker.read(10_000), 1, 'and reads 1 ms, because 0 means no fresh sample');
+  const subMillisecond = new LatencyTracker();
+  subMillisecond.sample(10_000, 10_000.4);
+  assert.equal(subMillisecond.read(10_000.4), 1, 'a sub-millisecond trip rounds up, not down to the empty value');
+});
+
 test('the pong that queued behind a paused loop is not a latency reading', () => {
   const tracker = new LatencyTracker();
   tracker.sample(10_000, 10_030);

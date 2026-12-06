@@ -63,6 +63,9 @@ const CUSTOM_SERVERS_KEY = 'voxel-fps.custom-servers';
 const MAX_SAVED_SERVERS = 5;
 /** Display preference: the FPS counter is off until a player asks for it. */
 const FPS_SETTING_KEY = 'voxel-fps.show-fps';
+/** Display preference: the latency chip is on by default in server matches,
+ *  because it is the only place the round trip is shown. */
+const PING_SETTING_KEY = 'voxel-fps.show-ping';
 
 /** The keys a player cannot read off the HUD at the moment they need them.
  *  Silent controls (mute, spectator, the cam's own key row on the spectator
@@ -494,6 +497,13 @@ function App() {
       return localStorage.getItem(FPS_SETTING_KEY) === '1';
     } catch {
       return false;
+    }
+  });
+  const [showPing, setShowPing] = useState(() => {
+    try {
+      return localStorage.getItem(PING_SETTING_KEY) !== '0';
+    } catch {
+      return true;
     }
   });
   const [fps, setFps] = useState(0);
@@ -955,10 +965,14 @@ function App() {
     return () => cancelAnimationFrame(raf);
   }, [started, showFps]);
 
-  // Keep the counter choice for the next visit; private browsing just skips it.
+  // Keep the counter and latency choices for the next visit; private browsing
+  // just skips both writes.
   useEffect(() => {
     try { localStorage.setItem(FPS_SETTING_KEY, showFps ? '1' : '0'); } catch { /* private browsing */ }
   }, [showFps]);
+  useEffect(() => {
+    try { localStorage.setItem(PING_SETTING_KEY, showPing ? '1' : '0'); } catch { /* private browsing */ }
+  }, [showPing]);
 
   // Escape closes the settings panel the way it closes the bench menu.
   useEffect(() => {
@@ -1356,6 +1370,20 @@ function App() {
               spectator controls on the left stay where regulars expect them. */}
           <div className="absolute top-4 right-4 z-40 flex flex-col items-end gap-2">
             <div className="flex items-center gap-2">
+              {showPing && serverBacked && gameState.isNetworkConnected && gameState.pingMs > 0 && (
+                <div
+                  className={`bg-gray-900/90 backdrop-blur-md px-2.5 py-2 rounded-xl border shadow-lg font-mono text-[11px] font-bold ${
+                    gameState.pingMs < 80
+                      ? 'text-emerald-300 border-emerald-700/60'
+                      : gameState.pingMs < 150
+                        ? 'text-amber-300 border-amber-700/60'
+                        : 'text-red-300 border-red-700/60'
+                  }`}
+                  title="Round-trip latency to the server"
+                >
+                  <span className="text-gray-500">PING</span> {gameState.pingMs} ms
+                </div>
+              )}
               {showFps && (
                 <div
                   className="bg-gray-900/90 backdrop-blur-md px-2.5 py-2 rounded-xl border border-gray-700 shadow-lg font-mono text-[11px] font-bold text-emerald-300"
@@ -1400,6 +1428,26 @@ function App() {
                     className={`relative h-5 w-10 shrink-0 rounded-full transition-colors ${showFps ? 'bg-emerald-500' : 'bg-gray-700'}`}
                   >
                     <span className={`absolute top-0.5 h-4 w-4 rounded-full bg-white transition-all ${showFps ? 'left-5' : 'left-0.5'}`} />
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={showPing}
+                  title="Round-trip latency in Online and Beta server matches"
+                  onClick={() => setShowPing((on) => !on)}
+                  className="mt-2 flex w-full cursor-pointer items-center justify-between gap-3 rounded-lg bg-gray-900 px-3 py-2 text-left hover:bg-gray-800/80"
+                >
+                  <span className="flex flex-col">
+                    <span className="text-sm text-white">Show ping</span>
+                    <span className="text-[10px] text-gray-500">Server matches only</span>
+                  </span>
+                  <span
+                    aria-hidden="true"
+                    className={`relative h-5 w-10 shrink-0 rounded-full transition-colors ${showPing ? 'bg-emerald-500' : 'bg-gray-700'}`}
+                  >
+                    <span className={`absolute top-0.5 h-4 w-4 rounded-full bg-white transition-all ${showPing ? 'left-5' : 'left-0.5'}`} />
                   </span>
                 </button>
 
@@ -1545,20 +1593,6 @@ function App() {
                 {gameState.transportName && (
                   <span className="text-[10px] px-1.5 py-0.5 bg-gray-800 text-purple-300 rounded font-mono font-bold">
                     {gameState.transportName}
-                  </span>
-                )}
-                {gameState.isNetworkConnected && gameState.pingMs > 0 && (
-                  <span
-                    className={`text-[10px] px-1.5 py-0.5 rounded font-mono font-bold ${
-                      gameState.pingMs < 80
-                        ? 'bg-emerald-950 text-emerald-300'
-                        : gameState.pingMs < 150
-                          ? 'bg-amber-950 text-amber-300'
-                          : 'bg-red-950 text-red-300'
-                    }`}
-                    title="Round-trip latency"
-                  >
-                    {gameState.pingMs}ms
                   </span>
                 )}
                 <span className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider ${selectedTeam === 'blue' ? 'bg-blue-950 text-blue-300 border border-blue-800' : 'bg-red-950 text-red-300 border border-red-800'}`}>
