@@ -133,6 +133,7 @@ import {
   EMPLACEMENT_FIRE_INTERVAL, EMPLACEMENT_ROUND_DAMAGE, EMPLACEMENT_MAX_PITCH, EMPLACEMENT_GUN_HEIGHT, emplacedShotDirection,
   emplacementMgSpread, roundStrikesBody,
   EMPLACEMENT_SHELL_GRAVITY, CANNON_BLAST_RADIUS, CANNON_BLAST_DAMAGE, MORTAR_BLAST_RADIUS, MORTAR_BLAST_DAMAGE,
+  INTEREST_RADIUS,
   type Footprint, type EmplacementSpec, type EmplacementSnapshot, type BlueprintSlots, type BlueprintCounts, type SpotContact,
 } from '../shared/types';
 import { rayVehicleDistance, surfaceGround, vehicleBlocksStep, vehicleClear, vehicleExitSpot, vehicleGround, vehicleRectsOverlap } from '../shared/vehiclePhysics';
@@ -3389,6 +3390,9 @@ export class ServerGame {
       ),
       inventory: this.inventories.get(playerId) ?? ServerGame.startingBlocks(),
       canSpectate: this.spectatorsAllowed,
+      // Capability: culls arrive as `playerHidden`, not as a `playerLeft` the
+      // client would have to guess about. Older servers omit the flag.
+      playerHidden: true,
       depositable: this.depositableBlocks.get(playerId) ?? 0,
       workshops: this.getWorkshops(),
       jeeps: this.jeepSnapshots(),
@@ -5041,7 +5045,7 @@ export class ServerGame {
   /** A client is told about bodies only within this many metres. The map is
    *  640 m across and fog ends at 400, so a body past this is a dot nobody can
    *  act on: its update is bytes without information. */
-  static readonly INTEREST_RADIUS = 190;
+  static readonly INTEREST_RADIUS = INTEREST_RADIUS;
   /** Full body state every this many broadcasts, so one lost or skipped delta
    *  heals on its own. 40 broadcasts is two seconds at 20 Hz. */
   static readonly KEYFRAME_EVERY = 40;

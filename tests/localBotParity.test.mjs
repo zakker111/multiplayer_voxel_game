@@ -131,7 +131,6 @@ test('an offline round starts with a clean scoreboard', () => {
   assert.doesNotMatch(next, /this\.blueKills = 0/, 'team kills stay cumulative like the server');
   assert.doesNotMatch(next, /this\.redKills = 0/, 'team kills stay cumulative like the server');
   assert.match(next, /this\.resetLocalRoundTallies\(\)/, 'the round tiebreak tallies start over');
-  assert.match(next, /this\.statsById\.clear\(\)/, 'the per-player tallies restart with the round');
   assert.match(next, /resetFlagToBase\(this\.blueFlag\)/, 'the flags go back to their stands');
   assert.match(next, /this\.roundNumber\+\+/, 'the round number advances');
 
@@ -151,7 +150,6 @@ test('an offline round starts with a clean scoreboard', () => {
   assert.match(end, /this\.roundWinnerNote = roundResultNote\(result\)/,
     'the banner records why the round was won');
   assert.match(end, /this\.roundWins\[winner\]\+\+/, 'the round winner is recorded');
-  assert.match(end, /this\.roundIntermission = INTERMISSION_SECONDS/, 'the intermission is the shared length');
   assert.match(end, /resetFlagToBase\(this\.redFlag\)/, 'a carried or dropped flag returns at round end');
 
   const flags = methodBody(game, 'private updateFlags(');
@@ -162,9 +160,11 @@ test('an offline round starts with a clean scoreboard', () => {
   assert.match(flags, /this\.roundPhase === 'live' && distToHome < 7\.0/,
     'a capture only scores while the round is live, as it does on the server');
 
-  const clock = methodBody(game, 'private animate = (): void =>');
+  const clock = methodBody(game, 'private tickRoundClock(');
   assert.match(clock, /this\.endLocalRound\(\)/, 'the local clock ends its own round');
   assert.match(clock, /this\.startNextLocalRound\(\)/, 'and starts the next one');
+  assert.match(methodBody(game, 'private animate = (): void =>'), /this\.tickRoundClock\(dt\)/,
+    'the frame drives the clock; the transition itself is behavioural in roundTransition.test.mjs');
 
   // The offline round keeps the battlefield: the documented difference from the
   // server's `worldReset`. Changing this means changing the Dev Mode docs.
@@ -285,6 +285,12 @@ test('the online scoreboard lists the whole roster, not just drawn bodies', () =
     'an out-of-range body hides its mesh');
   assert.match(game, /onMessage\('playerLeft'[\s\S]*?this\.onlineRoster\.delete\(msg\.playerId\)/,
     'only a real leave removes the row');
+  assert.match(game, /serverHidesWithPlayerHidden = msg\.playerHidden === true/,
+    'the init advertises whether culls use playerHidden');
+  assert.match(game, /isLegacyInterestCull\(remote\.lastViewerDistance, currentDistance, remote\.streamed\)/,
+    'an older server\u2019s playerLeft cull is told apart from a leave');
+  assert.match(read('src/server/serverGame.ts'), /playerHidden: true,/,
+    'new servers advertise the split in init');
   assert.match(methodBody(game, 'private hideRemotePlayer('), /this\.remotePlayers\.delete\(id\)/,
     'hiding keeps the roster entry');
 });

@@ -622,7 +622,13 @@ The single source of truth is `ClientMessage` in `src/shared/types.ts`.
   purchases (or the bot armoury, from the same team stock) refill.
 - `playerHidden`: `{ playerId }` — the body left this client's 190 m interest
   radius, so drop its mesh only. It is still in the match; `playerLeft` alone
-  removes the roster row.
+  removes the roster row. `init` advertises `playerHidden: true` when culling
+  works this way. A server that omits the flag predates the message and culls
+  with `playerLeft`, so the client treats that as a cull when the body was last
+  streamed at the interest edge, or the viewer has since moved beyond the radius
+  (a respawn or round teleport); `isLegacyInterestCull` is that one rule, and it
+  keeps the scoreboard row. A `playerLeft` for a body that never streamed is a
+  real leave.
 - `playerShot`: `{ playerId, origin, direction, weapon }` for tracers/muzzle flash.
 - `hitConfirmed`: `{ targetId, damage, isHeadshot }` sent to the **shooter** only.
   `targetId` may name a player or a jeep: a round that lands on bodywork gives

@@ -207,7 +207,7 @@ export interface JeepSnapshot {
 export type BlueprintCounts = Partial<Record<EmplacementKind, number>>;
 
 export type ServerMessage =
-  | { type: 'init'; playerId: string; mapSize?: number; sessionToken?: string; state: PlayerState; players: Array<{ id: string; state: PlayerState }>; scores: { red: number; blue: number }; captures: { red: number; blue: number }; stats?: Record<string, PlayerStats>; inventory?: number; depositable?: number; workshops?: Workshops;   jeeps?: JeepSnapshot[]; emplacements?: EmplacementSnapshot[]; voxelChanges?: VoxelChange[]; flags?: { blue: FlagSnapshot; red: FlagSnapshot }; round?: RoundSnapshot; blueprints?: BlueprintSlots; teamBlueprints?: BlueprintCounts; workshopIncomePerSecond?: number; /** Seconds a dead player waits before respawning (the server's RESPAWN_SECONDS). */ respawnSeconds?: number; /** The server runs the beta ruleset (cap 4, ammo cache): the client mirrors it. */ betaRules?: boolean; /** False when this server keeps the spectator camera for admins only. */ canSpectate?: boolean }
+  | { type: 'init'; playerId: string; mapSize?: number; sessionToken?: string; state: PlayerState; players: Array<{ id: string; state: PlayerState }>; scores: { red: number; blue: number }; captures: { red: number; blue: number }; stats?: Record<string, PlayerStats>; inventory?: number; depositable?: number; workshops?: Workshops;   jeeps?: JeepSnapshot[]; emplacements?: EmplacementSnapshot[]; voxelChanges?: VoxelChange[]; flags?: { blue: FlagSnapshot; red: FlagSnapshot }; round?: RoundSnapshot; blueprints?: BlueprintSlots; teamBlueprints?: BlueprintCounts; workshopIncomePerSecond?: number; /** Seconds a dead player waits before respawning (the server's RESPAWN_SECONDS). */ respawnSeconds?: number; /** The server runs the beta ruleset (cap 4, ammo cache): the client mirrors it. */ betaRules?: boolean; /** False when this server keeps the spectator camera for admins only. */ canSpectate?: boolean; /** True when out-of-range culling uses `playerHidden`; older servers omit it and cull with `playerLeft`. */ playerHidden?: true }
   | { type: 'roundUpdate'; round: RoundSnapshot }
   | { type: 'roundEnded'; round: number; winner: RoundWinner; captures: { red: number; blue: number }; touches?: { red: number; blue: number }; returns?: { red: number; blue: number }; wins: { red: number; blue: number } }
   | { type: 'gameState'; state: GameState }
@@ -726,6 +726,33 @@ export const DEFAULT_ROUND_MINUTES = 30;
 
 /** Pause between rounds: flags return to their stands, everyone respawns. */
 export const INTERMISSION_SECONDS = 20;
+
+/** How far a server tells a client about other bodies, in metres. Shared so a
+ *  client can recognise an older server's distance cull, which predates the
+ *  `playerHidden` message and arrives as `playerLeft`. */
+export const INTEREST_RADIUS = 190;
+
+/** How close to the interest edge a body's last stream must sit to read an old
+ *  server's `playerLeft` as a cull: a tick of movement plus a little client
+ *  prediction. */
+const LEGACY_CULL_EDGE_MARGIN = 8;
+
+/**
+ * True when a `playerLeft` from a server without `playerHidden` is really a
+ * distance cull rather than a leave.
+ *
+ * A server drops a body on the tick it crosses the radius, so a body last
+ * streamed at the edge is a cull. A body streamed while nearby and then left
+ * behind by a respawn or round teleport is the viewer moving away, not the
+ * body leaving — the cull can arrive at any distance then. A body that never
+ * streamed at all (it came only in `init`) cannot be culled, so its
+ * `playerLeft` is always a real leave.
+ */
+export function isLegacyInterestCull(lastViewerDistance: number, currentViewerDistance: number, streamed: boolean): boolean {
+  if (!streamed) return false;
+  return lastViewerDistance >= INTEREST_RADIUS - LEGACY_CULL_EDGE_MARGIN
+    || currentViewerDistance > INTEREST_RADIUS;
+}
 
 /** Seconds a dead player waits before respawning (the server's RESPAWN_SECONDS
  *  overrides it; offline play and the HUD countdown use this default). */

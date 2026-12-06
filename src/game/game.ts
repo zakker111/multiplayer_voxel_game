@@ -15,7 +15,7 @@ import { SoundManager } from './sounds';
 import { NetworkClient } from './networkClient';
 import { spotPostCoverage, type SpotPostCoverage } from '../shared/spotting';
 import { liftCameraOverSightLine } from '../shared/spectatorCamera';
-import { PlayerState, Position, PlayerStats, Workshops, JeepSnapshot, WorkshopSnapshot } from '../shared/types';
+import { PlayerState, Position, PlayerStats, Workshops, JeepSnapshot, WorkshopSnapshot, isLegacyInterestCull } from '../shared/types';
 import { LatencyTracker } from '../shared/latency';
 import { explainRound, roundOutcome, roundResultNote } from '../shared/roundResult';
 // Dev Mode and dev-server inventory numbers (shared with the server).
@@ -992,11 +992,21 @@ export class Game {
   /** Seconds the server waits before respawning a dead player, from its `init`
    *  frame (RESPAWN_SECONDS). Offline play keeps the shared 4 s default. */
   private respawnSeconds = DEFAULT_RESPAWN_SECONDS;
-  remotePlayers: Map<string, { mesh: THREE.Group; state: PlayerState; targetPosition: THREE.Vector3; targetRotation: THREE.Euler; lastShootingTime: number; flagMesh?: THREE.Group; damageFlashTimer: number }> = new Map();
+  remotePlayers: Map<string, {
+    mesh: THREE.Group; state: PlayerState; targetPosition: THREE.Vector3; targetRotation: THREE.Euler;
+    lastShootingTime: number; flagMesh?: THREE.Group; damageFlashTimer: number;
+    /** Whether this body was ever in the interest stream (not only init/join). */
+    streamed: boolean;
+    /** Viewer distance when it was last streamed; an old server's cull check. */
+    lastViewerDistance: number;
+  }> = new Map();
   /** Every body in the server's match, by id, whether or not interest streaming
    *  currently draws it. The Tab scoreboard and the "Live" count read this:
    *  a body outside the 190 m radius is off screen, not out of the match. */
   private onlineRoster = new Map<string, { name: string; team: 'blue' | 'red'; isBot: boolean }>();
+  /** Whether this server culls with `playerHidden` (new) or `playerLeft` (old).
+   *  An old server's one message has to be read for both a cull and a leave. */
+  private serverHidesWithPlayerHidden = false;
 
   // ---- Tab-held scoreboard state ----
   /** Authoritative (online) or locally tallied (singleplayer) K/D/captures. */
@@ -4671,6 +4681,7 @@ export class Game {
       // A fresh session's roster replaces whatever the last server listed; it
       // is filled below from the init snapshot's full body list.
       this.onlineRoster.clear();
+      this.serverHidesWithPlayerHidden = msg.playerHidden === true;
       this.serverBetaRules = msg.betaRules === true;
       if (typeof msg.respawnSeconds === 'number' && msg.respawnSeconds >= 0) {
         this.respawnSeconds = msg.respawnSeconds;
@@ -4839,12 +4850,27 @@ export class Game {
     });
 
     // Out of the interest radius: the mesh goes, the scoreboard row stays.
+    // Receiving one also proves this server is new enough for the split.
     this.networkClient.onMessage('playerHidden', (msg: any) => {
+      this.serverHidesWithPlayerHidden = true;
       this.hideRemotePlayer(msg.playerId);
     });
 
-    // Handle player left: this one is a real leave, so the row goes too.
+    // Handle player left. A server that predates `playerHidden` culls with
+    // this same message; the last stream distance tells its culls from a real
+    // leave, so those rows survive until the body streams again.
     this.networkClient.onMessage('playerLeft', (msg: any) => {
+      const remote = this.remotePlayers.get(msg.playerId);
+      if (!this.serverHidesWithPlayerHidden && remote) {
+        const currentDistance = Math.hypot(
+          remote.state.position.x - this.player.position.x,
+          remote.state.position.z - this.player.position.z,
+        );
+        if (isLegacyInterestCull(remote.lastViewerDistance, currentDistance, remote.streamed)) {
+          this.hideRemotePlayer(msg.playerId);
+          return;
+        }
+      }
       this.onlineRoster.delete(msg.playerId);
       this.removeRemotePlayer(msg.playerId);
     });
@@ -4894,6 +4920,13 @@ export class Game {
           jeep.state.driverId === msg.playerId || jeep.state.passengerId === msg.playerId);
         remote.targetPosition.set(nextState.position.x, nextState.position.y, nextState.position.z);
         remote.targetRotation.set(0, nextState.rotation.yaw, 0, 'YXZ');
+        // Interest streaming, not just a join: an old server's `playerLeft` can
+        // now be told apart from its cull (see isLegacyInterestCull).
+        remote.streamed = true;
+        remote.lastViewerDistance = Math.hypot(
+          nextState.position.x - this.player.position.x,
+          nextState.position.z - this.player.position.z,
+        );
       }
     });
 
@@ -5510,6 +5543,20 @@ export class Game {
     this.roundKillBase = { red: this.redKills, blue: this.blueKills };
   }
 
+  /** One tick of the local round clock. Kept out of the frame so the whole
+   *  transition — the whistle at zero and the start after the intermission — is
+   *  a unit tests/roundTransition.test.mjs can drive without a renderer. */
+  private tickRoundClock(dt: number): void {
+    if (!this.roundsEnabled) return;
+    if (this.roundPhase === 'live') {
+      this.roundTimeLeft = Math.max(0, this.roundTimeLeft - dt);
+      if (this.roundTimeLeft <= 0 && this.gameMode !== 'online') this.endLocalRound();
+    } else {
+      this.roundIntermission = Math.max(0, this.roundIntermission - dt);
+      if (this.roundIntermission <= 0 && this.gameMode !== 'online') this.startNextLocalRound();
+    }
+  }
+
   /** Offline round end: the server's winner chain — captures, then enemy-flag
    *  touches, then own-flag returns, then the round's kills — a 20 s
    *  intermission, and both flags back on their stands. Session kills never
@@ -5607,6 +5654,11 @@ export class Game {
       targetRotation: new THREE.Euler(0, state.rotation.yaw, 0, 'YXZ'),
       lastShootingTime: 0,
       damageFlashTimer: 0,
+      streamed: false,
+      lastViewerDistance: Math.hypot(
+        state.position.x - this.player.position.x,
+        state.position.z - this.player.position.z,
+      ),
     });
     this.showMessage(`🎮 Player ${id.slice(-4)} (${state.team.toUpperCase()}) joined!`);
   }
@@ -8593,17 +8645,9 @@ export class Game {
     }
 
     // Round clock: tick locally between server syncs so the HUD is smooth, and
-    // for a local match run the whole cycle here — no server means this tick is
-    // what ends the round and starts the next one.
-    if (this.roundsEnabled) {
-      if (this.roundPhase === 'live') {
-        this.roundTimeLeft = Math.max(0, this.roundTimeLeft - dt);
-        if (this.roundTimeLeft <= 0 && this.gameMode !== 'online') this.endLocalRound();
-      } else {
-        this.roundIntermission = Math.max(0, this.roundIntermission - dt);
-        if (this.roundIntermission <= 0 && this.gameMode !== 'online') this.startNextLocalRound();
-      }
-    }
+    // for a local match run the whole cycle — no server means this tick is what
+    // ends the round and starts the next one.
+    this.tickRoundClock(dt);
 
     // Offline HQ trickle: the server runs the same income for online matches,
     // so a match with no miner still keeps building.

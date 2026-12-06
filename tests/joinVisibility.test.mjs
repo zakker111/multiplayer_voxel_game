@@ -39,6 +39,8 @@ test('an unjoined connection is invisible until it takes a seat', () => {
     idleInit.players.some((p) => p.id === seated),
     'the idle tab sees the bodies that are actually in the match',
   );
+  assert.equal(idleInit.playerHidden, true,
+    'init advertises that distance culling uses playerHidden, not playerLeft');
 
   // Ops must not see an 'unnamed' body, and the roster (which already counted
   // seated humans only) must stay unchanged.
