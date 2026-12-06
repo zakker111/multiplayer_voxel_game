@@ -45,6 +45,7 @@ import {
   relativeBearingDegrees,
   WORKSHOP_REACH, JEEP_ENTER_REACH, BENCH_REACH, BENCH_OFFSET, benchPosition, TOOLS,
   WORKSHOP_CENTERS, WORKSHOP_START_STOCK, WORKSHOP_CAPACITY, WORKSHOP_TRICKLE_PER_SECOND, CAPTURE_BLOCK_REWARD,
+  SHELL_PACK_COST, SHELL_PACK_LIMIT, SHELL_PACK_ROUNDS, MAX_RESERVE_MAGAZINES,
   CAPTURE_ESCAPE_SECONDS,
   WORLD_HALF, applyWorldSize, DEFAULT_WORLD_SIZE, vehicleSpec, WRECK_LIFETIME_SECONDS, JEEP_IDLE_LIFETIME_SECONDS, JEEP_SCUTTLE_WARNING_SECONDS, isOutOfWorld,
   VOXEL_AIR, VOXEL_DIRT, VOXEL_GRASS, GROUND_LEVEL, WORLD_FLOOR_Y,
@@ -739,6 +740,10 @@ export class Game {
   private benchFeedback = '';
   /** Online pouch rounds, mirrored from the server's own PlayerState. */
   private ammoReserve = 0;
+  /** Dev Mode's pouch per gun, the local twin of serverPlayer's `carriedAmmo`:
+   *  magazines bought for the SMG cannot top up a rifle. Online takes its pouch
+   *  from the server, and a Bot Match has no pouch at all. */
+  private localPouches: Record<'rifle' | 'smg', number> = { rifle: 0, smg: 0 };
   /** Shell packs carried, mirrored from the server's PlayerState. */
   private shellPacks = 0;
   /** Emplacements the server has broadcast, and the meshes drawn for them. */
@@ -5516,6 +5521,10 @@ export class Game {
     // match keeps the game's default. Online play takes its inventory from the
     // server (`init.inventory` / `inventoryUpdated`), never from here.
     this.inventory = this.devMode ? DEV_MODE_PLAYER_BLOCKS : STARTING_BUILD_BLOCKS;
+    // Dev Mode mirrors the server's pouch too: a fresh rifle starts with its
+    // reserve magazines, spent by reloads and refilled at the bench. Bot Match
+    // keeps unlimited practice ammo.
+    if (this.devMode) this.refillLocalPouch();
     // Dev Mode mirrors the dev server's 15v15: a full roster to play against
     // alone, so a change can be checked from the page (GitHub Pages included)
     // without a running server. The standard bot match stays 6v7 (13 bots),
@@ -5982,11 +5991,33 @@ export class Game {
     }
   }
 
-  /** Buy one magazine at the bench. The server validates reach, team stock and
-   *  pouch space, and the Buy row only renders online. */
+  /** Buy one magazine at the bench. Online the server validates reach, team
+   *  stock and pouch space; Dev Mode runs the same purchase on its local shop. */
   buyAmmo(): void {
     if (!this.benchOpen) { this.showBenchMessage('Stand at your blueprint bench to buy ammo'); return; }
+    if (this.gameMode !== 'online') { this.buyLocalAmmo(); return; }
     this.networkClient?.send({ type: 'craftAmmo' });
+  }
+
+  /** Dev Mode's bench magazine: one round-cost paid from the team shop, capped
+   *  at the shared pouch limit. A Bot Match has no pouch to fill. */
+  private buyLocalAmmo(): void {
+    if (!this.devMode) return;
+    const stats = gunStats(this.equipment);
+    // Tools have no stats, so there is no magazine to sell.
+    if (!stats) { this.showBenchMessage('Equip a rifle or SMG to buy ammo'); return; }
+    const cap = stats.magazineSize * MAX_RESERVE_MAGAZINES;
+    if (this.ammoReserve + stats.magazineSize > cap) {
+      this.showBenchMessage(`Pouch is full (${this.ammoReserve}/${cap} rounds)`);
+      return;
+    }
+    const workshop = this.workshops?.[this.playerTeam];
+    if (!workshop) return;
+    if (workshop.stock < stats.ammoCost) { this.showBenchMessage('Not enough workshop blocks for a magazine'); return; }
+    workshop.stock -= stats.ammoCost;
+    this.ammoReserve += stats.magazineSize;
+    this.storeLocalPouch();
+    this.showBenchMessage(`🔫 Bought a ${this.equipment.toUpperCase()} magazine (+${stats.magazineSize} rounds) · -${stats.ammoCost} blocks`);
   }
 
   /** Distance from the player to their team's bench, or null before the
@@ -6000,7 +6031,23 @@ export class Game {
   /** Buy one carried shell pack at the bench; R loads it beside a gun. */
   buyShellPack(): void {
     if (!this.benchOpen) { this.showBenchMessage('Stand at your blueprint bench to buy a shell pack'); return; }
+    if (this.gameMode !== 'online') { this.buyLocalShellPack(); return; }
     this.networkClient?.send({ type: 'craftShellPack' });
+  }
+
+  /** Dev Mode's bench shell pack: the shared cost and carry limit. */
+  private buyLocalShellPack(): void {
+    if (!this.devMode) return;
+    if (this.shellPacks >= SHELL_PACK_LIMIT) {
+      this.showBenchMessage(`Already carrying ${SHELL_PACK_LIMIT} shell packs`);
+      return;
+    }
+    const workshop = this.workshops?.[this.playerTeam];
+    if (!workshop) return;
+    if (workshop.stock < SHELL_PACK_COST) { this.showBenchMessage('Not enough workshop blocks for a shell pack'); return; }
+    workshop.stock -= SHELL_PACK_COST;
+    this.shellPacks += 1;
+    this.showBenchMessage(`🐚 Shell pack ready (${this.shellPacks}/${SHELL_PACK_LIMIT}) · -${SHELL_PACK_COST} blocks`);
   }
 
   /** The friendly cannon or mortar an R press would load: the manned one, or
@@ -6025,10 +6072,48 @@ export class Game {
     return best;
   }
 
-  /** Ask the server to load a shell pack into the gun in reach. */
+  /** Load a shell pack into the gun in reach: the server online, the local gun
+   *  offline in Dev Mode. */
   loadShellPack(): void {
     const gun = this.shellPackCandidate();
-    if (gun) this.networkClient?.send({ type: 'loadShellPack', emplacementId: gun.id });
+    if (!gun) return;
+    if (this.gameMode !== 'online') { this.loadLocalShellPack(gun); return; }
+    this.networkClient?.send({ type: 'loadShellPack', emplacementId: gun.id });
+  }
+
+  /** Dev Mode's reload beside a gun, under the server's rule: a whole pack or
+   *  nothing, a carried pack first, otherwise bought from the team shop here. */
+  private loadLocalShellPack(gun: EmplacementSnapshot): void {
+    if (!this.devMode) return;
+    // shellPackCandidate already checked team, wreck and reach.
+    const target = this.localEmplacements.find((entry) => entry.id === gun.id);
+    if (!target) return;
+    const rounds = SHELL_PACK_ROUNDS[target.kind];
+    if (!rounds) return;
+    const cap = emplacementAmmoCap(target.kind);
+    if (target.ammo >= cap) { this.showMessage('That gun is already full'); return; }
+    if (target.ammo + rounds > cap) {
+      this.showMessage(`No room for a full pack — ${target.ammo}/${cap} rounds. Fire some first`);
+      return;
+    }
+    let bought = false;
+    if (this.shellPacks > 0) {
+      this.shellPacks -= 1;
+    } else {
+      const workshop = this.workshops?.[this.playerTeam];
+      if (!workshop || workshop.stock < SHELL_PACK_COST) {
+        this.showMessage(`No shell pack in hand — buy one here or at the bench (${SHELL_PACK_COST} blocks)`);
+        return;
+      }
+      workshop.stock -= SHELL_PACK_COST;
+      bought = true;
+    }
+    target.ammo += rounds;
+    this.applyEmplacements(this.localEmplacements);
+    this.showMessage(
+      `Loaded ${rounds} ${target.kind} shell${rounds === 1 ? '' : 's'} · ${target.ammo}/${cap} rounds`
+        + (bought ? ` · -${SHELL_PACK_COST} blocks` : ''),
+    );
   }
 
   /** One-click bench path: craft into the first free slot. */
@@ -6744,10 +6829,7 @@ export class Game {
     }
     const items: EquipmentType[] = ['rifle', 'smg', 'spade', 'pickaxe'];
     const idx = items.indexOf(this.equipment);
-    this.equipment = e.deltaY > 0 ? items[(idx + 1) % 4] : items[(idx - 1 + 4) % 4];
-    this.switchWeaponModel(this.equipment);
-    this.isAiming = false;
-    this.player.isAiming = false;
+    this.changeEquipment(e.deltaY > 0 ? items[(idx + 1) % 4] : items[(idx - 1 + 4) % 4]);
   }
 
   /** Digit1–4 put a weapon in hand, the way the HUD lists them. Answers false for
@@ -6759,11 +6841,27 @@ export class Game {
       code === 'Digit3' ? 'spade' :
       code === 'Digit4' ? 'pickaxe' : null;
     if (!slot) return false;
-    this.equipment = slot;
-    this.switchWeaponModel(slot);
+    this.changeEquipment(slot);
+    return true;
+  }
+
+  /** Put a weapon in hand. Dev Mode carries one pouch per gun, the way the
+   *  server's `carriedAmmo` does, so a swap takes only the rounds bought for
+   *  that gun; online takes its pouch from the server and a Bot Match has none. */
+  private changeEquipment(next: EquipmentType): void {
+    if (this.devMode) {
+      this.storeLocalPouch();
+      this.ammoReserve = next === 'rifle' || next === 'smg' ? this.localPouches[next] : 0;
+    }
+    this.equipment = next;
+    this.switchWeaponModel(next);
     this.isAiming = false;
     this.player.isAiming = false;
-    return true;
+  }
+
+  /** Save the live pouch under the gun that owns it. */
+  private storeLocalPouch(): void {
+    if (this.equipment === 'rifle' || this.equipment === 'smg') this.localPouches[this.equipment] = this.ammoReserve;
   }
 
   private onKeyDown(e: KeyboardEvent): void {
@@ -7826,8 +7924,9 @@ export class Game {
     const weapon = this.weapons[this.equipment];
     if (!weapon || weapon.magazineSize === 0 || weapon.isReloading || weapon.currentAmmo === weapon.magazineSize) return;
     // The pouch is empty: no reload is possible until magazines are bought at
-    // the bench. Offline practice keeps unlimited ammo.
-    if (this.gameMode === 'online' && this.ammoReserve <= 0) {
+    // the bench. Dev Mode runs the server's ammo economy; a Bot Match keeps
+    // unlimited practice ammo.
+    if ((this.gameMode === 'online' || this.devMode) && this.ammoReserve <= 0) {
       const meters = this.benchMeters();
       this.showMessage(
         `Out of ammo — resupply at your bench${meters === null ? '' : ` (${Math.round(meters)} m away)`} · press B there`,
@@ -7843,6 +7942,33 @@ export class Game {
     if (this.networkClient && this.networkClient.isConnected()) {
       this.networkClient.sendReload();
     }
+  }
+
+  /** Complete a reload from what the pouch can pay for. Online and Dev Mode
+   *  spend the pouch (a partial pouch leaves the magazine short); a Bot Match
+   *  keeps unlimited practice ammo. */
+  private finishReload(weapon: Weapon): void {
+    const needed = weapon.magazineSize - weapon.currentAmmo;
+    const usesPouch = this.gameMode === 'online' || this.devMode;
+    const loaded = usesPouch ? Math.min(needed, this.ammoReserve) : needed;
+    weapon.currentAmmo += loaded;
+    if (usesPouch) this.ammoReserve = Math.max(0, this.ammoReserve - loaded);
+    if (this.devMode) this.storeLocalPouch();
+    weapon.isReloading = false;
+  }
+
+  /** A fresh life's pouches for a local Dev Mode match, mirroring the server's
+   *  `applyWeaponLoadout`: every gun gets its magazine times its reserve
+   *  magazines (30 rounds for a rifle, 60 for an SMG), and the gun in hand
+   *  shows its own. */
+  private refillLocalPouch(): void {
+    for (const gun of ['rifle', 'smg'] as const) {
+      const stats = gunStats(gun);
+      this.localPouches[gun] = stats ? stats.magazineSize * stats.reserveMagazines : 0;
+    }
+    this.ammoReserve = this.equipment === 'rifle' || this.equipment === 'smg'
+      ? this.localPouches[this.equipment]
+      : 0;
   }
 
   /** A shot's flash: a brief bright sprite plus flying sparks.
@@ -7973,6 +8099,8 @@ export class Game {
         w.isReloading = false;
       }
     }
+    // The server resets the pouch on respawn; Dev Mode's does too.
+    if (this.devMode) this.refillLocalPouch();
     // Restore build blocks on respawn exactly as the server does (it sets the
     // starting inventory, it does not top up): online the server sends its own
     // inventoryUpdated, and a local game has no server to ask, so it restores
@@ -8224,14 +8352,7 @@ export class Game {
       this.reloadAnimationTime += dt;
       if (this.reloadAnimationTime >= this.reloadAnimationDuration) {
         const weapon = this.weapons[this.equipment];
-        if (weapon && weapon.magazineSize > 0) {
-          const needed = weapon.magazineSize - weapon.currentAmmo;
-          const online = this.gameMode === 'online';
-          const loaded = online ? Math.min(needed, this.ammoReserve) : needed;
-          weapon.currentAmmo += loaded;
-          if (online) this.ammoReserve = Math.max(0, this.ammoReserve - loaded);
-          weapon.isReloading = false;
-        }
+        if (weapon && weapon.magazineSize > 0) this.finishReload(weapon);
         this.isReloadAnimating = false;
       }
     }
