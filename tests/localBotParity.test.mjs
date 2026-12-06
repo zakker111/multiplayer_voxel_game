@@ -62,10 +62,10 @@ test('offline bots run the server\u2019s mining logistics and forward crates', (
   const jeep = methodBody(game, 'private assignBotJeepMissions(');
   assert.match(jeep, /this\.localSpendTurnIs\(team, 'jeep'\)/,
     'a bot jeep errand buys only on the team\u2019s jeep turn');
-  assert.match(nest, /this\.localSpendTurnIs\(bot\.team, 'mgNest'\)/,
-    'the nest is built only on the nest turn');
-  assert.match(game, /const LOCAL_SPEND_ORDER: LocalPurchase\[\] = \['mgNest', 'jeep', 'supplyCrate'\]/,
-    'the rotation opens on the nest, then alternates jeep and crate');
+  assert.match(nest, /this\.localHardwareKind\(bot\.team\)/,
+    'hardware is built only on a hardware turn');
+  assert.match(game, /const LOCAL_SPEND_ORDER: LocalPurchase\[\] = \['mgNest', 'cannon', 'mortar', 'spottingPost', 'jeep', 'supplyCrate'\]/,
+    'the rotation opens on the nest, then fields the catalogue before jeep and crate');
   assert.match(crate, /advanceLocalSpendTurn\(bot\.team\)/, 'a crate purchase hands the turn on');
   assert.match(nest, /advanceLocalSpendTurn\(bot\.team\)/, 'a nest purchase hands the turn on');
   const mission = methodBody(game, 'private updateBotJeepMission(');

@@ -217,8 +217,9 @@ const BOT_LOGISTICS_MINE_RADIUS = 8;
 type LocalPurchase = EmplacementKind | 'jeep';
 /** The offline shop's spending order (see localSpendTurnIs). The opening turn
  *  is the MG nest, so the 80-block start stock arms the line before a jeep or
- *  a crate can spend it. */
-const LOCAL_SPEND_ORDER: LocalPurchase[] = ['mgNest', 'jeep', 'supplyCrate'];
+ *  a crate can spend it; the guns and the spotting post follow, so the squad
+ *  fields the catalogue the way the server's bots do. */
+const LOCAL_SPEND_ORDER: LocalPurchase[] = ['mgNest', 'cannon', 'mortar', 'spottingPost', 'jeep', 'supplyCrate'];
 /** A turn that has not bought in this long is skipped: long enough for any one
  *  purchase to be funded from the 0.4 blocks/s trickle (the nest's 70 takes
  *  175 s) plus spot retries, short enough that a dead engineer or a blocked
@@ -2422,7 +2423,7 @@ export class Game {
     return nest;
   }
 
-  /** Seat a bot in one of its team's nests: pinned, weapon out, no foot AI. */
+  /** Seat a bot in one of its team's guns: pinned, weapon out, no foot AI. */
   private mountBotNest(bot: Bot, nest: EmplacementSnapshot): void {
     if (nest.gunnerId) return;
     nest.gunnerId = bot.name;
@@ -2440,7 +2441,7 @@ export class Game {
       bot.bodyParts.spadeGroup.visible = false;
       bot.bodyParts.blockGroup.visible = false;
     }
-    this.updateBotNameTag(bot, '🔫 MANNING MG NEST', '#ffd166');
+    this.updateBotNameTag(bot, `🔫 MANNING ${EMPLACEMENT_LABELS[nest.kind].toUpperCase()}`, '#ffd166');
   }
 
   /** Free a build's gunner seat, whoever the name on it is. An occupied seat
@@ -2484,7 +2485,8 @@ export class Game {
     const consider = (x: number, y: number, z: number) => {
       const dx = x - origin.x, dy = y + 1.0 - origin.y, dz = z - origin.z;
       const flat = Math.hypot(dx, dz);
-      if (flat < 1 || flat > spec.maxRange) return;
+      // A cannon and a mortar have a dead zone under their arc; a nest's is 1 m.
+      if (flat < Math.max(1, spec.minRange) || flat > spec.maxRange) return;
       const yaw = Math.atan2(-dx, -dz);
       const offset = Math.atan2(Math.sin(yaw - nest.baseYaw), Math.cos(yaw - nest.baseYaw));
       if (Math.abs(offset) > spec.arc / 2) return;
@@ -2512,6 +2514,10 @@ export class Game {
     const nest = this.botNest(bot);
     if (nest) {
       const spec = emplacementSpec(nest.kind);
+      // A shell gun down to its last pack is worth one more pack before it is
+      // worth abandoning: the seat stays manned while the team stock can pay.
+      const packRounds = SHELL_PACK_ROUNDS[nest.kind];
+      if (packRounds && nest.ammo <= packRounds) this.botLoadsShellPack(nest);
       // Dry belt, wrecked nest or a gunner about to die in the seat: the same
       // exit the server's bots take (botBrain.ts).
       if (!spec || botShouldLeaveGun({ ammo: nest.ammo, hp: bot.hp, maxHp: bot.maxHp })) {
@@ -2540,10 +2546,15 @@ export class Game {
           Math.atan2(enemy.y + 1.0 - (nest.position.y + EMPLACEMENT_GUN_HEIGHT), Math.max(0.1, dist))));
         const last = this.localEmplacementFireAt.get(nest.id);
         if (last === undefined || this.localTime - last >= spec.fireInterval) {
-          this.localEmplacementFireAt.set(nest.id, this.localTime);
-          nest.ammo -= 1;
-          this.fireNestRound(nest, pitch);
-          this.applyEmplacements(this.localEmplacements);
+          // A cannon and a mortar fire shells; only a nest fires bullets.
+          if (nest.kind === 'cannon' || nest.kind === 'mortar') {
+            this.fireBotShell(nest, enemy, pitch);
+          } else {
+            this.localEmplacementFireAt.set(nest.id, this.localTime);
+            nest.ammo -= 1;
+            this.fireNestRound(nest, pitch);
+            this.applyEmplacements(this.localEmplacements);
+          }
         }
       } else {
         // Nothing in the arc: hold the seat a while, then go back to the fight.
@@ -2560,45 +2571,57 @@ export class Game {
     // the same 20-block forward store the server's engineers place.
     if (this.botBuildsSupplyCrate(bot)) return true;
 
-    // A free friendly nest within a few strides is worth climbing into.
-    const free = this.localEmplacements.find(e => !e.wreck && e.kind === 'mgNest' && e.team === bot.team && !e.gunnerId && e.ammo > 0
+    // A free friendly gun within a few strides is worth climbing into: the
+    // same three crewed kinds the server's bots take a seat in.
+    const free = this.localEmplacements.find(e => !e.wreck && MANNED_EMPLACEMENTS.includes(e.kind) && e.team === bot.team && !e.gunnerId && e.ammo > 0
       && Math.abs(e.position.y - bot.position.y) < 2
       && Math.hypot(e.position.x - bot.position.x, e.position.z - bot.position.z) < GUN_RECRUIT_RANGE);
     if (free) { this.mountBotNest(bot, free); return true; }
 
-    // Otherwise a forward bot sets one up on quiet ground. One nest per lane:
-    // the team limit and the "nest already near" check keep the map readable.
+    // Otherwise a forward bot sets up the team's next piece of hardware on
+    // quiet ground, under the same one-kind-per-turn budget the bench spends.
     if (!this.workshops) return false;
     const enemy = this.findNearestEnemy(bot);
-    // Only a body cancels a nest site: a distant build is not a threat walking in.
+    // Only a body cancels a site: a distant build is not a threat walking in.
     if (enemy && !enemy.emplacement
       && Math.hypot(enemy.pos.x - bot.position.x, enemy.pos.z - bot.position.z) < 35) return false;
     const ownFlag = bot.team === 'blue' ? BLUE_FLAG_POS : RED_FLAG_POS;
     const enemyFlag = bot.team === 'blue' ? RED_FLAG_POS : BLUE_FLAG_POS;
-    // Only on the enemy side of the midpoint: a nest behind your own spawn
+    // Only on the enemy side of the midpoint: hardware behind your own spawn
     // never sees a fight.
     if (Math.hypot(bot.position.x - enemyFlag.x, bot.position.z - enemyFlag.z)
       > Math.hypot(bot.position.x - ownFlag.x, bot.position.z - ownFlag.z) - 40) return false;
-    // Beta lets a squad field four nests, so bots space them closer and set up
-    // more often along a lane instead of one nest per 60 m.
-    const nestSpacing = this.betaRules ? 30 : 60;
-    if (this.localEmplacements.some(e => !e.wreck && e.kind === 'mgNest' && e.team === bot.team
-      && Math.hypot(e.position.x - bot.position.x, e.position.z - bot.position.z) < nestSpacing)) return false;
-    const spec = emplacementSpec('mgNest');
+    const kind = this.localHardwareKind(bot.team);
+    if (!kind) return false;
+    // Beta lets a squad field four of a kind, so bots space them closer and set
+    // up more often along a lane instead of one per 60 m. A cannon or mortar is
+    // one per team anyway; a spotting post wants a shorter gap.
+    const spacing = kind === 'mgNest' ? (this.betaRules ? 30 : 60) : kind === 'spottingPost' ? 30 : 45;
+    if (this.localEmplacements.some(e => !e.wreck && e.kind === kind && e.team === bot.team
+      && Math.hypot(e.position.x - bot.position.x, e.position.z - bot.position.z) < spacing)) return false;
+    const spec = emplacementSpec(kind);
     const workshop = this.workshops[bot.team];
-    // The shop funds one kind per turn; a nest is built only on the nest turn.
-    if (!this.localSpendTurnIs(bot.team, 'mgNest')) return false;
     if (!spec || workshop.stock < spec.cost) { bot.buildCooldown = 8; return false; }
     const yaw = Math.atan2(-(enemyFlag.x - bot.position.x), -(enemyFlag.z - bot.position.z));
     const x = Math.round(bot.position.x), z = Math.round(bot.position.z);
-    const verdict = this.localEmplacementSpot('mgNest', { x, y: this.world.getGroundHeight(x, z), z }, yaw, bot.team);
+    const verdict = this.localEmplacementSpot(kind, { x, y: this.world.getGroundHeight(x, z), z }, yaw, bot.team);
     if (!verdict.ok) { bot.buildCooldown = 4; return false; }
     workshop.stock -= spec.cost;
     const built = this.addLocalEmplacement(spec, bot.team, verdict.spot, verdict.rotation, spec.ammo);
     this.advanceLocalSpendTurn(bot.team);
-    this.mountBotNest(bot, built);
-    this.updateBotNameTag(bot, '🏗️ SETTING UP MG NEST', '#ffd166');
+    // A gun is only hardware until someone sits in it.
+    if (MANNED_EMPLACEMENTS.includes(kind)) this.mountBotNest(bot, built);
+    this.updateBotNameTag(bot, `🏗️ SETTING UP ${EMPLACEMENT_LABELS[kind].toUpperCase()}`, '#ffd166');
     return true;
+  }
+
+  /** The hardware the shop is funding this turn, or null when the turn belongs
+   *  to a jeep errand or a supply crate. Keeps the bots on the same
+   *  one-kind-per-turn budget the player's bench follows. */
+  private localHardwareKind(team: Team): EmplacementKind | null {
+    this.skipUnusableLocalSpendTurns(team);
+    const turn = this.localSpendTurn[team];
+    return turn === 'jeep' || turn === 'supplyCrate' ? null : turn;
   }
 
   /** Put a bot-built emplacement into the offline world, and drop any team
@@ -2764,6 +2787,38 @@ export class Game {
     emplacement.ammo -= 1;
     this.fireNestRound(emplacement, pitch);
     this.applyEmplacements(this.localEmplacements);
+  }
+
+  /** One round from a bot-manned cannon or mortar, through the same shell path
+   *  the player's gun uses: a cannon fires flat at the elevation to its target,
+   *  a mortar is solved onto the target's ground inside its landing ring. */
+  private fireBotShell(gun: EmplacementSnapshot, target: { x: number; y: number; z: number }, pitch: number): void {
+    const spec = emplacementSpec(gun.kind);
+    if (!spec) return;
+    let aim: Position | null = null;
+    if (gun.kind === 'mortar') {
+      const point = { x: target.x, y: this.world.getGroundHeight(target.x, target.z), z: target.z };
+      aim = mortarImpactPoint(point, gun.position, spec, (x, z) => this.world.getGroundHeight(x, z));
+    }
+    this.localEmplacementFireAt.set(gun.id, this.localTime);
+    gun.ammo -= 1;
+    this.fireLocalShell(gun, pitch, aim);
+    this.applyEmplacements(this.localEmplacements);
+  }
+
+  /** Keep a bot's shell gun fed: one pack from the team stock when the belt is
+   *  down to a pack's worth, charged and loaded under the bench's whole-pack
+   *  rule. Returns false when the stock or the belt leaves no room. */
+  private botLoadsShellPack(gun: EmplacementSnapshot): boolean {
+    const rounds = SHELL_PACK_ROUNDS[gun.kind];
+    if (!rounds) return false;
+    if (gun.ammo + rounds > emplacementAmmoCap(gun.kind)) return false;
+    const workshop = this.workshops?.[gun.team];
+    if (!workshop || workshop.stock < SHELL_PACK_COST) return false;
+    workshop.stock -= SHELL_PACK_COST;
+    gun.ammo += rounds;
+    this.applyEmplacements(this.localEmplacements);
+    return true;
   }
 
   /** One round from a manned MG nest, whoever mans it. The cone, muzzle,
