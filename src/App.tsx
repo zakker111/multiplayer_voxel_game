@@ -1434,25 +1434,27 @@ function App() {
                   </span>
                 </button>
 
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={showPing}
-                  title="Round-trip latency in Online and Beta server matches"
-                  onClick={() => setShowPing((on) => !on)}
-                  className="mt-2 flex w-full cursor-pointer items-center justify-between gap-3 rounded-lg bg-gray-900 px-3 py-2 text-left hover:bg-gray-800/80"
-                >
-                  <span className="flex flex-col">
-                    <span className="text-sm text-white">Show ping</span>
-                    <span className="text-[10px] text-gray-500">Server matches only</span>
-                  </span>
-                  <span
-                    aria-hidden="true"
-                    className={`relative h-5 w-10 shrink-0 rounded-full transition-colors ${showPing ? 'bg-emerald-500' : 'bg-gray-700'}`}
+                {serverBacked && (
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={showPing}
+                    title="Round-trip latency in Online and Beta server matches"
+                    onClick={() => setShowPing((on) => !on)}
+                    className="mt-2 flex w-full cursor-pointer items-center justify-between gap-3 rounded-lg bg-gray-900 px-3 py-2 text-left hover:bg-gray-800/80"
                   >
-                    <span className={`absolute top-0.5 h-4 w-4 rounded-full bg-white transition-all ${showPing ? 'left-5' : 'left-0.5'}`} />
-                  </span>
-                </button>
+                    <span className="flex flex-col">
+                      <span className="text-sm text-white">Show ping</span>
+                      <span className="text-[10px] text-gray-500">Server matches only</span>
+                    </span>
+                    <span
+                      aria-hidden="true"
+                      className={`relative h-5 w-10 shrink-0 rounded-full transition-colors ${showPing ? 'bg-emerald-500' : 'bg-gray-700'}`}
+                    >
+                      <span className={`absolute top-0.5 h-4 w-4 rounded-full bg-white transition-all ${showPing ? 'left-5' : 'left-0.5'}`} />
+                    </span>
+                  </button>
+                )}
 
                 {/* Audio: the same shared control the HUD bar renders. */}
                 <AudioControl

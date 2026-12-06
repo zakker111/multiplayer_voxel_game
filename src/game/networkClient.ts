@@ -576,6 +576,10 @@ export class NetworkClient {
       // 2. Send via HTTP POST, authenticated by the session token from `init`.
       this.postSse(message);
     } else if (this.sseConnected) {
+      // A latency probe is disposable. Queueing it until init would answer a
+      // timestamp from before the session existed, so drop it and let the next
+      // probe measure the live connection.
+      if (message.type === 'ping') return;
       // init has not landed yet — hold the message (bounded) until it does.
       if (this.queuedMessages.length < 50) this.queuedMessages.push(message);
     }

@@ -26,6 +26,9 @@ export const LATENCY_READOUT_MAX_AGE_MS = 6000;
 export class LatencyTracker {
   private rttMs = 0;
   private sampledAt: number | null = null;
+  /** The newest probe we have already taken a reading from. A late pong from an
+   *  older probe must not replace a newer, more useful reading. */
+  private latestSentAt: number | null = null;
 
   /** Take one pong. `sentAt` is the timestamp the server echoed back; returns
    *  whether the sample was plausible enough to keep. A same-machine round trip
@@ -34,19 +37,24 @@ export class LatencyTracker {
   sample(sentAt: number, now: number): boolean {
     const rtt = now - sentAt;
     if (!Number.isFinite(rtt) || rtt < 0 || rtt > LATENCY_SAMPLE_MAX_MS) return false;
+    if (this.latestSentAt !== null && sentAt <= this.latestSentAt) return false;
     this.rttMs = Math.max(1, Math.round(rtt));
     this.sampledAt = now;
+    this.latestSentAt = sentAt;
     return true;
   }
 
-  /** The round trip to show, or 0 when the last good sample is too old. */
+  /** The round trip to show, or 0 when the last good sample is too old. A
+   *  clock that moved backwards would otherwise keep an old sample "fresh". */
   read(now: number): number {
-    if (this.sampledAt === null || now - this.sampledAt > LATENCY_READOUT_MAX_AGE_MS) return 0;
+    if (this.sampledAt === null || !Number.isFinite(now) || now < this.sampledAt
+      || now - this.sampledAt > LATENCY_READOUT_MAX_AGE_MS) return 0;
     return this.rttMs;
   }
 
   reset(): void {
     this.rttMs = 0;
     this.sampledAt = null;
+    this.latestSentAt = null;
   }
 }

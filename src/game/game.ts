@@ -139,7 +139,7 @@ const WRECK_CHAR_COLOR = 0x57514a;
 const FLASH_SCRATCH = new THREE.Color();
 /** How long a damage-direction arc lingers after you are hit. */
 const DAMAGE_INDICATOR_SECONDS = 2;
-/** Latency probe interval (ms, measured every N seconds). */
+/** Seconds between latency probes. */
 const PING_INTERVAL_SECONDS = 2;
 
 /** One round's landing: a flash, a ground/wall ring and a few debris chips. */
@@ -4937,6 +4937,8 @@ export class Game {
 
     this.networkClient.onDisconnect(() => {
       this.onlineJoinConfirmed = false;
+      // A sample from the ended session is not a reading of the new one.
+      this.latency.reset();
       this.showMessage('Disconnected from server. Reconnecting...');
     });
 

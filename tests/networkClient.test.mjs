@@ -209,6 +209,55 @@ test('a dropped session notifies the game once, and a healthy one stays quiet', 
 });
 
 /**
+ * The SSE stream can be open before its init arrives. A latency probe sent in
+ * that gap is disposable: queueing it would flush a timestamp from before the
+ * session existed and count the init wait as network latency.
+ */
+test('a latency probe before SSE init is dropped, not queued', () => {
+  const posted = [];
+
+  class FakeEventSource {
+    static CLOSED = 2;
+    constructor() {
+      this.readyState = 1; // OPEN
+      FakeEventSource.instance = this;
+    }
+    close() { this.readyState = FakeEventSource.CLOSED; }
+  }
+
+  globalThis.window = {
+    location: { protocol: 'http:', host: 'localhost:3000' },
+    setTimeout,
+    clearTimeout,
+  };
+  globalThis.WebSocket = class { constructor() { throw new Error('no socket'); } };
+  globalThis.EventSource = FakeEventSource;
+  globalThis.fetch = (_url, options) => {
+    posted.push(JSON.parse(options.body));
+    return Promise.resolve({ ok: true });
+  };
+
+  const client = new NetworkClient('ws://127.0.0.1:9', 'blue', 'Tester');
+  client.connectSSE();
+  const stream = FakeEventSource.instance;
+  stream.onopen();
+  assert.equal(client.isConnected(), true, 'the stream is open before init');
+
+  client.ping(111);
+  assert.equal(posted.filter((post) => post.message.type === 'ping').length, 0,
+    'a probe with no session token must not be sent or queued');
+
+  stream.onmessage({ data: JSON.stringify({ type: 'init', playerId: 'p1', sessionToken: 'tok-1' }) });
+  client.ping(222);
+  const pings = posted.filter((post) => post.message.type === 'ping');
+  assert.equal(pings.length, 1, 'the pre-init probe was not flushed with the join');
+  assert.equal(pings[0].message.t, 222);
+  assert.equal(pings[0].token, 'tok-1');
+
+  client.disconnect();
+});
+
+/**
  * Leaving online play (or being kicked) closes the socket on purpose. The old
  * socket's queued close event and any fallback timer from that connection must
  * stay inert: otherwise the game shows "Disconnected from server. Reconnecting..."

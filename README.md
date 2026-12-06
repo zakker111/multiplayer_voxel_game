@@ -5,7 +5,7 @@ A high-performance, full-stack 3D voxel first-person shooter with Red vs Blue Ca
 ![Version](https://img.shields.io/badge/version-2.2.1-blue.svg)
 ![License](https://img.shields.io/badge/license-MIT-green.svg)
 ![TypeScript](https://img.shields.io/badge/typescript-5.7+-blue.svg)
-![Tests](https://img.shields.io/badge/tests-634%2F634%20passing-brightgreen.svg)
+![Tests](https://img.shields.io/badge/tests-637%2F637%20passing-brightgreen.svg)
 
 ---
 
@@ -33,7 +33,7 @@ A high-performance, full-stack 3D voxel first-person shooter with Red vs Blue Ca
 - **🔫 WW2 Arsenal**: M1 Garand rifle (semi-auto — one shot per click, true single-fire), Thompson SMG (hold to auto-fire), Trench Spade, Pickaxe. Iron sights, recoil, muzzle flash, hit markers.
 - **👁️ Spectator Mode & Accessibility**: Press `P` for the cinematic orbiting spectator camera (follows firefights and flag carriers). Drag-to-look and arrow-key steering work without pointer lock (iframe/AI-harness friendly). Spectating is a dev/admin tool: entering it takes your body out of the round — it dies where it stands and a bot takes the freed slot, so the teams stay the same size — and spectators are hard-blocked server-side from shooting, building, capturing, and pickups. Leaving spectator mode retires the stand-in bot and respawns you at your base.
 - **🔊 Master Audio Controls**: Mute instantly with `M` or the in-game speaker button, and set master volume from the HUD slider. Every procedural effect (gunfire, footsteps, spatial shots, cues) routes through one master gain, and the setting persists across reloads.
-- **⚙️ Settings Panel, FPS & Ping**: The gear in the top-right corner opens one panel with that same audio control, a **Show FPS** switch that puts a live frame-rate badge beside the gear (remembered per browser, off by default), a **Show ping** switch that puts the round-trip latency beside the gear in Online and Beta server matches (remembered per browser, on by default; it hides while disconnected or before the first pong), and a short key reference for the controls the HUD does not already prompt. The audio control is one shared component rendered by both the HUD bar and the panel, so the two cannot drift apart; `Esc` or the gear closes the panel.
+- **⚙️ Settings Panel, FPS & Ping**: The gear in the top-right corner opens one panel with that same audio control, a **Show FPS** switch that puts a live frame-rate badge beside the gear (remembered per browser, off by default), a **Show ping** switch, shown only in Online and Beta server matches, that puts the round-trip latency beside the gear (remembered per browser, on by default; it hides while disconnected, before the first pong, or once the last pong is stale), and a short key reference for the controls the HUD does not already prompt. The audio control is one shared component rendered by both the HUD bar and the panel, so the two cannot drift apart; `Esc` or the gear closes the panel.
 - **📡 Structured Server Logs + Admin CLI**: Timestamped `[INFO]/[WARN]` logs tagged by subsystem. Kick or ban players live from the command line (`npm run admin -- ...`) via a localhost-only (or `ADMIN_TOKEN`-protected) admin API. Bans persist to `bans.json` and are enforced at WebSocket connect time.
 - **✅ Test-Ready**: Automated regression suite (`npm test`) covering voxel place/stack/bridge/mine rules and end-to-end bot trench construction, wired into GitHub Actions CI.
 
@@ -65,7 +65,7 @@ A high-performance, full-stack 3D voxel first-person shooter with Red vs Blue Ca
 | **Scoreboard** | `Tab` (hold) | Every combatant's rank, kills, deaths, captures and K/D, own team first; 🏅 marks the top capturer; rows are the round's offline, the session's online; release to close |
 | **Settings** | Gear (top right) | Master audio, the FPS and ping switches and the key reference; `Esc` closes it |
 | **FPS counter** | Settings → **Show FPS** | Frame-rate badge beside the gear; remembered per browser |
-| **Ping** | Settings → **Show ping** | Round-trip latency beside the gear in Online and Beta server matches; on by default, remembered per browser |
+| **Ping** | Settings → **Show ping** | Round-trip latency beside the gear in Online and Beta server matches; the switch appears only there, on by default, remembered per browser |
 
 ### The Tab scoreboard
 
@@ -282,7 +282,7 @@ npm run dev
 
 # Full verification pipeline (used by CI)
 npm run lint      # tsc --noEmit
-npm test          # node --test tests/*.test.mjs  (634 regression tests)
+npm test          # node --test tests/*.test.mjs  (637 regression tests)
 npm run smoke     # live WS/HTTP/SSE check against a running server
 npm run build     # development build (unminified + sourcemaps) by default
 npm run build:prod  # minified release build (what Docker/Render/CI publish)
@@ -378,7 +378,7 @@ Banned IPs/names are rejected at the WebSocket upgrade stage with a clear messag
 
 ## 🧪 Testing & Playtesting
 
-- **Automated**: `npm test` runs 634 regression tests against the real server classes — voxel build/mine rules (ground place, stack, bridge, reject mid-air/height/occupied, mine-to-destruction, collapse check), bot TRENCH construction and stuck-state handling, engineer assignment and forward-base/annex construction, workshop deposits/jeep economics, bot jeep driving and workshop logistics bots, rally staging, structure telemetry, every emplacement kind's place/damage/dismantle path, CTF flag drop rules, spawn bounds, weapon balance, the round lifecycle, and the spawn-shield/regen/killfeed/latency layer. GitHub Actions CI (`ci.yml`) runs lint → build → test on every push/PR.
+- **Automated**: `npm test` runs 637 regression tests against the real server classes — voxel build/mine rules (ground place, stack, bridge, reject mid-air/height/occupied, mine-to-destruction, collapse check), bot TRENCH construction and stuck-state handling, engineer assignment and forward-base/annex construction, workshop deposits/jeep economics, bot jeep driving and workshop logistics bots, rally staging, structure telemetry, every emplacement kind's place/damage/dismantle path, CTF flag drop rules, spawn bounds, weapon balance, the round lifecycle, and the spawn-shield/regen/killfeed/latency layer. GitHub Actions CI (`ci.yml`) runs lint → build → test on every push/PR.
 - **Bot simulation**: `npm run measure:bots -- 30` runs a headless 30-minute bot-only round against the real server. It reports pickups, captures, deaths, structure starts and completions, blocks placed and stuck recoveries. On the old 452m layout (±160 stands with the spawn band only 32m behind them) runs produced 0–12 captures and 12–63 pickups; on the 512m layout used at the time (±140 stands, ±210–240 spawns; the arena has since grown to 640m with stands at ±175) two 30-minute runs produced 17 and 33 captures with 38 and 88 pickups, 381–411 deaths, 1428–3284 blocks and completed structures of every kind. Two samples per layout, so read the direction as measured and the exact numbers as noisy.
 - **Tick cost and snapshot size**: `npm run measure:tick` runs the real server simulation headlessly (no sockets) and reports milliseconds per tick, milliseconds to serialise a tick's `playerUpdated` messages, and the bytes one client receives per second. `npm run measure:tick -- --check` exits non-zero when any of those crosses its budget, so a new snapshot field or a slow bot probe cannot land unnoticed.
 - **Client draw cost**: `npm run measure:client` builds the client's scene out of the real modules in Node — terrain region batches, bot bodies through `createBotRig`, and the instancing path the jeep and emplacement builders use — and reports draw calls, materials, geometries created per part kind and the millisecond cost of one frame's part bake. It opens no browser, so the numbers are code facts: draw calls and materials depend on how many part kinds exist, not on how many bodies are in view, and the probe checks that (3 bots and 13 bots must draw the same calls), so a part that quietly gets its own material fails the run. It also draws one firefight's effects twice, per part and batched, and reports the draw calls, materials and geometries each way plus the millisecond cost of one frame's instance writes. `npm run measure:client -- --check` exits non-zero over budget (`DRAW_CALLS_BUDGET`, `MATERIALS_BUDGET`, `BAKE_MS_BUDGET`, `EFFECT_CALLS_BUDGET`, `EFFECT_WRITE_MS_BUDGET`); `--bots N --props N` changes the roster. This is the client draw-cost check. Per-frame JavaScript in a real browser is measured separately: open any mode with `?profile=1` (add `&sink=<url>` to POST the batch) and the opt-in profiler in `src/game/frameProfile.ts` splits `Game.animate` into update, terrain remesh, part bake and render submit, leaving the samples on `window.__voxelFrameProfile`. That measures JS sections, not GPU time; nothing else exposes the running game on `window`.
@@ -396,7 +396,7 @@ Banned IPs/names are rejected at the WebSocket upgrade stage with a clear messag
   6. Run onto the enemy flag within 7m → server grants pickup; carry home → capture counts. Kill a carrier → flag drops at their body.
   7. Leave the match (close tab) → log shows backfill bot spawned, roster returns to 12v12.
   8. Press `P` → spectator cam; try to shoot/build as spectator → blocked. Starting a mode shows its loading screen (title + tips + sweeping bar) and clears it only once the arena's first frame renders.
-  9. Kill/be killed → killfeed row appears with the weapon used; getting shot shows a red direction arc; the status strip shows a ping in ms.
+  9. Kill/be killed → killfeed row appears with the weapon used; getting shot shows a red direction arc; the ping chip beside the gear shows a round trip in ms.
  10. Get hit, then break contact for ~6s → HP regenerates; spawn → 2.5s shield badge, and firing cancels it.
  11. Stand at your team's bench, press `B`, click **Buy** on *Ammo magazine* → team stock drops by the weapon's magazine price (3 rifle / 2 SMG) and the HUD pouch count rises; empty the magazine and reload to watch the pouch fall.
 

@@ -47,6 +47,23 @@ test('the pong that queued behind a paused loop is not a latency reading', () =>
   assert.equal(fresh.read(23_591), 0);
 });
 
+test('a late answer from an older probe cannot replace a newer reading', () => {
+  const tracker = new LatencyTracker();
+  tracker.sample(10_000, 10_040);
+  assert.equal(tracker.sample(9_900, 10_050), false, 'the probe was sent before the one already read');
+  assert.equal(tracker.read(10_050), 40, 'the newer reading stays');
+
+  tracker.sample(10_100, 10_150);
+  assert.equal(tracker.read(10_150), 50);
+});
+
+test('a clock rollback does not keep the last reading alive', () => {
+  const tracker = new LatencyTracker();
+  tracker.sample(10_000, 10_030);
+  assert.equal(tracker.read(9_000), 0, 'a time before the sample cannot make it fresh');
+  assert.equal(tracker.read(Number.NaN), 0);
+});
+
 test('nothing fresh for too long shows no number at all', () => {
   const tracker = new LatencyTracker();
   tracker.sample(10_000, 10_030);

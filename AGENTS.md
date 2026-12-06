@@ -140,14 +140,15 @@ suspended. The HUD mirrors the state from `GameState.audioMuted` /
 The gear in the top-right corner opens a settings panel that renders that same
 control: one `AudioControl` component is used by the HUD bar and the panel, so a
 change to its markup or its write path lands in both and the copies cannot
-drift. The panel's display settings are **Show FPS** and **Show ping**, each
-with its own key: `voxel-fps.show-fps` (off by default) and
-`voxel-fps.show-ping` (on by default). The FPS badge samples
+drift. The panel's display settings are **Show FPS** and, in server-backed
+sessions, **Show ping**, each with its own key: `voxel-fps.show-fps` (off by
+default) and `voxel-fps.show-ping` (on by default). The FPS badge samples
 `requestAnimationFrame` every 500 ms while a session is started — it counts
 frames, not game ticks, and reads 0 while the browser is not producing frames.
-The ping chip renders only when the session is server-backed (`online`, or
-`beta` with a server URL), connected and holding a fresh `GameState.pingMs`
-sample, so offline modes never show a stale latency. `KEY_BINDINGS` in `App.tsx` is hand-written prose over
+The ping switch is not offered in offline modes, where there is no server to
+measure. The chip itself renders only when the session is server-backed
+(`online`, or `beta` with a server URL), connected and holding a fresh
+`GameState.pingMs` sample, so offline modes never show a stale latency. `KEY_BINDINGS` in `App.tsx` is hand-written prose over
 `game.ts`'s handlers; keep it to keys the HUD does not already prompt (bench and
 workshop prompts, the spectator banner), because nothing derives it.
 
@@ -551,9 +552,10 @@ rate-limited to one action per 2.5s and capped at four attempts:
   and let the pong that queued behind the pause set the readout to 23 591ms for
   the rest of the session. `src/shared/latency.ts` keeps a sample only if it is
   plausible (≤ `LATENCY_SAMPLE_MAX_MS`, 2s — anything slower is backlog, not a
-  round trip) and reads 0 once the last good one is `LATENCY_READOUT_MAX_AGE_MS`
-  (6s) old, so the HUD hides the badge rather than showing a stale number.
-  Shots carry the same readout, so an unknown round trip claims no rewind.
+  round trip), ignores a late answer from an older probe, and reads 0 once the
+  last good one is `LATENCY_READOUT_MAX_AGE_MS` (6s) old, so the HUD hides the
+  badge rather than showing a stale number. Shots carry the same readout, so an
+  unknown round trip claims no rewind.
 - `tests/feedback.test.mjs` covers the shield on both damage paths, regen timing
   and caps, ping/pong, the killfeed payload and the bearing math.
 
