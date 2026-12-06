@@ -1,0 +1,230 @@
+// Offline (Dev Mode) frag grenades: flight, bounce, fuse and blast resolution.
+//
+// This is deliberately free of THREE, the DOM and the Game class so the exact
+// code the client runs can be tested headlessly, like localShells.ts. One round
+// resolves every victim exactly once, and the grenade's own team is never hurt:
+// a blue lob cannot kill the blue squad that threw it.
+import {
+  GRENADE_BLAST_DAMAGE, GRENADE_BLAST_RADIUS, GRENADE_BOUNCE_FRICTION,
+  GRENADE_BOUNCE_RESTITUTION, GRENADE_FUSE_SECONDS, GRENADE_GRAVITY,
+  vehicleSpec, type Position, type VehicleKind,
+} from '../shared/types';
+import {
+  blastBuildHits, blastDistance, blastFalloff, shellStopsAt,
+  type ShellObstacle,
+} from '../shared/ballistics';
+
+/** Fixed integration step, fine enough that a 20 m/s lob cannot skip a voxel. */
+export const GRENADE_STEP = 0.01;
+
+export interface OfflineGrenade {
+  id: string;
+  team: 'red' | 'blue';
+  /** `'you'` for the human, otherwise the thrower bot's name, for kill credit. */
+  owner: string;
+  position: { x: number; y: number; z: number };
+  velocity: { x: number; y: number; z: number };
+  /** Local match time at release; the fuse compares against this. */
+  thrownAt: number;
+}
+
+export interface OfflineGrenadeWorld {
+  getGroundHeight(x: number, z: number): number;
+}
+
+export interface OfflineGrenadeBotTarget {
+  team: 'red' | 'blue';
+  position: Position;
+  isDead: boolean;
+}
+
+export interface OfflineGrenadeJeepTarget {
+  team: 'red' | 'blue';
+  kind: VehicleKind;
+  position: Position;
+  hp: number;
+  wreck: boolean;
+}
+
+export interface OfflineGrenadeBuildTarget {
+  id: string;
+  team: 'red' | 'blue';
+  kind: string;
+  position: Position;
+}
+
+export interface OfflineGrenadePlayerTarget {
+  position: Position;
+  isDead: boolean;
+}
+
+export interface OfflineGrenadeTargets<B, J, E, P> {
+  bots: Iterable<B>;
+  jeeps: Iterable<J>;
+  builds: Iterable<E>;
+  /** The local human, or null outside a local match. */
+  player: P | null;
+  /** The human's side: a grenade from that side never hurts this body. */
+  playerTeam: 'red' | 'blue';
+}
+
+export interface OfflineGrenadeHandlers<T, B, J, E, P> {
+  damageBot(grenade: T, bot: B, damage: number): void;
+  damageJeep(grenade: T, jeep: J, damage: number): void;
+  damageBuild(grenade: T, build: E, damage: number): void;
+  damagePlayer(grenade: T, player: P, damage: number): void;
+  /** Blast visuals and mesh removal; damage has already been resolved. */
+  onExplode(grenade: T, impact: Position, radius: number): void;
+}
+
+/** Integrate every offline grenade for one frame, in fixed sub-steps. */
+export function stepOfflineGrenades<
+  T extends OfflineGrenade,
+  B extends OfflineGrenadeBotTarget,
+  J extends OfflineGrenadeJeepTarget,
+  E extends OfflineGrenadeBuildTarget,
+  P extends OfflineGrenadePlayerTarget,
+>(
+  grenades: T[],
+  dt: number,
+  world: OfflineGrenadeWorld,
+  obstacles: readonly ShellObstacle[],
+  time: number,
+  targets: OfflineGrenadeTargets<B, J, E, P>,
+  handlers: OfflineGrenadeHandlers<T, B, J, E, P>,
+): void {
+  if (dt <= 0 || grenades.length === 0) return;
+  const steps = Math.max(1, Math.ceil(dt / GRENADE_STEP));
+  for (let step = 0; step < steps; step++) {
+    stepOnce(grenades, dt / steps, world, obstacles, time, targets, handlers);
+  }
+}
+
+function stepOnce<
+  T extends OfflineGrenade,
+  B extends OfflineGrenadeBotTarget,
+  J extends OfflineGrenadeJeepTarget,
+  E extends OfflineGrenadeBuildTarget,
+  P extends OfflineGrenadePlayerTarget,
+>(
+  grenades: T[],
+  dt: number,
+  world: OfflineGrenadeWorld,
+  obstacles: readonly ShellObstacle[],
+  time: number,
+  targets: OfflineGrenadeTargets<B, J, E, P>,
+  handlers: OfflineGrenadeHandlers<T, B, J, E, P>,
+): void {
+  for (let i = grenades.length - 1; i >= 0; i--) {
+    const grenade = grenades[i];
+    const from = { x: grenade.position.x, y: grenade.position.y, z: grenade.position.z };
+    grenade.velocity.y -= GRENADE_GRAVITY * dt;
+    grenade.position.x += grenade.velocity.x * dt;
+    grenade.position.y += grenade.velocity.y * dt;
+    grenade.position.z += grenade.velocity.z * dt;
+
+    // A grenade lands and rolls instead of bursting on contact: clamp it to the
+    // ground and bounce, shedding speed each time so it settles.
+    const ground = world.getGroundHeight(grenade.position.x, grenade.position.z);
+    if (grenade.position.y <= ground) {
+      grenade.position.y = ground;
+      if (grenade.velocity.y < 0) {
+        grenade.velocity.y = -grenade.velocity.y * GRENADE_BOUNCE_RESTITUTION;
+        grenade.velocity.x *= GRENADE_BOUNCE_FRICTION;
+        grenade.velocity.z *= GRENADE_BOUNCE_FRICTION;
+        if (grenade.velocity.y < 0.6) grenade.velocity.y = 0;
+      }
+    } else if (shellStopsAt(grenade.position, grenade.team, obstacles)) {
+      // Walls, builds and enemy vehicles are not ground: step back to the last
+      // clear point and reverse the horizontal throw so it drops outside.
+      grenade.position.x = from.x;
+      grenade.position.y = from.y;
+      grenade.position.z = from.z;
+      grenade.velocity.x = -grenade.velocity.x * GRENADE_BOUNCE_FRICTION;
+      grenade.velocity.z = -grenade.velocity.z * GRENADE_BOUNCE_FRICTION;
+      grenade.velocity.y *= 0.5;
+    }
+
+    if (time - grenade.thrownAt < GRENADE_FUSE_SECONDS) continue;
+
+    const radius = applyGrenadeBlast(grenade, grenade.position, targets, handlers);
+    const impact = { x: grenade.position.x, y: grenade.position.y, z: grenade.position.z };
+    grenades.splice(i, 1);
+    handlers.onExplode(grenade, impact, radius);
+  }
+}
+
+/**
+ * Resolve one grenade blast, returning its radius. The grenade's team is
+ * immune (including the thrower); the player is a body target only when the
+ * grenade came from the other side.
+ */
+function applyGrenadeBlast<
+  T extends OfflineGrenade,
+  B extends OfflineGrenadeBotTarget,
+  J extends OfflineGrenadeJeepTarget,
+  E extends OfflineGrenadeBuildTarget,
+  P extends OfflineGrenadePlayerTarget,
+>(
+  grenade: T,
+  impact: Position,
+  targets: OfflineGrenadeTargets<B, J, E, P>,
+  handlers: Pick<OfflineGrenadeHandlers<T, B, J, E, P>, 'damageBot' | 'damageJeep' | 'damageBuild' | 'damagePlayer'>,
+): number {
+  const radius = GRENADE_BLAST_RADIUS;
+  const splash = (distance: number) => blastFalloff(GRENADE_BLAST_DAMAGE, radius, distance);
+
+  for (const bot of targets.bots) {
+    if (bot.isDead || bot.team === grenade.team) continue;
+    const distance = blastDistance(impact, { x: bot.position.x, y: bot.position.y + 1, z: bot.position.z }, grenade.velocity);
+    if (distance > radius) continue;
+    handlers.damageBot(grenade, bot, splash(distance));
+  }
+
+  for (const jeep of targets.jeeps) {
+    if (jeep.wreck || jeep.team === grenade.team) continue;
+    const distance = blastDistance(impact, { x: jeep.position.x, y: jeep.position.y + 1, z: jeep.position.z }, grenade.velocity);
+    if (distance > radius) continue;
+    handlers.damageJeep(grenade, jeep, splash(distance));
+  }
+
+  for (const { build, damage } of blastBuildHits(
+    grenade.team, impact, radius, GRENADE_BLAST_DAMAGE, targets.builds, grenade.velocity,
+  )) {
+    if (build.kind) handlers.damageBuild(grenade, build, damage);
+  }
+
+  if (targets.player && !targets.player.isDead && targets.playerTeam !== grenade.team) {
+    const distance = blastDistance(
+      impact,
+      { x: targets.player.position.x, y: targets.player.position.y + 1, z: targets.player.position.z },
+      grenade.velocity,
+    );
+    if (distance <= radius) handlers.damagePlayer(grenade, targets.player, splash(distance));
+  }
+
+  return radius;
+}
+
+/** Whether a bot may lob this frame: Dev Mode only, a frag in the pouch, the
+ *  cooldown ready, and no job that owns both hands. */
+export function botMayThrowGrenade(
+  bot: {
+    grenades: number; grenadeCooldown: number; isDead: boolean;
+    isBuilding: boolean; isDigging: boolean; carryingFlag: boolean;
+  },
+  devMode: boolean,
+): boolean {
+  return devMode && !bot.isDead && bot.grenades > 0 && bot.grenadeCooldown <= 0
+    && !bot.isBuilding && !bot.isDigging && !bot.carryingFlag;
+}
+
+/** A jeep's solid footprint, exposed for tests that check a burst beside it. */
+export function grenadeVehicleObstacle(jeep: OfflineGrenadeJeepTarget): ShellObstacle {
+  return {
+    kind: 'footprint',
+    team: jeep.team,
+    position: jeep.position,
+    footprint: vehicleSpec(jeep.kind),
+  };
+}

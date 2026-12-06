@@ -88,6 +88,7 @@ const KEY_BINDINGS: { group: string; rows: Array<[string, string]> }[] = [
       ['R', 'Reload / load shell pack'],
       ['1 – 4', 'Rifle, SMG, spade, pickaxe'],
       ['Wheel', 'Cycle equipment'],
+      ['G', 'Throw grenade (Dev Mode); contextual at the workshop or a crate'],
       ['X (hold)', 'Dismantle build / scuttle jeep'],
     ],
   },
@@ -214,7 +215,7 @@ const MODE_LOADING: Record<StartMode, { name: string; blurb: string; tips: strin
     blurb: 'Offline 15v15 bot match — the page-side twin of the dev server',
     tips: [
       'Fifteen bots a side, no server and no other players: test anything from the page.',
-      'Mine blocks, bank them at your workshop (E), craft at the bench (B). G builds a jeep.',
+              'Mine blocks, bank them at your workshop (E), craft at the bench (B). G throws a frag; at the workshop or a supply crate, G keeps its build/draw action.',
       'Works exactly like the dev server on :3355, so a change can be checked from GitHub Pages.',
     ],
   },
@@ -456,7 +457,7 @@ function App() {
     benchMenuOpen: false, betaDev: false, teamBuildCounts: {}, teamBlueprints: {}, benchFeedback: '',
     manningEmplacement: false, manningKind: null, manningAmmo: null, manningAim: null, emplacementNearby: false,
     crateNearby: false, crateStock: null, dismantleTarget: null, dismantleProgress: null, dismantleLabel: null,
-    shellPacks: 0, shellGunNearby: false,
+    shellPacks: 0, shellGunNearby: false, grenades: 0, grenadeCooldown: 0,
     jeepNearby: false, jeepDriving: false, jeepRiding: false, jeepHp: 0, jeepSpeed: 0,
     isDead: false, respawnTimer: 0, hitMarker: false, targetInfo: '',
     message: '', buildMode: false, buildValid: true,
@@ -1921,6 +1922,23 @@ function App() {
                   {(gameState.equipment === 'rifle' || gameState.equipment === 'smg') && (
                     <div className="text-xs text-gray-500 mt-2 pt-1 border-t border-gray-700">
                       {gameState.isAiming ? '🎯 Iron Sights' : 'Right-click to aim'}
+                    </div>
+                  )}
+                  {gameMode === 'dev' && (
+                    <div className="mt-2 border-t border-gray-700 pt-2">
+                      <div className="flex items-baseline justify-between gap-2 text-sm">
+                        <span className="text-gray-300">🧨 Grenades</span>
+                        <span className={`font-mono font-bold ${gameState.grenades > 0 ? 'text-amber-200' : 'text-red-400'}`}>
+                          {gameState.grenades}
+                        </span>
+                      </div>
+                      <div className="text-[10px] text-gray-500 mt-0.5">
+                        {gameState.grenades <= 0
+                          ? 'Respawn to restock'
+                          : gameState.grenadeCooldown > 0
+                            ? `G ready in ${Math.ceil(gameState.grenadeCooldown)}s`
+                            : 'G throws · workshop/crate keeps G'}
+                      </div>
                     </div>
                   )}
                 </div>

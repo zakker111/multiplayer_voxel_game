@@ -631,6 +631,40 @@ export const CANNON_BLAST_DAMAGE = 105;
 /** Wider splash, gentler centre: the mortar's trade for its arc and range. */
 export const MORTAR_BLAST_RADIUS = 6.5;
 export const MORTAR_BLAST_DAMAGE = 90;
+
+/** Dev Mode's frag grenade, a hand-thrown alternative to the emplaced guns.
+ *  It is client-only: the server never hands these out, so every number here is
+ *  read by the offline game and its tests, never by serverGame. */
+export const GRENADE_PER_LIFE = 3;
+/** Seconds from release to burst, whether it is still rolling or not. */
+export const GRENADE_FUSE_SECONDS = 2.6;
+/** Release speed and gravity: the arc a hand can actually throw. */
+export const GRENADE_THROW_SPEED = 20;
+export const GRENADE_GRAVITY = 18;
+/** Anti-personnel blast: a little wider than a cannon, with a small crater. */
+export const GRENADE_BLAST_RADIUS = 7;
+export const GRENADE_BLAST_DAMAGE = 110;
+/** Voxel blast power only: a grenade chips a hole, it does not delete a wall. */
+export const GRENADE_CRATER_POWER = 60;
+/** Ground bounce and roll: enough to skip a grenade off the dirt, not to send
+ *  it back at the thrower. */
+export const GRENADE_BOUNCE_RESTITUTION = 0.35;
+export const GRENADE_BOUNCE_FRICTION = 0.6;
+/** Seconds between the human's throws, so holding G cannot empty the pouch. */
+export const GRENADE_THROW_COOLDOWN_SECONDS = 0.9;
+/** Bot trigger band: a lob needs some distance to be worth the arc. */
+export const GRENADE_BOT_MIN_RANGE = 7;
+export const GRENADE_BOT_MAX_RANGE = 21;
+export const GRENADE_BOT_COOLDOWN_SECONDS = 12;
+/** Enemies this close to one another make a cluster worth a lob. */
+export const GRENADE_BOT_CLUSTER_RADIUS = 4;
+/** Live rounds across the whole match, a frame-time ceiling on a 30-bot brawl. */
+export const MAX_LIVE_GRENADES = 32;
+/** The frag stack a life starts with. Only Dev Mode's human and bots get any:
+ *  the server, Bot Match, Beta and Free Sandbox all field zero. */
+export function grenadesForMode(devMode: boolean): number {
+  return devMode ? GRENADE_PER_LIFE : 0;
+}
 /** Damage one MG nest round does to a body. */
 export const EMPLACEMENT_ROUND_DAMAGE = 30;
 /** How far up or down the gunner may tilt the nest, in radians. */

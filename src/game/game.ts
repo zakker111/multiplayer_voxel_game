@@ -56,6 +56,10 @@ import {
   EMPLACEMENT_USE_REACH, EMPLACEMENT_MAX_PITCH, EMPLACEMENT_GUN_HEIGHT, emplacedShotDirection,
   emplacementMgSpread, roundStrikesBody,
   CANNON_BLAST_RADIUS, MORTAR_BLAST_RADIUS, CANNON_BLAST_DAMAGE, MORTAR_BLAST_DAMAGE,
+  GRENADE_THROW_SPEED, GRENADE_GRAVITY, GRENADE_CRATER_POWER, grenadesForMode,
+  GRENADE_THROW_COOLDOWN_SECONDS, GRENADE_BOT_COOLDOWN_SECONDS,
+  GRENADE_BOT_MIN_RANGE, GRENADE_BOT_MAX_RANGE, GRENADE_BOT_CLUSTER_RADIUS,
+  MAX_LIVE_GRENADES,
   SUPPLY_CRATE_CAPACITY, SUPPLY_CRATE_DRAW, SPOTTING_POST_RADIUS,
   type EmplacementSpec, type Footprint, type SpotContact,
   isWorkshopProtectedCell,
@@ -69,6 +73,7 @@ import {
   shellStopsAt, type ShellObstacle,
 } from '../shared/ballistics';
 import { SHELL_STEP, stepOfflineShells } from './localShells';
+import { botMayThrowGrenade, stepOfflineGrenades, type OfflineGrenade } from './localGrenades';
 import {
   BOT_BUILD_SIGHT_RANGE, BOT_EYE_HEIGHT, GUN_RECRUIT_RANGE,
   botCanSee, botShouldAbandonIdleGun, botShouldLeaveGun,
@@ -390,6 +395,10 @@ export interface GameState {
   shellPacks: number;
   /** A friendly cannon or mortar is in reach (or manned) for an R reload. */
   shellGunNearby: boolean;
+  /** Frag grenades left this life; Dev Mode only, 0 in every other mode. */
+  grenades: number;
+  /** Seconds until G can throw another grenade; 0 when ready or not in Dev Mode. */
+  grenadeCooldown: number;
   jeepNearby: boolean;
   jeepDriving: boolean;
   jeepRiding: boolean;
@@ -506,6 +515,10 @@ interface Bot {
   weaponMesh: THREE.Group | null;
   ammo: number;
   maxAmmo: number;
+  /** Frag grenades left this life (Dev Mode only; 0 elsewhere). */
+  grenades: number;
+  /** Seconds before this bot will lob another one. */
+  grenadeCooldown: number;
   isReloading: boolean;
   reloadTimer: number;
   aimPitch: number;
@@ -711,6 +724,15 @@ export class Game {
     position: THREE.Vector3; velocity: THREE.Vector3; firedAt: number;
   }> = [];
   private localShellSeq = 0;
+  /** Dev Mode's frag grenades: the player's remaining stack, the cooldown, and
+   *  every live round. Bot Match/Online never populate any of it. */
+  private playerGrenades = 0;
+  private grenadeCooldown = 0;
+  private localGrenades: Array<OfflineGrenade & { mesh: THREE.Mesh }> = [];
+  private localGrenadeSeq = 0;
+  /** One shared sphere for every thrown grenade; meshes are removed on burst. */
+  private grenadeGeometry: THREE.SphereGeometry | null = null;
+  private grenadeMaterial: THREE.MeshLambertMaterial | null = null;
   /** Bot jeep errands, keyed by bot name, plus a per-team cooldown between them. */
   private botJeepMissions = new Map<string, BotJeepMission>();
   private botJeepTeamReadyAt = new Map<Team, number>();
@@ -3109,6 +3131,198 @@ export class Game {
     this.debrisOrigin = null;
   }
 
+  /** Dev Mode: throw one frag from the camera. Bot Match and Online refuse. */
+  private throwPlayerGrenade(): void {
+    if (!this.devMode || this.gameMode === 'online' || this.player.isDead || this.isSpectating) return;
+    if (this.mountedEmplacementId || this.drivingJeepId || this.ridingJeepId || this.benchMenuOpen) return;
+    if (this.playerGrenades <= 0) {
+      this.showMessage('🧨 No grenades left — respawn to restock');
+      return;
+    }
+    if (this.grenadeCooldown > 0) return;
+    if (this.localGrenades.length >= MAX_LIVE_GRENADES) return;
+    const forward = this.player.getForward();
+    const origin = this.player.position.clone()
+      .add(new THREE.Vector3(0, 1.5, 0))
+      .addScaledVector(forward, 0.45);
+    const velocity = forward.clone().multiplyScalar(GRENADE_THROW_SPEED);
+    velocity.y += 1.8;
+    this.spawnLocalGrenade(this.playerTeam, 'you', origin, velocity);
+    this.playerGrenades -= 1;
+    this.grenadeCooldown = GRENADE_THROW_COOLDOWN_SECONDS;
+    this.showMessage(`🧨 Grenade out · ${this.playerGrenades} left`);
+  }
+
+  /** One life's frag stack: Dev Mode refills it, every other mode owns none. */
+  private grantPlayerGrenades(): void {
+    this.playerGrenades = grenadesForMode(this.devMode);
+    this.grenadeCooldown = 0;
+  }
+
+  private grantBotGrenades(bot: Bot): void {
+    bot.grenades = grenadesForMode(this.devMode);
+    bot.grenadeCooldown = 0;
+  }
+
+  /** One live grenade with its mesh. Shared geometry/material; the mesh is
+   *  removed on burst or at a round reset, never disposed per throw. */
+  private spawnLocalGrenade(team: Team, owner: string, from: THREE.Vector3, velocity: THREE.Vector3): void {
+    if (this.localGrenades.length >= MAX_LIVE_GRENADES) return;
+    this.grenadeGeometry ??= new THREE.SphereGeometry(0.16, 8, 6);
+    this.grenadeMaterial ??= new THREE.MeshLambertMaterial({ color: 0x3d4a33 });
+    const mesh = new THREE.Mesh(this.grenadeGeometry, this.grenadeMaterial);
+    mesh.position.copy(from);
+    this.scene.add(mesh);
+    this.localGrenades.push({
+      id: `local_grenade_${++this.localGrenadeSeq}`,
+      team,
+      owner,
+      position: from.clone(),
+      velocity: velocity.clone(),
+      thrownAt: this.localTime,
+      mesh,
+    });
+  }
+
+  /** A bot lobs at a point it is not looking straight at: solved onto the
+   *  ground with the same high-arc helper the mortar uses, with skill-scaled
+   *  landing error so a marksman is not a mortar. */
+  private throwBotGrenade(bot: Bot, aim: THREE.Vector3): boolean {
+    if (!this.devMode || this.localGrenades.length >= MAX_LIVE_GRENADES) return false;
+    const origin = bot.position.clone().add(new THREE.Vector3(0, 1.5, 0));
+    const spread = (1 - bot.skill) * 2.5;
+    const target = new THREE.Vector3(
+      aim.x + (Math.random() - 0.5) * spread * 2,
+      0,
+      aim.z + (Math.random() - 0.5) * spread * 2,
+    );
+    target.y = this.world.getGroundHeight(target.x, target.z) + 0.35;
+    const solved = ballisticVelocity(origin, target, GRENADE_THROW_SPEED, GRENADE_GRAVITY, 'high');
+    if (!solved) return false;
+    this.spawnLocalGrenade(bot.team, bot.name, origin, new THREE.Vector3(solved.x, solved.y, solved.z));
+    return true;
+  }
+
+  /** The enemy body a bot should lob at: inside the throw band and either
+   *  behind cover (no line of sight) or part of a cluster. Bodies only; a wall
+   *  is what the rifle and the bench guns are for. */
+  private findBotGrenadeAim(bot: Bot): THREE.Vector3 | null {
+    const candidates: Array<{ pos: THREE.Vector3; team: Team }> = [];
+    if (bot.team !== this.playerTeam && !this.player.isDead) {
+      candidates.push({ pos: this.player.position, team: this.playerTeam });
+    }
+    for (const other of this.bots) {
+      if (other === bot || other.isDead || other.team === bot.team) continue;
+      candidates.push({ pos: other.position, team: other.team });
+    }
+    let best: THREE.Vector3 | null = null;
+    let bestDistance = Infinity;
+    for (const candidate of candidates) {
+      const flat = Math.hypot(candidate.pos.x - bot.position.x, candidate.pos.z - bot.position.z);
+      if (flat < GRENADE_BOT_MIN_RANGE || flat > GRENADE_BOT_MAX_RANGE) continue;
+      const chest = candidate.pos.clone().add(new THREE.Vector3(0, 1.1, 0));
+      const behindCover = !this.botCanSee(bot, chest);
+      const cluster = candidates.filter((other) => Math.hypot(
+        other.pos.x - candidate.pos.x, other.pos.z - candidate.pos.z,
+      ) <= GRENADE_BOT_CLUSTER_RADIUS).length;
+      if (!behindCover && cluster < 2) continue;
+      if (flat < bestDistance) {
+        bestDistance = flat;
+        best = chest;
+      }
+    }
+    return best;
+  }
+
+  /** Step the offline grenades and route each blast through the same damage
+   *  helpers the guns use. Damage is resolved in one pass by the module. */
+  private updateLocalGrenades(dt: number): void {
+    this.grenadeCooldown = Math.max(0, this.grenadeCooldown - dt);
+    if (!this.devMode || this.localGrenades.length === 0) return;
+    stepOfflineGrenades(
+      this.localGrenades,
+      dt,
+      this.world,
+      this.shellObstacles(),
+      this.localTime,
+      {
+        bots: this.bots,
+        jeeps: this.localJeeps,
+        builds: this.localEmplacements,
+        player: this.player,
+        playerTeam: this.playerTeam,
+      },
+      {
+        damageBot: (grenade, bot, damage) => this.damageLocalBot(bot, damage, false, {
+          team: grenade.team,
+          killer: grenade.owner === 'you' ? 'you' : grenade.owner,
+        }, 'grenade'),
+        damageJeep: (_grenade, jeep, damage) => this.damageLocalJeep(jeep, damage, 'blast'),
+        damageBuild: (_grenade, build, damage) => this.damageLocalEmplacement(build.id, damage),
+        damagePlayer: (grenade, _player, damage) => this.damageLocalPlayerFromGrenade(grenade, damage),
+        onExplode: (grenade, impact, radius) => {
+          this.explodeLocalGrenade(grenade, impact, radius);
+          this.scene.remove(grenade.mesh);
+        },
+      },
+    );
+    for (const grenade of this.localGrenades) {
+      grenade.mesh.position.set(grenade.position.x, grenade.position.y, grenade.position.z);
+    }
+  }
+
+  /** Blast visuals and the light crater; the module already applied the damage. */
+  private explodeLocalGrenade(grenade: OfflineGrenade, impact: Position, radius: number): void {
+    this.spawnBlast(impact, radius);
+    this.sounds.collapse();
+    this.debrisOrigin = new THREE.Vector3(impact.x, impact.y, impact.z);
+    for (const { x, y, z, damage } of blastVoxelHits(
+      impact, radius, GRENADE_CRATER_POWER,
+      (vx, vy, vz) => this.world.isSolid(vx, vy, vz), grenade.velocity,
+    )) {
+      this.world.damageVoxel(x, y, z, damage);
+    }
+    this.debrisOrigin = null;
+  }
+
+  /** Drop every live grenade and its mesh (round restart). */
+  private clearLocalGrenades(): void {
+    // Test harnesses build a Game without class field initializers; a round
+    // reset there has no live rounds and no scene to remove them from.
+    if (!this.localGrenades) return;
+    for (const grenade of this.localGrenades) this.scene?.remove(grenade.mesh);
+    this.localGrenades.length = 0;
+  }
+
+  /** An enemy grenade that found the local player: the same death bookkeeping
+   *  a bot's rifle uses, credited to the thrower when it was a bot. */
+  private damageLocalPlayerFromGrenade(grenade: OfflineGrenade, damage: number): void {
+    if (this.player.isDead) return;
+    this.player.takeDamage(damage);
+    this.player.addCameraShake(0.28);
+    this.sounds.hurt();
+    if (!this.player.isDead) return;
+    if (this.player.carryingFlag) {
+      const enemyF = this.playerTeam === 'blue' ? this.redFlag : this.blueFlag;
+      if (enemyF) {
+        enemyF.carrier = null;
+        enemyF.isDropped = true;
+        enemyF.dropTimer = 30;
+        const dropY = this.world.getGroundHeight(this.player.position.x, this.player.position.z);
+        enemyF.currentPos.set(this.player.position.x, dropY, this.player.position.z);
+        enemyF.mesh.position.copy(enemyF.currentPos);
+        enemyF.mesh.visible = true;
+        this.showMessage(`🚩 ${enemyF.team.toUpperCase()} flag was dropped!`);
+      }
+      this.player.carryingFlag = false;
+    }
+    if (grenade.owner !== 'you') this.bumpLocalStat(grenade.owner, 'kills');
+    if (grenade.team === 'blue') this.blueKills++; else this.redKills++;
+    this.sounds.killSound();
+    const thrower = grenade.owner === 'you' ? 'Your own' : `${grenade.owner}'s`;
+    this.showMessage(`☠️ ${thrower} grenade eliminated you!`);
+  }
+
   /** The orange fireball over a blast, shared by shell craters and a jeep that
    *  scuttles itself after sitting abandoned. It expands briefly, then fades. */
   private spawnBlast(position: Position, radius: number): void {
@@ -3209,6 +3423,7 @@ export class Game {
   private damageLocalBot(
     bot: Bot, damage: number, headshot: boolean,
     credit: { team: Team; killer: string | null },
+    cause: 'emplacement' | 'grenade' = 'emplacement',
   ): void {
     // `'you'` is the human's row key, so the killer id also says whether this
     // kill is the player's to be told about: no separate flag can disagree.
@@ -3250,7 +3465,7 @@ export class Game {
     if (credit.team === 'blue') this.blueKills++; else this.redKills++;
     if (byPlayer) {
       this.sounds.killSound();
-      this.showMessage(`🎯 Your emplacement killed ${bot.name}${headshot ? ' (HEADSHOT!)' : ''}`);
+      this.showMessage(`🎯 Your ${cause} killed ${bot.name}${headshot ? ' (HEADSHOT!)' : ''}`);
     }
   }
 
@@ -4399,6 +4614,8 @@ export class Game {
         weaponMesh: parts.weaponGroup,
         ammo: maxAmmo,
         maxAmmo,
+        grenades: grenadesForMode(this.devMode),
+        grenadeCooldown: 0,
         isReloading: false,
         reloadTimer: 0,
         aimPitch: 0,
@@ -5577,6 +5794,8 @@ export class Game {
     // match keeps the game's default. Online play takes its inventory from the
     // server (`init.inventory` / `inventoryUpdated`), never from here.
     this.inventory = this.devMode ? DEV_MODE_PLAYER_BLOCKS : STARTING_BUILD_BLOCKS;
+    this.grantPlayerGrenades();
+    this.clearLocalGrenades();
     // Dev Mode mirrors the server's pouch too: a fresh rifle starts with its
     // reserve magazines, spent by reloads and refilled at the bench. Bot Match
     // keeps unlimited practice ammo.
@@ -5705,6 +5924,11 @@ export class Game {
     // round's own mark and the flag tiebreaks restart.
     this.resetLocalRoundTallies();
     this.statsById.clear();
+    // Frags are per life, so the new round hands everyone a fresh pouch and
+    // clears rounds still in the air from the last one.
+    this.clearLocalGrenades();
+    this.grantPlayerGrenades();
+    for (const bot of this.bots) this.grantBotGrenades(bot);
     if (this.blueFlag) this.resetFlagToBase(this.blueFlag);
     if (this.redFlag) this.resetFlagToBase(this.redFlag);
     this.showMessage(`🔁 ROUND ${this.roundNumber} — scoreboard reset`, 3);
@@ -7065,17 +7289,21 @@ export class Game {
     if (e.code === 'KeyG' && !e.repeat && !this.player.isDead && this.workshops) {
       const pos = this.workshops[this.playerTeam].position;
       const atWorkshop = this.player.position.distanceTo(new THREE.Vector3(pos.x, pos.y, pos.z)) <= WORKSHOP_REACH;
+      // Dev Mode's G is the grenade key. The workshop and a supply crate keep
+      // their contextual G actions, so the jeep build and crate draw do not
+      // move; everywhere else in the field, G lobs a frag.
+      const crate = this.nearbySupplyCrate();
+      if (this.devMode && !atWorkshop && !crate) {
+        this.throwPlayerGrenade();
+        return;
+      }
       if (this.gameMode === 'online') {
         if (atWorkshop) this.networkClient?.send({ type: 'buildJeep' });
-        else {
-          const crate = this.nearbySupplyCrate();
-          if (crate) this.networkClient?.send({ type: 'useSupplyCrate', emplacementId: crate.id, action: 'draw' });
-        }
+        else if (crate) this.networkClient?.send({ type: 'useSupplyCrate', emplacementId: crate.id, action: 'draw' });
       } else if (atWorkshop) {
         this.buildLocalJeep();
-      } else {
-        const crate = this.nearbySupplyCrate();
-        if (crate) this.useLocalSupplyCrate(crate, 'draw');
+      } else if (crate) {
+        this.useLocalSupplyCrate(crate, 'draw');
       }
       return;
     }
@@ -8157,6 +8385,8 @@ export class Game {
     }
     // The server resets the pouch on respawn; Dev Mode's does too.
     if (this.devMode) this.refillLocalPouch();
+    // A life's frags come back on respawn, like the pouch and the block stack.
+    this.grantPlayerGrenades();
     // Restore build blocks on respawn exactly as the server does (it sets the
     // starting inventory, it does not top up): online the server sends its own
     // inventoryUpdated, and a local game has no server to ask, so it restores
@@ -8542,6 +8772,7 @@ export class Game {
 
     this.updateFlags(dt);
     this.updateBots(dt);
+    this.updateLocalGrenades(dt);
 
     // Wait for the server to confirm our requested team before sending positions.
     if (this.networkClient && this.networkClient.isConnected() && this.onlineJoinConfirmed && !this.player.isDead && !this.drivingJeepId) {
@@ -9024,6 +9255,9 @@ export class Game {
 
     for (let i = 0; i < this.bots.length; i++) {
       const bot = this.bots[i];
+      // The frag cooldown runs for every live bot, including one riding, digging
+      // or manning a gun: those paths own the frame but not the timer.
+      bot.grenadeCooldown = Math.max(0, bot.grenadeCooldown - dt);
 
       // Riding shotgun: the jeep owns the body, so the foot AI stays out.
       const ride = this.localJeeps.find(vehicle => !vehicle.wreck && vehicle.passengerId === bot.name);
@@ -9055,6 +9289,7 @@ export class Game {
           bot.consecutiveShots = 0;
           bot.mesh.position.copy(bot.position);
           bot.ammo = bot.maxAmmo;
+          this.grantBotGrenades(bot);
           bot.isReloading = false;
           bot.reloadTimer = 0;
           bot.isDigging = false;
@@ -9165,6 +9400,17 @@ export class Game {
       const enemyTarget = this.findNearestEnemy(bot);
       const distToEnemy = enemyTarget ? bot.position.distanceTo(enemyTarget.pos) : Infinity;
       const wasRecentlyHit = Date.now() - bot.lastDamageTime < 3200;
+
+      // Dev Mode bots carry frags too. A lob is for a body that is behind cover
+      // or packed with a squadmate: an exposed lone target is rifle work.
+      if (this.localGrenades.length < MAX_LIVE_GRENADES && botMayThrowGrenade(bot, this.devMode)) {
+        const aim = this.findBotGrenadeAim(bot);
+        if (aim && this.throwBotGrenade(bot, aim)) {
+          bot.grenades -= 1;
+          bot.grenadeCooldown = GRENADE_BOT_COOLDOWN_SECONDS;
+          this.updateBotNameTag(bot, '🧨 GRENADE OUT', '#ff6d00');
+        }
+      }
 
       // Contextual radio callouts on enemy visual contact
       if (enemyTarget && distToEnemy < 38 && Date.now() - (bot.lastRadioCallTime || 0) > 11000) {
@@ -10528,6 +10774,8 @@ export class Game {
         emplacementNearby: this.nearbyMannableEmplacement() !== null,
         shellPacks: this.shellPacks,
         shellGunNearby: this.shellPackCandidate() !== null,
+        grenades: this.devMode ? this.playerGrenades : 0,
+        grenadeCooldown: this.devMode ? this.grenadeCooldown : 0,
         crateNearby: crate !== null,
         crateStock: crate ? crate.stock : null,
         dismantleTarget: this.dismantleCandidate()?.type ?? null,
