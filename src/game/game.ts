@@ -1457,8 +1457,9 @@ export class Game {
       this.ridingJeepId = riding.id;
       this.player.clearKeys(); this.jeepBrake = false;
       this.isLeftDown = false; this.isRightDown = false;
-      // The passenger keeps their weapon: only the driver's hands are on the wheel.
-      this.weaponContainer.visible = !this.isSpectating;
+      // A jeep seat leaves no hand free, rider or driver; the frame loop
+      // enforces the same rule every tick.
+      this.weaponContainer.visible = false;
     }
     if (!riding && this.ridingJeepId) this.ridingJeepId = null;
   }
@@ -8168,6 +8169,16 @@ export class Game {
     this.latencyProbe = null;
   }
 
+  /** The first-person weapon is drawn only when a hand is free: not in
+   *  spectator, not manning a gun, and not in a jeep seat. This runs every
+   *  frame because every other owner (a jeep board, a gun mount, a respawn)
+   *  only toggles at the transition and would otherwise be undone. */
+  private updateWeaponVisibility(): void {
+    if (!this.weaponContainer) return;
+    const inJeep = !!(this.drivingJeepId || this.ridingJeepId);
+    this.weaponContainer.visible = !this.isSpectating && !this.mountedEmplacementId && !inJeep;
+  }
+
   private animate = (): void => {
     if (!this.running) return;
     this.animationFrame = requestAnimationFrame(this.animate);
@@ -8557,11 +8568,7 @@ export class Game {
     }
 
     // Manage visibility of first-person equipment and third-person player avatar in spectator mode.
-    // Manning a gun replaces the rifle with that gun's controls, so the hand
-    // weapon goes away entirely.
-    if (this.weaponContainer) {
-      this.weaponContainer.visible = !this.isSpectating && !this.mountedEmplacementId;
-    }
+    this.updateWeaponVisibility();
     if (this.highlightMesh && this.isSpectating) {
       this.highlightMesh.visible = false;
     }
