@@ -16,7 +16,7 @@ import { NetworkClient } from './networkClient';
 import { spotContactRanges, spotPostCoverage, type SpotPostCoverage } from '../shared/spotting';
 import { BOT_STEP_UP, tunnelCutCell } from '../shared/tunnel';
 import {
-  bridgeCell, chooseHeading, flankWaypoint, parapetCells, pitEscape, pitRampCell,
+  bridgeCell, chooseHeading, nextFlankLeg, parapetCells, pitEscape, pitRampCell,
 } from '../shared/botTactics';
 import {
   GUN_SUPPLY_COOLDOWN_SECONDS, GUN_SUPPLY_ERRAND_SECONDS, GUN_SUPPLY_FIGHT_RANGE,
@@ -31,6 +31,7 @@ import {
   DEV_MODE_BOTS_PER_TEAM,
   DEV_MODE_PLAYER_BLOCKS,
   DEV_MODE_BOT_BLOCKS,
+  MAX_BUILD_UP,
 } from '../shared/types';
 
 // Local copies previously drifted from the server (shared/types) values;
@@ -625,6 +626,12 @@ interface Bot {
   /** Which side of the stand this body runs its flank from: +1 or -1, or 0
    *  for a body that walks its lane straight in. */
   flankSide: number;
+  /** The wing point of the current flank leg, and the run it was cut for. Held
+   *  until the leg is reached: a wing solved from the live body every frame
+   *  turns with the runner, so the approach orbits the stand instead of closing
+   *  on it. */
+  flankPoint: { x: number; z: number } | null;
+  flankRunKey: string;
   /** Seconds spent at the bottom of a hole, and the clock of its next spade
    *  swing or block on the way out. */
   pitTimer: number;
@@ -4109,7 +4116,15 @@ export class Game {
     if (bot.flankSide === 0 || bot.carryingFlag) {
       return { x: flag.x + bot.laneOffset * laneScale * blend, z: flag.z };
     }
-    const point = flankWaypoint(bot.position, flag, bot.flankSide);
+    // A new run (or a new wing) starts a fresh leg; then the point is held
+    // until the body reaches it, so the target does not turn with the runner.
+    const key = `${bot.tacticalState}:${bot.flankSide}`;
+    if (bot.flankRunKey !== key) {
+      bot.flankRunKey = key;
+      bot.flankPoint = null;
+    }
+    const point = nextFlankLeg(bot.flankPoint, bot.position, flag, bot.flankSide);
+    bot.flankPoint = point;
     const half = WORLD_SIZE / 2 - 12;
     return {
       x: Math.max(-half, Math.min(half, point.x)),
@@ -5229,6 +5244,8 @@ export class Game {
         // Two attackers a side run a flank, and the two teams' wings are
         // opposite, so the two flanks do not meet head-on on one side of the map.
         flankSide: (i === 1 || i === 5) ? (team === 'blue' ? 1 : -1) : 0,
+        flankPoint: null,
+        flankRunKey: '',
         pitTimer: 0,
         escapeSwingAt: 0,
         pitProbeAt: 0,
@@ -8544,6 +8561,39 @@ export class Game {
     return true;
   }
 
+  /**
+   * Queue a build plan course by course. `canPlaceBlock` refuses a cell with
+   * nothing solid under it, which is exactly what a parapet's shoulder course
+   * is: its base course is still in the queue, not in the world. A cell that
+   * stands on a cell already queued only has to be free — the body lays the
+   * plan in order and the placement itself re-checks support once the base is
+   * down — so the notch between the shoulders is actually built instead of
+   * collapsing into a flat three-block wall.
+   */
+  private queueBotBuildPlan(
+    bot: Bot,
+    plan: Array<{ x: number; y: number; z: number }>,
+  ): Array<{ x: number; y: number; z: number }> {
+    const queued: Array<{ x: number; y: number; z: number }> = [];
+    for (const cell of plan) {
+      const onQueuedCell = queued.some((below) =>
+        below.x === cell.x && below.z === cell.z && below.y === cell.y - 1);
+      const placeable = onQueuedCell
+        ? this.cellFreeForPlan(cell.x, cell.y, cell.z, bot)
+        : this.canPlaceBlock(cell.x, cell.y, cell.z, bot);
+      if (placeable) queued.push(cell);
+    }
+    return queued;
+  }
+
+  /** A cell a plan may fill ignoring support: the block will stand on one this
+   *  body is about to lay. Build height, occupied cells and bodies still count. */
+  private cellFreeForPlan(x: number, y: number, z: number, ignoreBot: Bot): boolean {
+    if (y > GROUND_LEVEL + MAX_BUILD_UP) return false;
+    if (this.world.isSolid(x, y, z)) return false;
+    return !this.doesVoxelIntersectAnyEntity(x, y, z, ignoreBot);
+  }
+
   /** The jeep hitbox for a walking body. Online the server's snapshots live in
    *  `jeeps`; offline this client owns `localJeeps`. Both are tested, and a
    *  wreck keeps the same footprint until it is towed away. `rider` names a bot
@@ -10316,10 +10366,7 @@ export class Game {
             const plan = bot.inventoryBlocks >= 10
               ? parapetCells(bot.position, toEnemy, (x, z) => this.world.getGroundHeightBelow(x, bot.position.y, z))
               : [{ x: frontX, y: frontY, z: frontZ }, { x: wingX, y: wingY, z: wingZ }];
-            const queued: Array<{ x: number; y: number; z: number }> = [];
-            for (const cell of plan) {
-              if (this.canPlaceBlock(cell.x, cell.y, cell.z, bot)) queued.push(cell);
-            }
+            const queued = this.queueBotBuildPlan(bot, plan);
 
             if (queued.length > 0) {
               bot.tacticalState = 'building';
@@ -10395,10 +10442,7 @@ export class Game {
                   eFlag.currentPos.x - bot.position.x, 0, eFlag.currentPos.z - bot.position.z).normalize();
                 const plan = parapetCells(bot.position, towardFlag,
                   (x, z) => this.world.getGroundHeight(x, z), 3, 2.4);
-                const queued: Array<{ x: number; y: number; z: number }> = [];
-                for (const cell of plan) {
-                  if (this.canPlaceBlock(cell.x, cell.y, cell.z, bot)) queued.push(cell);
-                }
+                const queued = this.queueBotBuildPlan(bot, plan);
 
                 if (queued.length > 0) {
                   bot.tacticalState = 'building';

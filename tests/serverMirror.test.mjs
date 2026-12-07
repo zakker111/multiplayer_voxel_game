@@ -150,8 +150,10 @@ test('the server mirror is wired, not just present', () => {
     'and leads what it shoots');
   assert.match(SOURCE, /if \(this\.holdsFire\(t\)\) return;\n\s*guns\.fire\(this, aim\);/,
     'an inbound round holds the trigger without giving up the seat');
-  assert.match(SOURCE, /const wing = flankWaypoint\(this\.position, anchor, this\.flankSide\);/,
-    'the flank is the shared wing curve the offline crew runs');
+  assert.match(SOURCE, /this\.flankPoint = nextFlankLeg\(this\.flankPoint, this\.position, anchor, this\.flankSide\);/,
+    'the wing is cut once per leg, not re-solved from the live body every tick');
+  assert.match(SOURCE, /if \(state !== 'FLANK'\) this\.flankPoint = null;/,
+    'and a leg belongs to one run');
   assert.match(SOURCE, /const pit = pitEscape\(this\.position, \(x, z\) => ctx\.world\.getGroundHeight\(x, z\)\);/,
     'a trapped body takes the lowest rim');
   assert.match(GAME, /velocity: \{ \.\.\.p\.velocity \}/, 'the target list hands the lead a speed');

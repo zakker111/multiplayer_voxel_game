@@ -153,6 +153,28 @@ export function flankWaypoint(
   };
 }
 
+/** How close a runner has to get to its flank point before the run cuts the
+ *  next leg in. */
+export const FLANK_LEG_REACH = 2;
+
+/**
+ * The point the current flank leg runs at. A leg is cut once, from where the
+ * body stood when the last one ended, and then held: solving the wing from the
+ * live body every frame turns the target as the runner moves, which curves the
+ * approach into an orbit around the stand instead of a run at it. Reaching the
+ * point cuts the next leg, a little closer in, so the run still ends on the
+ * flag.
+ */
+export function nextFlankLeg(
+  leg: { x: number; z: number } | null,
+  from: { x: number; z: number },
+  flag: { x: number; z: number },
+  side: number,
+): { x: number; z: number } {
+  if (leg && Math.hypot(leg.x - from.x, leg.z - from.z) >= FLANK_LEG_REACH) return leg;
+  return flankWaypoint(from, flag, side);
+}
+
 /**
  * The cells of a firing parapet: a base course across `width` cells with the
  * two shoulder cells built one higher, leaving a notch in the middle to shoot

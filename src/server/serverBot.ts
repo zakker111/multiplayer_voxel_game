@@ -29,7 +29,7 @@ import {
   GUN_SUPPLY_COOLDOWN_SECONDS, GUN_SUPPLY_FIGHT_RANGE, GUN_SUPPLY_RADIUS,
 } from '../shared/gunSupply';
 import { INBOUND_DODGE_SECONDS, INBOUND_SUPPRESS_SECONDS } from '../shared/incoming';
-import { flankWaypoint, pitEscape } from '../shared/botTactics';
+import { nextFlankLeg, pitEscape } from '../shared/botTactics';
 import { ledShellPoint } from '../shared/ballistics';
 
 import {
@@ -310,6 +310,10 @@ export class ServerBot extends ServerPlayer {
   /** Consecutive flanks without getting into fighting range. Two arcs are a
    *  flank; a third is a bot orbiting a defender that will not come out. */
   private flankChain: number = 0;
+  /** The wing point of the current flank leg. Cut when the run starts (and when
+   *  the leg is reached) instead of every tick: a wing solved from the live body
+   *  turns as the runner moves, and the approach curves into an orbit. */
+  private flankPoint: { x: number; z: number } | null = null;
   /** Last time a defender with nothing to defend sortied into the midfield.
    *  Starts at zero so the opening seconds of a round are spent on the post. */
   private lastSortieAt: number = 0;
@@ -850,6 +854,8 @@ export class ServerBot extends ServerPlayer {
       this.waypoint = null;
       this.stagingSince = null;
       if (state !== 'CAMP') this.campSpot = null;
+      // A flank leg belongs to one run: leaving the run drops it.
+      if (state !== 'FLANK') this.flankPoint = null;
     }
     this.stateUntil = now + duration;
   }
@@ -1183,10 +1189,11 @@ export class ServerBot extends ServerPlayer {
       return;
     }
     // The same wing geometry the offline Dev Mode crew runs
-    // (botTactics.flankWaypoint): one flank curve on both hosts, so the arc
-    // closes onto the point instead of running a parallel lane to the end.
-    const wing = flankWaypoint(this.position, anchor, this.flankSide);
-    const target: Position = { x: wing.x, y: GROUND_LEVEL, z: wing.z };
+    // (botTactics.nextFlankLeg): one flank curve on both hosts, cut once per
+    // leg from where the body stands, so the run closes on the point instead
+    // of the target turning with the runner and circling the stand.
+    this.flankPoint = nextFlankLeg(this.flankPoint, this.position, anchor, this.flankSide);
+    const target: Position = { x: this.flankPoint.x, y: GROUND_LEVEL, z: this.flankPoint.z };
     this.moveTo(target, dtOf(ctx), ctx, true);
     // Opportunistic shots while circling
     if (enemy) this.aimAndShoot(enemy, ctx, t, /* allowTurnPenalty */ true);

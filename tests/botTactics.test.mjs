@@ -10,7 +10,8 @@ import * as THREE from 'three';
 const require = createRequire(import.meta.url);
 const { Game } = require('../dist/tests/gameRound.cjs');
 const {
-  BOT_STEER_LOOKAHEAD, bridgeCell, chooseHeading, flankWaypoint, parapetCells, pitEscape, pitRampCell,
+  BOT_STEER_LOOKAHEAD, bridgeCell, chooseHeading, flankWaypoint, nextFlankLeg,
+  parapetCells, pitEscape, pitRampCell,
 } = require('../dist/tests/botTactics.cjs');
 const { VOXEL_BUILT } = require('../dist/tests/sharedTypes.cjs');
 
@@ -79,6 +80,71 @@ test('the flank holds a wing at range and turns onto the stand up close', () => 
   assert.ok(Math.hypot(near.x - flag.x, near.z - flag.z) < 10,
     'within a few metres of the stand the wing closes in, so the flag is still touched');
   assert.deepEqual(flankWaypoint({ x: 0, z: 175 }, flag, 1), flag, 'on the stand: go straight at it');
+});
+
+test('a flank leg is anchored, and every leg closes on the stand', () => {
+  const flag = { x: 0, z: 175 };
+  let body = { x: 0, z: -100 };
+  let leg = null;
+  let held = 0;
+  const cuts = [];
+  let gap = Math.hypot(body.x - flag.x, body.z - flag.z);
+
+  for (let i = 0; i < 500 && gap > 2; i++) {
+    const next = nextFlankLeg(leg, body, flag, 1);
+    if (next === leg) {
+      held++;
+    } else {
+      cuts.push(gap);
+      leg = next;
+    }
+    const dx = leg.x - body.x;
+    const dz = leg.z - body.z;
+    const span = Math.hypot(dx, dz);
+    if (span < 1e-6) break;
+    const stride = Math.min(2, span);
+    body = { x: body.x + (dx / span) * stride, z: body.z + (dz / span) * stride };
+    gap = Math.hypot(body.x - flag.x, body.z - flag.z);
+  }
+
+  assert.ok(held > 20, `the leg is held while the body runs it (${held} strides)`);
+  for (let i = 1; i < cuts.length; i++) {
+    assert.ok(cuts[i] < cuts[i - 1],
+      `a leg is cut further out than the last: ${cuts[i - 1].toFixed(1)} -> ${cuts[i].toFixed(1)}`);
+  }
+  assert.ok(gap <= 2.5, `the run ends on the stand (${gap.toFixed(1)} m short)`);
+});
+
+test('a base parapet queues its shoulders, so the notch is really built', () => {
+  const { Game } = require('../dist/tests/gameRound.cjs');
+  const { VoxelWorld } = require('../dist/tests/world.cjs');
+  const world = new VoxelWorld();
+  const game = Object.create(Game.prototype);
+  Object.assign(game, { world });
+  game.doesVoxelIntersectAnyEntity = () => false;
+
+  const feet = world.getGroundHeight(0, 0);
+  const bot = { name: 'b1', isDead: false, position: new THREE.Vector3(0, feet, 0) };
+  const plan = parapetCells(bot.position, { x: 1, z: 0 }, (x, z) => world.getGroundHeight(x, z), 3, 2.4);
+  assert.equal(plan.length, 5, 'three base cells and two shoulder cells');
+
+  // The shoulders have nothing solid under them yet: this is the check that used
+  // to drop them and leave a flat three-block wall with no notch.
+  const shoulder = plan.find((cell) => cell.y > plan[0].y);
+  assert.ok(shoulder, 'the plan has a shoulder course');
+  assert.equal(game.canPlaceBlock(shoulder.x, shoulder.y, shoulder.z, bot), false,
+    'on its own a shoulder has no support to stand on');
+
+  const queued = game.queueBotBuildPlan(bot, plan);
+  assert.equal(queued.length, 5, 'the whole parapet is queued, shoulders included');
+  const columns = new Map();
+  for (const cell of queued) {
+    const key = `${cell.x},${cell.z}`;
+    if (!columns.has(key)) columns.set(key, []);
+    columns.get(key).push(cell.y);
+  }
+  const heights = [...columns.values()].map((ys) => ys.length).sort();
+  assert.deepEqual(heights, [1, 2, 2], 'two shoulders and a low centre: the firing notch');
 });
 
 test('the parapet is a base course with a firing notch between the shoulders', () => {

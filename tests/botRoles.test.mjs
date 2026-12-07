@@ -56,6 +56,38 @@ test('an assault runner flanks a contact on its lane instead of duelling', () =>
   assert.ok(bot.position.z > -30, `the runner keeps closing on the stand (z ${bot.position.z.toFixed(1)})`);
 });
 
+test('a flank run holds its wing point instead of turning with the body', () => {
+  const world = new ServerWorld();
+  const bot = new ServerBot('anchor-test', { x: 0, y: GROUND_Y, z: -60 }, 'blue', 'Flanker');
+  bot.transition('FLANK', 0, 30);
+  const enemy = { id: 'e1', position: { x: 0, y: GROUND_Y, z: 40 }, team: 'red', isDead: false, carryingFlag: false };
+  const ctx = ctxFor(world, [enemy]);
+  const gap = () => Math.hypot(bot.position.x - enemy.position.x, bot.position.z - enemy.position.z);
+  const start = gap();
+
+  ctx.serverTime = 0.05;
+  bot.doFlank(enemy, gap(), ctx, ctx.serverTime);
+  const wing = { ...bot.flankPoint };
+  assert.ok(Math.abs(wing.x) > 20, `the run cut a wing off the lane (x ${wing.x.toFixed(1)})`);
+
+  // A few strides down the leg: the point is held, so the target cannot rotate
+  // with the runner and curve the approach into an orbit.
+  for (let i = 0; i < 6; i++) {
+    ctx.serverTime += 0.05;
+    bot.doFlank(enemy, gap(), ctx, ctx.serverTime);
+  }
+  assert.deepEqual(bot.flankPoint, wing, 'the wing point is held while the body runs the leg');
+  assert.ok(gap() < start - 1, `and the runner closes on the stand (${start.toFixed(1)} -> ${gap().toFixed(1)})`);
+
+  // Reaching the wing cuts the next leg, closer in to the stand.
+  bot.position.x = wing.x;
+  bot.position.z = wing.z;
+  ctx.serverTime += 0.05;
+  bot.doFlank(enemy, gap(), ctx, ctx.serverTime);
+  assert.ok(gap() < Math.hypot(wing.x, wing.z - enemy.position.z),
+    'the next leg is closer to the stand than the one just run');
+});
+
 test('a runner waiting at the rally point is not mistaken for a stuck bot', () => {
   // 180m out, alone: doGrabFlag deliberately stands still for 2.5s so a wave
   // can form up. The stuck detector fired 2.1s into that pause and dropped the

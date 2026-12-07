@@ -17,6 +17,38 @@ const require = createRequire(import.meta.url);
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const read = (name) => fs.readFileSync(path.join(root, name), 'utf8');
 
+test('an offline flanker holds its wing point and keeps closing on the stand', () => {
+  const { Game } = require('../dist/tests/gameRound.cjs');
+  const game = Object.create(Game.prototype);
+  const flag = { x: 0, z: 175 };
+  const bot = {
+    carryingFlag: false, laneOffset: 2, flankSide: 1, tacticalState: 'flanking',
+    position: new THREE.Vector3(0, 8.5, -100),
+  };
+  const gapOf = (point) => Math.hypot(point.x - flag.x, point.z - flag.z);
+
+  const first = game.botRunTarget(bot, flag, 1);
+  const anchored = { ...bot.flankPoint };
+  assert.ok(Math.abs(anchored.x) > 20, `the run cut a wing off the lane (x ${anchored.x.toFixed(1)})`);
+  assert.deepEqual(first, { x: anchored.x, z: anchored.z });
+
+  // Strides down the leg: the point must not turn with the body.
+  for (let i = 0; i < 8; i++) bot.position.z += 3;
+  assert.deepEqual(game.botRunTarget(bot, flag, 1), first, 'the leg is held while the body runs it');
+  assert.deepEqual(bot.flankPoint, anchored);
+
+  // Reaching it cuts the next leg, closer in to the stand.
+  bot.position.set(anchored.x, 8.5, anchored.z);
+  const second = game.botRunTarget(bot, flag, 1);
+  assert.ok(gapOf(second) < gapOf(anchored), 'each leg closes on the stand');
+
+  // A different run cuts its own leg rather than reusing the old one.
+  bot.tacticalState = 'capturing';
+  bot.position.set(0, 8.5, -100);
+  assert.ok(gapOf(game.botRunTarget(bot, flag, 1)) > gapOf(second),
+    'a new run starts from where the body stands');
+});
+
 test('the scoreboard states the scope its rows and team kills count', () => {
   // A local round's row kills sit beside the match's cumulative team kills; the
   // panel says so, and names the session instead when a server owns the rows.
