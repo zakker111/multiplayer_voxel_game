@@ -12,7 +12,7 @@ const { ServerGame } = require('../dist/tests/serverGame.cjs');
 const { Game } = require('../dist/tests/gameRound.cjs');
 const {
   INBOUND_DODGE_SECONDS, INBOUND_FRAG_MARGIN, INBOUND_SHELL_MARGIN, INBOUND_SUPPRESS_SECONDS,
-  fragThreat, incomingDodge, insideThreat, nearestThreat, predictedImpact, shellThreat,
+  fragThreat, incomingDodge, predictedImpact, shellThreat,
 } = require('../dist/tests/incoming.cjs');
 const {
   GRENADE_BLAST_RADIUS, GRENADE_GRAVITY, GRENADE_LANDING_FUSE_SECONDS,
@@ -39,7 +39,6 @@ test('a shell rings the ground it will hit, with a body-width margin', () => {
     EMPLACEMENT_SHELL_GRAVITY, flat, CANNON_BLAST_RADIUS);
   assert.equal(threat.radius, CANNON_BLAST_RADIUS + INBOUND_SHELL_MARGIN);
   assert.ok(Math.abs(threat.x - 10) < 0.001 && Math.abs(threat.z + 10) < 0.001, 'straight down stays put');
-  assert.ok(threat.seconds > 0 && threat.seconds < 8);
   // A round still climbing out of the tube is not "about to land".
   assert.equal(shellThreat({ x: 0, y: 10, z: 0 }, { x: 0, y: 300, z: 0 },
     EMPLACEMENT_SHELL_GRAVITY, flat, CANNON_BLAST_RADIUS), null);
@@ -51,7 +50,9 @@ test('a frag on the ground covers its roll-out, and one in the air its landing',
   const roll = 8 * (GRENADE_LANDING_FUSE_SECONDS - 0.1) * 0.6;
   assert.ok(Math.abs(rolling.radius - (GRENADE_BLAST_RADIUS + INBOUND_FRAG_MARGIN + roll)) < 0.001,
     'the disc reaches where the bounce can still carry it');
-  assert.ok(Math.abs(rolling.seconds - 0.3) < 0.001, 'the landing fuse is the clock');
+  const later = fragThreat({ x: 2, y: 8.5, z: 2 }, { x: 8, y: 0, z: 0 }, 10, 10.25,
+    GRENADE_LANDING_FUSE_SECONDS, flat, GRENADE_BLAST_RADIUS, GRENADE_GRAVITY);
+  assert.ok(later.radius < rolling.radius, 'a fuse further burnt leaves less roll-out to clear');
 
   const airborne = fragThreat({ x: 0, y: 20, z: 0 }, { x: 6, y: 0, z: 0 }, null, 10,
     GRENADE_LANDING_FUSE_SECONDS, flat, GRENADE_BLAST_RADIUS, GRENADE_GRAVITY);
@@ -60,16 +61,10 @@ test('a frag on the ground covers its roll-out, and one in the air its landing',
 });
 
 test('the way out is away from the ring, and a body dead centre picks a side', () => {
-  const ring = { x: 0, z: 0, radius: 9, seconds: 1 };
+  const ring = { x: 0, z: 0, radius: 9 };
   assert.deepEqual(incomingDodge({ x: 3, z: 0 }, ring), { x: 1, z: 0 });
   assert.deepEqual(incomingDodge({ x: 0, z: -2 }, ring), { x: 0, z: -1 });
   assert.deepEqual(incomingDodge({ x: 0, z: 0 }, ring), { x: 1, z: 0 }, 'no zero-length heading');
-  assert.equal(insideThreat({ x: 3, z: 0 }, ring), true);
-  assert.equal(insideThreat({ x: 30, z: 0 }, ring), false);
-  const near = { x: 1, z: 0, radius: 5, seconds: 1 };
-  const far = { x: 4, z: 0, radius: 5, seconds: 1 };
-  assert.equal(nearestThreat({ x: 0, z: 0 }, [far, near]), near);
-  assert.equal(nearestThreat({ x: 20, z: 0 }, [far, near]), null, 'outside every ring is no threat');
 });
 
 function offlineGame(threats) {
@@ -92,7 +87,7 @@ function offlineBot(x = 0, z = 0) {
 }
 
 test('an offline bot inside a landing ring breaks sideways and loses its aim', () => {
-  const ring = { x: 0, z: 0, radius: 9, seconds: 1, team: 'red' };
+  const ring = { x: 0, z: 0, radius: 9, team: 'red' };
   const game = offlineGame([ring]);
   const bot = offlineBot(4, 0);
 
@@ -103,15 +98,32 @@ test('an offline bot inside a landing ring breaks sideways and loses its aim', (
   assert.deepEqual([bot.dodgeX, bot.dodgeZ], [1, 0], 'it heads away from the ring');
 });
 
+test('a slow round does not re-arm the offline break every frame', () => {
+  const game = offlineGame([{ x: 0, z: 0, radius: 9, team: 'red' }]);
+  const bot = offlineBot(4, 0);
+  game.updateBotIncoming(bot, 0.05);
+  const deadline = bot.dodgeUntil;
+
+  game.localTime = 40.3;
+  game.updateBotIncoming(bot, 0.05);
+  assert.equal(bot.dodgeUntil, deadline, 'the break is not extended mid-break');
+  assert.deepEqual([bot.dodgeX, bot.dodgeZ], [1, 0], 'nor re-aimed');
+  assert.ok(bot.suppressionTimer > 0, 'the aim is still spoiled');
+
+  game.localTime = deadline + 0.01;
+  game.updateBotIncoming(bot, 0.05);
+  assert.ok(bot.dodgeUntil > deadline, 'a fresh break starts once the last one ends');
+});
+
 test('a friendly shell is ignored, and a wall makes the break go sideways', () => {
-  const friendly = offlineGame([{ x: 0, z: 0, radius: 9, seconds: 1, team: 'blue' }]);
+  const friendly = offlineGame([{ x: 0, z: 0, radius: 9, team: 'blue' }]);
   const bot = offlineBot(4, 0);
   friendly.updateBotIncoming(bot, 0.05);
   assert.equal(bot.suppressionTimer, 0, 'its own guns are not a threat');
   assert.equal(bot.dodgeUntil, 0);
 
   // Every way away from the ring is a wall: the bot still keeps its head down.
-  const walled = offlineGame([{ x: 0, z: 0, radius: 9, seconds: 1, team: 'red' }]);
+  const walled = offlineGame([{ x: 0, z: 0, radius: 9, team: 'red' }]);
   walled.checkBotVoxelCollision = () => true;
   const pinned = offlineBot(4, 0);
   walled.updateBotIncoming(pinned, 0.05);
@@ -120,7 +132,7 @@ test('a friendly shell is ignored, and a wall makes the break go sideways', () =
 });
 
 test('a gunner cannot leave the seat but still loses the aim', () => {
-  const game = offlineGame([{ x: 0, z: 0, radius: 9, seconds: 1, team: 'red' }]);
+  const game = offlineGame([{ x: 0, z: 0, radius: 9, team: 'red' }]);
   const gunner = offlineBot(2, 0);
   gunner.nestId = 'gun1';
   game.updateBotIncoming(gunner, 0.05);
@@ -172,10 +184,28 @@ test('a server bot under a shell breaks sideways and holds its fire', () => {
   assert.ok(bot.dodgeUntil > game.world.serverTime, 'and the body is breaking out');
   assert.ok(Math.abs(bot.position.x - startX) + Math.abs(bot.position.z - startZ) > 0.01,
     'it moved sideways instead of standing in the ring');
-  assert.match(SERVER_BOT, /if \(t < this\.suppressedUntil\) return;/, 'a suppressed server bot does not shoot');
+  assert.match(SERVER_BOT, /if \(this\.holdsFire\(t\)\) return;/, 'a suppressed server bot does not shoot');
+  assert.match(SERVER_GAME, /player instanceof ServerBot && player\.holdsFire\(now\)/, 'and the seat itself refuses the round');
   assert.match(SERVER_BOT, /if \(ctx\.serverTime < this\.dodgeUntil\) \{/, 'nor walks its planned line');
   assert.match(SERVER_GAME, /this\.warnBotsIncoming\(shell\);/);
   assert.match(SERVER_GAME, /player\.noteIncomingShell\(threat\.x, threat\.z, this\.world\.serverTime\)/);
+});
+
+test('a slow shell does not re-arm the server break every tick', () => {
+  const { bot } = serverGame();
+  bot.noteIncomingShell(0, 0, 10);
+  const deadline = bot.dodgeUntil;
+  const heading = [bot.dodgeX, bot.dodgeZ];
+
+  // The ring centre walks toward the body, as a drifting slow round's would.
+  bot.noteIncomingShell(-0.5, 0, 10.2);
+  assert.equal(bot.dodgeUntil, deadline, 'the break is not extended mid-break');
+  assert.deepEqual([bot.dodgeX, bot.dodgeZ], heading, 'nor re-aimed every tick');
+  assert.ok(Math.abs(bot.suppressedUntil - (10.2 + INBOUND_SUPPRESS_SECONDS)) < 1e-6,
+    'the aim is still spoiled for the whole flight');
+
+  bot.noteIncomingShell(-0.5, 0, deadline + 0.01);
+  assert.ok(bot.dodgeUntil > deadline, 'and a fresh break starts once the last one ends');
 });
 
 test('a team-mate shell and a round that is not landing are both ignored', () => {

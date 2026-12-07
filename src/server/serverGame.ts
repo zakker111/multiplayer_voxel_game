@@ -1049,6 +1049,10 @@ export class ServerGame {
     if (!spec) return;
     if (emplacement.ammo <= 0) return this.emplacementMessage(playerId, 'The nest is out of rounds');
     const now = this.world.serverTime;
+    // A bot whose aim a near miss spoiled holds the trigger even in the seat:
+    // the seat cannot dodge, so the pause is the only cover the gunner has.
+    // Enforced here, at the shot itself, so no seat path can fire around it.
+    if (player instanceof ServerBot && player.holdsFire(now)) return;
     const interval = spec.fireInterval || EMPLACEMENT_FIRE_INTERVAL;
     // No previous shot means the first round is always allowed; a -1 sentinel
     // silently blocked long reloads while the server clock was still near zero.

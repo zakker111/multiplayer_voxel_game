@@ -526,19 +526,30 @@ export class ServerBot extends ServerPlayer {
     if (now > this.pinnedDownUntil) this.pinnedDownUntil = now + 3;
   }
 
+  /** A near miss has the sight picture spoiled. The seat fire is refused on the
+   *  server too (a gunner cannot dodge out of the ring), so this answer is the
+   *  one rule, wherever the trigger is pulled from. */
+  holdsFire(now: number): boolean {
+    return now < this.suppressedUntil;
+  }
+
   /**
    * A shell the bot can see in the air is about to land on it: break away
    * from the ring and lose the aim for a moment. Public because the game owns
    * the shells and reads them once a tick for the whole side.
    */
   noteIncomingShell(threatX: number, threatZ: number, now: number): void {
+    this.suppressedUntil = now + INBOUND_SUPPRESS_SECONDS;
+    // Already breaking: keep the aim spoiled, but do not re-aim or extend the
+    // break every tick. A slow mortar would otherwise drag the body around for
+    // the whole flight instead of taking one step out of the ring.
+    if (now < this.dodgeUntil) return;
     const dx = this.position.x - threatX;
     const dz = this.position.z - threatZ;
     const length = Math.hypot(dx, dz);
     this.dodgeX = length < 0.001 ? 1 : dx / length;
     this.dodgeZ = length < 0.001 ? 0 : dz / length;
     this.dodgeUntil = now + INBOUND_DODGE_SECONDS;
-    this.suppressedUntil = now + INBOUND_SUPPRESS_SECONDS;
     this.noteIncoming(now);
   }
 
@@ -1603,7 +1614,7 @@ export class ServerBot extends ServerPlayer {
 
     // A round about to land on the nest spoils the sight picture: the body
     // stays in the seat and holds the trigger until it has settled.
-    if (t < this.suppressedUntil) return;
+    if (this.holdsFire(t)) return;
     guns.fire(this, aim);
   }
 
@@ -2780,7 +2791,7 @@ export class ServerBot extends ServerPlayer {
     if (!weapon) return;
     if (this.isReloading) return;
     // Suppressed: the sight picture is gone for a moment after a near miss.
-    if (t < this.suppressedUntil) return;
+    if (this.holdsFire(t)) return;
     if (t - this.lastShotAt < weapon.fireRate) return;
 
     // Reaction time: acquiring a different target costs a short human beat.

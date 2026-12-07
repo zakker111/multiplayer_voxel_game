@@ -9926,7 +9926,10 @@ export class Game {
     }
     if (!threat) return;
     bot.suppressionTimer = Math.max(bot.suppressionTimer, INBOUND_SUPPRESS_SECONDS);
-    if (bot.isDead || bot.nestId || this.localTime < bot.dodgeUntil) return;
+    // Already breaking, or pinned in a seat: the aim is spoiled, but the break
+    // is not re-aimed every frame — a slow round would steer the body around
+    // for the whole of its flight instead of one step out of the ring.
+    if (bot.nestId || this.localTime < bot.dodgeUntil) return;
     // Away from the ring is the shortest way out; a wall there means going
     // sideways rather than back through the blast.
     const away = incomingDodge(bot.position, threat);

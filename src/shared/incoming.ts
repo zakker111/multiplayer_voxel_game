@@ -21,13 +21,12 @@ export const INBOUND_FRAG_MARGIN = 1.5;
 /** A round that flies longer than this is not being watched: it is over. */
 const INBOUND_MAX_FLIGHT_SECONDS = 8;
 
-/** A blast ring on the ground, and how long until it goes off. */
+/** A blast ring on the ground. Neither host schedules anything off it: the
+ *  break and the spoiled aim are event-driven, so the ring is all a body needs. */
 export interface IncomingThreat {
   x: number;
   z: number;
   radius: number;
-  /** Seconds until the blast, for anything that wants to look at the clock. */
-  seconds: number;
 }
 
 export interface IncomingThreatSource extends IncomingThreat {
@@ -77,7 +76,7 @@ export function shellThreat(
   if (!Number.isFinite(position.y) || !Number.isFinite(velocity.y)) return null;
   const impact = predictedImpact(position, velocity, gravity, ground);
   if (!Number.isFinite(impact.seconds) || impact.seconds >= INBOUND_MAX_FLIGHT_SECONDS) return null;
-  return { x: impact.x, z: impact.z, radius: blastRadius + margin, seconds: impact.seconds };
+  return { x: impact.x, z: impact.z, radius: blastRadius + margin };
 }
 
 /**
@@ -97,19 +96,15 @@ export function fragThreat(
   margin = INBOUND_FRAG_MARGIN,
 ): IncomingThreat | null {
   if (landedAt === null) {
-    const impact = predictedImpact(position, velocity, gravity, ground);
-    if (!Number.isFinite(impact.seconds) || impact.seconds >= INBOUND_MAX_FLIGHT_SECONDS) return null;
+    const ring = shellThreat(position, velocity, gravity, ground, blastRadius, margin);
+    if (!ring) return null;
+    // In the air it still carries sideways speed, which carries it further.
     const roll = Math.hypot(velocity.x, velocity.z) * 0.25;
-    return { x: impact.x, z: impact.z, radius: blastRadius + margin + roll, seconds: impact.seconds };
+    return { ...ring, radius: ring.radius + roll };
   }
   const remaining = Math.max(0, fuseSeconds - (now - landedAt));
   const roll = Math.hypot(velocity.x, velocity.z) * remaining * 0.6;
-  return { x: position.x, z: position.z, radius: blastRadius + margin + roll, seconds: remaining };
-}
-
-/** True when the body stands inside the ring. */
-export function insideThreat(body: { x: number; z: number }, threat: IncomingThreat): boolean {
-  return Math.hypot(body.x - threat.x, body.z - threat.z) <= threat.radius;
+  return { x: position.x, z: position.z, radius: blastRadius + margin + roll };
 }
 
 /**
@@ -128,24 +123,3 @@ export function incomingDodge(
   return { x: dx / length, z: dz / length };
 }
 
-/**
- * The nearest ring a body is standing in, from a list already filtered to the
- * enemy side (a team's own shells cannot hurt it, and dodging them would read
- * as panic at its own guns).
- */
-export function nearestThreat<T extends IncomingThreat>(
-  body: { x: number; z: number },
-  threats: readonly T[],
-): T | null {
-  let nearest: T | null = null;
-  let nearestDistance = Infinity;
-  for (const threat of threats) {
-    const distance = Math.hypot(body.x - threat.x, body.z - threat.z);
-    if (distance > threat.radius) continue;
-    if (distance < nearestDistance) {
-      nearest = threat;
-      nearestDistance = distance;
-    }
-  }
-  return nearest;
-}

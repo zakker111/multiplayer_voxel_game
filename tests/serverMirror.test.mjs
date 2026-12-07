@@ -90,6 +90,27 @@ test('a seated server gunner holds fire while a round is inbound', () => {
   assert.equal(fired.length, 1, 'and the round goes once the near miss has settled');
 });
 
+test('the seat itself refuses a bot\u2019s round while the near miss is on', () => {
+  const game = serverGame();
+  const bot = game.players.get(game.addBot('blue', 'Gunner'));
+  bot.position = { x: 0, y: 8.5, z: 0 };
+  const gun = game.createEmplacement('blue', emplacementSpec('cannon'), { ...bot.position }, Math.PI);
+  gun.ammo = 10;
+  gun.gunnerId = bot.id;
+  bot.suppressedUntil = game.world.serverTime + 2;
+
+  // The trigger the seat fires with, not the AI's own courtesy check.
+  game.fireEmplacement(bot.id);
+  assert.equal(gun.ammo, 10, 'no round leaves the seat under a near miss');
+
+  bot.suppressedUntil = -1;
+  game.fireEmplacement(bot.id);
+  assert.equal(gun.ammo, 9, 'and the round goes once the sight picture is back');
+
+  assert.match(GAME, /player instanceof ServerBot && player\.holdsFire\(now\)/,
+    'the rule is enforced where the round is issued');
+});
+
 test('a stuck server bot takes the lowest rim out of a pit', () => {
   const game = serverGame();
   const bot = game.players.get(game.addBot('blue', 'Digger'));
@@ -127,7 +148,7 @@ test('the server mirror is wired, not just present', () => {
     'a shell gun with nothing in sight reads the field');
   assert.match(SOURCE, /const aim = this\.leadGunAim\(seat, raw, bears \? enemy : null, ctx\);/,
     'and leads what it shoots');
-  assert.match(SOURCE, /if \(t < this\.suppressedUntil\) return;\n\s*guns\.fire\(this, aim\);/,
+  assert.match(SOURCE, /if \(this\.holdsFire\(t\)\) return;\n\s*guns\.fire\(this, aim\);/,
     'an inbound round holds the trigger without giving up the seat');
   assert.match(SOURCE, /const wing = flankWaypoint\(this\.position, anchor, this\.flankSide\);/,
     'the flank is the shared wing curve the offline crew runs');
