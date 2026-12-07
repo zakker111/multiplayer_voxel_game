@@ -17,6 +17,8 @@ function localMatch(overrides = {}) {
   Object.assign(game, {
     gameMode: 'dev',
     devMode: true,
+    roundPhase: 'live',
+    isSpectating: false,
     equipment: 'rifle',
     benchOpen: true,
     benchMenuOpen: false,
@@ -125,6 +127,65 @@ test('Dev Mode sells shell packs and loads them beside a cannon', () => {
   assert.equal(game.workshops.blue.stock, stock - SHELL_PACK_COST);
 });
 
+test('Dev Mode loads a mortar pack whole, up to its 18-bomb belt', () => {
+  const game = localMatch();
+  const mortar = {
+    id: 'mortar1', kind: 'mortar', team: 'blue', wreck: false,
+    position: { x: 2, y: 8.5, z: 0 }, ammo: 6,
+  };
+  game.localEmplacements.push(mortar);
+  game.emplacedSnapshots.set('mortar1', mortar);
+
+  game.shellPacks = 1;
+  game.loadShellPack();
+  assert.equal(mortar.ammo, 9, 'a carried pack loads three mortar bombs');
+  assert.equal(game.shellPacks, 0, 'and is spent');
+
+  mortar.ammo = 15;
+  game.shellPacks = 1;
+  game.loadShellPack();
+  assert.equal(mortar.ammo, 18, 'the whole pack fits exactly at the 18-bomb cap');
+  assert.equal(game.shellPacks, 0);
+
+  mortar.ammo = 16;
+  const stock = game.workshops.blue.stock;
+  game.shellPacks = 1;
+  game.loadShellPack();
+  assert.equal(mortar.ammo, 16, 'a pack that would overflow the belt is refused');
+  assert.equal(game.shellPacks, 1, 'the carried pack is kept');
+  assert.equal(game.workshops.blue.stock, stock, 'nothing is charged');
+  assert.match(game.message, /No room for a full pack — 16\/18 rounds/);
+
+  mortar.ammo = 18;
+  game.loadShellPack();
+  assert.equal(mortar.ammo, 18, 'a full belt takes no more bombs');
+  assert.equal(game.shellPacks, 1, 'no pack is spent on a full gun');
+  assert.match(game.message, /already full/);
+});
+
+test('Dev Mode refuses an enemy or wrecked shell gun', () => {
+  const game = localMatch();
+  const enemy = {
+    id: 'enemy-gun', kind: 'mortar', team: 'red', wreck: false,
+    position: { x: 2, y: 8.5, z: 0 }, ammo: 0,
+  };
+  const wrecked = {
+    id: 'wrecked-gun', kind: 'cannon', team: 'blue', wreck: true,
+    position: { x: 3, y: 8.5, z: 0 }, ammo: 0,
+  };
+  game.localEmplacements.push(enemy, wrecked);
+  game.emplacedSnapshots.set(enemy.id, enemy);
+  game.emplacedSnapshots.set(wrecked.id, wrecked);
+  game.shellPacks = 2;
+  const stock = game.workshops.blue.stock;
+
+  game.loadShellPack();
+  assert.equal(enemy.ammo, 0, 'an enemy gun is not loaded');
+  assert.equal(wrecked.ammo, 0, 'a wrecked gun is not loaded');
+  assert.equal(game.shellPacks, 2, 'no carried pack is spent');
+  assert.equal(game.workshops.blue.stock, stock, 'nothing is charged');
+});
+
 test('Dev Mode keeps a pouch per gun, like the server carried ammo', () => {
   const game = localMatch();
   game.refillLocalPouch();
@@ -156,6 +217,44 @@ test('Dev Mode keeps a pouch per gun, like the server carried ammo', () => {
   assert.equal(game.ammoReserve, 160, 'the SMG reload spends the SMG pouch');
   game.changeEquipment('rifle');
   assert.equal(game.ammoReserve, 40, 'and leaves the rifle pouch as it was');
+});
+
+test('Dev Mode refuses ammo buys and shell loads while dead or between rounds', () => {
+  const states = [
+    { roundPhase: 'intermission', isDead: false, isSpectating: false, message: /Cannot buy ammo right now/ },
+    { roundPhase: 'live', isDead: true, isSpectating: false, message: /Cannot buy ammo right now/ },
+    { roundPhase: 'live', isDead: false, isSpectating: true, message: /Cannot buy ammo right now/ },
+  ];
+  for (const state of states) {
+    const game = localMatch({
+      roundPhase: state.roundPhase,
+      player: { position: { x: 0, y: 8.5, z: 0, distanceTo: () => 0 }, isDead: state.isDead },
+      isSpectating: state.isSpectating,
+    });
+    const cannon = {
+      id: 'gun1', kind: 'cannon', team: 'blue', wreck: false,
+      position: { x: 2, y: 8.5, z: 0 }, ammo: 0,
+    };
+    game.localEmplacements.push(cannon);
+    game.emplacedSnapshots.set('gun1', cannon);
+    game.shellPacks = 1;
+    const stock = game.workshops.blue.stock;
+
+    game.buyAmmo();
+    assert.match(game.message, state.message);
+    assert.equal(game.ammoReserve, 0, 'no magazine reaches the pouch');
+    assert.equal(game.workshops.blue.stock, stock, 'a refused magazine charges nothing');
+
+    game.buyShellPack();
+    assert.match(game.message, /Cannot buy a shell pack right now/);
+    assert.equal(game.shellPacks, 1, 'no shell pack is stockpiled');
+    assert.equal(game.workshops.blue.stock, stock, 'a refused shell pack charges nothing');
+
+    game.loadShellPack();
+    assert.match(game.message, /Cannot load shells right now/);
+    assert.equal(cannon.ammo, 0, 'a carried pack is not loaded between lives');
+    assert.equal(game.shellPacks, 1, 'the carried pack is kept for the next life');
+  }
 });
 
 test('a Bot Match keeps unlimited practice ammo and no bench ammo rows', () => {

@@ -921,18 +921,22 @@ function App() {
   const canBuyShellPack = ammoEconomy
     && gameState.shellPacks < SHELL_PACK_LIMIT
     && gameState.workshopStock >= SHELL_PACK_COST;
-  // Every carried block can be banked, so the prompt counts the whole stack
-  // (online `gameState.inventory` already includes the mined blocks). A deposit
-  // banks only what fits: with less room than carried, part of the stack moves.
+  // The inventory readout is everything carried, but only mined natural blocks
+  // can be banked: the free spawn/respawn stack is a build grant, so dying and
+  // depositing it cannot refill team stock without mining.
   const carriedBlocks = gameState.inventory;
+  const bankableBlocks = gameState.depositable;
   const depositAmount = Math.min(
-    carriedBlocks,
+    bankableBlocks,
     Math.max(0, gameState.workshopCapacity - gameState.workshopStock),
   );
-  const depositCount = depositAmount < carriedBlocks
-    ? `${depositAmount} of ${carriedBlocks}`
+  const depositCount = depositAmount < bankableBlocks
+    ? `${depositAmount} of ${bankableBlocks}`
     : `${depositAmount}`;
-  const depositPlural = depositAmount === carriedBlocks && depositAmount === 1 ? '' : 's';
+  const depositPlural = depositAmount === bankableBlocks && depositAmount === 1 ? '' : 's';
+  // The crate prompt names E only when E would actually move mined blocks.
+  const crateCanAcceptMined = bankableBlocks > 0
+    && (gameState.crateStock ?? 0) < SUPPLY_CRATE_CAPACITY;
   // The HUD slot keys (5/6/7) that already hold a crafted blueprint, so the
   // bench prompt can name the keys that place them, not just the one that
   // opens the bench.
@@ -1857,6 +1861,9 @@ function App() {
                     <div className={carriedBlocks > 0 ? 'font-semibold text-amber-200' : 'text-gray-400'}>
                       Carried blocks: {carriedBlocks}
                     </div>
+                    <div className={bankableBlocks > 0 ? 'text-xs font-semibold text-amber-200' : 'text-xs text-gray-400'}>
+                      Bankable (mined): {bankableBlocks}
+                    </div>
                     <div className="text-xs text-gray-400">
                       HQ trickle +{Math.round(gameState.workshopIncomePerSecond * 60)} blocks/min · no miner needed
                     </div>
@@ -1864,12 +1871,12 @@ function App() {
                       <>
                         <div className={`mt-1 text-xs font-semibold ${gameState.workshopStock >= gameState.workshopCapacity
                           ? 'text-rose-300'
-                          : carriedBlocks > 0 ? 'text-amber-200' : 'text-gray-400'}`}>
+                          : bankableBlocks > 0 ? 'text-amber-200' : 'text-gray-400'}`}>
                           {gameState.workshopStock >= gameState.workshopCapacity
                             ? 'Workshop full — spend team stock before depositing'
-                            : carriedBlocks > 0
+                            : bankableBlocks > 0
                               ? `Press E to deposit ${depositCount} block${depositPlural}`
-                              : 'No blocks to deposit — mine with the pickaxe (4), then press E here'}
+                              : 'No mined blocks — mine natural terrain with the pickaxe (4), then press E here'}
                         </div>
                         <div className="text-xs text-gray-400 mt-1 border-t border-gray-700 pt-1">
                           Press G to build a jeep · {JEEP_COST} blocks (max {JEEP_TEAM_LIMIT} per team)
@@ -1878,7 +1885,7 @@ function App() {
                     ) : (
                       <div className="text-xs text-gray-400 mt-1">
                         Workshop {Math.round(gameState.workshopDistance)}m away · east of base
-                        {carriedBlocks > 0
+                        {bankableBlocks > 0
                           ? gameState.workshopStock >= gameState.workshopCapacity
                             ? ' — workshop full; spend stock before depositing'
                             : ` — carrying ${depositCount} to deposit`
@@ -2085,7 +2092,10 @@ function App() {
 
               {fieldSystems && !gameState.manningEmplacement && gameState.crateNearby && (
                 <div className="absolute bottom-40 left-1/2 -translate-x-1/2 z-20 bg-gray-900/90 border border-amber-500/50 rounded-xl px-4 py-2 text-sm text-white text-center">
-                  SUPPLY CRATE · {gameState.crateStock ?? 0}/{SUPPLY_CRATE_CAPACITY} blocks · Press E to deposit mined blocks · G to take {SUPPLY_CRATE_DRAW}
+                  SUPPLY CRATE · {gameState.crateStock ?? 0}/{SUPPLY_CRATE_CAPACITY} blocks
+                  {crateCanAcceptMined ? ' · Press E to deposit mined blocks' : ''}
+                  {gameState.crateStock === SUPPLY_CRATE_CAPACITY ? ' · crate full' : ''}
+                  {' · G to take '}{SUPPLY_CRATE_DRAW}
                 </div>
               )}
 
@@ -2118,7 +2128,7 @@ function App() {
                   pays the team, called out like the jeep and gun prompts. */}
               {fieldSystems && !gameState.isDead && !gameState.isSpectating && !gameState.jeepDriving
                 && gameState.workshopDistance !== null && gameState.workshopDistance <= WORKSHOP_REACH
-                && carriedBlocks > 0 && (
+                && bankableBlocks > 0 && (
                 <div className="absolute bottom-[19rem] left-1/2 -translate-x-1/2 z-20 bg-gray-900/95 border border-amber-400/70 rounded-xl px-4 py-2 text-sm text-white text-center shadow-lg">
                   🏭 WORKSHOP · {gameState.workshopStock >= gameState.workshopCapacity
                     ? 'Workshop full — spend team stock before depositing'

@@ -1964,23 +1964,15 @@ export class ServerGame {
     if (!player || player.isDead || player.isSpectating || !isTeam(team) || player.team !== team) return;
     const position = this.getWorkshops()[team].position;
     if (Math.hypot(player.position.x - position.x, player.position.y - position.y, player.position.z - position.z) > WORKSHOP_REACH) return;
-    // Every carried block can be banked: mined natural blocks first (they have
-    // no other use), then the free spawn/respawn stack, so "deposit" never
-    // leaves blocks the host cannot turn into team stock.
+    // Only natural terrain mined this life can be banked. The free spawn/respawn
+    // stack stays a build grant, otherwise a player could die, respawn and
+    // deposit it forever to fill team stock without mining a block. Recovered
+    // build blocks also return to that free stack, never to this tally.
     const mined = this.depositableBlocks.get(playerId) ?? 0;
-    const free = this.inventories.get(playerId) ?? 0;
-    const amount = Math.min(mined + free, WORKSHOP_CAPACITY - this.workshopStock[team]);
+    const amount = Math.min(mined, WORKSHOP_CAPACITY - this.workshopStock[team]);
     if (amount <= 0) return;
-    const fromMined = Math.min(mined, amount);
-    const fromFree = amount - fromMined;
-    if (fromMined > 0) {
-      this.depositableBlocks.set(playerId, mined - fromMined);
-      this.sendToPlayer(playerId, { type: 'resourcesUpdated', depositable: mined - fromMined });
-    }
-    if (fromFree > 0) {
-      this.inventories.set(playerId, free - fromFree);
-      this.sendToPlayer(playerId, { type: 'inventoryUpdated', inventory: free - fromFree });
-    }
+    this.depositableBlocks.set(playerId, mined - amount);
+    this.sendToPlayer(playerId, { type: 'resourcesUpdated', depositable: mined - amount });
     this.workshopStock[team] += amount;
     this.broadcastWorkshops();
   }
@@ -4361,8 +4353,6 @@ export class ServerGame {
     if (distance > 6 || distance < 0.01) return;
     const hit = this.world.raycast(eye, { x: dx / distance, y: dy / distance, z: dz / distance }, distance + 0.9);
     if (!hit || hit.voxelPos.x !== x || hit.voxelPos.y !== y || hit.voxelPos.z !== z) return;
-    const original = this.world.getVoxel(x, y, z);
-    if (!original) return;
 
     const now = Date.now() / 1000;
     const toolData = TOOLS[tool];
@@ -4372,10 +4362,15 @@ export class ServerGame {
     
     this.lastToolTime.set(playerId, now);
 
+    const original = this.world.getVoxel(x, y, z);
+    if (!original) return;
     const destroyed = this.world.damageVoxel(x, y, z, toolData.damage);
     
     if (destroyed) {
       if (toolData.harvests) {
+        // Only natural terrain is bankable. A recovered build block goes back
+        // to the free build stack: banking one placed from that stack would
+        // turn a free respawn grant into team stock without any mining.
         if (original.type === VOXEL_BUILT) {
           const inventory = (this.inventories.get(playerId) ?? 0) + 1;
           this.inventories.set(playerId, inventory);

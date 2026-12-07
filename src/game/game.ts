@@ -3510,10 +3510,10 @@ export class Game {
       return;
     }
     if (action === 'deposit') {
-      const amount = Math.min(this.inventory, SUPPLY_CRATE_CAPACITY - crate.stock);
+      const amount = Math.min(this.depositable, SUPPLY_CRATE_CAPACITY - crate.stock);
       if (amount <= 0) { this.showMessage(crate.stock >= SUPPLY_CRATE_CAPACITY ? 'The crate is full' : 'Mine blocks to fill the crate'); return; }
       crate.stock += amount;
-      this.inventory -= amount;
+      this.depositable -= amount;
       this.showMessage(`📦 Stored ${amount} blocks · crate ${crate.stock}/${SUPPLY_CRATE_CAPACITY}`);
     } else {
       if (crate.stock <= 0) { this.showMessage('The crate is empty'); return; }
@@ -3901,15 +3901,22 @@ export class Game {
     return 0;
   }
 
-  /** E at the workshop offline: carry mined blocks into team stock, as online. */
+  /** E at the workshop offline: carry mined natural blocks into team stock, as
+   *  online. The free spawn/respawn stack is a build grant and cannot be banked,
+   *  so a respawn cannot refill the workshop without mining. */
   private depositToLocalWorkshop(): void {
     if (!this.workshops) return;
     const workshop = this.workshops[this.playerTeam];
-    const moved = Math.min(this.inventory, Math.max(0, workshop.capacity - workshop.stock));
-    if (moved <= 0) { this.showMessage('🏭 Workshop is full'); return; }
-    this.inventory -= moved;
+    const moved = Math.min(this.depositable, Math.max(0, workshop.capacity - workshop.stock));
+    if (moved <= 0) {
+      this.showMessage(this.depositable > 0
+        ? '🏭 Workshop is full'
+        : 'No mined blocks to bank — the free spawn stack is for building');
+      return;
+    }
+    this.depositable -= moved;
     workshop.stock += moved;
-    this.showMessage(`🏭 Deposited ${moved} blocks · team stock ${workshop.stock}/${workshop.capacity}`);
+    this.showMessage(`🏭 Deposited ${moved} block${moved === 1 ? '' : 's'} · team stock ${workshop.stock}/${workshop.capacity}`);
   }
 
   private getSafeSpawnPos(team: Team): THREE.Vector3 {
@@ -5792,6 +5799,8 @@ export class Game {
     // never reaches this method, so no mode check is needed here.
     this.localPlayerId = this.localPlayerId ?? 'local-player';
     this.startLocalWorkshops();
+    // A local match starts with no mined stock bankable; the free stack is separate.
+    this.depositable = 0;
     // Dev Mode hands out the dev server's starting inventory; the standard bot
     // match keeps the game's default. Online play takes its inventory from the
     // server (`init.inventory` / `inventoryUpdated`), never from here.
@@ -6285,6 +6294,10 @@ export class Game {
    *  at the shared pouch limit. A Bot Match has no pouch to fill. */
   private buyLocalAmmo(): void {
     if (!this.devMode) return;
+    if (this.player.isDead || this.isSpectating || this.roundPhase !== 'live') {
+      this.showBenchMessage('Cannot buy ammo right now');
+      return;
+    }
     const stats = gunStats(this.equipment);
     // Tools have no stats, so there is no magazine to sell.
     if (!stats) { this.showBenchMessage('Equip a rifle or SMG to buy ammo'); return; }
@@ -6320,6 +6333,10 @@ export class Game {
   /** Dev Mode's bench shell pack: the shared cost and carry limit. */
   private buyLocalShellPack(): void {
     if (!this.devMode) return;
+    if (this.player.isDead || this.isSpectating || this.roundPhase !== 'live') {
+      this.showBenchMessage('Cannot buy a shell pack right now');
+      return;
+    }
     if (this.shellPacks >= SHELL_PACK_LIMIT) {
       this.showBenchMessage(`Already carrying ${SHELL_PACK_LIMIT} shell packs`);
       return;
@@ -6367,6 +6384,10 @@ export class Game {
    *  nothing, a carried pack first, otherwise bought from the team shop here. */
   private loadLocalShellPack(gun: EmplacementSnapshot): void {
     if (!this.devMode) return;
+    if (this.player.isDead || this.isSpectating || this.roundPhase !== 'live') {
+      this.showMessage('Cannot load shells right now');
+      return;
+    }
     // shellPackCandidate already checked team, wreck and reach.
     const target = this.localEmplacements.find((entry) => entry.id === gun.id);
     if (!target) return;
@@ -7823,13 +7844,18 @@ export class Game {
         // took — but anything it was holding up has lost its support and falls,
         // with debris, exactly as the server collapses it.
         this.debrisMode = 'none';
+        const original = this.world.getVoxel(hit.voxelPos.x, hit.voxelPos.y, hit.voxelPos.z);
         const result = this.world.damageVoxel(
           hit.voxelPos.x, hit.voxelPos.y, hit.voxelPos.z, 3, false,
         );
         this.debrisMode = 'fall';
         if (result.destroyed) {
           this.world.collapseDisconnected(hit.voxelPos.x, hit.voxelPos.y, hit.voxelPos.z);
-          this.inventory++;
+          // Only natural terrain is bankable offline. A recovered build block
+          // returns to the free stack, so placing and recovering one cannot
+          // turn a respawn grant into team stock without mining.
+          if (original?.type === VOXEL_BUILT) this.inventory++;
+          else this.depositable++;
           this.sounds.pickaxeHit();
         }
       }
@@ -8054,7 +8080,7 @@ export class Game {
   }
 
   private tryBuild(): void {
-    if (this.inventory + (this.gameMode === 'online' ? this.depositable : 0) <= 0) {
+    if (this.inventory + this.depositable <= 0) {
       this.buildHint('You have no blocks — mine some first (4)');
       return;
     }
@@ -8085,7 +8111,9 @@ export class Game {
     }
     if (!this.world.isSolid(px, py, pz) && this.canPlaceBlock(px, py, pz)) {
       this.world.setVoxel(px, py, pz, VOXEL_BUILT, VOXEL_MAX_DURABILITY);
-      this.inventory--;
+      // Spend the free build stack first, then bankable mined stock.
+      if (this.inventory > 0) this.inventory--;
+      else this.depositable--;
       this.sounds.buildPlace();
 
       // Add instant visual feedback - flash the placed block
@@ -8395,6 +8423,7 @@ export class Game {
     // the same number it started with.
     if (this.gameMode !== 'online') {
       this.inventory = this.devMode ? DEV_MODE_PLAYER_BLOCKS : STARTING_BUILD_BLOCKS;
+      this.depositable = 0;
     }
     this.player.carryingFlag = false;
     this.isReloadAnimating = false;
@@ -10738,11 +10767,10 @@ export class Game {
         hp: this.player.hp,
         maxHp: this.player.maxHp,
         equipment: this.equipment,
-        inventory: this.inventory + (this.gameMode === 'online' ? this.depositable : 0),
-        // Offline the deposit key banks the whole carried stack, so the HUD
-        // count has to read the inventory; online it is the server's mined-only
-        // tally, which excludes free respawn blocks.
-        depositable: this.gameMode === 'online' ? this.depositable : this.inventory,
+        inventory: this.inventory + this.depositable,
+        // Bankable stock is natural terrain this life actually mined. The free
+        // spawn/respawn stack is for building and never counts for a deposit.
+        depositable: this.depositable,
         workshopStock: this.workshops?.[this.playerTeam].stock ?? 0,
         workshopCapacity: this.workshops?.[this.playerTeam].capacity ?? 0,
         workshopIncomePerSecond: this.serverWorkshopIncome ?? WORKSHOP_TRICKLE_PER_SECOND,
@@ -10794,7 +10822,7 @@ export class Game {
         // for as long as a message was on screen.
         message: this.messageTimer > 0 ? this.message : '',
         buildMode: false,  // Always false with instant placement
-        buildValid: this.inventory + (this.gameMode === 'online' ? this.depositable : 0) > 0,
+        buildValid: this.inventory + this.depositable > 0,
         blueKills: this.blueKills,
         redKills: this.redKills,
         blueCaptures: this.blueCaptures,

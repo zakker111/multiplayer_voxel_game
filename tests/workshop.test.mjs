@@ -86,25 +86,32 @@ test('team workshops enforce proximity, protection, capacity and lifecycle', () 
   assert.equal(game.workshopStock.blue, WORKSHOP_START_STOCK);
   assert.equal(game.depositableBlocks.get(blue), 1);
 
-  // Every carried block is bankable now: the mined block plus the 21 free
-  // spawn/respawn blocks the player joined with.
+  // Only freshly mined natural blocks are bankable. The 21-block free
+  // spawn/respawn stack (including the recovered build) stays behind, so a
+  // respawn cannot refill team stock without mining.
   game.handleMessage(blue, { type: 'depositWorkshop', team: 'blue' });
-  assert.equal(game.workshopStock.blue, WORKSHOP_START_STOCK + 22);
+  assert.equal(game.workshopStock.blue, WORKSHOP_START_STOCK + 1);
   assert.equal(game.workshopStock.red, WORKSHOP_START_STOCK);
-  assert.equal(game.depositableBlocks.get(blue), 0, 'mined blocks leave first');
-  assert.equal(game.inventories.get(blue), 0, 'the free stack follows them in');
-  assert.equal(redFrames.filter(frame => frame.type === 'workshopsUpdated').at(-1).workshops.blue.stock, WORKSHOP_START_STOCK + 22);
+  assert.equal(game.depositableBlocks.get(blue), 0);
+  assert.equal(game.inventories.get(blue), 21, 'the free stack is not deposited');
+  assert.equal(redFrames.filter(frame => frame.type === 'workshopsUpdated').at(-1).workshops.blue.stock, WORKSHOP_START_STOCK + 1);
   const late = [];
   game.addPlayer(connection(late));
-  assert.equal(late[0].workshops.blue.stock, WORKSHOP_START_STOCK + 22);
+  assert.equal(late[0].workshops.blue.stock, WORKSHOP_START_STOCK + 1);
+
+  // Depositing again with a full free stack and no mined stock is a no-op:
+  // die, respawn, deposit cannot fill the workshop without mining.
+  game.handleMessage(blue, { type: 'depositWorkshop', team: 'blue' });
+  assert.equal(game.workshopStock.blue, WORKSHOP_START_STOCK + 1);
+  assert.equal(game.inventories.get(blue), 21);
 
   game.depositableBlocks.set(red, 4);
   r.position = { ...game.getWorkshops().red.position };
   game.workshopStock.red = WORKSHOP_CAPACITY - 1;
   game.handleMessage(red, { type: 'depositWorkshop', team: 'red' });
   assert.equal(game.workshopStock.red, WORKSHOP_CAPACITY);
-  assert.equal(game.depositableBlocks.get(red), 3, 'only one block fitted; mined goes first');
-  assert.equal(game.inventories.get(red), 20, 'the free stack is untouched while mined blocks remain');
+  assert.equal(game.depositableBlocks.get(red), 3, 'only one mined block fitted');
+  assert.equal(game.inventories.get(red), 20, 'the free stack is never deposited');
 
   // Building spends free blocks first; only then does it consume mined stock.
   game.inventories.set(blue, 0);
@@ -119,6 +126,10 @@ test('team workshops enforce proximity, protection, capacity and lifecycle', () 
   b.isDead = true;
   game.handleMessage(blue, { type: 'requestRespawn' });
   assert.equal(game.depositableBlocks.get(blue), 0);
+  assert.equal(game.inventories.get(blue), 20);
+  b.position = { ...site };
+  game.handleMessage(blue, { type: 'depositWorkshop', team: 'blue' });
+  assert.equal(game.workshopStock.blue, WORKSHOP_START_STOCK + 1, 'a respawned free stack cannot be deposited');
   assert.equal(game.inventories.get(blue), 20);
   game.depositableBlocks.set(blue, 3);
   b.isDead = true;

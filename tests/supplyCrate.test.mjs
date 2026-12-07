@@ -44,6 +44,22 @@ test('mined blocks can be deposited into a forward crate', () => {
     'other teammates see the new stock');
 });
 
+test('the free spawn stack cannot be deposited into a crate', () => {
+  const game = new ServerGame();
+  const { id, player, frames } = join(game);
+  const crate = crateAtPlayer(game, player);
+  const freeStack = game.inventories.get(id);
+  const mined = game.depositableBlocks.get(id);
+  frames.length = 0;
+
+  game.useSupplyCrate(id, crate.id, 'deposit');
+
+  assert.equal(crate.stock, 0, 'the crate gains nothing from the free stack');
+  assert.equal(game.inventories.get(id), freeStack, 'the free build stack stays with the player');
+  assert.equal(game.depositableBlocks.get(id), mined, 'the mined tally is unchanged');
+  assert.match(frames.find((f) => f.type === 'emplacementMessage')?.message ?? '', /Mine blocks/);
+});
+
 test('a crate stops at its capacity and leaves the rest carried', () => {
   const game = new ServerGame();
   const { id, player, frames } = join(game);
