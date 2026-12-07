@@ -238,6 +238,8 @@ test('a latency probe before SSE init is dropped, not queued', () => {
   };
 
   const client = new NetworkClient('ws://127.0.0.1:9', 'blue', 'Tester');
+  let pong = null;
+  client.onMessage('pong', (message) => { pong = message; });
   client.connectSSE();
   const stream = FakeEventSource.instance;
   stream.onopen();
@@ -253,6 +255,9 @@ test('a latency probe before SSE init is dropped, not queued', () => {
   assert.equal(pings.length, 1, 'the pre-init probe was not flushed with the join');
   assert.equal(pings[0].message.t, 222);
   assert.equal(pings[0].token, 'tok-1');
+
+  stream.onmessage({ data: JSON.stringify({ type: 'pong', t: 222 }) });
+  assert.deepEqual(pong, { type: 'pong', t: 222 }, 'the pong arrives through the SSE onmessage path');
 
   client.disconnect();
 });
