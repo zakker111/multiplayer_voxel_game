@@ -68,6 +68,64 @@ test('bot frags are the full-speed high arc, and the human throw is solved onto 
   assert.match(types, /GRENADE_BOT_MAX_RANGE = 30/, 'the band still reaches the longer throw');
 });
 
+// A bot used to lob straight into the cliff it was standing against: the frag
+// dropped at its own feet and only the team-immunity rule kept it harmless. The
+// throw is now traced before it leaves the hand.
+test('a bot traces its lob and skips or repositions one its own cover would swallow', () => {
+  const game = read('src/game/game.ts');
+  const throwBot = methodBody(game, 'private throwBotGrenade(');
+  assert.match(throwBot, /grenadeThrowClears\(origin, solved, bot\.team, this\.world, this\.shellObstacles\(\)\)/,
+    'the throw is traced against the real ground and the hardware the stepper stops on');
+  assert.ok(throwBot.indexOf('ballisticVelocity(') < throwBot.indexOf('grenadeThrowClears('),
+    'the traced velocity is the solved throw, so the check cannot pass an arc the bot does not throw');
+  assert.match(throwBot, /if \(!grenadeThrowClears\([\s\S]{0,80}?\)\) return false;/,
+    'a refused throw never spawns a round');
+
+  const aims = methodBody(game, 'private findBotGrenadeAims(');
+  assert.match(aims, /aims\.sort\(\(a, b\) => a\.distance - b\.distance\)/,
+    'bodies are ranked nearest first');
+  assert.match(game, /const BOT_GRENADE_AIM_CANDIDATES = 4/,
+    'one lob considers a few bodies, not the whole field');
+  assert.match(game,
+    /for \(const aim of this\.findBotGrenadeAims\(bot\)\) \{\s*if \(!this\.throwBotGrenade\(bot, aim\)\) continue;/,
+    'a blocked throw repositions onto the next body');
+  const spend = game.slice(game.indexOf('for (const aim of this.findBotGrenadeAims(bot))'));
+  assert.match(spend.slice(0, 400), /bot\.grenades -= 1;[\s\S]{0,120}?GRENADE_BOT_COOLDOWN_SECONDS/,
+    'only the throw that goes spends a frag and the cooldown');
+  assert.doesNotMatch(spend.slice(0, 200), /bot\.grenades -= 1;\s*bot\.grenadeCooldown = [\s\S]{0,40}?continue;/,
+    'a refused throw is not paid for');
+
+  const grenades = read('src/game/localGrenades.ts');
+  assert.match(grenades, /export function grenadeThrowClears\(/,
+    'the trace lives with the grenade flight code, testable headlessly');
+  assert.match(grenades, /maxTime: clearance \/ flatSpeed \+ 0\.1/,
+    'it only flies the throw as far as the clearance: horizontal speed is constant');
+  assert.match(grenades, /stopAt: \(point\) => shellStopsAt\(point, team, obstacles\)/,
+    'using the same obstacle test the stepper uses');
+  assert.match(read('src/shared/types.ts'), /GRENADE_BOT_MIN_THROW_CLEARANCE = 7/,
+    'the clearance is one blast radius, where a burst is a frag at the thrower’s feet');
+});
+
+// A team that files down the centre line meets the other team's line and parks
+// there: five minutes of Dev Mode produced 143 kills and not one flag touch.
+// Lanes now fan out, a flanker takes a wide one, and a jeep errand ends at the
+// stand instead of 75 m short of it.
+test('offline bots fan out to the flag and the jeep delivers them to it', () => {
+  const game = read('src/game/game.ts');
+  assert.match(game, /const BOT_JEEP_ARRIVE_RADIUS = 45/,
+    'an errand ends inside the base, not 75 m short and not so close the jeep dies first');
+  const mission = methodBody(game, 'private updateBotJeepMission(');
+  assert.match(mission, /const lane = bot\.team === 'blue' \? 14 : -14/,
+    'and it drives a lane beside the stand, clear of the opposing errand');
+
+  const spawn = methodBody(game, 'private spawnTeamBots(');
+  assert.match(spawn, /role === 'flanker'[\s\S]{0,80}?44 \+ Math\.random\(\) \* 8/,
+    'a flanker takes a wide lane around the midfield');
+  assert.match(spawn, /\(\(i % 5\) - 2\) \* 13/, 'attackers fan out across a lane band');
+  assert.match(game, /bot\.role === 'flanker'[\s\S]{0,120}?40 \+ Math\.random\(\) \* 12/,
+    'a stuck flanker keeps its wide lane instead of collapsing to the centre');
+});
+
 test('offline bots run the server\u2019s mining logistics and forward crates', () => {
   const game = read('src/game/game.ts');
   const nest = methodBody(game, 'private updateBotNest(');
@@ -246,8 +304,9 @@ test('offline kills, deaths and captures reach the scoreboard rows', () => {
     'every damageLocalBot call must name who gets the kill');
   assert.match(nestKill, /bumpLocalStat\(credit\.killer, 'kills'\)/, 'the nest gunner is credited');
   assert.match(nestKill, /bumpLocalStat\(bot\.name, 'deaths'\)/, 'the nest kill counts the death');
-  assert.match(methodBody(game, 'private updateLocalShells('), /killer: 'you'/,
-    'the player\u2019s own artillery is credited to the human');
+  assert.match(methodBody(game, 'private fireLocalShell('),
+    /owner: emplacement\.gunnerId && emplacement\.gunnerId !== this\.localPlayerId/,
+    'the player\u2019s own gun is the human\u2019s row, and a bot\u2019s seat is the bot\u2019s kill');
   assert.match(methodBody(game, 'private fireNestRound('),
     /killer: gunnerIsPlayer \? 'you' : emplacement\.gunnerId/,
     'a manned nest credits its gunner, or the human when they are in the seat');

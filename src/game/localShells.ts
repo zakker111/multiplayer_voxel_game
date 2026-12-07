@@ -19,6 +19,10 @@ const SHELL_MAX_AGE = 8;
 export interface OfflineShell {
   kind: 'cannon' | 'mortar';
   team: 'red' | 'blue';
+  /** Who fired it: the gunner's id, `'you'` for the human. The blast sides are
+   *  the team; this is only who gets the kill, so a bot's gun cannot credit the
+   *  human's row the way the offline artillery once did. */
+  owner: string;
   position: { x: number; y: number; z: number };
   velocity: { x: number; y: number; z: number };
   firedAt: number;
@@ -57,9 +61,10 @@ export interface OfflineBlastTargets<B extends OfflineBotTarget, J extends Offli
 }
 
 export interface OfflineShellHandlers<T extends OfflineShell, B, J, E> {
-  damageBot(bot: B, damage: number): void;
-  damageJeep(jeep: J, damage: number): void;
-  damageBuild(build: E, damage: number): void;
+  /** The shell is passed so the host can credit the gunner it names. */
+  damageBot(shell: T, bot: B, damage: number): void;
+  damageJeep(shell: T, jeep: J, damage: number): void;
+  damageBuild(shell: T, build: E, damage: number): void;
   /** Blast visuals and removal; damage has already been resolved. */
   onExplode(shell: T, impact: Position, radius: number): void;
 }
@@ -147,7 +152,7 @@ function applyOfflineBlast<T extends OfflineShell, B extends OfflineBotTarget, J
     if (bot.isDead || bot.team === shell.team) continue;
     const distance = blastDistance(impact, { x: bot.position.x, y: bot.position.y + 1, z: bot.position.z }, shell.velocity);
     if (distance > radius) continue;
-    handlers.damageBot(bot, splash(distance));
+    handlers.damageBot(shell, bot, splash(distance));
   }
 
   for (const jeep of targets.jeeps) {
@@ -159,16 +164,16 @@ function applyOfflineBlast<T extends OfflineShell, B extends OfflineBotTarget, J
       kind: 'footprint', team: jeep.team, position: jeep.position, footprint: vehicleSpec(jeep.kind),
     });
     if (direct) {
-      handlers.damageJeep(jeep, jeep.hp);
+      handlers.damageJeep(shell, jeep, jeep.hp);
       continue;
     }
     const distance = blastDistance(impact, { x: jeep.position.x, y: jeep.position.y + 1, z: jeep.position.z }, shell.velocity);
     if (distance > radius) continue;
-    handlers.damageJeep(jeep, splash(distance));
+    handlers.damageJeep(shell, jeep, splash(distance));
   }
 
   for (const { build, damage } of blastBuildHits(shell.team, impact, radius, power, targets.builds, shell.velocity)) {
-    handlers.damageBuild(build, damage);
+    handlers.damageBuild(shell, build, damage);
   }
 
   return radius;

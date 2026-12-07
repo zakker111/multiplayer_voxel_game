@@ -43,6 +43,37 @@ test('offline bots build and crew the whole emplacement catalogue', () => {
   assert.match(nest, /EMPLACEMENT_LABELS\[kind\]/, 'the build tag names the kind');
 });
 
+// A mortar that only fires at a body it can see is scenery: its whole point is
+// dropping rounds over cover. The offline gun now has an area-fire fallback, so
+// bots put shells about where the enemy team is, and the round credits the
+// gunner rather than the human.
+test('a shell gun with nothing in sight fires at where the enemy team is', () => {
+  const game = read('src/game/game.ts');
+  const nest = methodBody(game, 'private updateBotNest(');
+  assert.match(nest, /const sighted = this\.findNestTarget\(nest, bot\.team\)/, 'a body it can see still comes first');
+  assert.match(nest, /this\.findNestAreaTarget\(nest, bot\.team\)/, 'with indirect area fire as the fallback');
+  assert.match(nest, /nest\.ammo > keptPack/, 'area fire keeps the last pack for a body that shows itself');
+  assert.match(nest, /sighted \? spec\.fireInterval : Math\.max\(spec\.fireInterval \* 3, BOT_AREA_FIRE_SECONDS\)/,
+    'speculative rounds are slower than sighted ones');
+
+  const area = methodBody(game, 'private findNestAreaTarget(');
+  assert.match(area, /nest\.kind !== 'cannon' && nest\.kind !== 'mortar'/, 'only the shell guns fire blind');
+  assert.match(area, /spec\.minRange\) && flat <= spec\.maxRange/, 'inside the gun’s band');
+  assert.match(area, /\)\.length \* 1000/, 'the biggest knot of bodies is the target');
+  assert.match(area, /team === 'blue' \? this\.redFlag : this\.blueFlag/, 'with the enemy flag stand as the fallback');
+  assert.match(area, /nest\.kind === 'cannon' && !this\.nestLineClear\(origin, point\)/,
+    'a cannon only fires at a point its flat line reaches; a mortar’s arc clears cover');
+  assert.match(methodBody(game, 'private nestLineClear('), /this\.world\.raycast\(/,
+    'and that line is the same terrain ray the sighted path uses');
+
+  assert.match(methodBody(game, 'private fireLocalShell('),
+    /owner: emplacement\.gunnerId && emplacement\.gunnerId !== this\.localPlayerId/,
+    'the gunner rides on the round, and the human’s own seat stays the human’s row');
+  const credit = methodBody(game, 'private updateLocalShells(');
+  assert.match(credit, /team: shell\.team, killer: shell\.owner/, 'a shell kill credits its gunner, not the human');
+  assert.match(credit, /'shell'/, 'and is reported as a shell kill');
+});
+
 test('a bot cannon and mortar fire shells and stay fed', () => {
   const game = read('src/game/game.ts');
   const nest = methodBody(game, 'private updateBotNest(');

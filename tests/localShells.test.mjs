@@ -15,6 +15,7 @@ const flatWorld = { getGroundHeight: () => 0 };
 const flyingShell = (overrides = {}) => ({
   kind: 'cannon',
   team: 'blue',
+  owner: 'you',
   position: { x: 0, y: 8.5, z: 0 },
   velocity: { x: 20, y: 0, z: 0 },
   firedAt: 0,
@@ -64,9 +65,9 @@ test('an offline round damages a directly hit build exactly once, at full power'
       builds: [struck, nearby, friendly],
     },
     {
-      damageBot: (target, damage) => botDamage.push({ id: 'bot', target, damage }),
-      damageJeep: (target, damage) => jeepDamage.push({ id: 'jeep', target, damage }),
-      damageBuild: (target, damage) => buildDamage.push({ id: target.id, damage }),
+      damageBot: (_shell, target, damage) => botDamage.push({ id: 'bot', target, damage }),
+      damageJeep: (_shell, target, damage) => jeepDamage.push({ id: 'jeep', target, damage }),
+      damageBuild: (_shell, target, damage) => buildDamage.push({ id: target.id, damage }),
       onExplode: (_shell, impact, radius) => explosions.push({ impact, radius }),
     },
   );
@@ -109,7 +110,7 @@ test('a direct cannon or mortar hit wrecks a jeep in one round, while splash onl
       { bots: [], jeeps: [direct, splash], builds: [] },
       {
         damageBot: () => {},
-        damageJeep: (target, damage) => jeepDamage.push({ target, damage }),
+        damageJeep: (_shell, target, damage) => jeepDamage.push({ target, damage }),
         damageBuild: () => {},
         onExplode: () => {},
       },
@@ -138,7 +139,7 @@ test('a round that hits the ground near a build damages it once with falloff', (
     {
       damageBot: () => {},
       damageJeep: () => {},
-      damageBuild: (hit, damage) => buildDamage.push({ id: hit.id, damage }),
+      damageBuild: (_shell, hit, damage) => buildDamage.push({ id: hit.id, damage }),
       onExplode: () => {},
     },
   );
@@ -147,4 +148,33 @@ test('a round that hits the ground near a build damages it once with falloff', (
   assert.equal(buildDamage[0].id, 'bystander');
   assert.ok(buildDamage[0].damage < CANNON_BLAST_DAMAGE, 'splash is not a direct hit');
   assert.ok(buildDamage[0].damage > 0);
+});
+
+// Offline artillery used to credit every shell kill to the human, whichever gun
+// fired it. The round now carries its gunner.
+test('a shell carries the gunner that fired it, so a bot\u2019s round is the bot\u2019s kill', () => {
+  const victim = { team: 'blue', position: { x: 8, y: 7, z: 0 }, isDead: false };
+  // A build stops the round in the victim's lap, so the blast is on the body.
+  const blocker = {
+    kind: 'footprint', team: 'blue', position: { x: 10, y: 7, z: 0 },
+    footprint: { halfWidth: 1.2, halfLength: 1.6, height: 1.5 },
+  };
+  const seen = [];
+  stepOfflineShells(
+    [flyingShell({ team: 'red', owner: 'bot7' })],
+    1,
+    flatWorld,
+    [blocker],
+    0,
+    { bots: [victim], jeeps: [], builds: [] },
+    {
+      damageBot: (shell, bot, damage) => seen.push({ owner: shell.owner, team: shell.team, bot, damage }),
+      damageJeep: () => {},
+      damageBuild: () => {},
+      onExplode: () => {},
+    },
+  );
+  assert.equal(seen.length, 1, 'the enemy body in the blast is hit');
+  assert.equal(seen[0].owner, 'bot7', 'the gunner travels with the round');
+  assert.equal(seen[0].team, 'red', 'and the round’s side decides who is spared');
 });

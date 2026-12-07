@@ -5,14 +5,14 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const {
-  stepOfflineGrenades, botMayThrowGrenade, GRENADE_BOUNCE_SOUND_MIN_SPEED,
+  stepOfflineGrenades, botMayThrowGrenade, grenadeThrowClears, GRENADE_BOUNCE_SOUND_MIN_SPEED,
 } = require('../dist/tests/localGrenades.cjs');
 const {
   GRENADE_BLAST_DAMAGE, GRENADE_BLAST_RADIUS, GRENADE_CRATER_POWER,
   GRENADE_LANDING_FUSE_SECONDS, GRENADE_FUSE_BACKSTOP_SECONDS,
   GRENADE_PER_LIFE, CANNON_BLAST_DAMAGE, grenadesForMode,
   GRENADE_BOT_MIN_RANGE, GRENADE_BOT_MAX_RANGE,
-  GRENADE_THROW_SPEED, GRENADE_GRAVITY,
+  GRENADE_THROW_SPEED, GRENADE_GRAVITY, GRENADE_BOT_MIN_THROW_CLEARANCE,
 } = require('../dist/tests/sharedTypes.cjs');
 const {
   ballisticVelocity, lobVelocity, grenadeThrowFlightSeconds,
@@ -258,6 +258,52 @@ test('a bot lob is the full-speed high arc, and its burst cooks off on the targe
     assert.equal(hits.length, 1, 'the body in the blast takes the hit');
     assert.ok(hits[0].damage > 0, 'with real damage');
   }
+});
+
+// A bot throw was sometimes dropped at the thrower's own feet: the frag started
+// against a cliff face and its first step was already inside the rock, and only
+// the team-immunity rule kept the burst harmless. The throw is traced before it
+// leaves the hand, with the ground test the stepper itself uses.
+test('a lob that comes down on cover beside the thrower is refused, and the trace agrees with its burst', () => {
+  const origin = { x: 0, y: 1.5, z: 0 };
+  const cliff = { getGroundHeight: (x) => (x > 0.2 ? 4.5 : 0) };
+  const buried = { getGroundHeight: (x, z) => (Math.hypot(x, z) < 1.2 ? 2 : 0) };
+  const open = { getGroundHeight: () => 0 };
+  const step = { getGroundHeight: (x) => (x > 0.2 ? 1 : 0) };
+  const lob = (world, range) => ballisticVelocity(
+    origin, { x: range, y: world.getGroundHeight(range, 0) + 0.35, z: 0 },
+    GRENADE_THROW_SPEED, GRENADE_GRAVITY, 'high',
+  );
+
+  const blocked = lob(cliff, 12);
+  assert.ok(blocked, 'the cliff throw still solves');
+  assert.equal(grenadeThrowClears(origin, blocked, 'red', cliff, noObstacles), false,
+    'a lob whose first step is inside the cliff face is not a throw');
+
+  // The trace is not a guess: the stepper drops that exact throw inside the
+  // clearance, which is the frag-on-its-own-feet case being refused.
+  const live = [grenade({ team: 'red', owner: 'bot', position: { ...origin }, velocity: { ...blocked } })];
+  const { hits, handlers } = recorder();
+  let time = 0;
+  while (live.length && time < 3) {
+    time += 1 / 60;
+    stepOfflineGrenades(live, 1 / 60, cliff, noObstacles, time,
+      { bots: [], jeeps: [], builds: [], player: null, playerTeam: 'red' }, handlers);
+  }
+  assert.equal(hits.explosions.length, 1, 'the refused throw would have burst');
+  const burst = hits.explosions[0].impact;
+  const feet = Math.hypot(burst.x - origin.x, burst.z - origin.z);
+  assert.ok(feet < GRENADE_BOT_MIN_THROW_CLEARANCE,
+    `it bursts ${feet.toFixed(1)} m from the thrower, inside the ${GRENADE_BOT_MIN_THROW_CLEARANCE} m clearance`);
+
+  assert.equal(grenadeThrowClears(origin, lob(buried, 12), 'red', buried, noObstacles), false,
+    'a throw from a column taller than the bot\u2019s feet starts in the ground');
+  assert.equal(grenadeThrowClears(origin, lob(open, 12), 'red', open, noObstacles), true,
+    'flat ground clears');
+  assert.equal(grenadeThrowClears(origin, lob(open, GRENADE_BOT_MAX_RANGE), 'red', open, noObstacles), true,
+    'and so does the far end of the band');
+  assert.equal(grenadeThrowClears(origin, lob(step, 12), 'red', step, noObstacles), true,
+    'a one-block step is not cover: the arc rides over it');
 });
 
 test('the bot grenade band reaches what the full-speed lob can place', () => {

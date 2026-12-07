@@ -35,6 +35,12 @@ function harness(overrides = {}) {
     grenadeCooldown: 0,
     localGrenades: [],
     localGrenadeSeq: 0,
+    // The obstacle list a throw is traced against: an empty battlefield.
+    bots: [],
+    jeeps: new Map(),
+    localJeeps: [],
+    remotePlayers: new Map(),
+    emplacedSnapshots: new Map(),
     grenadeGeometry: null,
     grenadeMaterial: null,
     scene: { add() {}, remove: (mesh) => removed.push(mesh) },
@@ -201,13 +207,13 @@ test('bots lob at a covered enemy or a cluster, never at one exposed body', () =
     bots: [thrower, enemy(0, -15)],
     world: { raycast: () => null },
   });
-  assert.equal(visible.findBotGrenadeAim(thrower), null, 'one exposed body is rifle work');
+  assert.deepEqual(visible.findBotGrenadeAims(thrower), [], 'one exposed body is rifle work');
 
   const covered = harness({
     bots: [thrower, enemy(0, -15)],
     world: { raycast: () => ({ distance: 1 }) },
   });
-  const coveredAim = covered.findBotGrenadeAim(thrower);
+  const [coveredAim] = covered.findBotGrenadeAims(thrower);
   assert.ok(coveredAim, 'a body behind cover gets a lob');
   assert.ok(coveredAim.z < 0);
 
@@ -215,13 +221,64 @@ test('bots lob at a covered enemy or a cluster, never at one exposed body', () =
     bots: [thrower, enemy(0, -12), enemy(1, -12)],
     world: { raycast: () => null },
   });
-  assert.ok(clustered.findBotGrenadeAim(thrower), 'two bodies within a blast get a lob');
+  assert.ok(clustered.findBotGrenadeAims(thrower).length > 0, 'two bodies within a blast get a lob');
 
   const far = harness({
     bots: [thrower, enemy(0, -60)],
     world: { raycast: () => ({ distance: 1 }) },
   });
-  assert.equal(far.findBotGrenadeAim(thrower), null, 'out of throw range is not a target');
+  assert.deepEqual(far.findBotGrenadeAims(thrower), [], 'out of throw range is not a target');
+});
+
+test('a bot refuses a lob it would drop on the cover in front of it', () => {
+  // A tall cliff face at the bot's shoulder: the high arc starts climbing from
+  // the hand and its first step is already inside the rock, so the frag would
+  // burst at the thrower's feet.
+  const cliff = harness({
+    world: { getGroundHeight: (x) => (x > 0.2 ? 4.5 : 0), raycast: () => null },
+  });
+  const bot = { name: 'bot7', team: 'red', skill: 1, position: new THREE.Vector3(0, 0, 0), isDead: false };
+  assert.equal(cliff.throwBotGrenade(bot, new THREE.Vector3(12, 0, 0)), false, 'the cliff swallows the throw');
+  assert.equal(cliff.localGrenades.length, 0, 'no round leaves the hand');
+
+  // The same case from under the hand: a bot whose feet sit below the column it
+  // stands in spawns the frag in the ground.
+  const buried = harness({
+    world: { getGroundHeight: (x, z) => (Math.hypot(x, z) < 1.2 ? 2 : 0), raycast: () => null },
+  });
+  assert.equal(buried.throwBotGrenade(bot, new THREE.Vector3(12, 0, 0)), false, 'a buried throw is refused');
+  assert.equal(buried.localGrenades.length, 0);
+
+  // Flat ground and a low step are not cover: the arc rides over both.
+  for (const world of [
+    { getGroundHeight: () => 0, raycast: () => null },
+    { getGroundHeight: (x) => (x > 0.2 ? 1 : 0), raycast: () => null },
+  ]) {
+    const clear = harness({ world });
+    assert.equal(clear.throwBotGrenade(bot, new THREE.Vector3(12, 0, 0)), true, 'an open throw still goes');
+    assert.equal(clear.localGrenades.length, 1);
+  }
+});
+
+test('a bot repositions a blocked lob onto the next body it can reach', () => {
+  // The cliff only blocks the +x side: the nearest covered body is behind it, a
+  // second body to the west is not.
+  const game = harness({
+    world: { getGroundHeight: (x) => (x > 0.2 ? 4.5 : 0), raycast: () => ({ distance: 1 }) },
+  });
+  const bot = { name: 'bot7', team: 'red', skill: 1, position: new THREE.Vector3(0, 0, 0), isDead: false };
+  const east = { name: 'e', team: 'blue', isDead: false, position: new THREE.Vector3(12, 4.5, 0) };
+  const west = { name: 'w', team: 'blue', isDead: false, position: new THREE.Vector3(-12, 0, 0) };
+  game.bots = [bot, east, west];
+
+  const aims = game.findBotGrenadeAims(bot);
+  assert.equal(aims.length, 2, 'both covered bodies are candidates');
+  assert.ok(Math.abs(aims[0].x - 12) < 1e-6, 'the nearest body is tried first');
+
+  assert.equal(game.throwBotGrenade(bot, aims[0]), false, 'the blocked lob is refused');
+  assert.equal(game.throwBotGrenade(bot, aims[1]), true, 'the repositioned throw goes');
+  assert.equal(game.localGrenades.length, 1, 'one frag leaves the hand');
+  assert.ok(game.localGrenades[0].velocity.x < 0, 'and it flies at the body the bot can actually reach');
 });
 
 test('a bot throw spawns its own round with an arc', () => {

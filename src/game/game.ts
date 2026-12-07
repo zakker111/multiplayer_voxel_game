@@ -74,7 +74,7 @@ import {
   ballisticRange, grenadeThrowFlightSeconds, shellStopsAt, type ShellObstacle,
 } from '../shared/ballistics';
 import { SHELL_STEP, stepOfflineShells } from './localShells';
-import { botMayThrowGrenade, stepOfflineGrenades, type OfflineGrenade } from './localGrenades';
+import { botMayThrowGrenade, grenadeThrowClears, stepOfflineGrenades, type OfflineGrenade } from './localGrenades';
 import {
   BOT_BUILD_SIGHT_RANGE, BOT_EYE_HEIGHT, GUN_RECRUIT_RANGE,
   botCanSee, botShouldAbandonIdleGun, botShouldLeaveGun,
@@ -219,6 +219,9 @@ interface BotLogisticsTask {
 /** An SMG does full damage only inside 18 m and collapses past it; a bot that
  *  sprays from 60 m just gives its position away, so it holds fire and closes. */
 const LOCAL_SMG_FIRE_RANGE = 32;
+/** How many in-band bodies one lob considers, nearest first: a throw that cover
+ *  would swallow is repositioned onto the next body instead of skipped. */
+const BOT_GRENADE_AIM_CANDIDATES = 4;
 const BOT_LOGISTICS_PER_TEAM = 2;
 const BOT_LOGISTICS_CAPACITY = 12;
 const BOT_LOGISTICS_MIN_STOCK = 110;
@@ -238,14 +241,21 @@ const LOCAL_SPEND_ORDER: LocalPurchase[] = ['mgNest', 'cannon', 'mortar', 'spott
 const LOCAL_SPEND_TURN_TIMEOUT_SECONDS = 240;
 /** Offline Beta runs one bot jeep errand per team at a time, like the server. */
 const BOT_JEEP_MAX_DRIVERS_PER_TEAM = 1;
+/** Seconds between speculative rounds from a shell gun that has nothing it can
+ *  see: slow enough to keep the belt for the fight, often enough that a mortar
+ *  is not scenery. */
+const BOT_AREA_FIRE_SECONDS = 8;
 /** Wheel radius used for both the jeep model and its rolling speed. */
 const JEEP_WHEEL_RADIUS = 0.45;
 /** Chunks farther than this from the camera are fully fogged, so they are not
  *  drawn at all. Matches `THREE.Fog(0x87CEEB, 120, 400)` in the constructor. */
 const WORLD_RENDER_RADIUS = 400;
 const BOT_JEEP_COOLDOWN_SECONDS = 30;
-/** A jeep errand ends once it is this close to the enemy flag stand. */
-const BOT_JEEP_ARRIVE_RADIUS = 75;
+/** A jeep errand ends once it is this close to the enemy flag stand. Tight
+ *  enough that the body it drops is inside the base and can run the flag, and
+ *  loose enough that the jeep still gets there: at 22 m the errands died in
+ *  the defences before they could stop. */
+const BOT_JEEP_ARRIVE_RADIUS = 45;
 /** Give up walking to the workshop / driving if the errand stalls this long. */
 const BOT_JEEP_APPROACH_SECONDS = 35;
 // The jeep collides with infantry exactly as it does on the server, so a
@@ -730,7 +740,7 @@ export class Game {
   private localSpendTurnAt: Record<Team, number> = { red: 0, blue: 0 };
   private localEmplacementFireAt = new Map<string, number>();
   private localShells: Array<{
-    id: string; kind: 'cannon' | 'mortar'; team: Team; mesh: THREE.Mesh;
+    id: string; kind: 'cannon' | 'mortar'; team: Team; owner: string; mesh: THREE.Mesh;
     position: THREE.Vector3; velocity: THREE.Vector3; firedAt: number;
   }> = [];
   private localShellSeq = 0;
@@ -2571,6 +2581,67 @@ export class Game {
       : null;
   }
 
+  /** A shell gun's target when it has nothing it can see. A mortar's arc drops
+   *  over cover and a cannon can still reach a point the bot can only hear, so
+   *  both put a round about where the enemy team is: the biggest knot of bodies
+   *  in the band first, then the enemy flag stand, which is where the other team
+   *  keeps walking. A cannon only fires at a point its flat line reaches, so it
+   *  does not spend its belt on a wall. */
+  private findNestAreaTarget(nest: EmplacementSnapshot, team: Team): { x: number; y: number; z: number } | null {
+    if (nest.kind !== 'cannon' && nest.kind !== 'mortar') return null;
+    const spec = emplacementSpec(nest.kind);
+    if (!spec) return null;
+    const origin = new THREE.Vector3(nest.position.x, nest.position.y + EMPLACEMENT_GUN_HEIGHT, nest.position.z);
+    const inBand = (x: number, z: number): boolean => {
+      const flat = Math.hypot(x - origin.x, z - origin.z);
+      return flat >= Math.max(1, spec.minRange) && flat <= spec.maxRange;
+    };
+    const enemies: Array<{ x: number; y: number; z: number }> = [];
+    for (const other of this.bots) {
+      if (other.isDead || other.team === team || !inBand(other.position.x, other.position.z)) continue;
+      enemies.push({ x: other.position.x, y: other.position.y, z: other.position.z });
+    }
+    if (this.playerTeam !== team && !this.player.isDead && !this.isSpectating
+      && inBand(this.player.position.x, this.player.position.z)) {
+      enemies.push({ x: this.player.position.x, y: this.player.position.y, z: this.player.position.z });
+    }
+    // A blast is worth more than one body: the biggest knot first, then the
+    // enemy flag stand, which is where the other team keeps walking.
+    const scored = enemies.map((enemy) => ({
+      enemy,
+      score: enemies.filter((other) => Math.hypot(other.x - enemy.x, other.z - enemy.z) <= 6).length * 1000
+        - Math.hypot(enemy.x - origin.x, enemy.z - origin.z),
+    }));
+    const flag = team === 'blue' ? this.redFlag : this.blueFlag;
+    if (flag && inBand(flag.currentPos.x, flag.currentPos.z)) {
+      const x = flag.currentPos.x;
+      const z = flag.currentPos.z;
+      scored.push({
+        enemy: { x, y: this.world.getGroundHeight(x, z), z },
+        score: -Math.hypot(x - origin.x, z - origin.z),
+      });
+    }
+    scored.sort((a, b) => b.score - a.score);
+    for (const { enemy } of scored) {
+      const point = { x: enemy.x, y: this.world.getGroundHeight(enemy.x, enemy.z), z: enemy.z };
+      // A cannon fires flat, so it takes the first point its line reaches; a
+      // mortar's arc is what carries a round over the cover in between.
+      if (nest.kind === 'cannon' && !this.nestLineClear(origin, point)) continue;
+      return point;
+    }
+    return null;
+  }
+
+  /** Whether a flat cannon round reaches a point: no terrain in the line. */
+  private nestLineClear(origin: THREE.Vector3, point: { x: number; y: number; z: number }): boolean {
+    const dx = point.x - origin.x;
+    const dy = point.y + 1 - origin.y;
+    const dz = point.z - origin.z;
+    const length = Math.hypot(dx, dy, dz) || 1;
+    const hit = this.world.raycast(origin, new THREE.Vector3(dx / length, dy / length, dz / length), length + 0.5);
+    return !hit || !hit.hit || hit.distance >= length - 0.6;
+  }
+
   /** MG post duty for one bot. Returns true when the frame belonged to a nest,
    *  so the infantry AI does not also walk or shoot the body out of the seat. */
   private updateBotNest(bot: Bot, dt: number): boolean {
@@ -2597,7 +2668,13 @@ export class Game {
       bot.isDigging = false;
       bot.isCrouching = false;
 
-      const enemy = this.findNestTarget(nest, bot.team);
+      const sighted = this.findNestTarget(nest, bot.team);
+      // A shell gun with nothing in sight still has work: a mortar drops its
+      // rounds over cover and a cannon puts one on a knot of bodies it can only
+      // hear. Area fire is slower and keeps the last pack back for a body that
+      // shows itself, so the belt is not burned on empty ground.
+      const keptPack = SHELL_PACK_ROUNDS[nest.kind] ?? 0;
+      const enemy = sighted ?? (nest.ammo > keptPack ? this.findNestAreaTarget(nest, bot.team) : null);
       if (enemy) {
         const dist = Math.hypot(enemy.x - nest.position.x, enemy.z - nest.position.z);
         const yawTo = Math.atan2(-(enemy.x - nest.position.x), -(enemy.z - nest.position.z));
@@ -2608,8 +2685,9 @@ export class Game {
         if (pivot) pivot.rotation.y = nest.yaw - nest.baseYaw;
         const pitch = Math.max(-EMPLACEMENT_MAX_PITCH, Math.min(EMPLACEMENT_MAX_PITCH,
           Math.atan2(enemy.y + 1.0 - (nest.position.y + EMPLACEMENT_GUN_HEIGHT), Math.max(0.1, dist))));
+        const interval = sighted ? spec.fireInterval : Math.max(spec.fireInterval * 3, BOT_AREA_FIRE_SECONDS);
         const last = this.localEmplacementFireAt.get(nest.id);
-        if (last === undefined || this.localTime - last >= spec.fireInterval) {
+        if (last === undefined || this.localTime - last >= interval) {
           // A cannon and a mortar fire shells; only a nest fires bullets.
           if (nest.kind === 'cannon' || nest.kind === 'mortar') {
             this.fireBotShell(nest, enemy, pitch);
@@ -3116,6 +3194,11 @@ export class Game {
       id: `local_shell_${++this.localShellSeq}`,
       kind: isMortar ? 'mortar' : 'cannon',
       team: emplacement.team,
+      // The gunner earns the kill: a bot in the seat is that bot's kill, while
+      // an unmanned gun or the human's own seat is the human's row.
+      owner: emplacement.gunnerId && emplacement.gunnerId !== this.localPlayerId
+        ? emplacement.gunnerId
+        : 'you',
       mesh,
       position,
       velocity,
@@ -3136,13 +3219,13 @@ export class Game {
       this.localTime,
       { bots: this.bots, jeeps: this.localJeeps, builds: this.localEmplacements },
       {
-        // Offline artillery only ever fires from the player's own build, so
-        // its blast kills belong on the human's row.
-        damageBot: (bot, damage) => this.damageLocalBot(bot, damage, false, {
-          team: this.playerTeam, killer: 'you',
-        }),
-        damageJeep: (jeep, damage) => this.damageLocalJeep(jeep, damage, 'blast'),
-        damageBuild: (build, damage) => this.damageLocalEmplacement(build.id, damage),
+        // A round credits the gunner that fired it: a bot in the enemy seat is
+        // not the human's kill, and the team counter follows the shell's side.
+        damageBot: (shell, bot, damage) => this.damageLocalBot(bot, damage, false, {
+          team: shell.team, killer: shell.owner,
+        }, 'shell'),
+        damageJeep: (_shell, jeep, damage) => this.damageLocalJeep(jeep, damage, 'blast'),
+        damageBuild: (_shell, build, damage) => this.damageLocalEmplacement(build.id, damage),
         onExplode: (shell, impact, radius) => {
           this.explodeLocalShell(shell, impact, radius);
           this.scene.remove(shell.mesh);
@@ -3253,7 +3336,10 @@ export class Game {
 
   /** A bot lobs at a point it is not looking straight at: solved onto the
    *  ground with the same high-arc helper the mortar uses, with skill-scaled
-   *  landing error so a marksman is not a mortar. */
+   *  landing error so a marksman is not a mortar. The exact throw is traced
+   *  before it leaves the hand and refused if it would come down on the cover in
+   *  front of the thrower, so a bot boxed in by terrain keeps its frag for a
+   *  throw that actually clears instead of dropping it at its own feet. */
   private throwBotGrenade(bot: Bot, aim: THREE.Vector3): boolean {
     if (!this.devMode || this.localGrenades.length >= MAX_LIVE_GRENADES) return false;
     const origin = bot.position.clone().add(new THREE.Vector3(0, 1.5, 0));
@@ -3269,14 +3355,17 @@ export class Game {
     // on the target instead of the throw racing a release timer.
     const solved = ballisticVelocity(origin, target, GRENADE_THROW_SPEED, GRENADE_GRAVITY, 'high');
     if (!solved) return false;
+    if (!grenadeThrowClears(origin, solved, bot.team, this.world, this.shellObstacles())) return false;
     this.spawnLocalGrenade(bot.team, bot.name, origin, new THREE.Vector3(solved.x, solved.y, solved.z));
     return true;
   }
 
-  /** The enemy body a bot should lob at: inside the throw band and either
-   *  behind cover (no line of sight) or part of a cluster. Bodies only; a wall
-   *  is what the rifle and the bench guns are for. */
-  private findBotGrenadeAim(bot: Bot): THREE.Vector3 | null {
+  /** The enemy bodies a bot could lob at, nearest first: inside the throw band
+   *  and either behind cover (no line of sight) or part of a cluster. Bodies
+   *  only; a wall is what the rifle and the bench guns are for. A list rather
+   *  than one body, because the throw that clears is worth more than the
+   *  closest body: a blocked lob repositions onto the next one. */
+  private findBotGrenadeAims(bot: Bot): THREE.Vector3[] {
     const candidates: Array<{ pos: THREE.Vector3; team: Team }> = [];
     if (bot.team !== this.playerTeam && !this.player.isDead) {
       candidates.push({ pos: this.player.position, team: this.playerTeam });
@@ -3285,8 +3374,7 @@ export class Game {
       if (other === bot || other.isDead || other.team === bot.team) continue;
       candidates.push({ pos: other.position, team: other.team });
     }
-    let best: THREE.Vector3 | null = null;
-    let bestDistance = Infinity;
+    const aims: Array<{ aim: THREE.Vector3; distance: number }> = [];
     for (const candidate of candidates) {
       const flat = Math.hypot(candidate.pos.x - bot.position.x, candidate.pos.z - bot.position.z);
       if (flat < GRENADE_BOT_MIN_RANGE || flat > GRENADE_BOT_MAX_RANGE) continue;
@@ -3296,12 +3384,10 @@ export class Game {
         other.pos.x - candidate.pos.x, other.pos.z - candidate.pos.z,
       ) <= GRENADE_BOT_CLUSTER_RADIUS).length;
       if (!behindCover && cluster < 2) continue;
-      if (flat < bestDistance) {
-        bestDistance = flat;
-        best = chest;
-      }
+      aims.push({ aim: chest, distance: flat });
     }
-    return best;
+    aims.sort((a, b) => a.distance - b.distance);
+    return aims.slice(0, BOT_GRENADE_AIM_CANDIDATES).map((entry) => entry.aim);
   }
 
   /** Step the offline grenades and route each blast through the same damage
@@ -3498,7 +3584,7 @@ export class Game {
   private damageLocalBot(
     bot: Bot, damage: number, headshot: boolean,
     credit: { team: Team; killer: string | null },
-    cause: 'emplacement' | 'grenade' = 'emplacement',
+    cause: 'emplacement' | 'grenade' | 'shell' = 'emplacement',
   ): void {
     // `'you'` is the human's row key, so the killer id also says whether this
     // kill is the player's to be told about: no separate flag can disagree.
@@ -3712,7 +3798,7 @@ export class Game {
     // Aim at a lane beside the flag, not the flag itself: head-on opposing
     // errands used to meet on the centre line, block each other, and both give
     // up half way across the map.
-    const lane = bot.team === 'blue' ? 35 : -35;
+    const lane = bot.team === 'blue' ? 14 : -14;
     const destination = { x: enemyFlag.x + lane, z: enemyFlag.z };
     const flagDistance = Math.hypot(jeep.position.x - enemyFlag.x, jeep.position.z - enemyFlag.z);
     if (flagDistance <= BOT_JEEP_ARRIVE_RADIUS || this.localTime - mission.startedAt > BOT_JEEP_DRIVE_SECONDS) {
@@ -4678,7 +4764,12 @@ export class Game {
       nameTag.position.y = 2.65;
       botMesh.add(nameTag);
 
-      const laneOffset = ((i % 3) - 1) * 8 + (Math.random() - 0.5) * 4;
+      // Attackers fan out across a lane band, and a flanker takes a wide lane:
+      // a team that files down the centre line meets the other team's line and
+      // parks there, which is how a match runs five minutes with no flag touch.
+      const laneOffset = role === 'flanker'
+        ? (team === 'blue' ? 1 : -1) * (44 + Math.random() * 8)
+        : ((i % 5) - 2) * 13 + (Math.random() - 0.5) * 6;
       const maxAmmo = weapon === 'rifle' ? 10 : 30;
       const initialTacticalState: Bot['tacticalState'] = role === 'attacker' ? 'capturing' : (role === 'defender' ? 'defending' : 'shooting');
 
@@ -9550,13 +9641,16 @@ export class Game {
       const wasRecentlyHit = Date.now() - bot.lastDamageTime < 3200;
 
       // Dev Mode bots carry frags too. A lob is for a body that is behind cover
-      // or packed with a squadmate: an exposed lone target is rifle work.
+      // or packed with a squadmate: an exposed lone target is rifle work. The
+      // nearest body is tried first, and a throw its own cover would swallow is
+      // repositioned onto the next; a frag is spent only by a throw that goes.
       if (this.localGrenades.length < MAX_LIVE_GRENADES && botMayThrowGrenade(bot, this.devMode)) {
-        const aim = this.findBotGrenadeAim(bot);
-        if (aim && this.throwBotGrenade(bot, aim)) {
+        for (const aim of this.findBotGrenadeAims(bot)) {
+          if (!this.throwBotGrenade(bot, aim)) continue;
           bot.grenades -= 1;
           bot.grenadeCooldown = GRENADE_BOT_COOLDOWN_SECONDS;
           this.updateBotNameTag(bot, '🧨 GRENADE OUT', '#ff6d00');
+          break;
         }
       }
 
@@ -10198,7 +10292,11 @@ export class Game {
           // Stage 2: Dynamic lane shift & immediate target refresh
           if (bot.stuckTimer > 0.40) {
             bot.strafeDirection = -bot.strafeDirection;
-            bot.laneOffset = (Math.random() > 0.5 ? 1 : -1) * (4 + Math.random() * 8);
+            // A flanker keeps its wide lane: shifting it to the centre is what
+            // the midfield brawl wants, not the flag run.
+            bot.laneOffset = bot.role === 'flanker'
+              ? (bot.laneOffset >= 0 ? 1 : -1) * (40 + Math.random() * 12)
+              : (Math.random() > 0.5 ? 1 : -1) * (4 + Math.random() * 8);
             if (bot.carryingFlag) {
               bot.targetPos.set(homeBasePos.x + bot.laneOffset * 0.25, 0, homeBasePos.z);
             } else if (bot.tacticalState === 'capturing') {
