@@ -16,7 +16,7 @@ import { NetworkClient } from './networkClient';
 import { spotContactRanges, spotPostCoverage, type SpotPostCoverage } from '../shared/spotting';
 import { BOT_STEP_UP, tunnelCutCell } from '../shared/tunnel';
 import {
-  bridgeCell, chooseHeading, nextFlankLeg, parapetCells, pitEscape, pitRampCell,
+  bridgeCell, chooseHeading, nextFlankLeg, parapetCells, pitEscape, pitRampCell, type PitEscape,
 } from '../shared/botTactics';
 import {
   GUN_SUPPLY_COOLDOWN_SECONDS, GUN_SUPPLY_ERRAND_SECONDS, GUN_SUPPLY_FIGHT_RANGE,
@@ -282,6 +282,10 @@ const BOT_TUNNEL_FIGHT_RANGE = 9;
 /** How long a body sits at the bottom of a crater before the spade comes out:
  *  the walker's own jump and step-up get first refusal. */
 const BOT_ESCAPE_DELAY = 0.35;
+// How long a body may sit in a hole before it stops respecting built blocks:
+// a shaft with a parapet on its rim has no room for a ramp, and "climb it, do
+// not chew it" must not mean "stay in the hole for the rest of the match".
+const BOT_ESCAPE_PATIENCE = 6;
 /** An enemy this close is the fight, not the wall: a body digging its way out
  *  under fire only dies tired. */
 const BOT_ESCAPE_FIGHT_RANGE = 12;
@@ -2925,22 +2929,28 @@ export class Game {
 
     if (!escape.wall) {
       // Floor to cross before the rim: walk it, and the same probe finds the
-      // wall the next frame, one cell closer.
+      // wall the next frame, one cell closer. A refused step must not end the
+      // frame here — the body would then lean on that wall for the rest of the
+      // match — so it falls through to the spade below instead.
       bot.mesh.rotation.y = Math.atan2(-escape.dirX, -escape.dirZ);
       this.updateBotNameTag(bot, '🪜 CLIMBING OUT', '#ffab00');
-      this.walkBotToward(bot, bot.position.x + escape.dirX * 4, bot.position.z + escape.dirZ * 4,
-        BOT_ESCAPE_STEP_SPEED, dt);
-      return true;
+      if (this.walkBotToward(bot, bot.position.x + escape.dirX * 4, bot.position.z + escape.dirZ * 4,
+        BOT_ESCAPE_STEP_SPEED, dt)) return true;
     }
 
-    const voxel = this.world.getVoxel(escape.wall.x, escape.wall.y, escape.wall.z);
+    const cut = escape.wall ?? this.blockingStepCell(bot, escape);
+    if (!cut) return false;
+    const voxel = this.world.getVoxel(cut.x, cut.y, cut.z);
     // A placed build is climbed, not chewed: the same rule the digger keeps
-    // for its own team's trench works for a parapet somebody is behind.
-    if (voxel && voxel.type !== 0 && voxel.type !== VOXEL_BUILT
-      && !isWorkshopProtectedCell(escape.wall.x, escape.wall.z)) {
+    // for its own team's trench works for a parapet somebody is behind. Past
+    // the patience window the spade comes out anyway, because a body boxed in
+    // under a built rim would otherwise stand there for the whole match.
+    if (voxel && voxel.type !== 0
+      && (voxel.type !== VOXEL_BUILT || bot.pitTimer > BOT_ESCAPE_PATIENCE)
+      && !isWorkshopProtectedCell(cut.x, cut.z)) {
       bot.mesh.rotation.y = Math.atan2(-escape.dirX, -escape.dirZ);
       bot.isDigging = true;
-      bot.digTarget = escape.wall;
+      bot.digTarget = cut;
       if (bot.bodyParts) {
         bot.bodyParts.spadeGroup.visible = true;
         bot.bodyParts.weaponGroup.visible = false;
@@ -2951,9 +2961,9 @@ export class Game {
         // The player's own pickaxe swing: dig the cell, then drop whatever it
         // was holding up.
         bot.escapeSwingAt = this.localTime + TOOLS.pickaxe.cooldown;
-        const result = this.world.damageVoxel(escape.wall.x, escape.wall.y, escape.wall.z,
+        const result = this.world.damageVoxel(cut.x, cut.y, cut.z,
           TOOLS.pickaxe.damage, false);
-        if (result.destroyed) this.world.collapseDisconnected(escape.wall.x, escape.wall.y, escape.wall.z);
+        if (result.destroyed) this.world.collapseDisconnected(cut.x, cut.y, cut.z);
       }
       return true;
     }
@@ -2979,6 +2989,27 @@ export class Game {
       return true;
     }
     return false;
+  }
+
+  /**
+   * The column that is actually in the body's way when the pit probe's rounded
+   * rim walked past it. The probe samples whole cells out from the body, and a
+   * body straddling a cell boundary can be refused the step it was told was
+   * open; this checks the body's own cell (a body thrown inside a block) and
+   * then the one step ahead, so the spade has something real to cut.
+   */
+  private blockingStepCell(bot: Bot, escape: PitEscape): { x: number; y: number; z: number } | null {
+    const ownX = Math.round(bot.position.x);
+    const ownZ = Math.round(bot.position.z);
+    const ownGround = this.world.getGroundHeight(ownX, ownZ);
+    if (ownGround - bot.position.y > BOT_STEP_UP) {
+      return { x: ownX, y: Math.floor(ownGround), z: ownZ };
+    }
+    const x = ownX + escape.dirX;
+    const z = ownZ + escape.dirZ;
+    const ground = this.world.getGroundHeight(x, z);
+    if (ground - bot.position.y <= BOT_STEP_UP) return null;
+    return { x, y: Math.floor(ground), z };
   }
 
   /** MG post duty for one bot. Returns true when the frame belonged to a nest,
@@ -4114,6 +4145,10 @@ export class Game {
     laneScale = 0.25,
   ): { x: number; z: number } {
     if (bot.flankSide === 0 || bot.carryingFlag) {
+      // Taking the flag ends the approach: the next one is cut from wherever
+      // the body comes back to, not resumed from the leg it was carrying on.
+      bot.flankPoint = null;
+      bot.flankRunKey = '';
       return { x: flag.x + bot.laneOffset * laneScale * blend, z: flag.z };
     }
     // A new run (or a new wing) starts a fresh leg; then the point is held
@@ -10074,6 +10109,9 @@ export class Game {
           bot.isInTrench = false;
           bot.flankRoute = null;
           bot.flankProgress = 0;
+          // A respawn starts a new run, so the leg it died on is dropped too.
+          bot.flankPoint = null;
+          bot.flankRunKey = '';
           bot.pitTimer = 0;
           bot.escapeSwingAt = 0;
           bot.pitProbeAt = 0;

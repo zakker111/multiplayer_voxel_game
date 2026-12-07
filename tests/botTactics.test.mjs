@@ -115,6 +115,57 @@ test('a flank leg is anchored, and every leg closes on the stand', () => {
   assert.ok(gap <= 2.5, `the run ends on the stand (${gap.toFixed(1)} m short)`);
 });
 
+test('a flank leg ends with the approach: carrying the flag drops it', () => {
+  const { Game } = require('../dist/tests/gameRound.cjs');
+  const game = Object.create(Game.prototype);
+  const flag = { x: 0, z: 175 };
+  const bot = {
+    name: 'f1', isDead: false, flankSide: 1, carryingFlag: false, laneOffset: 0,
+    tacticalState: 'capturing', tacticalStateTimer: 8,
+    position: new THREE.Vector3(-20, 0, -120),
+    flankPoint: null, flankRunKey: '',
+  };
+
+  const first = game.botRunTarget(bot, flag, 1);
+  assert.deepEqual(first, bot.flankPoint, 'the first leg is cut from the body');
+  bot.position.x += 6;
+  assert.deepEqual(game.botRunTarget(bot, flag, 1), first, 'and held while the body runs it');
+
+  bot.carryingFlag = true;
+  assert.deepEqual(game.botRunTarget(bot, flag, 1), { x: flag.x, z: flag.z }, 'a carrier runs its lane');
+  assert.equal(bot.flankPoint, null, 'and the approach leg is dropped, not resumed after the carry');
+  assert.equal(bot.flankRunKey, '');
+
+  bot.carryingFlag = false;
+  bot.position.x += 8;
+  const next = game.botRunTarget(bot, flag, 1);
+  assert.notDeepEqual(next, first, 'the next approach is cut from the new position');
+  assert.deepEqual(next, bot.flankPoint);
+});
+
+test('a body refused the step out cuts the column in front of it', () => {
+  const { Game } = require('../dist/tests/gameRound.cjs');
+  const { VoxelWorld } = require('../dist/tests/world.cjs');
+  const world = new VoxelWorld();
+  const game = Object.create(Game.prototype);
+  Object.assign(game, { world });
+
+  const y = world.getGroundHeight(0, 0);
+  const bot = { position: new THREE.Vector3(0, y, 0) };
+  // Two blocks piled right in front of the body: too tall to step onto.
+  const wallY = Math.floor(world.getGroundHeight(1, 0));
+  world.setVoxel(1, wallY + 1, 0, 4, 3);
+  world.setVoxel(1, wallY + 2, 0, 4, 3);
+
+  const cell = game.blockingStepCell(bot, { dirX: 1, dirZ: 0 });
+  assert.equal(cell.x, 1, 'the column one step ahead');
+  assert.equal(cell.z, 0);
+  assert.equal(cell.y, Math.floor(world.getGroundHeight(1, 0)), 'its top block, which the spade takes');
+
+  // Level ground ahead: nothing to cut, so the walk owns the frame.
+  assert.equal(game.blockingStepCell(bot, { dirX: -1, dirZ: 0 }), null);
+});
+
 test('a base parapet queues its shoulders, so the notch is really built', () => {
   const { Game } = require('../dist/tests/gameRound.cjs');
   const { VoxelWorld } = require('../dist/tests/world.cjs');

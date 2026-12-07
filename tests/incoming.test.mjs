@@ -186,9 +186,60 @@ test('a server bot under a shell breaks sideways and holds its fire', () => {
     'it moved sideways instead of standing in the ring');
   assert.match(SERVER_BOT, /if \(this\.holdsFire\(t\)\) return;/, 'a suppressed server bot does not shoot');
   assert.match(SERVER_GAME, /player instanceof ServerBot && player\.holdsFire\(now\)/, 'and the seat itself refuses the round');
-  assert.match(SERVER_BOT, /if \(ctx\.serverTime < this\.dodgeUntil\) \{/, 'nor walks its planned line');
+  assert.match(SERVER_BOT, /if \(this\.breakOutOfRing\(dtOf\(ctx\), ctx\)\) \{/,
+    'and the break runs ahead of every movement state, not only travel');
+  assert.match(SERVER_BOT, /private breakOutOfRing\(dt: number, ctx: BotContext\): boolean \{[\s\S]*?this\.stepBlocked\(ctx, \[dx, dz\], 1\.4\)/,
+    'the break probes its step instead of pushing through walls');
   assert.match(SERVER_GAME, /this\.warnBotsIncoming\(shell\);/);
   assert.match(SERVER_GAME, /player\.noteIncomingShell\(threat\.x, threat\.z, this\.world\.serverTime\)/);
+});
+
+test('a server bot duelling in ENGAGE still breaks out of the ring', () => {
+  const { game, bot } = serverGame();
+  bot.transition('ENGAGE', game.world.serverTime, 30);
+  const startX = bot.position.x;
+  const startZ = bot.position.z;
+  game.shells.set('engage-probe', {
+    id: 'engage-probe', kind: 'cannon', team: 'red', ownerId: 'bot_red',
+    position: { x: startX, y: bot.position.y + 16, z: startZ },
+    velocity: { x: 0, y: 0, z: 0 },
+    firedAt: game.world.serverTime,
+  });
+
+  for (let i = 0; i < 10; i++) game.update(0.05);
+
+  assert.equal(bot.botState, 'ENGAGE', 'the body is in a duel, not travelling');
+  assert.ok(bot.dodgeUntil > game.world.serverTime, 'the break is armed');
+  assert.ok(Math.hypot(bot.position.x - startX, bot.position.z - startZ) > 0.5,
+    'and a duelling body still steps out of the landing ring');
+});
+
+test('the break is probed: a wall stops it instead of the body passing through', () => {
+  const { game, bot } = serverGame();
+  bot.dodgeX = 1;
+  bot.dodgeZ = 0;
+  bot.dodgeUntil = game.world.serverTime + 5;
+  const ctx = {
+    world: game.world,
+    serverTime: game.world.serverTime,
+    targets: [],
+    friendlyDroppedFlagPos: null,
+    canSee: () => true,
+    fireWeapon: () => {},
+    buildBlock: () => {},
+  };
+
+  const wallX = Math.round(bot.position.x) + 2;
+  const wallZ = Math.round(bot.position.z);
+  const floor = game.world.getGroundHeightBelow(wallX, bot.position.y, wallZ);
+  for (let dz = -6; dz <= 6; dz++) {
+    for (let dy = 1; dy <= 3; dy++) game.world.setVoxel(wallX, Math.round(floor) + dy, wallZ + dz, 4, 3);
+  }
+
+  for (let i = 0; i < 10; i++) bot.breakOutOfRing(1 / 20, ctx);
+
+  assert.ok(bot.position.x < wallX - 0.5,
+    `the body stays on its side of the wall (x=${bot.position.x.toFixed(2)}, wall ${wallX})`);
 });
 
 test('a slow shell does not re-arm the server break every tick', () => {

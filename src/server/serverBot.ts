@@ -638,6 +638,17 @@ export class ServerBot extends ServerPlayer {
       return;
     }
 
+    // A round about to land here owns the step for the length of the break.
+    // It sits above every movement state on purpose: a duel, a dig errand or a
+    // standoff would otherwise pin the body in the landing ring. The offline
+    // host overrides its move direction in the same place, above its jobs.
+    if (this.breakOutOfRing(dtOf(ctx), ctx)) {
+      this.isSprinting = true;
+      this.isCrouching = false;
+      return;
+    }
+
+
     // Going to the fight with a dry friendly gun on the way: top it up. A gun
     // that ran out is dead hardware until somebody loads a pack, and the bot
     // that walks past it is the cheapest crew it will get.
@@ -2569,16 +2580,6 @@ export class ServerBot extends ServerPlayer {
    */
   private moveTo(target: Position, dt: number, ctx: BotContext, sprint: boolean): void {
     const speed = PLAYER_SPEED * (sprint ? SPRINT_MULTIPLIER : 1);
-    // A shell is landing here: whatever the state wanted, the body breaks
-    // sideways out of the ring for a moment.
-    if (ctx.serverTime < this.dodgeUntil) {
-      this.velocity.x = this.dodgeX * speed;
-      this.velocity.z = this.dodgeZ * speed;
-      this.position.x += this.velocity.x * dt;
-      this.position.z += this.velocity.z * dt;
-      this.snapToGround(ctx);
-      return;
-    }
     const dx = target.x - this.position.x;
     const dz = target.z - this.position.z;
     const dist = Math.hypot(dx, dz);
@@ -2670,6 +2671,38 @@ export class ServerBot extends ServerPlayer {
   }
 
   /** Is the step at this heading blocked by voxels, a build or a vehicle? */
+  /**
+   * The near-miss break: one sideways step out of the landing ring, probed
+   * against the same walls and vehicles the walk uses, with the two
+   * perpendiculars as fallbacks when the straight way out is blocked. Returns
+   * true while it owns the frame. When every side is blocked it returns false
+   * and the body holds its ground instead of being shoved into a wall.
+   */
+  private breakOutOfRing(dt: number, ctx: BotContext): boolean {
+    if (ctx.serverTime >= this.dodgeUntil) return false;
+    const speed = PLAYER_SPEED * SPRINT_MULTIPLIER;
+    const steps: ReadonlyArray<[number, number]> = [
+      [this.dodgeX, this.dodgeZ],
+      [-this.dodgeZ, this.dodgeX],
+      [this.dodgeZ, -this.dodgeX],
+    ];
+    for (const [dx, dz] of steps) {
+      if (Math.hypot(dx, dz) < 1e-3) continue;
+      if (this.stepBlocked(ctx, [dx, dz], 1.4)) continue;
+      // A wall is not a step. The ground probe counts a built block's own top
+      // as walkable, so without this a panic step would be lifted onto the
+      // wall and read as "through" it. One voxel is still a step a body takes.
+      if (this.groundProbe(ctx, this.position.x + dx * speed * dt, this.position.z + dz * speed * dt) - this.position.y > 1.05) continue;
+      this.velocity.x = dx * speed;
+      this.velocity.z = dz * speed;
+      this.position.x += dx * speed * dt;
+      this.position.z += dz * speed * dt;
+      this.snapToGround(ctx);
+      return true;
+    }
+    return false;
+  }
+
   private stepBlocked(ctx: BotContext, [dx, dz]: [number, number], lookAhead: number): boolean {
     const x = this.position.x + dx * lookAhead;
     const z = this.position.z + dz * lookAhead;
