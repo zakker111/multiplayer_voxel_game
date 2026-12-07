@@ -116,6 +116,7 @@ import {
   CAPTURE_BLOCK_REWARD,
   WORKSHOP_REACH,
   GROUND_LEVEL,
+  jeepRoundDamage,
   MAX_BUILD_UP,
   gunStats,
   isOutOfWorld,
@@ -305,6 +306,13 @@ export class ServerGame {
    *  server is open to strangers. SERVER_ADMIN_ONLY_SPECTATE=1 turns it off. */
   private readonly spectatorsAllowed = process.env.SERVER_ADMIN_ONLY_SPECTATE !== '1';
 
+  /** Dev Mode's server-side sandbox flag (`SERVER_DEV_MODE=1`): like the
+   *  offline Dev Mode match, a player may bank the spawn block stack at the
+   *  workshop, so the shop can be funded without a mining trip. Off by default:
+   *  a public server keeps the mined-only rule. */
+  private readonly devMode = process.env.SERVER_DEV_MODE === '1'
+    || process.env.SERVER_DEV_MODE === 'true';
+
   /** Build blocks a human spawns with: SERVER_STARTING_BLOCKS, else the default. */
   private static startingBlocks(): number {
     const raw = Number(process.env.SERVER_STARTING_BLOCKS);
@@ -363,6 +371,10 @@ export class ServerGame {
   private botJeepCooldown = new Map<string, number>();
   private botJeepVehicleCooldown = new Map<string, number>();
   private botLogisticsTasks = new Map<string, { target: Position | null; phase: 'gather' | 'return'; nextMineAt: number }>();
+  /** Columns a miner has already skimmed this round. Re-mining one digs a
+   *  shaft one block at a time, and a shaft is where a body falls in and stays,
+   *  so the second layer of a column is never taken. */
+  private botSkimmedColumns = new Set<string>();
   /** Cumulative diagnostics used by the headless match measurement. */
   readonly botJeepStats = { built: 0, entered: 0, arrived: 0, damagedExits: 0, recoveries: 0, abandoned: 0, humanYields: 0, passengerRides: 0 };
 
@@ -1966,13 +1978,25 @@ export class ServerGame {
     if (Math.hypot(player.position.x - position.x, player.position.y - position.y, player.position.z - position.z) > WORKSHOP_REACH) return;
     // Only natural terrain mined this life can be banked. The free spawn/respawn
     // stack stays a build grant, otherwise a player could die, respawn and
-    // deposit it forever to fill team stock without mining a block. Recovered
-    // build blocks also return to that free stack, never to this tally.
+    // deposit it forever to fill team stock without mining a block — except on a
+    // Dev Mode server, whose sandbox banks the spawn stack exactly as the
+    // offline Dev Mode match does. Recovered build blocks still return to that
+    // free stack rather than the mined tally.
     const mined = this.depositableBlocks.get(playerId) ?? 0;
-    const amount = Math.min(mined, WORKSHOP_CAPACITY - this.workshopStock[team]);
+    const spawn = this.devMode ? (this.inventories.get(playerId) ?? 0) : 0;
+    const amount = Math.min(mined + spawn, WORKSHOP_CAPACITY - this.workshopStock[team]);
     if (amount <= 0) return;
-    this.depositableBlocks.set(playerId, mined - amount);
-    this.sendToPlayer(playerId, { type: 'resourcesUpdated', depositable: mined - amount });
+    // Mined blocks are spent first, then the Dev Mode spawn stack, so a mixed
+    // deposit cannot strand mined stock behind it.
+    const fromMined = Math.min(mined, amount);
+    this.depositableBlocks.set(playerId, mined - fromMined);
+    this.sendToPlayer(playerId, { type: 'resourcesUpdated', depositable: mined - fromMined });
+    const fromStack = amount - fromMined;
+    if (fromStack > 0) {
+      const inventory = (this.inventories.get(playerId) ?? 0) - fromStack;
+      this.inventories.set(playerId, inventory);
+      this.sendToPlayer(playerId, { type: 'inventoryUpdated', inventory });
+    }
     this.workshopStock[team] += amount;
     this.broadcastWorkshops();
   }
@@ -2511,7 +2535,7 @@ export class ServerGame {
 
     this.clearSpawnProtection(botId);
     const occupiedJeep = this.jeepOf(targetId)?.jeep;
-    if (occupiedJeep) this.damageJeep(occupiedJeep, weaponDamage(weapon, false, dist));
+    if (occupiedJeep) this.damageJeep(occupiedJeep, jeepRoundDamage(weapon));
     else this.applyDamage(targetId, damage, botId, isHeadshot);
   }
 
@@ -2835,6 +2859,8 @@ export class ServerGame {
     this.broadcastJeeps();
     this.workshopStock = { red: WORKSHOP_START_STOCK, blue: WORKSHOP_START_STOCK };
     this.broadcastWorkshops();
+    // Fresh terrain below, so every column is skimmable again.
+    this.botSkimmedColumns.clear();
     // The map is part of the round: every hole, crater and player build from the
     // finished match is wiped so the next one starts on virgin terrain. The
     // server, its sockets and every session stay up; clients rebuild the same
@@ -3232,6 +3258,10 @@ export class ServerGame {
         for (let dz = -BOT_LOGISTICS_MINE_RADIUS; dz <= BOT_LOGISTICS_MINE_RADIUS; dz++) {
           const x = bx + dx, z = bz + dz;
           if (Math.hypot(dx, dz) > BOT_LOGISTICS_MINE_RADIUS || isWorkshopProtectedCell(x, z)) continue;
+          // Never the column the miner stands on, and never one already skimmed:
+          // one layer off the top of each column, so no shaft to fall into.
+          if (dx === 0 && dz === 0) continue;
+          if (this.botSkimmedColumns.has(`${x},${z}`)) continue;
           const y = this.world.getGroundHeight(x, z) - 1;
           const voxel = this.world.getVoxel(x, y, z);
           if (!voxel || voxel.type === VOXEL_AIR || voxel.type === VOXEL_BUILT) continue;
@@ -3284,6 +3314,7 @@ export class ServerGame {
           // applies to bots too: anything that was standing on the block it
           // mined is unsupported now and comes down for every client.
           this.collapseAndBroadcast(target.x, target.y, target.z);
+          this.botSkimmedColumns.add(`${target.x},${target.z}`);
           task.target = carried + 1 >= BOT_LOGISTICS_CAPACITY ? { ...workshop } : null;
         }
       } else task.target = null;
@@ -4224,7 +4255,7 @@ export class ServerGame {
     }
 
     if (vehicleHit && (!confirmedTarget || vehicleHit.distance < confirmedTarget.distance)) {
-      this.damageJeep(vehicleHit.jeep, weaponDamage(weapon, false, vehicleHit.distance), playerId);
+      this.damageJeep(vehicleHit.jeep, jeepRoundDamage(weapon), playerId);
       return;
     }
 

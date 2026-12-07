@@ -4,11 +4,19 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
-const { stepOfflineGrenades, botMayThrowGrenade } = require('../dist/tests/localGrenades.cjs');
+const {
+  stepOfflineGrenades, botMayThrowGrenade, GRENADE_BOUNCE_SOUND_MIN_SPEED,
+} = require('../dist/tests/localGrenades.cjs');
 const {
   GRENADE_BLAST_DAMAGE, GRENADE_BLAST_RADIUS, GRENADE_CRATER_POWER,
+  GRENADE_LANDING_FUSE_SECONDS, GRENADE_FUSE_BACKSTOP_SECONDS,
   GRENADE_PER_LIFE, CANNON_BLAST_DAMAGE, grenadesForMode,
+  GRENADE_BOT_MIN_RANGE, GRENADE_BOT_MAX_RANGE,
+  GRENADE_THROW_SPEED, GRENADE_GRAVITY,
 } = require('../dist/tests/sharedTypes.cjs');
+const {
+  ballisticVelocity, lobVelocity, grenadeThrowFlightSeconds,
+} = require('../dist/tests/ballistics.cjs');
 
 const flatWorld = { getGroundHeight: () => 0 };
 const noObstacles = [];
@@ -20,6 +28,7 @@ const grenade = (overrides = {}) => ({
   position: { x: 0, y: 0.5, z: 0 },
   velocity: { x: 0, y: 0, z: 0 },
   thrownAt: 0,
+  landedAt: null,
   ...overrides,
 });
 
@@ -33,6 +42,28 @@ function recorder() {
     onExplode: (_grenade, impact, radius) => hits.explosions.push({ impact, radius }),
   };
   return { hits, handlers };
+}
+
+/** Fly one grenade with the real stepper until it bursts, recording its first
+ *  landing, the burst and any body damage. */
+function fly(velocity, { from = { x: 0, y: 1.5, z: 0 }, team = 'blue', owner = 'you', bots = [], limit = 6 } = {}) {
+  const live = [grenade({ team, owner, position: { ...from }, velocity: { ...velocity } })];
+  const explosions = [];
+  const hits = [];
+  let landed = null;
+  let time = 0;
+  while (live.length && time < limit) {
+    time += 1 / 60;
+    stepOfflineGrenades(live, 1 / 60, flatWorld, noObstacles, time, {
+      bots, jeeps: [], builds: [], player: null, playerTeam: 'blue',
+    }, {
+      damageBot: (_grenade, bot, damage) => hits.push({ bot, damage }),
+      damageJeep: () => {}, damageBuild: () => {}, damagePlayer: () => {},
+      onBounce: () => { landed ??= time; },
+      onExplode: (_grenade, impact) => explosions.push(impact),
+    });
+  }
+  return { landed, time, explosions, hits };
 }
 
 test('a thrown grenade follows gravity and bounces off the ground', () => {
@@ -52,21 +83,81 @@ test('a thrown grenade follows gravity and bounces off the ground', () => {
   assert.ok(bouncing.velocity.y > 0, 'the ground bounce sends it back up');
 });
 
-test('the fuse bursts the grenade exactly once, even mid-air', () => {
-  const live = grenade({ position: { x: 0, y: 5, z: 0 } });
+test('a grenade that never lands bursts on the airborne backstop', () => {
+  // A deep world, so nothing can catch the grenade on the way down.
+  const deepWorld = { getGroundHeight: () => -1000 };
+  const live = grenade({ position: { x: 0, y: 200, z: 0 } });
   const targets = { bots: [], jeeps: [], builds: [], player: null, playerTeam: 'blue' };
   const { hits, handlers } = recorder();
 
-  stepOfflineGrenades([live], 2.0, flatWorld, noObstacles, 2.0, targets, handlers);
-  assert.equal(hits.explosions.length, 0, 'still fused after 2 s');
-  assert.equal(live.position.y < 5, true, 'it is still flying');
+  const fuse = GRENADE_FUSE_BACKSTOP_SECONDS;
+  stepOfflineGrenades([live], fuse - 0.2, deepWorld, noObstacles, fuse - 0.2, targets, handlers);
+  assert.equal(hits.explosions.length, 0, 'still fused just before the backstop');
+  assert.equal(live.landedAt, null, 'it never found the ground');
 
-  stepOfflineGrenades([live], 0.5, flatWorld, noObstacles, 2.5, targets, handlers);
-  assert.equal(hits.explosions.length, 0, 'not yet at 2.5 s');
+  stepOfflineGrenades([live], 0.1, deepWorld, noObstacles, fuse - 0.01, targets, handlers);
+  assert.equal(hits.explosions.length, 0, 'not yet at the backstop');
 
-  stepOfflineGrenades([live], 0.2, flatWorld, noObstacles, 2.7, targets, handlers);
-  assert.equal(hits.explosions.length, 1, 'one burst at the fuse');
+  stepOfflineGrenades([live], 0.2, deepWorld, noObstacles, fuse + 0.1, targets, handlers);
+  assert.equal(hits.explosions.length, 1, 'one burst on the backstop');
   assert.equal(hits.explosions[0].radius, GRENADE_BLAST_RADIUS);
+});
+
+test('a landed grenade cooks for a short fuse and bursts where it lands', () => {
+  const { landed, time, explosions } = fly({ x: 0, y: 0, z: 0 }, {
+    from: { x: 0, y: 4, z: 0 }, limit: 3,
+  });
+
+  assert.ok(landed !== null && landed < 1.2, `it touches down quickly (${landed}s)`);
+  assert.equal(explosions.length, 1, 'one burst');
+  assert.ok(Math.abs(time - (landed + GRENADE_LANDING_FUSE_SECONDS)) <= 2 / 60,
+    `it bursts ${GRENADE_LANDING_FUSE_SECONDS}s after landing, not on a release timer`);
+  assert.ok(time < 2, 'which is long before the old 3.4 s release fuse');
+  assert.equal(explosions[0].x, 0, 'the burst is where it came down');
+  assert.ok(explosions[0].y < 0.5, 'on the ground it landed on, not in the air');
+});
+
+test('a solved player throw lands on the crosshair and bursts there', () => {
+  for (const [range, tolerance] of [[7, 3], [14, 2.5], [21, 3], [30, 3]]) {
+    const origin = { x: 0, y: 1.5, z: 0 };
+    const flightSeconds = grenadeThrowFlightSeconds(range);
+    const velocity = lobVelocity(origin, { x: range, y: 0, z: 0 },
+      GRENADE_THROW_SPEED, GRENADE_GRAVITY, flightSeconds);
+    assert.ok(velocity, `the ${range} m throw fits the 24 m/s release`);
+    assert.ok(Math.hypot(velocity.x, velocity.y, velocity.z) <= GRENADE_THROW_SPEED + 1e-6,
+      'the solve never asks for more speed than the throw has');
+
+    const { landed, time, explosions } = fly(velocity, { limit: 4 });
+    assert.equal(explosions.length, 1, 'one burst');
+    const burst = explosions[0];
+    const miss = Math.hypot(burst.x - range, burst.z);
+    assert.ok(Math.abs(landed - flightSeconds) < 0.1,
+      `the ${range} m throw touches down when it was solved to (${landed}s vs ${flightSeconds.toFixed(2)}s)`);
+    assert.ok(miss <= tolerance, `the ${range} m throw bursts ${miss.toFixed(1)} m from its aim`);
+    assert.ok(time <= landed + GRENADE_LANDING_FUSE_SECONDS + 2 / 60,
+      'its fuse starts on that landing');
+  }
+});
+
+test('a hard landing reports a bounce with its impact speed; a roll stays silent', () => {
+  const targets = { bots: [], jeeps: [], builds: [], player: null, playerTeam: 'blue' };
+  const drops = [];
+  const falling = grenade({ position: { x: 0, y: 4, z: 0 } });
+  stepOfflineGrenades([falling], 1.0, flatWorld, noObstacles, 1.0, targets, {
+    ...recorder().handlers,
+    onBounce: (_grenade, impact, speed) => drops.push({ impact, speed }),
+  });
+  assert.ok(drops.length >= 1, 'the landing clanks');
+  assert.ok(drops[0].speed >= GRENADE_BOUNCE_SOUND_MIN_SPEED, 'with the speed it struck at');
+  assert.equal(drops[0].impact.y, 0, 'the report sits on the ground it hit');
+
+  const rolling = grenade({ position: { x: 0, y: 0, z: 0 }, velocity: { x: 2, y: 0, z: 0 } });
+  const quiet = [];
+  stepOfflineGrenades([rolling], 0.5, flatWorld, noObstacles, 0.5, targets, {
+    ...recorder().handlers,
+    onBounce: () => quiet.push(1),
+  });
+  assert.equal(quiet.length, 0, 'a roll along the ground makes no sound');
 });
 
 test('the blast hurts enemies at falloff, spares the thrower side, and hits each body once', () => {
@@ -137,4 +228,43 @@ test('bots lob only in Dev Mode, with a frag, a ready cooldown and free hands', 
   assert.equal(botMayThrowGrenade({ ...ready, isBuilding: true }, true), false);
   assert.equal(botMayThrowGrenade({ ...ready, isDigging: true }, true), false);
   assert.equal(botMayThrowGrenade({ ...ready, carryingFlag: true }, true), false);
+});
+
+// A full-speed high arc is airborne ~3.9-4.0 s, so the old 3.4 s release fuse
+// airbursted it 8-13 m above the target. With the fuse arming on the landing,
+// the arc can be the full-speed throw and the burst still lands on the body.
+test('a bot lob is the full-speed high arc, and its burst cooks off on the target', () => {
+  for (const range of [14, 21, 30]) {
+    const velocity = ballisticVelocity({ x: 0, y: 1.5, z: 0 }, { x: range, y: 0.35, z: 0 },
+      GRENADE_THROW_SPEED, GRENADE_GRAVITY, 'high');
+    assert.ok(velocity, `the ${range} m lob solves`);
+    assert.ok(Math.hypot(velocity.x, velocity.y, velocity.z) <= GRENADE_THROW_SPEED + 1e-6,
+      'the lob never asks for more speed than the throw has');
+
+    const body = { team: 'blue', position: { x: range, y: 0, z: 0 }, isDead: false };
+    const { landed, time, explosions, hits } = fly(velocity, { team: 'red', owner: 'bot', bots: [body] });
+
+    assert.ok(landed !== null, `the ${range} m lob lands`);
+    assert.ok(landed > 3.4,
+      `the ${range} m lob is still in the air at the old 3.4 s release fuse (landed at ${landed.toFixed(2)}s)`);
+    assert.equal(explosions.length, 1, 'one burst');
+    assert.ok(Math.abs(time - (landed + GRENADE_LANDING_FUSE_SECONDS)) <= 2 / 60,
+      'its fuse starts on that landing, not on the release');
+    const burst = explosions[0];
+    assert.ok(burst.y < 3, `the burst is on the ground, not an airburst (y ${burst.y.toFixed(1)} m)`);
+    const miss = Math.hypot(burst.x - range, burst.y - 1, burst.z);
+    assert.ok(miss <= GRENADE_BLAST_RADIUS,
+      `the ${range} m burst lands ${miss.toFixed(1)} m from the body, inside the ${GRENADE_BLAST_RADIUS} m radius`);
+    assert.equal(hits.length, 1, 'the body in the blast takes the hit');
+    assert.ok(hits[0].damage > 0, 'with real damage');
+  }
+});
+
+test('the bot grenade band reaches what the full-speed lob can place', () => {
+  assert.equal(GRENADE_BOT_MIN_RANGE, 7, 'a lob is still a throw, not a melee');
+  assert.equal(GRENADE_BOT_MAX_RANGE, 30, 'the band reaches the full-speed lob');
+  const origin = { x: 0, y: 1.5, z: 0 };
+  const solve = (x) => ballisticVelocity(origin, { x, y: 0.35, z: 0 }, GRENADE_THROW_SPEED, GRENADE_GRAVITY, 'high');
+  assert.ok(solve(GRENADE_BOT_MIN_RANGE) && solve(GRENADE_BOT_MAX_RANGE), 'both ends of the band solve');
+  assert.equal(solve(60), null, 'a 60 m lob is past the 48 m ballistic range, so it is refused');
 });

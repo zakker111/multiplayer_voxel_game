@@ -10,6 +10,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
+import * as THREE from 'three';
+const require = createRequire(import.meta.url);
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const read = (name) => fs.readFileSync(path.join(root, name), 'utf8');
@@ -41,6 +44,29 @@ function methodBody(source, signature) {
   const next = rest.search(/\n  (?:private|public|protected) /);
   return next < 0 ? rest : rest.slice(0, next);
 }
+
+test('bot frags are the full-speed high arc, and the human throw is solved onto the crosshair', () => {
+  const game = read('src/game/game.ts');
+  const throwBot = methodBody(game, 'private throwBotGrenade(');
+  assert.match(throwBot, /ballisticVelocity\(origin, target, GRENADE_THROW_SPEED, GRENADE_GRAVITY, 'high'\)/,
+    'the lob is the full-speed high arc; its fuse starts on the landing');
+  assert.doesNotMatch(throwBot, /lobVelocity\(/, 'not a slower arc solved around a release timer');
+
+  const throwPlayer = methodBody(game, 'private throwPlayerGrenade(');
+  assert.match(throwPlayer, /solvePlayerThrow\(origin\)/, 'the human throw is solved, not a fixed-speed toss');
+  const solve = methodBody(game, 'private solvePlayerThrow(');
+  assert.match(solve, /lobVelocity\(origin, aim, GRENADE_THROW_SPEED, GRENADE_GRAVITY, flightSeconds\)/,
+    'the throw is solved onto the crosshair point');
+  assert.match(solve, /grenadeThrowFlightSeconds\(range\)/, 'with the shared range-scaled flight time');
+  assert.match(solve, /crosshairAimPoint\(origin, 1\.5, maxRange, this\.player\.yaw\)/,
+    'the throw targets the point under the crosshair, through the shared aim helper');
+  const aim = methodBody(game, 'private crosshairAimPoint(');
+  assert.match(aim, /getAimDirection\(\)/, 'the point comes from the camera crosshair, not the yaw');
+  assert.match(aim, /this\.world\.raycast\(/, 'and is raycast onto the terrain it hits');
+
+  const types = read('src/shared/types.ts');
+  assert.match(types, /GRENADE_BOT_MAX_RANGE = 30/, 'the band still reaches the longer throw');
+});
 
 test('offline bots run the server\u2019s mining logistics and forward crates', () => {
   const game = read('src/game/game.ts');
@@ -286,4 +312,55 @@ test('the online scoreboard lists the whole roster, not just drawn bodies', () =
     'the init advertises whether culls use playerHidden');
   assert.match(methodBody(game, 'private hideRemotePlayer('), /this\.remotePlayers\.delete\(id\)/,
     'hiding keeps the roster entry');
+});
+
+// A bot that is being shot at used to keep trading with whichever body was
+// nearest, so a rifleman plinking from a ridge was ignored. The grudge expires,
+// so an old wound does not pin the bot to a target it can no longer see.
+test('a bot that is shot at returns fire on its shooter before the nearest body', () => {
+  const { Game } = require('../dist/tests/gameRound.cjs');
+  const game = Object.create(Game.prototype);
+  Object.assign(game, {
+    playerTeam: 'blue',
+    player: { isDead: true, position: new THREE.Vector3(0, 0, 0) },
+    world: { raycast: () => null },
+    localEmplacements: [],
+    bots: [],
+  });
+  const bot = {
+    name: 'b1', team: 'blue', isDead: false,
+    position: new THREE.Vector3(0, 0, 0),
+    mesh: { rotation: { y: 0 } },
+    lastDamageTime: 0, lastAttackerName: 'shooter', lastAttackedAt: Date.now(),
+  };
+  const shooter = { name: 'shooter', team: 'red', isDead: false, position: new THREE.Vector3(0, 0, -60) };
+  const closer = { name: 'closer', team: 'red', isDead: false, position: new THREE.Vector3(0, 0, -12) };
+  game.bots = [bot, shooter, closer];
+
+  assert.equal(game.findNearestEnemy(bot).bot.name, 'shooter', 'return fire beats the nearest body');
+
+  bot.lastAttackerName = 'shooter';
+  bot.lastAttackedAt = Date.now() - 5000;
+  assert.equal(game.findNearestEnemy(bot).bot.name, 'closer', 'an expired grudge falls back to the nearest');
+});
+
+test('offline miners skim each column once, like the server', () => {
+  const game = read('src/game/game.ts');
+  assert.match(game, /private botSkimmedColumns = new Set<string>\(\)/,
+    'the match keeps the columns it has already skimmed');
+  const logistics = methodBody(game, 'private updateBotLogistics(');
+  assert.match(logistics, /this\.botSkimmedColumns\.has\(/, 'a closed column is never targeted again');
+  assert.match(logistics, /this\.botSkimmedColumns\.add\(/, 'and a mined column is closed');
+  assert.match(logistics, /if \(dx === 0 && dz === 0\) continue;/, 'a miner never digs its own footing');
+  assert.match(methodBody(game, 'private startLocalMatch('), /this\.botSkimmedColumns\.clear\(\)/,
+    'a new match opens the columns again');
+});
+
+test('offline bots hold SMG fire until they are inside the weapon band', () => {
+  const game = read('src/game/game.ts');
+  assert.match(game, /const LOCAL_SMG_FIRE_RANGE = 32/, 'the SMG band is a named constant');
+  assert.match(game, /const combatDistThreshold = bot\.weapon === 'rifle' \? 120 : LOCAL_SMG_FIRE_RANGE/,
+    'the shooting gate and the aiming posture share it, so an out-of-band SMG bot closes instead of spraying');
+  assert.match(methodBody(game, 'private damageLocalBot('), /bot\.lastAttackerName = credit\.killer/,
+    'damage records who fired, which is what the return-fire pick reads');
 });

@@ -60,6 +60,7 @@ import {
   GRENADE_THROW_COOLDOWN_SECONDS, GRENADE_BOT_COOLDOWN_SECONDS,
   GRENADE_BOT_MIN_RANGE, GRENADE_BOT_MAX_RANGE, GRENADE_BOT_CLUSTER_RADIUS,
   MAX_LIVE_GRENADES,
+  jeepRoundDamage,
   SUPPLY_CRATE_CAPACITY, SUPPLY_CRATE_DRAW, SPOTTING_POST_RADIUS,
   type EmplacementSpec, type Footprint, type SpotContact,
   isWorkshopProtectedCell,
@@ -69,8 +70,8 @@ import {
   type RoundWinner,
 } from '../shared/types';
 import {
-  CANNON_SHELL_SPEED, MORTAR_SHELL_SPEED, ballisticVelocity, blastVoxelHits, shellArc, mortarImpactPoint,
-  shellStopsAt, type ShellObstacle,
+  CANNON_SHELL_SPEED, MORTAR_SHELL_SPEED, ballisticVelocity, lobVelocity, blastVoxelHits, shellArc, mortarImpactPoint,
+  ballisticRange, grenadeThrowFlightSeconds, shellStopsAt, type ShellObstacle,
 } from '../shared/ballistics';
 import { SHELL_STEP, stepOfflineShells } from './localShells';
 import { botMayThrowGrenade, stepOfflineGrenades, type OfflineGrenade } from './localGrenades';
@@ -201,7 +202,9 @@ type BotTarget = {
 
 /** One offline miner's supply trip: dig a carry, then bank it. */
 interface BotLogisticsTask {
-  phase: 'gather' | 'return';
+  /** `bank` first hands the shop this bot's Dev Mode spawn stack, so a stocked
+   *  workshop ends the trip before a single block is dug. */
+  phase: 'bank' | 'gather' | 'return';
   target: { x: number; y: number; z: number } | null;
   nextMineAt: number;
   carried: number;
@@ -213,6 +216,9 @@ interface BotLogisticsTask {
 /** Offline workshop logistics, sized like the server's: two miners a team on a
  *  real roster, 12-block carries, and a 110-block watermark, which is what the
  *  server's own bots keep the shop stocked to. */
+/** An SMG does full damage only inside 18 m and collapses past it; a bot that
+ *  sprays from 60 m just gives its position away, so it holds fire and closes. */
+const LOCAL_SMG_FIRE_RANGE = 32;
 const BOT_LOGISTICS_PER_TEAM = 2;
 const BOT_LOGISTICS_CAPACITY = 12;
 const BOT_LOGISTICS_MIN_STOCK = 110;
@@ -509,6 +515,10 @@ interface Bot {
   skill: number;
   aggression: number;
   lastDamageTime: number;
+  /** Who last hurt this bot and when: a bot that is being shot at turns on the
+   *  shooter instead of trading with whichever body happens to be nearest. */
+  lastAttackerName: string | null;
+  lastAttackedAt: number;
   dodgeTimer: number;
   coverTimer: number;
   weapon: 'rifle' | 'smg';
@@ -738,6 +748,10 @@ export class Game {
   private botJeepTeamReadyAt = new Map<Team, number>();
   /** Offline mining trips, keyed by bot name. */
   private botLogistics = new Map<string, BotLogisticsTask>();
+  /** Columns a miner has already skimmed this match. Re-mining one digs a
+   *  shaft one block at a time, and a shaft is where a body falls in and stays,
+   *  so only the top layer of each column is ever taken. */
+  private botSkimmedColumns = new Set<string>();
   /** Seconds of local match time; the only clock the offline errands need. */
   private localTime = 0;
 
@@ -2018,7 +2032,9 @@ export class Game {
       const candidate = this.bots.find(bot => bot.team === team && bot.logistics && !bot.isDead &&
         !bot.carryingFlag && !bot.nestId && !this.botJeepMissions.has(bot.name) && !this.botLogistics.has(bot.name));
       if (!candidate) continue;
-      this.botLogistics.set(candidate.name, { phase: 'gather', target: null, nextMineAt: 0, carried: 0, mined: new Set() });
+      // Dev Mode's bots spawn holding a build stack: bank that before digging.
+      const phase: 'bank' | 'gather' = this.devMode && candidate.inventoryBlocks > 0 ? 'bank' : 'gather';
+      this.botLogistics.set(candidate.name, { phase, target: null, nextMineAt: 0, carried: 0, mined: new Set() });
     }
   }
 
@@ -2048,6 +2064,30 @@ export class Game {
       this.botLogistics.delete(bot.name);
       return false;
     }
+    if (task.phase === 'bank') {
+      // Only what the shop is actually short of: the rest of the spawn stack
+      // stays in the bot's hands for its own fighting positions.
+      const spare = Math.min(
+        bot.inventoryBlocks,
+        BOT_LOGISTICS_MIN_STOCK - workshop.stock,
+        Math.max(0, workshop.capacity - workshop.stock),
+      );
+      if (spare <= 0) {
+        task.phase = 'gather';
+        task.target = null;
+        return true;
+      }
+      if (Math.hypot(bot.position.x - workshop.position.x, bot.position.z - workshop.position.z) > WORKSHOP_REACH) {
+        this.walkBotToward(bot, workshop.position.x, workshop.position.z, 6.2, dt);
+        return true;
+      }
+      bot.inventoryBlocks -= spare;
+      workshop.stock += spare;
+      task.phase = 'gather';
+      task.target = null;
+      return true;
+    }
+
     if (task.carried >= BOT_LOGISTICS_CAPACITY ||
       (task.carried > 0 && workshop.stock >= BOT_LOGISTICS_MIN_STOCK)) {
       task.phase = 'return';
@@ -2079,7 +2119,8 @@ export class Game {
           // per trip keeps the dig a surface scrape, not a pit.
           if (dx === 0 && dz === 0) continue;
           const x = bx + dx, z = bz + dz;
-          if (isWorkshopProtectedCell(x, z) || task.mined.has(`${x},${z}`)) continue;
+          if (isWorkshopProtectedCell(x, z) || task.mined.has(`${x},${z}`)
+            || this.botSkimmedColumns.has(`${x},${z}`)) continue;
           // The client's ground height is the half-block top face (7.5), so the
           // cell holding the surface block is its floor — not floor - 1, which
           // is the empty cell above it and made every trip find no target.
@@ -2111,6 +2152,7 @@ export class Game {
       this.world.collapseDisconnected(target.x, target.y, target.z);
       task.carried += 1;
       task.mined.add(`${target.x},${target.z}`);
+      this.botSkimmedColumns.add(`${target.x},${target.z}`);
       task.target = null;
     }
     return true;
@@ -2791,7 +2833,9 @@ export class Game {
 
     const pitch = Math.max(-EMPLACEMENT_MAX_PITCH, Math.min(EMPLACEMENT_MAX_PITCH, this.player.pitch));
     if (emplacement.kind === 'cannon' || emplacement.kind === 'mortar') {
-      const aim = emplacement.kind === 'mortar' ? this.shellAimPoint(spec, emplacement.position, emplacement.yaw) : null;
+      const aim = emplacement.kind === 'mortar'
+        ? this.crosshairAimPoint(emplacement.position, spec.minRange, spec.maxRange, emplacement.yaw)
+        : null;
       if (emplacement.kind === 'mortar' && !aim) { this.showMessage('Aim the mortar at the ground ahead'); return; }
       // Offline rounds scatter like the server's: inside the ring, not on its
       // centre tile every shot.
@@ -3145,12 +3189,32 @@ export class Game {
     const origin = this.player.position.clone()
       .add(new THREE.Vector3(0, 1.5, 0))
       .addScaledVector(forward, 0.45);
-    const velocity = forward.clone().multiplyScalar(GRENADE_THROW_SPEED);
-    velocity.y += 1.8;
-    this.spawnLocalGrenade(this.playerTeam, 'you', origin, velocity);
+    this.spawnLocalGrenade(this.playerTeam, 'you', origin, this.solvePlayerThrow(origin));
     this.playerGrenades -= 1;
     this.grenadeCooldown = GRENADE_THROW_COOLDOWN_SECONDS;
     this.showMessage(`🧨 Grenade out · ${this.playerGrenades} left`);
+  }
+
+  /** Solve the human's throw onto the point under the crosshair, so a 14 m
+   *  throw bursts at 14 m instead of flying a fixed 24 m/s far past it. The
+   *  flight time grows with the range: it keeps the solve inside the throw's
+   *  speed, and a long throw lands slower so the short cook-off does not carry
+   *  it far. A throw the lob solve cannot fit (steeply uphill) falls back to
+   *  the high arc; with no ground under the crosshair at all, the old flat
+   *  toss is the last resort. */
+  private solvePlayerThrow(origin: THREE.Vector3): THREE.Vector3 {
+    const maxRange = ballisticRange(GRENADE_THROW_SPEED, GRENADE_GRAVITY);
+    const aim = this.crosshairAimPoint(origin, 1.5, maxRange, this.player.yaw);
+    if (aim) {
+      const range = Math.hypot(aim.x - origin.x, aim.z - origin.z);
+      const flightSeconds = grenadeThrowFlightSeconds(range);
+      const solved = lobVelocity(origin, aim, GRENADE_THROW_SPEED, GRENADE_GRAVITY, flightSeconds)
+        ?? ballisticVelocity(origin, aim, GRENADE_THROW_SPEED, GRENADE_GRAVITY, 'high');
+      if (solved) return new THREE.Vector3(solved.x, solved.y, solved.z);
+    }
+    const velocity = this.player.getForward().multiplyScalar(GRENADE_THROW_SPEED);
+    velocity.y += 1.8;
+    return velocity;
   }
 
   /** One life's frag stack: Dev Mode refills it, every other mode owns none. */
@@ -3173,6 +3237,8 @@ export class Game {
     const mesh = new THREE.Mesh(this.grenadeGeometry, this.grenadeMaterial);
     mesh.position.copy(from);
     this.scene.add(mesh);
+    const throwAudio = this.soundsAt(from);
+    this.sounds.grenadeThrow(throwAudio.distance, throwAudio.pan);
     this.localGrenades.push({
       id: `local_grenade_${++this.localGrenadeSeq}`,
       team,
@@ -3180,6 +3246,7 @@ export class Game {
       position: from.clone(),
       velocity: velocity.clone(),
       thrownAt: this.localTime,
+      landedAt: null,
       mesh,
     });
   }
@@ -3197,6 +3264,9 @@ export class Game {
       aim.z + (Math.random() - 0.5) * spread * 2,
     );
     target.y = this.world.getGroundHeight(target.x, target.z) + 0.35;
+    // A full-speed high arc is the throw a soldier makes: it lands where it is
+    // aimed, and the fuse now starts on that landing, so the burst cooks off
+    // on the target instead of the throw racing a release timer.
     const solved = ballisticVelocity(origin, target, GRENADE_THROW_SPEED, GRENADE_GRAVITY, 'high');
     if (!solved) return false;
     this.spawnLocalGrenade(bot.team, bot.name, origin, new THREE.Vector3(solved.x, solved.y, solved.z));
@@ -3260,6 +3330,10 @@ export class Game {
         damageJeep: (_grenade, jeep, damage) => this.damageLocalJeep(jeep, damage, 'blast'),
         damageBuild: (_grenade, build, damage) => this.damageLocalEmplacement(build.id, damage),
         damagePlayer: (grenade, _player, damage) => this.damageLocalPlayerFromGrenade(grenade, damage),
+        onBounce: (_grenade, impact, speed) => {
+          const { distance, pan } = this.soundsAt(impact);
+          this.sounds.grenadeBounce(distance, pan, speed);
+        },
         onExplode: (grenade, impact, radius) => {
           this.explodeLocalGrenade(grenade, impact, radius);
           this.scene.remove(grenade.mesh);
@@ -3274,7 +3348,8 @@ export class Game {
   /** Blast visuals and the light crater; the module already applied the damage. */
   private explodeLocalGrenade(grenade: OfflineGrenade, impact: Position, radius: number): void {
     this.spawnBlast(impact, radius);
-    this.sounds.collapse();
+    const { distance, pan } = this.soundsAt(impact);
+    this.sounds.grenadeBlast(distance, pan);
     this.debrisOrigin = new THREE.Vector3(impact.x, impact.y, impact.z);
     for (const { x, y, z, damage } of blastVoxelHits(
       impact, radius, GRENADE_CRATER_POWER,
@@ -3431,6 +3506,12 @@ export class Game {
     if (bot.isDead) return;
     bot.hp -= damage;
     bot.lastDamageTime = Date.now();
+    // Remember the shooter: findNearestEnemy turns on them before it looks for
+    // the nearest body. A bot's own name never counts (it cannot shoot itself).
+    if (credit.killer && credit.killer !== bot.name) {
+      bot.lastAttackerName = credit.killer;
+      bot.lastAttackedAt = Date.now();
+    }
     bot.flinchTimer = 0.22;
     if (byPlayer) {
       this.hitMarkerTimer = 0.25;
@@ -3902,19 +3983,26 @@ export class Game {
   }
 
   /** E at the workshop offline: carry mined natural blocks into team stock, as
-   *  online. The free spawn/respawn stack is a build grant and cannot be banked,
-   *  so a respawn cannot refill the workshop without mining. */
+   *  online. Dev Mode's spawn stack is bankable here too — the sandbox exists to
+   *  fund the shop without a mining trip — while every other mode keeps it a
+   *  build grant, so a respawn cannot refill the workshop. */
   private depositToLocalWorkshop(): void {
     if (!this.workshops) return;
     const workshop = this.workshops[this.playerTeam];
-    const moved = Math.min(this.depositable, Math.max(0, workshop.capacity - workshop.stock));
+    const bankable = this.depositable + (this.devMode ? this.inventory : 0);
+    const moved = Math.min(bankable, Math.max(0, workshop.capacity - workshop.stock));
     if (moved <= 0) {
-      this.showMessage(this.depositable > 0
+      this.showMessage(bankable > 0
         ? '🏭 Workshop is full'
-        : 'No mined blocks to bank — the free spawn stack is for building');
+        : this.devMode
+          ? 'No blocks to bank — mine some first'
+          : 'No mined blocks to bank — the free spawn stack is for building');
       return;
     }
-    this.depositable -= moved;
+    // Mined blocks are spent first; the Dev Mode spawn stack covers the rest.
+    const fromMined = Math.min(this.depositable, moved);
+    this.depositable -= fromMined;
+    if (this.devMode) this.inventory -= moved - fromMined;
     workshop.stock += moved;
     this.showMessage(`🏭 Deposited ${moved} block${moved === 1 ? '' : 's'} · team stock ${workshop.stock}/${workshop.capacity}`);
   }
@@ -4616,7 +4704,8 @@ export class Game {
         jumpCooldown: 0,
         skill: devGuest ? 0.95 : (archetype === 'marksman' ? 0.9 : (0.65 + Math.random() * 0.3)),
         aggression: devGuest ? 0.95 : (archetype === 'assault' ? 0.95 : (0.6 + Math.random() * 0.4)),
-        lastDamageTime: 0, dodgeTimer: 1.5 + Math.random(), coverTimer: 0,
+        lastDamageTime: 0, lastAttackerName: null, lastAttackedAt: 0,
+        dodgeTimer: 1.5 + Math.random(), coverTimer: 0,
         weapon,
         weaponMesh: parts.weaponGroup,
         ammo: maxAmmo,
@@ -5799,6 +5888,8 @@ export class Game {
     // never reaches this method, so no mode check is needed here.
     this.localPlayerId = this.localPlayerId ?? 'local-player';
     this.startLocalWorkshops();
+    // A new match starts on the terrain it was given: every column is skimmable.
+    this.botSkimmedColumns.clear();
     // A local match starts with no mined stock bankable; the free stack is separate.
     this.depositable = 0;
     // Dev Mode hands out the dev server's starting inventory; the standard bot
@@ -6709,7 +6800,7 @@ export class Game {
     if (mounted?.wreck) return;
     const spec = mounted ? emplacementSpec(mounted.kind) : undefined;
     if (mounted?.kind === 'mortar' && spec) {
-      const target = this.shellAimPoint(spec, mounted.position, mounted.yaw);
+      const target = this.crosshairAimPoint(mounted.position, spec.minRange, spec.maxRange, mounted.yaw);
       if (!target) { this.showMessage('Aim the mortar at the ground ahead'); return; }
       this.networkClient?.send({ type: 'fireEmplacement', target });
       return;
@@ -6718,26 +6809,26 @@ export class Game {
   }
 
   /**
-   * Ground point under the crosshair, clamped into a weapon's range band.
+   * Ground point under the crosshair, clamped into `minRange..maxRange` of
+   * `from`. Both the manned mortar and a hand-thrown frag are solved onto it,
+   * so the round lands where the player is looking: the mortar sends it with
+   * the shot and draws its landing marker there, the frag flies to it.
    *
-   * This is the point a mortar is solved to hit: the client sends it with the
-   * shot and draws the landing marker there, so no turret spinning is needed
-   * and the round lands where the player is looking.
+   * With nothing under the crosshair (sky, or down the map) the point is pushed
+   * out to `maxRange` along the horizontal look direction, falling back to
+   * `fallbackYaw` when the player is looking straight up or down.
    */
-  private shellAimPoint(spec: EmplacementSpec, from: Position, fallbackYaw: number): Position | null {
-    const origin = this.player.camera.position.clone();
+  private crosshairAimPoint(
+    from: Position, minRange: number, maxRange: number, fallbackYaw: number,
+  ): Position | null {
     const direction = this.player.getAimDirection();
-    const hit = this.world.raycast(origin, direction, spec.maxRange);
+    const hit = this.world.raycast(this.player.camera.position, direction, maxRange);
     let dx: number;
     let dz: number;
     if (hit) {
       dx = hit.voxelPos.x + 0.5 - from.x;
       dz = hit.voxelPos.z + 0.5 - from.z;
     } else {
-      // No terrain under the crosshair (looking at the sky, or down the map):
-      // keep the shot on the battlefield at maximum range, using the horizontal
-      // look direction and falling back to the gun's own facing when the player
-      // is looking straight up or down.
       let dirX = direction.x;
       let dirZ = direction.z;
       const horizontal = Math.hypot(dirX, dirZ);
@@ -6748,13 +6839,13 @@ export class Game {
         dirX /= horizontal;
         dirZ /= horizontal;
       }
-      dx = dirX * spec.maxRange;
-      dz = dirZ * spec.maxRange;
+      dx = dirX * maxRange;
+      dz = dirZ * maxRange;
     }
     const flat = Math.hypot(dx, dz);
     if (!Number.isFinite(flat) || flat < 1e-3) return null;
 
-    const capped = Math.min(Math.max(flat, spec.minRange), spec.maxRange);
+    const capped = Math.min(Math.max(flat, minRange), maxRange);
     const x = from.x + (dx / flat) * capped;
     const z = from.z + (dz / flat) * capped;
     if (Math.abs(x) >= WORLD_HALF - 1 || Math.abs(z) >= WORLD_HALF - 1) return null;
@@ -6766,7 +6857,8 @@ export class Game {
   private mannedMortarAim(): { x: number; z: number; range: number } | null {
     const mounted = this.mountedEmplacementId ? this.emplacedSnapshots.get(this.mountedEmplacementId) : undefined;
     if (!mounted || mounted.wreck || mounted.kind !== 'mortar') return null;
-    const aim = this.shellAimPoint(EMPLACEMENTS.mortar, mounted.position, mounted.yaw);
+    const spec = EMPLACEMENTS.mortar;
+    const aim = this.crosshairAimPoint(mounted.position, spec.minRange, spec.maxRange, mounted.yaw);
     if (!aim) return null;
     return {
       x: aim.x,
@@ -6814,7 +6906,9 @@ export class Game {
     if (!mounted || !spec || !kind) { this.hideShellPreview(); return; }
 
     const isMortar = kind === 'mortar';
-    const aim = isMortar ? this.shellAimPoint(spec, mounted.position, mounted.yaw) : null;
+    const aim = isMortar
+      ? this.crosshairAimPoint(mounted.position, spec.minRange, spec.maxRange, mounted.yaw)
+      : null;
     if (isMortar && !aim) { this.hideShellPreview(); return; }
 
     const forward = { x: -Math.sin(mounted.yaw), z: -Math.cos(mounted.yaw) };
@@ -7732,7 +7826,7 @@ export class Game {
       hitBot = null; // the bodywork stopped the round before any body behind it
     }
     if (hitLocalJeep) {
-      this.damageLocalJeep(hitLocalJeep, shooterDamage('playerBullet', weapon, closestTargetDist));
+      this.damageLocalJeep(hitLocalJeep, jeepRoundDamage(weapon));
       this.hitMarkerTimer = 0.25;
       this.sounds.hitMarker();
       this.createImpactSparks(actualImpactPoint);
@@ -9213,6 +9307,27 @@ export class Game {
       }
     }
 
+    // Return fire before anything else: the body that just hit this bot is the
+    // one it can actually see with its helmet off, so a rifleman plinking from
+    // a ridge does not get ignored while the bot trades with someone closer.
+    if (bot.lastAttackerName && Date.now() - bot.lastAttackedAt < 4000) {
+      if (bot.lastAttackerName === 'you' && bot.team !== this.playerTeam && !this.player.isDead) {
+        const dist = bot.position.distanceTo(this.player.position);
+        if (dist < 140 && this.botCanSee(bot, this.player.position)) {
+          return { pos: this.player.position.clone(), isPlayer: true };
+        }
+      } else {
+        const attacker = this.bots.find(other => other.name === bot.lastAttackerName
+          && !other.isDead && other.team !== bot.team);
+        if (attacker) {
+          const dist = bot.position.distanceTo(attacker.position);
+          if (dist < 140 && this.botCanSee(bot, attacker.position)) {
+            return { pos: attacker.position.clone(), isPlayer: false, bot: attacker };
+          }
+        }
+      }
+    }
+
     // Check player
     if (bot.team !== this.playerTeam && !this.player.isDead) {
       const dist = bot.position.distanceTo(this.player.position);
@@ -9318,6 +9433,8 @@ export class Game {
           bot.reactionDelay = 0;
           bot.currentTargetKey = null;
           bot.consecutiveShots = 0;
+          bot.lastAttackerName = null;
+          bot.lastAttackedAt = 0;
           bot.mesh.position.copy(bot.position);
           bot.ammo = bot.maxAmmo;
           this.grantBotGrenades(bot);
@@ -10199,7 +10316,7 @@ export class Game {
       bot.mesh.position.copy(bot.position);
 
       // Human-like aiming posture: raise weapon with both hands and track enemy vertically
-      const combatDistThreshold = bot.weapon === 'rifle' ? 120 : 65;
+      const combatDistThreshold = bot.weapon === 'rifle' ? 120 : LOCAL_SMG_FIRE_RANGE;
       if (bot.bodyParts) {
         if (enemyTarget && distToEnemy < combatDistThreshold && !bot.isDigging && !bot.isBuilding) {
           const dy = enemyTarget.pos.y + 1.2 - (bot.position.y + 1.4);
@@ -10440,7 +10557,7 @@ export class Game {
       if (recipient === 'build' && target.emplacement) {
         this.damageLocalEmplacement(target.emplacement.id, shooterDamage('botRound', weaponStats, hitDistance));
       } else if (recipient === 'jeep' && seat) {
-        this.damageLocalJeep(seat.jeep, shooterDamage('botRound', weaponStats, hitDistance));
+        this.damageLocalJeep(seat.jeep, jeepRoundDamage(weaponStats));
       } else if (target.isPlayer) {
         this.player.takeDamage(shotDamage);
         this.player.addCameraShake(isHeadshot ? 0.32 : 0.18);

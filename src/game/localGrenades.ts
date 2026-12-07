@@ -4,10 +4,15 @@
 // code the client runs can be tested headlessly, like localShells.ts. One round
 // resolves every victim exactly once, and the grenade's own team is never hurt:
 // a blue lob cannot kill the blue squad that threw it.
+//
+// The fuse is a landing clock: the first ground contact arms a short cook-off,
+// so a frag bursts where it comes down. A release-timed fuse made every throw
+// a race against physics — a full-speed lob is airborne ~4 s, so it airbursted
+// above its target, and a flat throw bounced on for 16 m after the timer.
 import {
   GRENADE_BLAST_DAMAGE, GRENADE_BLAST_RADIUS, GRENADE_BOUNCE_FRICTION,
-  GRENADE_BOUNCE_RESTITUTION, GRENADE_FUSE_SECONDS, GRENADE_GRAVITY,
-  vehicleSpec, type Position, type VehicleKind,
+  GRENADE_BOUNCE_RESTITUTION, GRENADE_FUSE_BACKSTOP_SECONDS, GRENADE_GRAVITY,
+  GRENADE_LANDING_FUSE_SECONDS, vehicleSpec, type Position, type VehicleKind,
 } from '../shared/types';
 import {
   blastBuildHits, blastDistance, blastFalloff, shellStopsAt,
@@ -17,6 +22,10 @@ import {
 /** Fixed integration step, fine enough that a 20 m/s lob cannot skip a voxel. */
 export const GRENADE_STEP = 0.01;
 
+/** A contact slower than this is a roll, not a landing worth a sound: the
+ *  threshold lives here so the client never clicks once per frame. */
+export const GRENADE_BOUNCE_SOUND_MIN_SPEED = 1.5;
+
 export interface OfflineGrenade {
   id: string;
   team: 'red' | 'blue';
@@ -24,8 +33,11 @@ export interface OfflineGrenade {
   owner: string;
   position: { x: number; y: number; z: number };
   velocity: { x: number; y: number; z: number };
-  /** Local match time at release; the fuse compares against this. */
+  /** Local match time at release; the airborne backstop compares this. */
   thrownAt: number;
+  /** Local match time of the first ground contact, or null while it is still
+   *  in the air. The landing cook-off is measured from here. */
+  landedAt: number | null;
 }
 
 export interface OfflineGrenadeWorld {
@@ -73,6 +85,9 @@ export interface OfflineGrenadeHandlers<T, B, J, E, P> {
   damageJeep(grenade: T, jeep: J, damage: number): void;
   damageBuild(grenade: T, build: E, damage: number): void;
   damagePlayer(grenade: T, player: P, damage: number): void;
+  /** A hard landing or wall hit, with the speed it struck at. Optional: a
+   *  caller that only cares about damage can leave it out. */
+  onBounce?(grenade: T, impact: Position, speed: number): void;
   /** Blast visuals and mesh removal; damage has already been resolved. */
   onExplode(grenade: T, impact: Position, radius: number): void;
 }
@@ -128,24 +143,48 @@ function stepOnce<
     const ground = world.getGroundHeight(grenade.position.x, grenade.position.z);
     if (grenade.position.y <= ground) {
       grenade.position.y = ground;
+      // The first ground contact arms the landing fuse; later bounces and the
+      // roll only keep it on the ground.
+      if (grenade.landedAt === null) grenade.landedAt = time;
       if (grenade.velocity.y < 0) {
+        const impactSpeed = -grenade.velocity.y;
         grenade.velocity.y = -grenade.velocity.y * GRENADE_BOUNCE_RESTITUTION;
         grenade.velocity.x *= GRENADE_BOUNCE_FRICTION;
         grenade.velocity.z *= GRENADE_BOUNCE_FRICTION;
         if (grenade.velocity.y < 0.6) grenade.velocity.y = 0;
+        if (impactSpeed >= GRENADE_BOUNCE_SOUND_MIN_SPEED) {
+          handlers.onBounce?.(
+            grenade,
+            { x: grenade.position.x, y: ground, z: grenade.position.z },
+            impactSpeed,
+          );
+        }
       }
     } else if (shellStopsAt(grenade.position, grenade.team, obstacles)) {
       // Walls, builds and enemy vehicles are not ground: step back to the last
       // clear point and reverse the horizontal throw so it drops outside.
+      const impactSpeed = Math.hypot(grenade.velocity.x, grenade.velocity.z);
       grenade.position.x = from.x;
       grenade.position.y = from.y;
       grenade.position.z = from.z;
       grenade.velocity.x = -grenade.velocity.x * GRENADE_BOUNCE_FRICTION;
       grenade.velocity.z = -grenade.velocity.z * GRENADE_BOUNCE_FRICTION;
       grenade.velocity.y *= 0.5;
+      if (impactSpeed >= GRENADE_BOUNCE_SOUND_MIN_SPEED) {
+        handlers.onBounce?.(
+          grenade,
+          { x: grenade.position.x, y: grenade.position.y, z: grenade.position.z },
+          impactSpeed,
+        );
+      }
     }
 
-    if (time - grenade.thrownAt < GRENADE_FUSE_SECONDS) continue;
+    // A landed grenade cooks off shortly after it comes down. Only a grenade
+    // that never finds the ground falls back to the airborne backstop.
+    const fuseAt = grenade.landedAt === null
+      ? grenade.thrownAt + GRENADE_FUSE_BACKSTOP_SECONDS
+      : grenade.landedAt + GRENADE_LANDING_FUSE_SECONDS;
+    if (time < fuseAt) continue;
 
     const radius = applyGrenadeBlast(grenade, grenade.position, targets, handlers);
     const impact = { x: grenade.position.x, y: grenade.position.y, z: grenade.position.z };

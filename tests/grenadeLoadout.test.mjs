@@ -21,8 +21,11 @@ function harness(overrides = {}) {
     player: {
       isDead: false,
       position: new THREE.Vector3(0, 8, 0),
+      camera: { position: new THREE.Vector3(0, 9.5, 0) },
       getForward: () => new THREE.Vector3(0, 0, -1),
+      getAimDirection: () => new THREE.Vector3(0, 0, -1),
     },
+    world: { raycast: () => null, getGroundHeight: () => 8 },
     isSpectating: false,
     mountedEmplacementId: null,
     drivingJeepId: null,
@@ -37,6 +40,7 @@ function harness(overrides = {}) {
     scene: { add() {}, remove: (mesh) => removed.push(mesh) },
     message: '',
     showMessage(message) { this.message = message; },
+    sounds: { grenadeThrow() {} },
     ...overrides,
   });
   game.removedMeshes = removed;
@@ -78,7 +82,15 @@ test('throwing is refused outside Dev Mode and while a seat or menu owns the han
     { drivingJeepId: 'jeep1' },
     { ridingJeepId: 'jeep1' },
     { benchMenuOpen: true },
-    { player: { isDead: true, position: new THREE.Vector3(), getForward: () => new THREE.Vector3(0, 0, -1) } },
+    {
+      player: {
+        isDead: true,
+        position: new THREE.Vector3(),
+        camera: { position: new THREE.Vector3() },
+        getForward: () => new THREE.Vector3(0, 0, -1),
+        getAimDirection: () => new THREE.Vector3(0, 0, -1),
+      },
+    },
   ]) {
     const game = harness(overrides);
     game.throwPlayerGrenade();

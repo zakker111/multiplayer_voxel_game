@@ -1,6 +1,7 @@
-// The offline workshop must follow the server's rule: only mined natural blocks
-// are bankable. The free spawn/respawn stack is a build grant, so a respawn
-// cannot refill team stock without mining.
+// The offline workshop follows the server's rule with one Dev Mode exception:
+// only mined natural blocks are bankable, except that Dev Mode's sandbox lets
+// the spawn stack fill the shop (and its bots bank theirs) so the workshop can
+// be funded without a mining trip.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
@@ -42,6 +43,47 @@ test('offline workshop deposits mined blocks, never the free stack', () => {
   assert.equal(game.workshops.blue.stock, 83, 'a second deposit cannot bank the free stack');
   assert.equal(game.inventory, 200);
   assert.match(game.message, /No mined blocks/);
+});
+
+test('Dev Mode banks its spawn stack at the workshop; other modes keep it build-only', () => {
+  const dev = localMatch({ devMode: true, inventory: 200, depositable: 3 });
+  dev.depositToLocalWorkshop();
+  assert.equal(dev.workshops.blue.stock, 200, 'the spawn stack fills the shop to capacity');
+  assert.equal(dev.depositable, 0, 'mined blocks are banked first');
+  assert.equal(dev.inventory, 83, 'only the rest of the stack left the player');
+
+  dev.depositToLocalWorkshop();
+  assert.match(dev.message, /Workshop is full/);
+
+  const botMatch = localMatch({ devMode: false, inventory: 200, depositable: 3 });
+  botMatch.depositToLocalWorkshop();
+  assert.equal(botMatch.workshops.blue.stock, 83, 'a bot match still banks mined blocks only');
+  assert.equal(botMatch.inventory, 200, 'and keeps the free stack for building');
+});
+
+test('a Dev Mode miner banks its spawn stack before digging, and mines only when the shop is short', () => {
+  const bot = {
+    name: 'miner', team: 'blue', isDead: false, carryingFlag: false, logistics: true,
+    position: { x: 0, y: 0, z: 0 }, inventoryBlocks: 100,
+  };
+  const game = localMatch({
+    devMode: true,
+    roundPhase: 'live',
+    bots: [bot],
+    botLogistics: new Map([['miner', {
+      phase: 'bank', target: null, nextMineAt: 0, carried: 0, mined: new Set(),
+    }]]),
+    walkBotToward() { throw new Error('the miner starts at the workshop'); },
+  });
+
+  assert.equal(game.updateBotLogistics(bot, 0.05), true, 'the trip continues after banking');
+  assert.equal(game.workshops.blue.stock, 110, 'the shop stops at its watermark, no further');
+  assert.equal(bot.inventoryBlocks, 70, 'the rest of the stack stays for the bot\u2019s own positions');
+  assert.equal(game.botLogistics.get('miner').phase, 'gather');
+
+  // A watermarked shop needs nothing: the trip ends instead of mining.
+  assert.equal(game.updateBotLogistics(bot, 0.05), false);
+  assert.equal(game.botLogistics.has('miner'), false, 'no trip, so no blocks are dug');
 });
 
 test('offline workshop deposits only what fits and keeps the rest bankable', () => {

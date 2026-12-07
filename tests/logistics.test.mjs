@@ -45,6 +45,44 @@ test('separate logistics bot gathers natural blocks and deposits them at its wor
   assert.ok((game.depositableBlocks.get(logisticsId) ?? 0) >= 0);
 });
 
+// Miners used to re-pick the same column every trip: the top came off, the new
+// top became the next target, and a 1x1 shaft grew until a bot fell in and
+// stayed. A column is skimmed once per round, so the dig stays a surface layer.
+test('a miner skims the top layer and never re-opens a column into a shaft', () => {
+  const game = new ServerGame();
+  game.workshopIncomeRate = 0;
+  for (const id of [...game.players.keys()]) game.removeBot(id);
+  game.addBot('blue', 'Engineer one');
+  game.addBot('blue', 'Engineer two');
+  const id = game.addBot('blue', 'Logistics');
+  const bot = game.players.get(id);
+  assert.ok(bot.isLogistics, 'precondition: this bot is a workshop miner');
+
+  game.workshopStock.blue = 0;
+  const x = 30, z = 30;
+  const surface = Math.round(game.world.getGroundHeight(x, z)) - 1;
+  assert.ok(game.world.isSolid(x, surface, z), 'precondition: a surface block');
+  bot.position = { x, y: Math.round(game.world.getGroundHeight(x, z)), z: z + 1.2 };
+  game.botLogisticsTasks.set(id, { target: { x, y: surface, z }, phase: 'gather', nextMineAt: 0 });
+
+  for (let i = 0; i < 40 && game.world.isSolid(x, surface, z); i++) game.update(0.05);
+  assert.strictEqual(game.world.isSolid(x, surface, z), false, 'the top block is taken');
+  assert.ok(game.botSkimmedColumns.has(`${x},${z}`), 'the column is marked skimmed');
+
+  // The next trip over the same ground must take another column: this one is
+  // closed for the round, so it cannot be dug a layer deeper. The bot is close
+  // enough to reach its new pick in the same tick, so the proof is the growing
+  // skimmed set (a closed column cannot be added twice).
+  const skimmedBefore = game.botSkimmedColumns.size;
+  game.botLogisticsTasks.delete(id);
+  bot.position = { x, y: Math.round(game.world.getGroundHeight(x, z)), z: z + 1.2 };
+  game.botLogisticsTasks.set(id, { target: null, phase: 'gather', nextMineAt: 0 });
+  game.update(0.05);
+  assert.ok(game.botSkimmedColumns.size > skimmedBefore,
+    'the next trip skims a fresh column instead of the closed one');
+  assert.ok(Math.round(game.world.getGroundHeight(x, z)) >= surface, 'the skimmed column is not dug deeper');
+});
+
 // A miner's pickaxe is the same gravity as a player's: if the block it takes
 // was holding something up, that block comes down too. This used to call
 // damageVoxel and stop, so a bot could mine the ground out from under a

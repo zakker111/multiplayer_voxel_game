@@ -5,7 +5,8 @@ const require = createRequire(import.meta.url);
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
 const {
   JEEP_COST, JEEP_MAX_HP, JEEP_TEAM_LIMIT, JEEP_ENTER_REACH,
-  VEHICLES, RED_FLAG_POS, VOXEL_BUILT, WRECK_LIFETIME_SECONDS, JEEP_IDLE_LIFETIME_SECONDS,
+  VEHICLES, WEAPONS, jeepRoundDamage, RED_FLAG_POS, VOXEL_BUILT,
+  WRECK_LIFETIME_SECONDS, JEEP_IDLE_LIFETIME_SECONDS,
 } = require('../dist/tests/sharedTypes.cjs');
 process.env.SERVER_BOT_COUNT = '0';
 const conn = frames => ({ send: data => frames.push(JSON.parse(data)), isOpen: () => true });
@@ -213,6 +214,32 @@ test('jeep construction, authority, terrain, exits, damage and lifecycle', () =>
   assert.equal(next.driverId, null, 'disconnect releases driver');
   game.startNextRound();
   assert.equal(game.jeeps.size, 0, 'round reset removes jeeps');
+});
+
+test('a rifle wrecks a jeep in four rounds, whatever the range', () => {
+  assert.equal(jeepRoundDamage(WEAPONS.rifle), JEEP_MAX_HP / 4, 'a quarter of the hull per round');
+  assert.ok(jeepRoundDamage(WEAPONS.smg) < jeepRoundDamage(WEAPONS.rifle), 'the SMG is the weaker hull gun');
+
+  const { game, jeep } = parkedJeep();
+  const enemyFrames = [];
+  const enemyId = game.addPlayer(conn(enemyFrames));
+  game.handleMessage(enemyId, { type: 'join', team: 'red' });
+  const enemy = game.players.get(enemyId);
+  enemy.changeEquipment('rifle');
+  enemy.position = { x: jeep.position.x, y: jeep.position.y, z: jeep.position.z + 8 };
+  const shoot = () => {
+    game.lastShootTime.delete(enemyId);
+    game.handleMessage(enemyId, {
+      type: 'shoot',
+      origin: { x: enemy.position.x, y: enemy.position.y + 1.6, z: enemy.position.z },
+      direction: { x: 0, y: 0, z: -1 },
+    });
+  };
+  shoot(); shoot(); shoot();
+  assert.equal(jeep.wreck, false, 'three rifle rounds leave the jeep alive');
+  assert.ok(jeep.hp > 0);
+  shoot();
+  assert.equal(jeep.wreck, true, 'the fourth round wrecks it');
 });
 
 test('the second seat is server-authoritative and keeps flag rules intact', () => {

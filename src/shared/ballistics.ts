@@ -73,6 +73,48 @@ export function ballisticVelocity(
   };
 }
 
+/**
+ * The throw that puts a lob on `target` in exactly `flightSeconds`, capped at
+ * `maxSpeed`. A fixed-speed high arc spends about 4 s in the air whatever the
+ * range; this one touches down when it was asked to, which is what puts the
+ * human's hand-thrown frag on the crosshair instead of far past it.
+ */
+export function lobVelocity(
+  origin: Position,
+  target: Position,
+  maxSpeed: number,
+  gravity: number,
+  flightSeconds: number,
+): ShellVelocity | null {
+  const dx = target.x - origin.x;
+  const dz = target.z - origin.z;
+  const dy = target.y - origin.y;
+  const flat = Math.hypot(dx, dz);
+  if (
+    !Number.isFinite(flat) || flat < 1e-3 ||
+    !Number.isFinite(dy) ||
+    !Number.isFinite(flightSeconds) || flightSeconds <= 0 ||
+    !Number.isFinite(maxSpeed) || maxSpeed <= 0 ||
+    !Number.isFinite(gravity) || gravity <= 0
+  ) return null;
+  const horizontal = flat / flightSeconds;
+  const vertical = (dy + 0.5 * gravity * flightSeconds * flightSeconds) / flightSeconds;
+  const speed = Math.hypot(horizontal, vertical);
+  if (!Number.isFinite(speed) || speed > maxSpeed + 1e-6) return null;
+  return { x: (dx / flat) * horizontal, y: vertical, z: (dz / flat) * horizontal };
+}
+
+/**
+ * Flight time for a hand throw that lands `range` metres away. Grows with the
+ * range so the solve stays inside the throw's speed and a long throw lands
+ * slower (a fast landing rolls further before the cook-off fires). The cap is
+ * where a 24 m/s throw reaches the 48 m ballistic range.
+ */
+export function grenadeThrowFlightSeconds(range: number): number {
+  if (!Number.isFinite(range) || range <= 0) return 0.7;
+  return Math.min(2.6, Math.max(0.7, range / 10));
+}
+
 /** Flat-ground range of a shell at its best angle (v² / g). */
 export function ballisticRange(speed: number, gravity: number): number {
   if (!Number.isFinite(speed) || !Number.isFinite(gravity) || gravity <= 0) return 0;

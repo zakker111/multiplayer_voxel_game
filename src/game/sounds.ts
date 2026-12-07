@@ -17,6 +17,14 @@ const SCUTTLE_HISS_AUDIBLE_DISTANCE = 60;
 /** A round ringing off a hull carries to nearby infantry, not across the map. */
 const JEEP_HULL_AUDIBLE_DISTANCE = 60;
 
+/** A lob and its landing are local noises: three trenches away must not sound
+ *  like your own frag. */
+const GRENADE_THROW_AUDIBLE_DISTANCE = 40;
+const GRENADE_BOUNCE_AUDIBLE_DISTANCE = 35;
+
+/** The burst carries much further than the clank; it is the warning. */
+const GRENADE_BLAST_AUDIBLE_DISTANCE = 170;
+
 /** Linear falloff shared by world-positioned sounds: full volume at the
  *  listener, silent at and past `maxDistance`. Gunshots already fade this way. */
 export function distanceGain(distance: number, maxDistance: number): number {
@@ -289,6 +297,33 @@ export class SoundManager {
   collapse() {
     this.playNoise(0.5, 0.4);
     this.playTone(100, 0.3, 0.3, 'sawtooth');
+  }
+
+  /** A frag leaving a hand: a short, soft whoosh, panned to the thrower's side
+   *  so a bot's lob off to your left arrives from the left. */
+  grenadeThrow(distance: number, pan: number = 0) {
+    const gain = distanceGain(distance, GRENADE_THROW_AUDIBLE_DISTANCE);
+    if (gain < 0.05) return;
+    this.playNoise(0.12, 0.1 * gain, pan);
+  }
+
+  /** A frag clanking off dirt or a wall. `speed` is the impact speed, so a hard
+   *  landing rings and the last small hops are quiet. */
+  grenadeBounce(distance: number, pan: number, speed: number) {
+    const gain = distanceGain(distance, GRENADE_BOUNCE_AUDIBLE_DISTANCE) * Math.min(1, 0.3 + speed / 10);
+    if (gain < 0.05) return;
+    this.playNoise(0.03, 0.12 * gain, pan);
+    this.playTone(520, 0.05, 0.1 * gain, 'triangle', pan);
+  }
+
+  /** The burst: a sharp crack over a low boom, harsher than a wreck's collapse
+   *  so a frag is never mistaken for falling masonry. */
+  grenadeBlast(distance: number, pan: number = 0) {
+    const gain = distanceGain(distance, GRENADE_BLAST_AUDIBLE_DISTANCE);
+    if (gain < 0.05) return;
+    this.playNoise(0.32, 0.55 * gain, pan);
+    this.playTone(105, 0.26, 0.4 * gain, 'sawtooth', pan);
+    this.playTone(880, 0.06, 0.18 * gain, 'square', pan);
   }
 
   /** The same collapse heard from a distance: the volume falls off with the

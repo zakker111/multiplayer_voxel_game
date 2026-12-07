@@ -925,7 +925,9 @@ function App() {
   // can be banked: the free spawn/respawn stack is a build grant, so dying and
   // depositing it cannot refill team stock without mining.
   const carriedBlocks = gameState.inventory;
-  const bankableBlocks = gameState.depositable;
+  // Dev Mode's spawn stack is bankable at the workshop (the sandbox funds the
+  // shop without a mining trip); every other mode banks only mined blocks.
+  const bankableBlocks = gameMode === 'dev' ? gameState.inventory : gameState.depositable;
   const depositAmount = Math.min(
     bankableBlocks,
     Math.max(0, gameState.workshopCapacity - gameState.workshopStock),
@@ -935,7 +937,8 @@ function App() {
     : `${depositAmount}`;
   const depositPlural = depositAmount === bankableBlocks && depositAmount === 1 ? '' : 's';
   // The crate prompt names E only when E would actually move mined blocks.
-  const crateCanAcceptMined = bankableBlocks > 0
+  // Crates stay mined-only even in Dev Mode: the spawn stack is a workshop grant.
+  const crateCanAcceptMined = gameState.depositable > 0
     && (gameState.crateStock ?? 0) < SUPPLY_CRATE_CAPACITY;
   // The HUD slot keys (5/6/7) that already hold a crafted blueprint, so the
   // bench prompt can name the keys that place them, not just the one that
@@ -1862,7 +1865,7 @@ function App() {
                       Carried blocks: {carriedBlocks}
                     </div>
                     <div className={bankableBlocks > 0 ? 'text-xs font-semibold text-amber-200' : 'text-xs text-gray-400'}>
-                      Bankable (mined): {bankableBlocks}
+                      Bankable{gameMode === 'dev' ? ' (spawn stack included)' : ' (mined)'}: {bankableBlocks}
                     </div>
                     <div className="text-xs text-gray-400">
                       HQ trickle +{Math.round(gameState.workshopIncomePerSecond * 60)} blocks/min · no miner needed

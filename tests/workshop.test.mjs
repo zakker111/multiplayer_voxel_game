@@ -17,6 +17,56 @@ function mine(game, id, x, type) {
   game.handleMessage(id, { type: 'useTool', tool: 'pickaxe', target: { x, y: 18, z: 0 } });
 }
 
+// The dev server on :3355 mirrors the offline Dev Mode match, where the spawn
+// stack is bankable. Without the flag the public rule (mined blocks only)
+// stands, including the shop's 200-block cap.
+test('SERVER_DEV_MODE banks the spawn stack at the workshop, capped at capacity', () => {
+  process.env.SERVER_DEV_MODE = '1';
+  const game = new ServerGame();
+  delete process.env.SERVER_DEV_MODE;
+  const frames = [];
+  const id = game.addPlayer(connection(frames));
+  game.handleMessage(id, { type: 'join', team: 'blue' });
+  const p = game.players.get(id);
+  p.position = { ...game.getWorkshops().blue.position };
+  game.inventories.set(id, 200);
+  game.depositableBlocks.set(id, 3);
+  game.workshopStock.blue = 80;
+
+  game.handleMessage(id, { type: 'depositWorkshop', team: 'blue' });
+  assert.equal(game.workshopStock.blue, WORKSHOP_CAPACITY, 'the spawn stack fills the shop');
+  assert.equal(game.depositableBlocks.get(id), 0, 'mined blocks are banked first');
+  assert.equal(game.inventories.get(id), 83, 'only the rest of the stack left the player');
+  assert.ok(frames.some(frame => frame.type === 'inventoryUpdated' && frame.inventory === 83),
+    'the player is told the new stack');
+
+  // A full shop takes nothing, and the stack stays with the player.
+  game.inventories.set(id, 200);
+  game.handleMessage(id, { type: 'depositWorkshop', team: 'blue' });
+  assert.equal(game.workshopStock.blue, WORKSHOP_CAPACITY);
+  assert.equal(game.inventories.get(id), 200);
+
+  // Only the room left under the cap is filled.
+  game.workshopStock.blue = WORKSHOP_CAPACITY - 10;
+  game.handleMessage(id, { type: 'depositWorkshop', team: 'blue' });
+  assert.equal(game.workshopStock.blue, WORKSHOP_CAPACITY);
+  assert.equal(game.inventories.get(id), 190, 'the cap leaves the rest with the player');
+
+  // The public server keeps the mined-only rule.
+  const normal = new ServerGame();
+  const normalFrames = [];
+  const normalId = normal.addPlayer(connection(normalFrames));
+  normal.handleMessage(normalId, { type: 'join', team: 'blue' });
+  const normalPlayer = normal.players.get(normalId);
+  normalPlayer.position = { ...normal.getWorkshops().blue.position };
+  normal.inventories.set(normalId, 200);
+  normal.depositableBlocks.set(normalId, 0);
+  normal.workshopStock.blue = 80;
+  normal.handleMessage(normalId, { type: 'depositWorkshop', team: 'blue' });
+  assert.equal(normal.workshopStock.blue, 80, 'no flag, no spawn-stack banking');
+  assert.equal(normal.inventories.get(normalId), 200);
+});
+
 test('team workshops enforce proximity, protection, capacity and lifecycle', () => {
   const game = new ServerGame();
   const blueFrames = [], redFrames = [];

@@ -636,11 +636,22 @@ export const MORTAR_BLAST_DAMAGE = 90;
  *  It is client-only: the server never hands these out, so every number here is
  *  read by the offline game and its tests, never by serverGame. */
 export const GRENADE_PER_LIFE = 3;
-/** Seconds from release to burst, whether it is still rolling or not. */
-export const GRENADE_FUSE_SECONDS = 2.6;
-/** Release speed and gravity: the arc a hand can actually throw. */
-export const GRENADE_THROW_SPEED = 20;
-export const GRENADE_GRAVITY = 18;
+/** Seconds of cook-off after the first ground contact. The fuse is a landing
+ *  clock, not a throw clock: a frag bursts where it comes down, so a 14 m
+ *  throw bursts at 14 m instead of rolling on for another 16 m while a
+ *  release timer burns. */
+export const GRENADE_LANDING_FUSE_SECONDS = 0.4;
+/** Airborne backstop for a grenade that somehow never lands (thrown off the
+ *  map, wedged in geometry): it bursts this long after release. Longer than
+ *  the slowest real throw — a full-speed high arc is airborne ~4.0 s — so it
+ *  never airbursts a lob the way the old 3.4 s release fuse did. */
+export const GRENADE_FUSE_BACKSTOP_SECONDS = 6;
+/** Release speed and gravity: a lob that hangs in the air long enough to be
+ *  watched. The release is a fifth faster than the original 20 m/s, which
+ *  lands it a few metres further without turning the frag into a mortar. It
+ *  is also the ceiling both throw solves are capped at. */
+export const GRENADE_THROW_SPEED = 24;
+export const GRENADE_GRAVITY = 12;
 /** Anti-personnel blast: a little wider than a cannon, with a small crater. */
 export const GRENADE_BLAST_RADIUS = 7;
 export const GRENADE_BLAST_DAMAGE = 110;
@@ -652,9 +663,12 @@ export const GRENADE_BOUNCE_RESTITUTION = 0.35;
 export const GRENADE_BOUNCE_FRICTION = 0.6;
 /** Seconds between the human's throws, so holding G cannot empty the pouch. */
 export const GRENADE_THROW_COOLDOWN_SECONDS = 0.9;
-/** Bot trigger band: a lob needs some distance to be worth the arc. */
+/** Bot trigger band: a lob needs some distance to be worth the arc. The far end
+ *  is as far as a full-speed high arc still lands where it is aimed; its fuse
+ *  then cooks off a moment later, a couple of metres past the target and well
+ *  inside the blast radius. */
 export const GRENADE_BOT_MIN_RANGE = 7;
-export const GRENADE_BOT_MAX_RANGE = 21;
+export const GRENADE_BOT_MAX_RANGE = 30;
 export const GRENADE_BOT_COOLDOWN_SECONDS = 12;
 /** Enemies this close to one another make a cluster worth a lob. */
 export const GRENADE_BOT_CLUSTER_RADIUS = 4;
@@ -929,6 +943,16 @@ export const WEAPONS: Record<WeaponId, WeaponStats> = {
     minMultiplier: 0.35,
   },
 };
+
+/** A rifle wrecks a jeep hull in four rounds, at any range. Hull hits skip the
+ *  body-shot range falloff (a round that reaches a vehicle still hits metal),
+ *  and every other gun scales off the rifle's body damage, so the SMG stays the
+ *  weaker anti-vehicle choice. */
+export const JEEP_RIFLE_HITS = 4;
+
+export function jeepRoundDamage(weapon: WeaponStats): number {
+  return (JEEP_MAX_HP / JEEP_RIFLE_HITS) * (weapon.damage.body / WEAPONS.rifle.damage.body);
+}
 
 /** Most magazines a pouch can hold; buying at the bench stops here so ammo
  *  cannot be stockpiled beyond one resupply's worth. */
