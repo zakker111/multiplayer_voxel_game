@@ -102,8 +102,8 @@ test('a bot traces its lob and skips or repositions one its own cover would swal
     'it only flies the throw as far as the clearance: horizontal speed is constant');
   assert.match(grenades, /stopAt: \(point\) => shellStopsAt\(point, team, obstacles\)/,
     'using the same obstacle test the stepper uses');
-  assert.match(read('src/shared/types.ts'), /GRENADE_BOT_MIN_THROW_CLEARANCE = 7/,
-    'the clearance is one blast radius, where a burst is a frag at the thrower’s feet');
+  assert.match(read('src/shared/types.ts'), /GRENADE_BOT_MIN_THROW_CLEARANCE = 3/,
+    'the clearance keeps a burst off the thrower’s feet without refusing a lob over cover');
 });
 
 // A team that files down the centre line meets the other team's line and parks

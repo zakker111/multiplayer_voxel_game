@@ -4,7 +4,7 @@
  * The build version shown in the HUD and `/api/status`. One home on purpose:
  * `package.json` mirrors it and `tests/integrity.test.mjs` fails when they drift.
  */
-export const GAME_VERSION = '2.3.0';
+export const GAME_VERSION = '2.4.0';
 
 export interface Position {
   x: number;
@@ -672,11 +672,13 @@ export const GRENADE_BOT_MAX_RANGE = 30;
 export const GRENADE_BOT_COOLDOWN_SECONDS = 12;
 /** Enemies this close to one another make a cluster worth a lob. */
 export const GRENADE_BOT_CLUSTER_RADIUS = 4;
-/** A bot refuses a lob that comes down within this distance of its own hand.
- *  One blast radius: a frag that bursts on the cover in front of the thrower has
- *  not been thrown at anything, it has been dropped at its own feet. The throw
- *  is traced before it leaves the hand, never guessed. */
-export const GRENADE_BOT_MIN_THROW_CLEARANCE = 7;
+/** A bot refuses a lob that comes down within this distance of its own hand:
+ *  a frag that bursts on the cover in front of the thrower has not been thrown
+ *  at anything, it has been dropped at its own feet. Kept well under one blast
+ *  radius — a full radius refused every lob over the parapet the bot was
+ *  standing behind, which is exactly the lob a frag is for. The throw is traced
+ *  before it leaves the hand, never guessed. */
+export const GRENADE_BOT_MIN_THROW_CLEARANCE = 3;
 /** Live rounds across the whole match, a frame-time ceiling on a 30-bot brawl. */
 export const MAX_LIVE_GRENADES = 32;
 /** The frag stack a life starts with. Only Dev Mode's human and bots get any:

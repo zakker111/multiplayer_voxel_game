@@ -25,6 +25,14 @@ import {
   BOT_BUILD_SIGHT_RANGE, BOT_EYE_HEIGHT, GUN_RECRUIT_RANGE,
   botShouldAbandonIdleGun, botShouldLeaveGun,
 } from '../shared/botBrain';
+import {
+  GUN_SUPPLY_COOLDOWN_SECONDS, GUN_SUPPLY_FIGHT_RANGE, GUN_SUPPLY_RADIUS,
+} from '../shared/gunSupply';
+import { INBOUND_DODGE_SECONDS, INBOUND_SUPPRESS_SECONDS } from '../shared/incoming';
+import { flankWaypoint, pitEscape } from '../shared/botTactics';
+import {
+  CANNON_SHELL_SPEED, MORTAR_SHELL_SPEED, ballisticVelocity, leadPoint,
+} from '../shared/ballistics';
 
 import {
   Position,
@@ -37,7 +45,9 @@ import {
   WORLD_SIZE,
   CHUNK_SIZE,
   EMPLACEMENT_MOUNT_REACH,
+  EMPLACEMENT_USE_REACH,
   EMPLACEMENT_GUN_HEIGHT,
+  EMPLACEMENT_SHELL_GRAVITY,
   emplacementSpec,
   EMPLACEMENTS,
   isWorkshopProtectedCell,
@@ -57,12 +67,19 @@ export type BotState =
   | 'MAN_GUN'
   | 'RETREAT';
 
+/** States that are a bot on its way to the fight: the only ones a shell-pack
+ *  errand may borrow. An engineer at its post or a defender holding the base
+ *  already has a job, and a retreat is not the time to go shopping. */
+const GUN_SUPPLY_STATES: ReadonlySet<BotState> = new Set<BotState>(['ADVANCE', 'FLANK', 'GRABFLAG', 'ESCORT']);
+
 export interface BotTargetInfo {
   id: string;
   position: Position;
   team: 'red' | 'blue';
   isDead: boolean;
   carryingFlag: boolean;
+  /** Last known ground speed, for leading a shell at a running body. */
+  velocity?: Position;
   /** If this target is an emplacement, the build details the bot can engage. */
   emplacement?: {
     id: string;
@@ -103,6 +120,12 @@ export interface BotGunContext {
    *  ground the round should land on (the mortar needs it; the other guns aim
    *  themselves from the seat). */
   fire: (bot: ServerBot, point?: Position) => void;
+  /** Closest friendly shell gun that is low on rounds and has room for a whole
+   *  pack, within `radius`. */
+  supplyNear?: (bot: ServerBot, radius: number) => BotGunSeat | null;
+  /** Load one shell pack into a friendly gun from team stock. False when the
+   *  server refused it (reach, team, room, price). */
+  load?: (bot: ServerBot, emplacementId: string) => boolean;
 }
 
 export interface BotContext {
@@ -324,6 +347,8 @@ export class ServerBot extends ServerPlayer {
   private gunIdleAt: number = 0;
   /** After leaving a gun, keep the bot from walking straight back into it. */
   private gunCooldownUntil: number = -100;
+  /** Next tick this bot is willing to run a shell pack out to a dry gun. */
+  private gunSupplyCooldownUntil: number = -100;
 
   /** Diagnostics for headless simulations/tests (not used for gameplay). */
   blocksPlaced: number = 0;
@@ -354,6 +379,12 @@ export class ServerBot extends ServerPlayer {
   // for a moment instead of pressing into the obstacle.
   private detourUntil: number = -1;
   private detourDir: number = 1;
+  // Incoming shell suppression: the round is in the air, so the body breaks
+  // sideways and holds its fire until it has settled.
+  private suppressedUntil: number = -1;
+  private dodgeUntil: number = -1;
+  private dodgeX: number = 0;
+  private dodgeZ: number = 0;
   /** Last second in which a movement sample showed no progress (pacing, not travel). */
   private lastStuckAt: number = -100;
 
@@ -498,6 +529,22 @@ export class ServerBot extends ServerPlayer {
   }
 
   /**
+   * A shell the bot can see in the air is about to land on it: break away
+   * from the ring and lose the aim for a moment. Public because the game owns
+   * the shells and reads them once a tick for the whole side.
+   */
+  noteIncomingShell(threatX: number, threatZ: number, now: number): void {
+    const dx = this.position.x - threatX;
+    const dz = this.position.z - threatZ;
+    const length = Math.hypot(dx, dz);
+    this.dodgeX = length < 0.001 ? 1 : dx / length;
+    this.dodgeZ = length < 0.001 ? 0 : dz / length;
+    this.dodgeUntil = now + INBOUND_DODGE_SECONDS;
+    this.suppressedUntil = now + INBOUND_SUPPRESS_SECONDS;
+    this.noteIncoming(now);
+  }
+
+  /**
    * Called every server tick instead of player.update(). Moves the bot,
    * aims, shoots, camps, flanks and builds through the provided context.
    */
@@ -571,12 +618,17 @@ export class ServerBot extends ServerPlayer {
     // still aims and fires, and leaves on its own when the gun is done.
     const seat = ctx.guns?.manned(this) ?? null;
     if (seat) {
-      this.doManGun(seat, nearest, ctx, t);
+      this.doManGun(seat, nearest, ctx, t, enemyFlag);
       this.isSprinting = false;
       this.isCrouching = false;
       this.isGrounded = true;
       return;
     }
+
+    // Going to the fight with a dry friendly gun on the way: top it up. A gun
+    // that ran out is dead hardware until somebody loads a pack, and the bot
+    // that walks past it is the cheapest crew it will get.
+    if (this.supplyGun(ctx, t, nearest, nearestDist)) return;
 
     // A defender beside a free gun takes it, even with an enemy in sight: the
     // nest beats its rifle. Knife-range contacts and low HP still come first.
@@ -734,7 +786,7 @@ export class ServerBot extends ServerPlayer {
         // Not seated yet: the recruit check above chose the closest free gun,
         // so keep walking to it; a gun taken by someone else is dropped below.
         const gun = ctx.guns?.freeNear(this, GUN_RECRUIT_RANGE) ?? null;
-        if (gun) this.doManGun(gun, nearest, ctx, t);
+        if (gun) this.doManGun(gun, nearest, ctx, t, enemyFlag);
         else {
           this.gunCooldownUntil = t + 10;
           this.transition(this.role === 'support' ? 'DEFEND' : 'ADVANCE', t, 8);
@@ -1121,23 +1173,11 @@ export class ServerBot extends ServerPlayer {
       this.transition('ADVANCE', ctx.serverTime, 5);
       return;
     }
-    // Perpendicular offset that shrinks as we close in
-    const dx = anchor.x - this.position.x;
-    const dz = anchor.z - this.position.z;
-    const len = Math.hypot(dx, dz) || 1;
-    const px = -dz / len;
-    const pz = dx / len;
-    // Aim past the enemy, not at it: the arc ends behind its shoulder, which is
-    // where a flank shot comes from. The lateral offset stays wide until the
-    // last second so the bot does not cut the corner back into the front.
-    const width = Math.max(8, Math.min(30, len * 0.9));
-    const shrink = Math.max(0, Math.min(1, (this.stateUntil - t) / 4));
-    const overshoot = Math.min(18, 6 + len * 0.35);
-    const target: Position = {
-      x: this.position.x + dx * 1.1 + px * width * this.flankSide * shrink + (dx / len) * overshoot * 0.2,
-      y: GROUND_LEVEL,
-      z: this.position.z + dz * 1.1 + pz * width * this.flankSide * shrink + (dz / len) * overshoot * 0.2,
-    };
+    // The same wing geometry the offline Dev Mode crew runs
+    // (botTactics.flankWaypoint): one flank curve on both hosts, so the arc
+    // closes onto the point instead of running a parallel lane to the end.
+    const wing = flankWaypoint(this.position, anchor, this.flankSide);
+    const target: Position = { x: wing.x, y: GROUND_LEVEL, z: wing.z };
     this.moveTo(target, dtOf(ctx), ctx, true);
     // Opportunistic shots while circling
     if (enemy) this.aimAndShoot(enemy, ctx, t, /* allowTurnPenalty */ true);
@@ -1435,11 +1475,41 @@ export class ServerBot extends ServerPlayer {
   }
 
   /**
+   * Top up a dry friendly cannon or mortar on the way to the fight: walk to
+   * the gun, load one pack out of team stock, carry on. Reach, team, room and
+   * price are re-checked server-side in the context's `load`, so the AI can
+   * only do what a human gunner could. Returns true while the errand owns the
+   * tick.
+   */
+  private supplyGun(
+    ctx: BotContext,
+    t: number,
+    enemy: BotTargetInfo | null,
+    enemyDist: number,
+  ): boolean {
+    const guns = ctx.guns;
+    if (!guns?.supplyNear || !guns.load) return false;
+    if (this.carryingFlag || t < this.gunSupplyCooldownUntil) return false;
+    // A fight in front of the gun is the fight, not the errand.
+    if (enemy && enemyDist < GUN_SUPPLY_FIGHT_RANGE) return false;
+    if (!GUN_SUPPLY_STATES.has(this.botState)) return false;
+    const gun = guns.supplyNear(this, GUN_SUPPLY_RADIUS);
+    if (!gun) return false;
+    const distance = Math.hypot(gun.position.x - this.position.x, gun.position.z - this.position.z);
+    if (distance > EMPLACEMENT_USE_REACH - 0.4) {
+      this.moveTo(gun.position, dtOf(ctx), ctx, false);
+      return true;
+    }
+    this.gunSupplyCooldownUntil = t + (guns.load(this, gun.id) ? GUN_SUPPLY_COOLDOWN_SECONDS : 8);
+    return true;
+  }
+
+  /**
    * Work a friendly gun: walk up to it, then aim and fire through the seat.
    * The server owns the seat, so its arc, reload, ammo and exit spot are all
    * re-checked there; the AI only picks which visible enemy to point at.
    */
-  private doManGun(seat: BotGunSeat, enemy: BotTargetInfo | null, ctx: BotContext, t: number): void {
+  private doManGun(seat: BotGunSeat, enemy: BotTargetInfo | null, ctx: BotContext, t: number, flag: { x: number; z: number }): void {
     const guns = ctx.guns;
     if (!guns) return;
     const seated = guns.manned(this);
@@ -1482,7 +1552,14 @@ export class ServerBot extends ServerPlayer {
     // (measured: a cannon crewed 25 times, zero rounds fired).
     const bears = enemy ? this.gunCanBear(seat, enemy, ctx) : false;
     if (bears) this.gunIdleAt = t;
-    if (!enemy || !bears) {
+    // A shell gun with nothing in sight still has work: a mortar drops its
+    // rounds over cover and a cannon puts one on a knot of bodies it can only
+    // hear. The offline Dev Mode crew fires the same way (its
+    // findNestAreaTarget), so a public-server gunner is not idle where a Dev
+    // Mode one would be firing.
+    const shellGun = seat.kind === 'cannon' || seat.kind === 'mortar';
+    const area = !bears && shellGun ? this.findGunAreaTarget(seat, ctx, flag) : null;
+    if (!bears && !area) {
       // Nothing this gun can shoot at for a long stretch: go back to the post.
       if (botShouldAbandonIdleGun(t - this.gunIdleAt)) {
         guns.leave(this);
@@ -1495,27 +1572,113 @@ export class ServerBot extends ServerPlayer {
     // Aim from the nest's own muzzle at the target's torso. The server clamps
     // the yaw to the gun's arc and reads the pitch when the round leaves.
     const origin = { x: seated.position.x, y: seated.position.y + EMPLACEMENT_GUN_HEIGHT, z: seated.position.z };
-    const aim = { x: enemy.position.x, y: enemy.position.y + 1.0, z: enemy.position.z };
+    const raw = bears && enemy
+      ? { x: enemy.position.x, y: enemy.position.y + 1.0, z: enemy.position.z }
+      : { x: area!.x, y: area!.y, z: area!.z };
+    // Lead the shot by its own flight time: a mortar's round is seconds in the
+    // air, and a body at a run is a ring's width past where it stood.
+    const aim = this.leadGunAim(seat, raw, bears ? enemy : null, ctx);
     const dx = aim.x - origin.x;
     const dz = aim.z - origin.z;
     const distance = Math.hypot(dx, aim.y - origin.y, dz);
     const yaw = Math.atan2(-dx, -dz);
     guns.aim(this, aim);
 
-    // Fire only at targets the gun actually bears on: a clamped shot would
-    // just chew the belt against its own sandbags.
-    const offset = Math.atan2(Math.sin(yaw - seated.baseYaw), Math.cos(yaw - seated.baseYaw));
-    if (Math.abs(offset) > seated.arc / 2 + 1e-3) return;
-    if (distance < seated.minRange || distance > seated.maxRange) return;
-    if (!ctx.canSee(origin, aim)) return;
+    if (bears) {
+      // Fire only at targets the gun actually bears on: a clamped shot would
+      // just chew the belt against its own sandbags.
+      const offset = Math.atan2(Math.sin(yaw - seated.baseYaw), Math.cos(yaw - seated.baseYaw));
+      if (Math.abs(offset) > seated.arc / 2 + 1e-3) return;
+      if (distance < seated.minRange || distance > seated.maxRange) return;
+      if (!ctx.canSee(origin, raw)) return;
 
-    // The same human reaction beat as a rifle shot, for a new target only.
-    if (this.aimTargetId !== enemy.id) {
-      this.aimTargetId = enemy.id;
-      this.aimTargetAt = t + TARGET_ACQUISITION_MIN + Math.random() * TARGET_ACQUISITION_VARIANCE;
+      // The same human reaction beat as a rifle shot, for a new target only.
+      if (this.aimTargetId !== enemy!.id) {
+        this.aimTargetId = enemy!.id;
+        this.aimTargetAt = t + TARGET_ACQUISITION_MIN + Math.random() * TARGET_ACQUISITION_VARIANCE;
+      }
+      if (t < this.aimTargetAt) return;
+    } else {
+      // Area fire is a steady beat, not a reaction to a body: the seat is busy.
+      this.gunIdleAt = t;
     }
-    if (t < this.aimTargetAt) return;
+
+    // A round about to land on the nest spoils the sight picture: the body
+    // stays in the seat and holds the trigger until it has settled.
+    if (t < this.suppressedUntil) return;
     guns.fire(this, aim);
+  }
+
+  /**
+   * The point a shell gun drops area fire on when nothing is in sight: the
+   * biggest knot of enemy bodies inside the gun's band (a mortar needs no line
+   * of sight, a cannon does), then the enemy flag stand, which is where the
+   * other team keeps walking.
+   */
+  private findGunAreaTarget(seat: BotGunSeat, ctx: BotContext, flag: { x: number; z: number }): Position | null {
+    const origin = { x: seat.position.x, y: seat.position.y + EMPLACEMENT_GUN_HEIGHT, z: seat.position.z };
+    const inBand = (x: number, z: number): boolean => {
+      const flat = Math.hypot(x - origin.x, z - origin.z);
+      return flat >= Math.max(1, seat.minRange) && flat <= seat.maxRange;
+    };
+    const candidates = ctx.targets.filter((target) =>
+      !target.isDead && !target.emplacement && target.team !== this.team
+      && inBand(target.position.x, target.position.z));
+    const scored = candidates.map((target) => ({
+      point: { x: target.position.x, y: target.position.y, z: target.position.z },
+      score: candidates.filter((other) => Math.hypot(
+        other.position.x - target.position.x, other.position.z - target.position.z,
+      ) <= 6).length * 1000
+        - Math.hypot(target.position.x - origin.x, target.position.z - origin.z),
+    }));
+    if (flag && inBand(flag.x, flag.z)) {
+      scored.push({
+        point: { x: flag.x, y: ctx.world.getGroundHeight(flag.x, flag.z), z: flag.z },
+        score: -Math.hypot(flag.x - origin.x, flag.z - origin.z),
+      });
+    }
+    scored.sort((a, b) => b.score - a.score);
+    for (const entry of scored) {
+      const point = {
+        x: entry.point.x,
+        y: ctx.world.getGroundHeight(entry.point.x, entry.point.z),
+        z: entry.point.z,
+      };
+      // A cannon fires flat, so it takes the first point its line reaches; a
+      // mortar's arc is what carries a round over the cover in between.
+      if (seat.kind === 'cannon' && !ctx.canSee(origin, { x: point.x, y: point.y + 1, z: point.z })) continue;
+      return point;
+    }
+    return null;
+  }
+
+  /**
+   * Where a shell gun should aim at a running body: ahead of it by the flight
+   * of the round it is about to fire. The flight is solved with the arc the gun
+   * actually uses (a mortar's high arc, a cannon's flat line), so the lead
+   * matches the shot it leads.
+   */
+  private leadGunAim(seat: BotGunSeat, aim: Position, target: BotTargetInfo | null, ctx: BotContext): Position {
+    const velocity = target?.velocity;
+    if (!velocity || Math.hypot(velocity.x, velocity.z) <= 0.05) return aim;
+    if (seat.kind !== 'cannon' && seat.kind !== 'mortar') return aim;
+    const groundAt = (x: number, z: number) => ctx.world.getGroundHeight(x, z);
+    const originY = seat.position.y + EMPLACEMENT_GUN_HEIGHT;
+    if (seat.kind === 'cannon') {
+      const seconds = Math.hypot(aim.x - seat.position.x, aim.z - seat.position.z) / CANNON_SHELL_SPEED;
+      const x = aim.x + velocity.x * seconds;
+      const z = aim.z + velocity.z * seconds;
+      return { x, y: aim.y, z };
+    }
+    const led = leadPoint(
+      aim, { x: velocity.x, z: velocity.z }, originY,
+      (point) => ballisticVelocity(
+        { x: seat.position.x, y: originY, z: seat.position.z }, point,
+        MORTAR_SHELL_SPEED, EMPLACEMENT_SHELL_GRAVITY, 'high',
+      ),
+      EMPLACEMENT_SHELL_GRAVITY, groundAt,
+    );
+    return { x: led.x, y: aim.y, z: led.z };
   }
 
   /** Can this gun put a round on that target at all? Arc, range band and LOS
@@ -2154,6 +2317,24 @@ export class ServerBot extends ServerPlayer {
     this.lastRecoveryAt = t;
     this.recoveryAttempts++;
 
+    // A body at the bottom of a hole: every side rises more than a step, so
+    // the probes below dig at whichever wall it happens to face. Take the
+    // lowest rim instead, the way the offline Dev Mode crew does
+    // (botTactics.pitEscape): walk it out where the rim is a step, cut it
+    // where it is not.
+    const pit = pitEscape(this.position, (x, z) => ctx.world.getGroundHeight(x, z));
+    if (pit) {
+      if (ctx.digBlock && pit.wall && ctx.world.isSolid(pit.wall.x, pit.wall.y, pit.wall.z)) {
+        ctx.digBlock(this, { x: pit.wall.x, y: pit.wall.y, z: pit.wall.z });
+      }
+      const out = { x: this.position.x + pit.dirX * 4, y: GROUND_LEVEL, z: this.position.z + pit.dirZ * 4 };
+      this.waypoint = out;
+      this.wanderUntil = t + 4;
+      this.moveTo(out, dtOf(ctx), ctx, false);
+      this.transition('ADVANCE', t, 4);
+      return;
+    }
+
     // A carrier's "ahead" is home, not whichever way it happens to be facing
     // while shooting back at the chaser: digging at the chaser never opens the
     // wall that trapped it. Without the flag, the facing is the right direction.
@@ -2383,6 +2564,16 @@ export class ServerBot extends ServerPlayer {
    */
   private moveTo(target: Position, dt: number, ctx: BotContext, sprint: boolean): void {
     const speed = PLAYER_SPEED * (sprint ? SPRINT_MULTIPLIER : 1);
+    // A shell is landing here: whatever the state wanted, the body breaks
+    // sideways out of the ring for a moment.
+    if (ctx.serverTime < this.dodgeUntil) {
+      this.velocity.x = this.dodgeX * speed;
+      this.velocity.z = this.dodgeZ * speed;
+      this.position.x += this.velocity.x * dt;
+      this.position.z += this.velocity.z * dt;
+      this.snapToGround(ctx);
+      return;
+    }
     const dx = target.x - this.position.x;
     const dz = target.z - this.position.z;
     const dist = Math.hypot(dx, dz);
@@ -2601,6 +2792,8 @@ export class ServerBot extends ServerPlayer {
     const weapon = WEAPONS[this.equipment as 'rifle' | 'smg'];
     if (!weapon) return;
     if (this.isReloading) return;
+    // Suppressed: the sight picture is gone for a moment after a near miss.
+    if (t < this.suppressedUntil) return;
     if (t - this.lastShotAt < weapon.fireRate) return;
 
     // Reaction time: acquiring a different target costs a short human beat.

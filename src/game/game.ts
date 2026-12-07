@@ -18,6 +18,10 @@ import { BOT_STEP_UP, tunnelCutCell } from '../shared/tunnel';
 import {
   bridgeCell, chooseHeading, flankWaypoint, parapetCells, pitEscape, pitRampCell,
 } from '../shared/botTactics';
+import {
+  GUN_SUPPLY_COOLDOWN_SECONDS, GUN_SUPPLY_ERRAND_SECONDS, GUN_SUPPLY_FIGHT_RANGE,
+  GUN_SUPPLY_RADIUS, gunWantsShellPack,
+} from '../shared/gunSupply';
 import { liftCameraOverSightLine } from '../shared/spectatorCamera';
 import { PlayerState, Position, PlayerStats, Workshops, JeepSnapshot, WorkshopSnapshot, isLegacyInterestCull } from '../shared/types';
 import { LatencyTracker } from '../shared/latency';
@@ -60,7 +64,8 @@ import {
   EMPLACEMENT_USE_REACH, EMPLACEMENT_MAX_PITCH, EMPLACEMENT_GUN_HEIGHT, emplacedShotDirection,
   emplacementMgSpread, roundStrikesBody,
   CANNON_BLAST_RADIUS, MORTAR_BLAST_RADIUS, CANNON_BLAST_DAMAGE, MORTAR_BLAST_DAMAGE,
-  GRENADE_THROW_SPEED, GRENADE_GRAVITY, GRENADE_CRATER_POWER, grenadesForMode,
+  GRENADE_THROW_SPEED, GRENADE_GRAVITY, GRENADE_CRATER_POWER, GRENADE_LANDING_FUSE_SECONDS,
+  GRENADE_BLAST_RADIUS, grenadesForMode,
   GRENADE_THROW_COOLDOWN_SECONDS, GRENADE_BOT_COOLDOWN_SECONDS,
   GRENADE_BOT_MIN_RANGE, GRENADE_BOT_MAX_RANGE, GRENADE_BOT_CLUSTER_RADIUS,
   MAX_LIVE_GRENADES,
@@ -75,8 +80,12 @@ import {
 } from '../shared/types';
 import {
   CANNON_SHELL_SPEED, MORTAR_SHELL_SPEED, ballisticVelocity, lobVelocity, blastVoxelHits, shellArc, mortarImpactPoint,
-  ballisticRange, grenadeThrowFlightSeconds, shellStopsAt, type ShellObstacle,
+  ballisticRange, grenadeThrowFlightSeconds, leadPoint, shellStopsAt, type ShellObstacle,
 } from '../shared/ballistics';
+import {
+  INBOUND_DODGE_SECONDS, INBOUND_SUPPRESS_SECONDS, fragThreat, incomingDodge,
+  shellThreat, type IncomingThreatSource,
+} from '../shared/incoming';
 import { SHELL_STEP, stepOfflineShells } from './localShells';
 import { botMayThrowGrenade, grenadeThrowClears, stepOfflineGrenades, type OfflineGrenade } from './localGrenades';
 import {
@@ -276,6 +285,8 @@ const BOT_ESCAPE_DELAY = 0.35;
 const BOT_ESCAPE_FIGHT_RANGE = 12;
 /** Pace across the floor of a pit toward its lowest rim. */
 const BOT_ESCAPE_STEP_SPEED = 4.4;
+/** Pace of a shell-pack run to a dry gun: a body carrying rounds walks. */
+const BOT_GUN_SUPPLY_SPEED = 6.2;
 /** How often a body that is not already escaping spends a probe on the ground
  *  around it: each sample walks a whole column, so this stays coarse. */
 const BOT_ESCAPE_PROBE_SECONDS = 0.4;
@@ -594,7 +605,14 @@ interface Bot {
   isInTrench: boolean;
   panicLevel: number;
   confidence: number;
+  /** Seconds the aim stays spoiled after a near miss (an inbound round landed
+   *  close enough to throw the body off). Shots are held while it runs. */
   suppressionTimer: number;
+  /** Local clock until which an incoming blast has this body breaking sideways,
+   *  and the unit heading it breaks along. */
+  dodgeUntil: number;
+  dodgeX: number;
+  dodgeZ: number;
   lastSeenEnemy: THREE.Vector3 | null;
   memoryPosition: THREE.Vector3 | null;
   memoryTimer: number;
@@ -628,6 +646,8 @@ interface Bot {
   tacticalStateTimer: number;
   buildCooldown: number;
   digCooldown: number;
+  /** Seconds before this bot may run another shell pack out to a dry gun. */
+  supplyCooldown: number;
   tacticalBlocksQueued: Array<{ x: number; y: number; z: number }>;
   /** Atlas cell the batch draws for this bot. */
   nameTagTag?: NameTagHandle;
@@ -784,6 +804,9 @@ export class Game {
     position: THREE.Vector3; velocity: THREE.Vector3; firedAt: number;
   }> = [];
   private localShellSeq = 0;
+  /** Blast rings in the air this frame (shells and frags), one prediction for
+   *  the whole squad: each bot then only has to test its own distance. */
+  private incomingThreats: IncomingThreatSource[] = [];
   /** Dev Mode's frag grenades: the player's remaining stack, the cooldown, and
    *  every live round. Bot Match/Online never populate any of it. */
   private playerGrenades = 0;
@@ -798,6 +821,8 @@ export class Game {
   private botJeepTeamReadyAt = new Map<Team, number>();
   /** Offline mining trips, keyed by bot name. */
   private botLogistics = new Map<string, BotLogisticsTask>();
+  /** Bots walking a shell pack out to a dry friendly cannon or mortar. */
+  private botGunSupply = new Map<string, { gunId: string; startedAt: number }>();
   /** Columns a miner has already skimmed this match. Re-mining one digs a
    *  shaft one block at a time, and a shaft is where a body falls in and stays,
    *  so only the top layer of each column is ever taken. */
@@ -1674,6 +1699,7 @@ export class Game {
     this.localSpendTurn = { red: 'mgNest', blue: 'mgNest' };
     this.localSpendTurnAt = { red: 0, blue: 0 };
     this.botLogistics.clear();
+    this.botGunSupply.clear();
     this.renderWorkshops(this.workshops);
   }
 
@@ -2086,6 +2112,74 @@ export class Game {
       const phase: 'bank' | 'gather' = this.devMode && candidate.inventoryBlocks > 0 ? 'bank' : 'gather';
       this.botLogistics.set(candidate.name, { phase, target: null, nextMineAt: 0, carried: 0, mined: new Set() });
     }
+  }
+
+  /** Send an attacker a side to top up a dry cannon or mortar on its way out.
+   *  A gun that ran out is dead hardware until somebody loads a pack, and its
+   *  crew has usually stepped out already, so the job goes to a body heading the
+   *  same way instead of dragging the gunner back. */
+  private assignBotGunSupply(): void {
+    if (!this.workshops || this.roundPhase !== 'live') return;
+    const claimed = new Set([...this.botGunSupply.values()].map((errand) => errand.gunId));
+    for (const team of ['blue', 'red'] as const) {
+      if (this.workshops[team].stock < SHELL_PACK_COST) continue;
+      const gun = this.localEmplacements.find((entry) => !entry.wreck && entry.team === team
+        && !claimed.has(entry.id) && gunWantsShellPack(entry.kind, entry.ammo));
+      if (!gun) continue;
+      let runner: Bot | null = null;
+      let best = GUN_SUPPLY_RADIUS;
+      for (const bot of this.bots) {
+        if (bot.team !== team || bot.isDead || bot.carryingFlag || bot.tunnelRat || bot.nestId) continue;
+        if (bot.role !== 'attacker' && bot.role !== 'flanker') continue;
+        // Going to the fight is what this errand is for: a defender holding the
+        // base or an engineer at its post already has a job.
+        if (bot.tacticalState !== 'capturing' && bot.tacticalState !== 'flanking') continue;
+        if (bot.supplyCooldown > 0) continue;
+        if (this.botJeepMissions.has(bot.name) || this.botLogistics.has(bot.name)
+          || this.botGunSupply.has(bot.name)) continue;
+        const distance = Math.hypot(bot.position.x - gun.position.x, bot.position.z - gun.position.z);
+        if (distance > best) continue;
+        best = distance;
+        runner = bot;
+      }
+      if (!runner) continue;
+      this.botGunSupply.set(runner.name, { gunId: gun.id, startedAt: this.localTime });
+      this.updateBotNameTag(runner, '🐚 RUNNING SHELLS', '#ffd166');
+    }
+  }
+
+  /** A shell-pack run: walk to the gun, load one pack out of team stock, then
+   *  hand the body back to the squad AI. It waits out a firefight and gives the
+   *  errand up when the gun is gone, full, or the walk has taken too long. */
+  private updateBotGunSupply(bot: Bot, dt: number): boolean {
+    const errand = this.botGunSupply.get(bot.name);
+    if (!errand) return false;
+    const drop = () => {
+      this.botGunSupply.delete(bot.name);
+      bot.supplyCooldown = GUN_SUPPLY_COOLDOWN_SECONDS;
+    };
+    if (bot.isDead || bot.carryingFlag) { drop(); return false; }
+    const gun = this.localEmplacements.find((entry) => entry.id === errand.gunId);
+    if (!gun || gun.wreck || gun.team !== bot.team || !gunWantsShellPack(gun.kind, gun.ammo)) {
+      drop();
+      return false;
+    }
+    if (this.localTime - errand.startedAt > GUN_SUPPLY_ERRAND_SECONDS) { drop(); return false; }
+    // A fight in front of the bot is the fight; the walk resumes after it.
+    const pressed = this.bots.some((other) => !other.isDead && other.team !== bot.team
+      && Math.hypot(other.position.x - bot.position.x, other.position.z - bot.position.z) < GUN_SUPPLY_FIGHT_RANGE);
+    if (pressed) return false;
+
+    const distance = Math.hypot(gun.position.x - bot.position.x, gun.position.z - bot.position.z);
+    if (distance > EMPLACEMENT_USE_REACH - 0.5) {
+      this.updateBotNameTag(bot, '🐚 RUNNING SHELLS', '#ffd166');
+      this.walkBotToward(bot, gun.position.x, gun.position.z, BOT_GUN_SUPPLY_SPEED, dt);
+      return true;
+    }
+    const loaded = this.botLoadsShellPack(gun);
+    drop();
+    this.updateBotNameTag(bot, loaded ? '🐚 SHELLS LOADED' : '🚩 RUSHING FLAG', loaded ? '#ffd166' : '#ffd700');
+    return true;
   }
 
   /** One miner's turn: dig a natural block, walk the carry home, bank it. Like a
@@ -2636,14 +2730,20 @@ export class Game {
       const flat = Math.hypot(x - origin.x, z - origin.z);
       return flat >= Math.max(1, spec.minRange) && flat <= spec.maxRange;
     };
-    const enemies: Array<{ x: number; y: number; z: number }> = [];
+    const enemies: Array<{ x: number; y: number; z: number; vx: number; vz: number }> = [];
     for (const other of this.bots) {
       if (other.isDead || other.team === team || !inBand(other.position.x, other.position.z)) continue;
-      enemies.push({ x: other.position.x, y: other.position.y, z: other.position.z });
+      enemies.push({
+        x: other.position.x, y: other.position.y, z: other.position.z,
+        vx: other.velocity?.x ?? 0, vz: other.velocity?.z ?? 0,
+      });
     }
     if (this.playerTeam !== team && !this.player.isDead && !this.isSpectating
       && inBand(this.player.position.x, this.player.position.z)) {
-      enemies.push({ x: this.player.position.x, y: this.player.position.y, z: this.player.position.z });
+      enemies.push({
+        x: this.player.position.x, y: this.player.position.y, z: this.player.position.z,
+        vx: this.player.velocity?.x ?? 0, vz: this.player.velocity?.z ?? 0,
+      });
     }
     // A blast is worth more than one body: the biggest knot first, then the
     // enemy flag stand, which is where the other team keeps walking.
@@ -2657,7 +2757,7 @@ export class Game {
       const x = flag.currentPos.x;
       const z = flag.currentPos.z;
       scored.push({
-        enemy: { x, y: this.world.getGroundHeight(x, z), z },
+        enemy: { x, y: this.world.getGroundHeight(x, z), z, vx: 0, vz: 0 },
         score: -Math.hypot(x - origin.x, z - origin.z),
       });
     }
@@ -2667,9 +2767,40 @@ export class Game {
       // A cannon fires flat, so it takes the first point its line reaches; a
       // mortar's arc is what carries a round over the cover in between.
       if (nest.kind === 'cannon' && !this.nestLineClear(origin, point)) continue;
-      return point;
+      // The knot is running: aim where it will be when the round lands.
+      return this.leadShellAim(nest, point, enemy);
     }
     return null;
+  }
+
+  /**
+   * Area fire leads the knot of bodies it is fired at. A mortar's flight is
+   * seconds long, and a squad at a run is a ring's width past the point it was
+   * seen standing at by the time the round comes down; the flag stand does not
+   * walk, so its lead is zero. The arc the lead is solved with is the one the
+   * gun will fire.
+   */
+  private leadShellAim(
+    nest: EmplacementSnapshot,
+    point: { x: number; y: number; z: number },
+    target: { vx: number; vz: number },
+  ): { x: number; y: number; z: number } {
+    if (!emplacementSpec(nest.kind)) return point;
+    if (Math.hypot(target.vx, target.vz) <= 0.05) return point;
+    const origin = { x: nest.position.x, y: nest.position.y + EMPLACEMENT_GUN_HEIGHT, z: nest.position.z };
+    const groundAt = (x: number, z: number) => this.world.getGroundHeight(x, z);
+    if (nest.kind === 'cannon') {
+      // A cannon round flies flat: its flight is the distance over its speed.
+      const seconds = Math.hypot(point.x - origin.x, point.z - origin.z) / CANNON_SHELL_SPEED;
+      const x = point.x + target.vx * seconds;
+      const z = point.z + target.vz * seconds;
+      return { x, y: groundAt(x, z), z };
+    }
+    return leadPoint(
+      point, { x: target.vx, z: target.vz }, origin.y,
+      (aim) => ballisticVelocity(origin, aim, MORTAR_SHELL_SPEED, EMPLACEMENT_SHELL_GRAVITY, 'high'),
+      EMPLACEMENT_SHELL_GRAVITY, groundAt,
+    );
   }
 
   /** Whether a flat cannon round reaches a point: no terrain in the line. */
@@ -2886,8 +3017,10 @@ export class Game {
         const pitch = Math.max(-EMPLACEMENT_MAX_PITCH, Math.min(EMPLACEMENT_MAX_PITCH,
           Math.atan2(enemy.y + 1.0 - (nest.position.y + EMPLACEMENT_GUN_HEIGHT), Math.max(0.1, dist))));
         const interval = sighted ? spec.fireInterval : Math.max(spec.fireInterval * 3, BOT_AREA_FIRE_SECONDS);
-        const last = this.localEmplacementFireAt.get(nest.id);
-        if (last === undefined || this.localTime - last >= interval) {
+                const last = this.localEmplacementFireAt.get(nest.id);
+        // A gunner with a round about to land on the nest holds fire: the seat
+        // pins the body, so losing the aim is the only cover it has.
+        if ((last === undefined || this.localTime - last >= interval) && bot.suppressionTimer <= 0) {
           // A cannon and a mortar fire shells; only a nest fires bullets.
           if (nest.kind === 'cannon' || nest.kind === 'mortar') {
             this.fireBotShell(nest, enemy, pitch);
@@ -3569,25 +3702,46 @@ export class Game {
    *  than one body, because the throw that clears is worth more than the
    *  closest body: a blocked lob repositions onto the next one. */
   private findBotGrenadeAims(bot: Bot): THREE.Vector3[] {
-    const candidates: Array<{ pos: THREE.Vector3; team: Team }> = [];
+    const candidates: Array<{ pos: THREE.Vector3; velocity: THREE.Vector3; team: Team }> = [];
     if (bot.team !== this.playerTeam && !this.player.isDead) {
-      candidates.push({ pos: this.player.position, team: this.playerTeam });
+      candidates.push({
+        pos: this.player.position,
+        velocity: this.player.velocity ?? new THREE.Vector3(),
+        team: this.playerTeam,
+      });
     }
     for (const other of this.bots) {
       if (other === bot || other.isDead || other.team === bot.team) continue;
-      candidates.push({ pos: other.position, team: other.team });
+      candidates.push({
+        pos: other.position,
+        velocity: other.velocity ?? new THREE.Vector3(),
+        team: other.team,
+      });
     }
     const aims: Array<{ aim: THREE.Vector3; distance: number }> = [];
     for (const candidate of candidates) {
       const flat = Math.hypot(candidate.pos.x - bot.position.x, candidate.pos.z - bot.position.z);
       if (flat < GRENADE_BOT_MIN_RANGE || flat > GRENADE_BOT_MAX_RANGE) continue;
       const chest = candidate.pos.clone().add(new THREE.Vector3(0, 1.1, 0));
+      // Lead the lob: the flight is up to two and a half seconds, which is a
+      // dozen metres of a running body's travel. Solved with the arc the throw
+      // will actually fly, so the lead is where the frag comes down.
+      const landed = (x: number, z: number) => this.world.getGroundHeight(x, z) + 0.35;
+      const hand = bot.position.clone().add(new THREE.Vector3(0, 1.5, 0));
+      const aimPoint = leadPoint(
+        chest, candidate.velocity, hand.y,
+        (point) => ballisticVelocity(
+          hand, { x: point.x, y: landed(point.x, point.z), z: point.z },
+          GRENADE_THROW_SPEED, GRENADE_GRAVITY, 'high',
+        ),
+        GRENADE_GRAVITY, landed,
+      );
       const behindCover = !this.botCanSee(bot, chest);
       const cluster = candidates.filter((other) => Math.hypot(
         other.pos.x - candidate.pos.x, other.pos.z - candidate.pos.z,
       ) <= GRENADE_BOT_CLUSTER_RADIUS).length;
       if (!behindCover && cluster < 2) continue;
-      aims.push({ aim: chest, distance: flat });
+      aims.push({ aim: new THREE.Vector3(aimPoint.x, aimPoint.y, aimPoint.z), distance: flat });
     }
     aims.sort((a, b) => a.distance - b.distance);
     return aims.slice(0, BOT_GRENADE_AIM_CANDIDATES).map((entry) => entry.aim);
@@ -5057,6 +5211,9 @@ export class Game {
         panicLevel: 0,
         confidence: 0.8 + Math.random() * 0.2,
         suppressionTimer: 0,
+        dodgeUntil: 0,
+        dodgeX: 0,
+        dodgeZ: 0,
         lastSeenEnemy: null,
         memoryPosition: null,
         memoryTimer: 0,
@@ -5074,6 +5231,7 @@ export class Game {
         tacticalStateTimer: 3 + Math.random() * 3,
         buildCooldown: 1.5 + Math.random() * 2,
         digCooldown: 2 + Math.random() * 3,
+        supplyCooldown: 0,
         tacticalBlocksQueued: [],
         nameTagTag,
         lastDrawnState: '',
@@ -7783,7 +7941,11 @@ export class Game {
     if (e.code === 'KeyR') {
       // Beside or manning a cannon/mortar, R loads a shell pack instead of
       // reloading the rifle in hand.
-      if (!e.repeat && this.networkClient && this.shellPackCandidate()) { this.loadShellPack(); return; }
+      // The offline match has no network client, so the gun is the test, not
+      // the socket: Dev Mode used to fall through to the rifle reload here.
+      // Bot Match owns no shell packs, so R there stays the rifle reload.
+      if (!e.repeat && this.shellPackCandidate()
+        && (this.gameMode === 'online' || this.devMode)) { this.loadShellPack(); return; }
       this.startReload();
       return;
     }
@@ -9721,17 +9883,76 @@ export class Game {
     return nearest;
   }
 
+  /** Where every shell and frag in the air is about to land. One pass per
+   *  frame for the whole squad; a team's own ordnance is kept, so the bot side
+   *  can skip it by team rather than each caller filtering first. */
+  private refreshIncomingThreats(): void {
+    this.incomingThreats.length = 0;
+    if (this.localShells.length === 0 && this.localGrenades.length === 0) return;
+    const ground = (x: number, z: number) => this.world.getGroundHeight(x, z);
+    for (const shell of this.localShells) {
+      const threat = shellThreat(shell.position, shell.velocity, EMPLACEMENT_SHELL_GRAVITY, ground,
+        shell.kind === 'mortar' ? MORTAR_BLAST_RADIUS : CANNON_BLAST_RADIUS);
+      if (threat) this.incomingThreats.push({ ...threat, team: shell.team });
+    }
+    for (const grenade of this.localGrenades) {
+      const threat = fragThreat(grenade.position, grenade.velocity, grenade.landedAt, this.localTime,
+        GRENADE_LANDING_FUSE_SECONDS, ground, GRENADE_BLAST_RADIUS, GRENADE_GRAVITY);
+      if (threat) this.incomingThreats.push({ ...threat, team: grenade.team });
+    }
+  }
+
+  /** A body standing in a landing ring breaks sideways and loses its aim for a
+   *  moment: a round it can see coming should not be a free hit on a bot that
+   *  was only ever walking in a straight line. A gunner cannot leave the seat,
+   *  so it only loses the aim. */
+  private updateBotIncoming(bot: Bot, dt: number): void {
+    bot.suppressionTimer = Math.max(0, bot.suppressionTimer - dt);
+    let threat: IncomingThreatSource | null = null;
+    let nearest = Infinity;
+    for (const ring of this.incomingThreats) {
+      if (ring.team === bot.team) continue;
+      const distance = Math.hypot(bot.position.x - ring.x, bot.position.z - ring.z);
+      if (distance > ring.radius || distance >= nearest) continue;
+      threat = ring;
+      nearest = distance;
+    }
+    if (!threat) return;
+    bot.suppressionTimer = Math.max(bot.suppressionTimer, INBOUND_SUPPRESS_SECONDS);
+    if (bot.isDead || bot.nestId || this.localTime < bot.dodgeUntil) return;
+    // Away from the ring is the shortest way out; a wall there means going
+    // sideways rather than back through the blast.
+    const away = incomingDodge(bot.position, threat);
+    const options = [
+      away,
+      { x: -away.z, z: away.x },
+      { x: away.z, z: -away.x },
+    ];
+    const free = options.find((option) => !this.checkBotVoxelCollision(
+      bot.position.x + option.x * 1.5, bot.position.y, bot.position.z + option.z * 1.5, bot.name));
+    if (!free) return;
+    bot.dodgeX = free.x;
+    bot.dodgeZ = free.z;
+    bot.dodgeUntil = this.localTime + INBOUND_DODGE_SECONDS;
+    this.updateBotNameTag(bot, '💥 TAKING COVER', '#f97316');
+  }
+
   private updateBots(dt: number): void {
     const friendlyFlag = (team: Team) => team === 'blue' ? this.blueFlag : this.redFlag;
     const enemyFlag = (team: Team) => team === 'blue' ? this.redFlag : this.blueFlag;
     // One assignment pass for both teams; the tasks themselves run below.
     this.assignBotLogisticsTasks();
+    this.assignBotGunSupply();
+    this.refreshIncomingThreats();
 
     for (let i = 0; i < this.bots.length; i++) {
       const bot = this.bots[i];
       // The frag cooldown runs for every live bot, including one riding, digging
       // or manning a gun: those paths own the frame but not the timer.
       bot.grenadeCooldown = Math.max(0, bot.grenadeCooldown - dt);
+      // Incoming ordnance is read before any job owns the frame: a shell does
+      // not wait for the digger or the gunner to finish.
+      if (!bot.isDead) this.updateBotIncoming(bot, dt);
 
       // Riding shotgun: the jeep owns the body, so the foot AI stays out.
       const ride = this.localJeeps.find(vehicle => !vehicle.wreck && vehicle.passengerId === bot.name);
@@ -9747,6 +9968,7 @@ export class Game {
         const passengerJeep = this.localJeeps.find(vehicle => vehicle.passengerId === bot.name);
         if (passengerJeep) passengerJeep.passengerId = null;
         if (this.botJeepMissions.has(bot.name)) this.abandonBotJeepMission(bot);
+        this.botGunSupply.delete(bot.name);
         bot.respawnTimer -= dt;
         if (bot.respawnTimer <= 0) {
           bot.isDead = false;
@@ -9761,6 +9983,8 @@ export class Game {
           bot.reactionDelay = 0;
           bot.currentTargetKey = null;
           bot.consecutiveShots = 0;
+          bot.suppressionTimer = 0;
+          bot.dodgeUntil = 0;
           bot.lastAttackerName = null;
           bot.lastAttackedAt = 0;
           bot.mesh.position.copy(bot.position);
@@ -9791,6 +10015,7 @@ export class Game {
           bot.tacticalStateTimer = 8 + Math.random() * 4;
           bot.buildCooldown = 2.0;
           bot.digCooldown = 3.0;
+          bot.supplyCooldown = 0;
           bot.tacticalBlocksQueued = [];
           if (bot.bodyParts) {
             bot.bodyParts.weaponGroup.visible = true;
@@ -9847,6 +10072,10 @@ export class Game {
       // carry also owns the frame, the way a jeep errand does.
       if (this.updateBotLogistics(bot, dt)) continue;
 
+      // A shell-pack run to a dry gun is a detour off the same advance, so it
+      // sits with the other jobs and hands the body back when it is done.
+      if (this.updateBotGunSupply(bot, dt)) continue;
+
       const eFlag = enemyFlag(bot.team);
       const fFlag = friendlyFlag(bot.team);
       const homeBasePos = bot.team === 'blue' ? BLUE_FLAG_POS : RED_FLAG_POS;
@@ -9854,6 +10083,7 @@ export class Game {
       // Update cooldowns & state timer
       bot.buildCooldown = Math.max(0, bot.buildCooldown - dt);
       bot.digCooldown = Math.max(0, bot.digCooldown - dt);
+      bot.supplyCooldown = Math.max(0, bot.supplyCooldown - dt);
       bot.jumpCooldown = Math.max(0, bot.jumpCooldown - dt);
       bot.tacticalStateTimer = Math.max(0, bot.tacticalStateTimer - dt);
 
@@ -10412,8 +10642,15 @@ export class Game {
       else if (bot.isDigging) speed = 1.4;
       else if (bot.isCrouching || bot.isInTrench) speed = 3.2;
 
+      // Breaking out of a landing ring overrides the planned heading for a
+      // moment: the body runs sideways instead of finishing its walk.
+      if (this.localTime < bot.dodgeUntil) {
+        moveDir.set(bot.dodgeX, 0, bot.dodgeZ);
+        speed = Math.max(speed, 4.6);
+      }
+
       // Move bot forward in moveDir
-      if (targetDist > 0.3 || (enemyTarget && distToEnemy < 50)) {
+      if (targetDist > 0.3 || (enemyTarget && distToEnemy < 50) || this.localTime < bot.dodgeUntil) {
         // Multi-directional obstacle avoidance probe
         const probeX = bot.position.x + moveDir.x * 0.85;
         const probeZ = bot.position.z + moveDir.z * 0.85;
@@ -10717,7 +10954,11 @@ export class Game {
       }
 
       // Combat Shooting Logic (Rifle vs SMG)
-      if (enemyTarget && distToEnemy < combatDistThreshold && !bot.isDigging && !bot.isBuilding) {
+      // A suppressed body still looks at its target but does not shoot: an
+      // inbound round that close is the aim being thrown off, and the trigger
+      // stays off until it has settled.
+      if (enemyTarget && distToEnemy < combatDistThreshold && !bot.isDigging && !bot.isBuilding
+        && bot.suppressionTimer <= 0) {
         // Human reaction delay handling when acquiring a new target or switching targets
         const targetKey = enemyTarget.isPlayer
           ? 'player'
@@ -11299,7 +11540,7 @@ export class Game {
         manningAim: this.mannedMortarAim(),
         emplacementNearby: this.nearbyMannableEmplacement() !== null,
         shellPacks: this.shellPacks,
-        shellGunNearby: this.shellPackCandidate() !== null,
+        shellGunNearby: this.shellPackCandidate() !== null && (this.gameMode === 'online' || this.devMode),
         grenades: this.devMode ? this.playerGrenades : 0,
         grenadeCooldown: this.devMode ? this.grenadeCooldown : 0,
         crateNearby: crate !== null,

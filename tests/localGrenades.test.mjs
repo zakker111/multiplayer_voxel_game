@@ -314,3 +314,30 @@ test('the bot grenade band reaches what the full-speed lob can place', () => {
   assert.ok(solve(GRENADE_BOT_MIN_RANGE) && solve(GRENADE_BOT_MAX_RANGE), 'both ends of the band solve');
   assert.equal(solve(60), null, 'a 60 m lob is past the 48 m ballistic range, so it is refused');
 });
+
+// A lob over the parapet in front of the bot comes down close to the thrower:
+// the old 7 m clearance refused every one of those, which is the lob a frag is
+// for. The line now sits well inside a blast radius, and this pins it to the
+// constant rather than to whatever it used to be.
+test('a lob clears at 3 m, with the refusal line on the constant', () => {
+  assert.ok(GRENADE_BOT_MIN_THROW_CLEARANCE > 0, 'a burst at the feet is always refused');
+  assert.ok(GRENADE_BOT_MIN_THROW_CLEARANCE < GRENADE_BLAST_RADIUS,
+    `the clearance stays inside the blast radius (${GRENADE_BOT_MIN_THROW_CLEARANCE} < ${GRENADE_BLAST_RADIUS})`);
+
+  const origin = { x: 0, y: 1.5, z: 0 };
+  const drop = Math.sqrt((2 * origin.y) / GRENADE_GRAVITY);
+  const landsAt = (distance) => grenadeThrowClears(
+    origin, { x: distance / drop, y: 0, z: 0 }, 'blue', flatWorld, noObstacles);
+
+  assert.equal(landsAt(GRENADE_BOT_MIN_THROW_CLEARANCE + 0.4), true, 'just clear of the line is thrown');
+  assert.equal(landsAt(GRENADE_BOT_MIN_THROW_CLEARANCE - 0.4), false, 'just inside it is refused');
+
+  let low = 0.5;
+  let high = 10;
+  for (let i = 0; i < 24; i++) {
+    const mid = (low + high) / 2;
+    if (landsAt(mid)) high = mid; else low = mid;
+  }
+  assert.ok(Math.abs(high - GRENADE_BOT_MIN_THROW_CLEARANCE) < 0.15,
+    `the threshold is ${high.toFixed(2)} m, the constant is ${GRENADE_BOT_MIN_THROW_CLEARANCE}`);
+});

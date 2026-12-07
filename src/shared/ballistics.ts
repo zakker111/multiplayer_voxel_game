@@ -115,6 +115,52 @@ export function grenadeThrowFlightSeconds(range: number): number {
   return Math.min(2.6, Math.max(0.7, range / 10));
 }
 
+/** How long an arc stays in the air, from the vertical speed it was solved
+ *  with and the height it has to cover. */
+export function arcFlightSeconds(
+  originY: number,
+  velocity: { y: number },
+  targetY: number,
+  gravity: number,
+): number {
+  const disc = velocity.y * velocity.y - 2 * gravity * (targetY - originY);
+  if (!Number.isFinite(disc) || disc < 0) return 0;
+  return (velocity.y + Math.sqrt(disc)) / gravity;
+}
+
+/**
+ * Where a running body will be when the round aimed at it comes down.
+ *
+ * A lob or a mortar solved at where the target stands is a guaranteed miss on
+ * a body at a run: the flight is one to three seconds, which is a dozen metres
+ * of the target's travel. The flight time depends on the point it is aimed at,
+ * so the lead is solved twice — the second pass uses the first pass's time.
+ * `solve` returns the launch velocity for a point, so the lead uses the exact
+ * arc the shot will fly.
+ */
+export function leadPoint(
+  aim: Position,
+  velocity: { x: number; z: number },
+  originY: number,
+  solve: (point: Position) => { x: number; y: number; z: number } | null,
+  gravity: number,
+  groundAt: (x: number, z: number) => number,
+  passes = 2,
+): Position {
+  if (Math.hypot(velocity.x, velocity.z) <= 0.05) return { ...aim };
+  let point: Position = { ...aim };
+  for (let i = 0; i < passes; i++) {
+    const solved = solve(point);
+    if (!solved) break;
+    const seconds = Math.min(3, arcFlightSeconds(originY, solved, point.y, gravity));
+    if (!(seconds > 0)) break;
+    const x = aim.x + velocity.x * seconds;
+    const z = aim.z + velocity.z * seconds;
+    point = { x, y: groundAt(x, z), z };
+  }
+  return point;
+}
+
 /** Flat-ground range of a shell at its best angle (v² / g). */
 export function ballisticRange(speed: number, gravity: number): number {
   if (!Number.isFinite(speed) || !Number.isFinite(gravity) || gravity <= 0) return 0;

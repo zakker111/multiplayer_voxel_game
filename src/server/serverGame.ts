@@ -138,7 +138,9 @@ import {
   type Footprint, type EmplacementSpec, type EmplacementSnapshot, type BlueprintSlots, type BlueprintCounts, type SpotContact,
 } from '../shared/types';
 import { rayVehicleDistance, surfaceGround, vehicleBlocksStep, vehicleClear, vehicleExitSpot, vehicleGround, vehicleRectsOverlap } from '../shared/vehiclePhysics';
+import { shellThreat } from '../shared/incoming';
 import { CANNON_SHELL_SPEED, MORTAR_SHELL_SPEED, SHELL_IMPACT_SAMPLE, ballisticVelocity, blastBuildHits, blastDistance, blastFalloff, blastVoxelHits, mortarImpactPoint, shellHitsObstacle, shellStopsAt, type ShellObstacle } from '../shared/ballistics';
+import { gunWantsShellPack } from '../shared/gunSupply';
 
 export interface GameConnection {
   send(data: string): void;
@@ -1252,6 +1254,8 @@ export class ServerGame {
     if (this.shells.size === 0) return;
     const step = Math.min(dt, 0.05);
     for (const shell of [...this.shells.values()]) {
+      // Warn the bots standing where this one is about to land before it does.
+      this.warnBotsIncoming(shell);
       // Bodies and hardware do not move inside a tick; one list serves both
       // substeps and matches the geometry the client draws its ring with.
       const obstacles = this.shellObstacles();
@@ -1277,6 +1281,27 @@ export class ServerGame {
         this.shells.delete(shell.id);
         this.broadcast({ type: 'shellImpact', id: shell.id, kind: shell.kind, position: { ...shell.position }, radius: 0 });
       }
+    }
+  }
+
+  /**
+   * A shell in the air is a landing ring every bot can read: warn the ones
+   * standing inside it so they break sideways and lose their aim. Team-mates
+   * are skipped — a blast never hurts its own side, and diving from its own
+   * guns would read as panic.
+   */
+  private warnBotsIncoming(shell: ServerShell): void {
+    if (shell.kind !== 'cannon' && shell.kind !== 'mortar') return;
+    const threat = shellThreat(
+      shell.position, shell.velocity, EMPLACEMENT_SHELL_GRAVITY,
+      (x, z) => this.world.getGroundHeight(x, z),
+      shell.kind === 'mortar' ? MORTAR_BLAST_RADIUS : CANNON_BLAST_RADIUS,
+    );
+    if (!threat) return;
+    for (const player of this.players.values()) {
+      if (!(player instanceof ServerBot) || player.isDead || player.team === shell.team) continue;
+      if (Math.hypot(player.position.x - threat.x, player.position.z - threat.z) > threat.radius) continue;
+      player.noteIncomingShell(threat.x, threat.z, this.world.serverTime);
     }
   }
 
@@ -2363,7 +2388,46 @@ export class ServerGame {
       fire: (bot, point) => {
         this.fireEmplacement(bot.id, point);
       },
+      supplyNear: (bot, radius) => {
+        if (this.workshopStock[bot.team] < SHELL_PACK_COST) return null;
+        let best: EmplacementSnapshot | undefined;
+        let bestDistance = radius;
+        for (const emplacement of this.emplacements.values()) {
+          if (emplacement.wreck || emplacement.team !== bot.team) continue;
+          if (!gunWantsShellPack(emplacement.kind, emplacement.ammo)) continue;
+          const distance = Math.hypot(
+            emplacement.position.x - bot.position.x,
+            emplacement.position.z - bot.position.z,
+          );
+          if (distance <= bestDistance) { best = emplacement; bestDistance = distance; }
+        }
+        return this.botGunSeat(best);
+      },
+      load: (bot, emplacementId) => this.botShellPack(bot, emplacementId),
     };
+  }
+
+  /** A bot loads a shell pack from team stock: no pouch and no bench trip, at
+   *  the same 30 blocks a human pays and under the same whole-pack rule. Reach,
+   *  team, room and price are all re-checked here, so the AI only asks. */
+  private botShellPack(bot: ServerBot, emplacementId: string): boolean {
+    const emplacement = this.emplacements.get(emplacementId);
+    if (!emplacement || emplacement.wreck || emplacement.team !== bot.team) return false;
+    const rounds = SHELL_PACK_ROUNDS[emplacement.kind];
+    if (!rounds) return false;
+    if (!gunWantsShellPack(emplacement.kind, emplacement.ammo)) return false;
+    if (this.workshopStock[bot.team] < SHELL_PACK_COST) return false;
+    const distance = Math.hypot(
+      bot.position.x - emplacement.position.x,
+      bot.position.y - emplacement.position.y,
+      bot.position.z - emplacement.position.z,
+    );
+    if (distance > EMPLACEMENT_USE_REACH) return false;
+    this.workshopStock[bot.team] -= SHELL_PACK_COST;
+    emplacement.ammo += rounds;
+    this.broadcastWorkshops();
+    this.broadcastEmplacements();
+    return true;
   }
 
   private getBotContext(): BotContext {
@@ -2375,6 +2439,8 @@ export class ServerGame {
         team: p.team,
         isDead: p.isDead || p.isSpectating,
         carryingFlag: p.carryingFlag,
+        // A shell gunner leads a running body by its own speed.
+        velocity: { ...p.velocity },
       });
     }
     // Emplacements are valid targets and obstacles for bots; a manned nest in
