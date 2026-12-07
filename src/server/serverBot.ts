@@ -30,9 +30,7 @@ import {
 } from '../shared/gunSupply';
 import { INBOUND_DODGE_SECONDS, INBOUND_SUPPRESS_SECONDS } from '../shared/incoming';
 import { flankWaypoint, pitEscape } from '../shared/botTactics';
-import {
-  CANNON_SHELL_SPEED, MORTAR_SHELL_SPEED, ballisticVelocity, leadPoint,
-} from '../shared/ballistics';
+import { ledShellPoint } from '../shared/ballistics';
 
 import {
   Position,
@@ -1659,25 +1657,14 @@ export class ServerBot extends ServerPlayer {
    * matches the shot it leads.
    */
   private leadGunAim(seat: BotGunSeat, aim: Position, target: BotTargetInfo | null, ctx: BotContext): Position {
+    if (seat.kind !== 'cannon' && seat.kind !== 'mortar') return aim;
     const velocity = target?.velocity;
     if (!velocity || Math.hypot(velocity.x, velocity.z) <= 0.05) return aim;
-    if (seat.kind !== 'cannon' && seat.kind !== 'mortar') return aim;
-    const groundAt = (x: number, z: number) => ctx.world.getGroundHeight(x, z);
-    const originY = seat.position.y + EMPLACEMENT_GUN_HEIGHT;
-    if (seat.kind === 'cannon') {
-      const seconds = Math.hypot(aim.x - seat.position.x, aim.z - seat.position.z) / CANNON_SHELL_SPEED;
-      const x = aim.x + velocity.x * seconds;
-      const z = aim.z + velocity.z * seconds;
-      return { x, y: aim.y, z };
-    }
-    const led = leadPoint(
-      aim, { x: velocity.x, z: velocity.z }, originY,
-      (point) => ballisticVelocity(
-        { x: seat.position.x, y: originY, z: seat.position.z }, point,
-        MORTAR_SHELL_SPEED, EMPLACEMENT_SHELL_GRAVITY, 'high',
-      ),
-      EMPLACEMENT_SHELL_GRAVITY, groundAt,
+    const origin = { x: seat.position.x, y: seat.position.y + EMPLACEMENT_GUN_HEIGHT, z: seat.position.z };
+    const led = ledShellPoint(
+      seat.kind, origin, aim, velocity, (x, z) => ctx.world.getGroundHeight(x, z),
     );
+    // The pitch is solved from the aim's own height when the round leaves.
     return { x: led.x, y: aim.y, z: led.z };
   }
 

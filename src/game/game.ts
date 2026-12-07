@@ -80,7 +80,8 @@ import {
 } from '../shared/types';
 import {
   CANNON_SHELL_SPEED, MORTAR_SHELL_SPEED, ballisticVelocity, lobVelocity, blastVoxelHits, shellArc, mortarImpactPoint,
-  ballisticRange, grenadeThrowFlightSeconds, leadPoint, shellStopsAt, type ShellObstacle,
+  ballisticRange, grenadeThrowFlightSeconds, leadPoint, ledShellPoint, measuredVelocity,
+  shellStopsAt, type ShellObstacle,
 } from '../shared/ballistics';
 import {
   INBOUND_DODGE_SECONDS, INBOUND_SUPPRESS_SECONDS, fragThreat, incomingDodge,
@@ -557,6 +558,9 @@ interface Bot {
   strafeDirection: number;
   stuckTimer: number;
   lastPos: THREE.Vector3;
+  /** Where the body stood on the previous frame, for its measured ground speed. */
+  trackX: number;
+  trackZ: number;
   jumpCooldown: number;
   skill: number;
   aggression: number;
@@ -2684,13 +2688,17 @@ export class Game {
 
   /** Nearest enemy a nest can actually shoot: any facing, but inside its arc,
    *  range and with clear line of sight. A turret scans; it does not share the
-   *  infantry's narrow field of view. */
-  private findNestTarget(nest: EmplacementSnapshot, team: Team): { x: number; y: number; z: number } | null {
+   *  infantry's narrow field of view. The sighting carries the body's measured
+   *  ground speed, so a sighted shell leads a runner instead of landing where
+   *  it stood. */
+  private findNestTarget(
+    nest: EmplacementSnapshot, team: Team,
+  ): { x: number; y: number; z: number; vx: number; vz: number } | null {
     const spec = emplacementSpec(nest.kind);
     if (!spec) return null;
     const origin = new THREE.Vector3(nest.position.x, nest.position.y + EMPLACEMENT_GUN_HEIGHT, nest.position.z);
-    const candidates: Array<{ x: number; y: number; z: number; distance: number }> = [];
-    const consider = (x: number, y: number, z: number) => {
+    const candidates: Array<{ x: number; y: number; z: number; vx: number; vz: number; distance: number }> = [];
+    const consider = (x: number, y: number, z: number, velocity?: { x: number; z: number }) => {
       const dx = x - origin.x, dy = y + 1.0 - origin.y, dz = z - origin.z;
       const flat = Math.hypot(dx, dz);
       // A cannon and a mortar have a dead zone under their arc; a nest's is 1 m.
@@ -2701,14 +2709,14 @@ export class Game {
       const len = Math.hypot(dx, dy, dz);
       const hit = this.world.raycast(origin, new THREE.Vector3(dx / len, dy / len, dz / len), len + 0.5);
       if (hit && hit.hit && hit.distance < len - 0.6) return;
-      candidates.push({ x, y, z, distance: flat });
+      candidates.push({ x, y, z, vx: velocity?.x ?? 0, vz: velocity?.z ?? 0, distance: flat });
     };
     for (const other of this.bots) {
       if (other.isDead || other.team === team) continue;
-      consider(other.position.x, other.position.y, other.position.z);
+      consider(other.position.x, other.position.y, other.position.z, other.velocity);
     }
     if (this.playerTeam !== team && !this.player.isDead && !this.isSpectating) {
-      consider(this.player.position.x, this.player.position.y, this.player.position.z);
+      consider(this.player.position.x, this.player.position.y, this.player.position.z, this.player.velocity);
     }
     return candidates.length > 0
       ? candidates.reduce((nearest, candidate) => candidate.distance < nearest.distance ? candidate : nearest)
@@ -2730,18 +2738,18 @@ export class Game {
       const flat = Math.hypot(x - origin.x, z - origin.z);
       return flat >= Math.max(1, spec.minRange) && flat <= spec.maxRange;
     };
-    const enemies: Array<{ x: number; y: number; z: number; vx: number; vz: number }> = [];
+    const enemies: Array<{ x: number; z: number; vx: number; vz: number }> = [];
     for (const other of this.bots) {
       if (other.isDead || other.team === team || !inBand(other.position.x, other.position.z)) continue;
       enemies.push({
-        x: other.position.x, y: other.position.y, z: other.position.z,
+        x: other.position.x, z: other.position.z,
         vx: other.velocity?.x ?? 0, vz: other.velocity?.z ?? 0,
       });
     }
     if (this.playerTeam !== team && !this.player.isDead && !this.isSpectating
       && inBand(this.player.position.x, this.player.position.z)) {
       enemies.push({
-        x: this.player.position.x, y: this.player.position.y, z: this.player.position.z,
+        x: this.player.position.x, z: this.player.position.z,
         vx: this.player.velocity?.x ?? 0, vz: this.player.velocity?.z ?? 0,
       });
     }
@@ -2757,50 +2765,43 @@ export class Game {
       const x = flag.currentPos.x;
       const z = flag.currentPos.z;
       scored.push({
-        enemy: { x, y: this.world.getGroundHeight(x, z), z, vx: 0, vz: 0 },
+        enemy: { x, z, vx: 0, vz: 0 },
         score: -Math.hypot(x - origin.x, z - origin.z),
       });
     }
     scored.sort((a, b) => b.score - a.score);
     for (const { enemy } of scored) {
-      const point = { x: enemy.x, y: this.world.getGroundHeight(enemy.x, enemy.z), z: enemy.z };
+      const point = {
+        x: enemy.x, y: this.world.getGroundHeight(enemy.x, enemy.z), z: enemy.z,
+        vx: enemy.vx, vz: enemy.vz,
+      };
       // A cannon fires flat, so it takes the first point its line reaches; a
       // mortar's arc is what carries a round over the cover in between.
       if (nest.kind === 'cannon' && !this.nestLineClear(origin, point)) continue;
       // The knot is running: aim where it will be when the round lands.
-      return this.leadShellAim(nest, point, enemy);
+      return this.leadShellAim(nest, point);
     }
     return null;
   }
 
   /**
-   * Area fire leads the knot of bodies it is fired at. A mortar's flight is
-   * seconds long, and a squad at a run is a ring's width past the point it was
-   * seen standing at by the time the round comes down; the flag stand does not
-   * walk, so its lead is zero. The arc the lead is solved with is the one the
-   * gun will fire.
+   * A shell gun leads the point it fires at: a mortar's flight is seconds long
+   * and a body at a run is a ring's width past where it stood, a cannon's is a
+   * few tenths. The arc the lead is solved with is the one the gun will fire,
+   * and the rule is the shared one the server's gunners run (ledShellPoint).
    */
   private leadShellAim(
     nest: EmplacementSnapshot,
-    point: { x: number; y: number; z: number },
-    target: { vx: number; vz: number },
+    target: { x: number; y: number; z: number; vx: number; vz: number },
   ): { x: number; y: number; z: number } {
-    if (!emplacementSpec(nest.kind)) return point;
-    if (Math.hypot(target.vx, target.vz) <= 0.05) return point;
+    // Only the shell guns fly an arc worth leading; a nest's bullets are aimed
+    // by the round's own spread and reach the body almost at once.
+    if (nest.kind !== 'cannon' && nest.kind !== 'mortar') return target;
+    if (Math.hypot(target.vx, target.vz) <= 0.05) return target;
     const origin = { x: nest.position.x, y: nest.position.y + EMPLACEMENT_GUN_HEIGHT, z: nest.position.z };
     const groundAt = (x: number, z: number) => this.world.getGroundHeight(x, z);
-    if (nest.kind === 'cannon') {
-      // A cannon round flies flat: its flight is the distance over its speed.
-      const seconds = Math.hypot(point.x - origin.x, point.z - origin.z) / CANNON_SHELL_SPEED;
-      const x = point.x + target.vx * seconds;
-      const z = point.z + target.vz * seconds;
-      return { x, y: groundAt(x, z), z };
-    }
-    return leadPoint(
-      point, { x: target.vx, z: target.vz }, origin.y,
-      (aim) => ballisticVelocity(origin, aim, MORTAR_SHELL_SPEED, EMPLACEMENT_SHELL_GRAVITY, 'high'),
-      EMPLACEMENT_SHELL_GRAVITY, groundAt,
-    );
+    const led = ledShellPoint(nest.kind, origin, target, { x: target.vx, z: target.vz }, groundAt);
+    return { x: led.x, y: groundAt(led.x, led.z), z: led.z };
   }
 
   /** Whether a flat cannon round reaches a point: no terrain in the line. */
@@ -3005,7 +3006,12 @@ export class Game {
       // hear. Area fire is slower and keeps the last pack back for a body that
       // shows itself, so the belt is not burned on empty ground.
       const keptPack = SHELL_PACK_ROUNDS[nest.kind] ?? 0;
-      const enemy = sighted ?? (nest.ammo > keptPack ? this.findNestAreaTarget(nest, bot.team) : null);
+      // A body in the sights is led by the solved flight time as well: a mortar
+      // is seconds in the air and a cannon a few tenths, and either lands in
+      // front of a runner unless the shot is moved down its line.
+      const enemy = sighted
+        ? this.leadShellAim(nest, sighted)
+        : (nest.ammo > keptPack ? this.findNestAreaTarget(nest, bot.team) : null);
       if (enemy) {
         const dist = Math.hypot(enemy.x - nest.position.x, enemy.z - nest.position.z);
         const yawTo = Math.atan2(-(enemy.x - nest.position.x), -(enemy.z - nest.position.z));
@@ -5172,6 +5178,7 @@ export class Game {
         behaviorTimer: 2 + Math.random() * 3,
         strafeDirection: Math.random() > 0.5 ? 1 : -1,
         stuckTimer: 0, lastPos: pos.clone(),
+        trackX: pos.x, trackZ: pos.z,
         jumpCooldown: 0,
         skill: devGuest ? 0.95 : (archetype === 'marksman' ? 0.9 : (0.65 + Math.random() * 0.3)),
         aggression: devGuest ? 0.95 : (archetype === 'assault' ? 0.95 : (0.6 + Math.random() * 0.4)),
@@ -9947,6 +9954,15 @@ export class Game {
 
     for (let i = 0; i < this.bots.length; i++) {
       const bot = this.bots[i];
+      // Nothing else writes a bot's ground speed: every walking, knockback and
+      // dodge path moves the body directly. The lead solvers aim with it, so
+      // measure it from where the body stood on the last frame; a seat, a
+      // respawn or a jeep steps the body without running.
+      const measured = measuredVelocity({ x: bot.trackX, z: bot.trackZ }, bot.position, dt);
+      bot.velocity.x = measured.x;
+      bot.velocity.z = measured.z;
+      bot.trackX = bot.position.x;
+      bot.trackZ = bot.position.z;
       // The frag cooldown runs for every live bot, including one riding, digging
       // or manning a gun: those paths own the frame but not the timer.
       bot.grenadeCooldown = Math.max(0, bot.grenadeCooldown - dt);

@@ -5,7 +5,9 @@
 // aim is the round that lands — the mortar used to launch at a fixed 45° with a
 // fixed speed, which put every shot in the same ~90 m band no matter where the
 // gunner looked.
-import { emplacementSpec, type Footprint, type Position } from './types';
+import {
+  EMPLACEMENT_SHELL_GRAVITY, emplacementSpec, type EmplacementKind, type Footprint, type Position,
+} from './types';
 
 /** Muzzle speed of a cannon round. Flat and fast: direct fire. Raised from 85
  *  so the round is a straight line at fighting range — at 100 m the gun has to
@@ -128,37 +130,86 @@ export function arcFlightSeconds(
   return (velocity.y + Math.sqrt(disc)) / gravity;
 }
 
+/** Fastest a body is ever measured running; anything above it stepped there. */
+const MEASURED_SPRINT_MAX = 12;
+
+/**
+ * Ground speed of a body between two frames. The walking, knockback and dodging
+ * paths move a position directly and never write a velocity, so a lead that
+ * trusts a stored speed has nothing to aim with. Anything faster than a sprint
+ * is a respawn, a seat or a jeep stepping the body across the map, not a run.
+ */
+export function measuredVelocity(
+  previous: { x: number; z: number },
+  current: { x: number; z: number },
+  dt: number,
+): { x: number; z: number } {
+  if (!(dt > 1e-4)) return { x: 0, z: 0 };
+  const x = (current.x - previous.x) / dt;
+  const z = (current.z - previous.z) / dt;
+  // `<=` is false for a NaN as well, so a broken sample leads nothing.
+  if (!(Math.hypot(x, z) <= MEASURED_SPRINT_MAX)) return { x: 0, z: 0 };
+  return { x, z };
+}
+
 /**
  * Where a running body will be when the round aimed at it comes down.
  *
  * A lob or a mortar solved at where the target stands is a guaranteed miss on
- * a body at a run: the flight is one to three seconds, which is a dozen metres
- * of the target's travel. The flight time depends on the point it is aimed at,
- * so the lead is solved twice — the second pass uses the first pass's time.
- * `solve` returns the launch velocity for a point, so the lead uses the exact
- * arc the shot will fly.
+ * a body at a run: the flight is seconds long, which is a dozen metres of the
+ * target's travel. The flight time depends on the point it is aimed at, so the
+ * lead is solved twice — the second pass uses the first pass's time — and the
+ * solve returns the launch velocity for a point, so the lead uses the exact arc
+ * the shot will fly.
  */
 export function leadPoint(
   aim: Position,
   velocity: { x: number; z: number },
   originY: number,
-  solve: (point: Position) => { x: number; y: number; z: number } | null,
+  solve: (point: Position) => { y: number } | null,
   gravity: number,
   groundAt: (x: number, z: number) => number,
-  passes = 2,
 ): Position {
   if (Math.hypot(velocity.x, velocity.z) <= 0.05) return { ...aim };
   let point: Position = { ...aim };
-  for (let i = 0; i < passes; i++) {
+  for (let pass = 0; pass < 2; pass++) {
     const solved = solve(point);
     if (!solved) break;
-    const seconds = Math.min(3, arcFlightSeconds(originY, solved, point.y, gravity));
+    // No cap on the flight: the arc is a real one, and a mortar's high shot is
+    // four seconds in the air at its long end — capping it under-leads.
+    const seconds = arcFlightSeconds(originY, solved, point.y, gravity);
     if (!(seconds > 0)) break;
     const x = aim.x + velocity.x * seconds;
     const z = aim.z + velocity.z * seconds;
     point = { x, y: groundAt(x, z), z };
   }
   return point;
+}
+
+/**
+ * Where a shell gun should aim so its round meets a running body: a cannon's
+ * flat round is moved down the line by its distance over muzzle speed, and a
+ * mortar's by the flight of the high arc it will actually fire. The offline
+ * crew and the server's gunners both call this, so the two hosts cannot drift
+ * into leading differently.
+ */
+export function ledShellPoint(
+  kind: EmplacementKind,
+  origin: Position,
+  aim: Position,
+  velocity: { x: number; z: number },
+  groundAt: (x: number, z: number) => number,
+): { x: number; z: number } {
+  if (kind === 'cannon') {
+    const seconds = Math.hypot(aim.x - origin.x, aim.z - origin.z) / CANNON_SHELL_SPEED;
+    return { x: aim.x + velocity.x * seconds, z: aim.z + velocity.z * seconds };
+  }
+  const point = leadPoint(
+    aim, velocity, origin.y,
+    (target) => ballisticVelocity(origin, target, MORTAR_SHELL_SPEED, EMPLACEMENT_SHELL_GRAVITY, 'high'),
+    EMPLACEMENT_SHELL_GRAVITY, groundAt,
+  );
+  return { x: point.x, z: point.z };
 }
 
 /** Flat-ground range of a shell at its best angle (v² / g). */
