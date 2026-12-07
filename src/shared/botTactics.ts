@@ -1,0 +1,275 @@
+/**
+ * The offline bots' shared tactical geometry: getting out of a hole, running a
+ * flank instead of the centre lane, laying a parapet worth shooting from, and
+ * choosing a heading round an obstacle.
+ *
+ * Everything here is pure — it reads a height probe and answers a cell or a
+ * direction — so the same rules can be tested without a match, and the caller
+ * does all the voxel damage, placement and animation.
+ */
+import { BOT_STEP_UP } from './tunnel';
+
+export interface TacticalPoint {
+  x: number;
+  y: number;
+  z: number;
+}
+
+/** How high the ground is above the voxel floor, as `world.getGroundHeight`. */
+export type GroundProbe = (x: number, z: number) => number;
+
+/** The four sides a body can step toward, in a fixed order (a tie always
+ *  picks the same side, so two runs of the same match dig the same wall). */
+export const PIT_SIDES: ReadonlyArray<{ x: number; z: number }> = [
+  { x: 1, z: 0 },
+  { x: -1, z: 0 },
+  { x: 0, z: 1 },
+  { x: 0, z: -1 },
+];
+
+/** How many cells out each side is searched for a wall, in cells. A body on
+ *  the level has open floor in every direction, so the search walks outward
+ *  until it finds a wall or runs out of reach; one cell would call a wide
+ *  crater open floor and three of them see any rim worth a spade. */
+export const PIT_WALL_REACH = 3;
+
+export interface PitEscape {
+  /** Unit direction toward the lowest rim. */
+  dirX: number;
+  dirZ: number;
+  /** How far that rim stands above the body, and how many cells away it is. */
+  rise: number;
+  distance: number;
+  /** The column to cut when the step ahead is already a wall; null means the
+   *  body has floor to walk over first and the same call finds the wall next
+   *  time, one cell closer. */
+  wall: TacticalPoint | null;
+}
+
+/**
+ * Whether a body has fallen into a hole: every heading within the ring is a
+ * wall taller than the walker can step, so pressing on in any direction only
+ * grinds against the side. Returns the lowest rim with the column to cut, or
+ * null when at least one way out is a step it can take on its own.
+ *
+ * The lowest rim is the cheapest way out: a block cut from its top lowers it
+ * by exactly one step, and the body walks out as soon as the rim is within
+ * `BOT_STEP_UP`. Cutting the *nearest* column keeps the spade inside its
+ * reach; when the pit is wide the rim is further off, so the body walks the
+ * pit floor to it first and the next call cuts from there.
+ */
+export function pitEscape(
+  from: TacticalPoint,
+  groundAt: GroundProbe,
+  reach = PIT_WALL_REACH,
+): PitEscape | null {
+  let best: { dirX: number; dirZ: number; x: number; z: number; rise: number; distance: number } | null = null;
+  for (const side of PIT_SIDES) {
+    let wall: { x: number; z: number; rise: number; distance: number } | null = null;
+    for (let d = 1; d <= reach; d++) {
+      const x = Math.round(from.x + side.x * d);
+      const z = Math.round(from.z + side.z * d);
+      const ground = groundAt(x, z);
+      // Air is not a wall: an open side is a fall the walker takes, and the
+      // void check already kills a body that goes off the map.
+      if (ground <= 0) { wall = null; break; }
+      const rise = ground - from.y;
+      if (rise > BOT_STEP_UP) { wall = { x, z, rise, distance: d }; break; }
+    }
+    // Nothing taller than a step along this side: the body walks out of here.
+    if (!wall) return null;
+    if (!best || wall.rise < best.rise) best = { dirX: side.x, dirZ: side.z, ...wall };
+  }
+  if (!best) return null;
+
+  const nearX = Math.round(from.x + best.dirX);
+  const nearZ = Math.round(from.z + best.dirZ);
+  const nearGround = groundAt(nearX, nearZ);
+  const wall = nearGround - from.y > BOT_STEP_UP
+    ? { x: nearX, y: Math.floor(nearGround), z: nearZ }
+    : null;
+  return { dirX: best.dirX, dirZ: best.dirZ, rise: best.rise, distance: best.distance, wall };
+}
+
+/**
+ * Where a body in a pit puts the block it climbs instead of walking out: on a
+ * level cell beside it, one step up from the pit floor. The step goes to the
+ * side because the cell toward the rim is the rim itself — the body is already
+ * standing on the last floor cell before it — and each block raises the column
+ * the body climbs onto, so a few of them turn the pit wall into a staircase.
+ * Null when no cell beside the body is level ground: a one-cell-wide shaft has
+ * no room to build in and the spade is the only way out.
+ */
+export function pitRampCell(
+  from: TacticalPoint,
+  escape: PitEscape,
+  groundAt: GroundProbe,
+): TacticalPoint | null {
+  const sideX = -escape.dirZ;
+  const sideZ = escape.dirX;
+  const candidates = [
+    { x: Math.round(from.x + sideX), z: Math.round(from.z + sideZ) },
+    { x: Math.round(from.x - sideX), z: Math.round(from.z - sideZ) },
+    { x: Math.round(from.x - escape.dirX), z: Math.round(from.z - escape.dirZ) },
+  ];
+  for (const cell of candidates) {
+    const ground = groundAt(cell.x, cell.z);
+    // Only a cell at the body's own level takes a block on the floor it is
+    // already standing on; one that is higher is another wall.
+    if (ground > 0 && ground - from.y <= BOT_STEP_UP) {
+      return { x: cell.x, y: Math.floor(from.y) + 1, z: cell.z };
+    }
+  }
+  return null;
+}
+
+/** A point in the flank run: far out the body holds a wide line beside the
+ *  defended route, and it turns in as the stand gets close, so the approach
+ *  curves onto the flag from the side instead of walking the centre lane the
+ *  defence is already watching. */
+export function flankWaypoint(
+  from: { x: number; z: number },
+  flag: { x: number; z: number },
+  side: number,
+  lateralMax = 34,
+  forwardMax = 45,
+): { x: number; z: number } {
+  const dx = from.x - flag.x;
+  const dz = from.z - flag.z;
+  const distance = Math.hypot(dx, dz);
+  if (distance < 1) return { x: flag.x, z: flag.z };
+  // The axis points back up the field from the flag toward this body; the
+  // flank sits off it, so both sides of the map get one runner.
+  const ax = dx / distance;
+  const az = dz / distance;
+  // The wing widens with range and closes in near the stand, so the runner
+  // arrives at the flag instead of orbiting it.
+  const lateral = Math.sign(side || 1) * Math.min(lateralMax, 12 + distance * 0.22)
+    * Math.min(1, distance / 25);
+  const forward = Math.min(forwardMax, distance * 0.72);
+  return {
+    x: flag.x + ax * forward - az * lateral,
+    z: flag.z + az * forward + ax * lateral,
+  };
+}
+
+/**
+ * The cells of a firing parapet: a base course across `width` cells with the
+ * two shoulder cells built one higher, leaving a notch in the middle to shoot
+ * through. One block a cell, and every cell sits on its own ground, so a
+ * parapet on a slope still stands.
+ */
+export function parapetCells(
+  from: { x: number; z: number },
+  toward: { x: number; z: number },
+  groundAt: GroundProbe,
+  width = 3,
+  distance = 1.8,
+): TacticalPoint[] {
+  const length = Math.hypot(toward.x, toward.z) || 1;
+  const fx = toward.x / length;
+  const fz = toward.z / length;
+  // Right-hand side of the firing line.
+  const rx = -fz;
+  const rz = fx;
+  const half = Math.floor(width / 2);
+  const cells: TacticalPoint[] = [];
+  for (let i = -half; i <= half; i++) {
+    const x = Math.round(from.x + fx * distance + rx * i);
+    const z = Math.round(from.z + fz * distance + rz * i);
+    const base = Math.floor(groundAt(x, z)) + 1;
+    cells.push({ x, y: base, z });
+    // The shoulders take the second course; the centre stays low so the
+    // notch is a firing slit rather than a wall the shooter cannot see over.
+    if (width > 1 && i !== 0) cells.push({ x, y: base + 1, z });
+  }
+  return cells;
+}
+
+/** The cell a body bridges a deep drop with: level with its own feet, one
+ *  cell along the heading, so the step across stays flat instead of falling
+ *  into the trench the diggers cut. */
+export function bridgeCell(
+  from: { x: number; y: number; z: number },
+  dirX: number,
+  dirZ: number,
+): TacticalPoint {
+  const length = Math.hypot(dirX, dirZ) || 1;
+  return {
+    x: Math.round(from.x + (dirX / length) * 1.1),
+    y: Math.floor(from.y),
+    z: Math.round(from.z + (dirZ / length) * 1.1),
+  };
+}
+
+/** How far ahead the heading planner probes for a wall, in metres. */
+export const BOT_STEER_LOOKAHEAD = 1.6;
+
+export interface BotHeading {
+  /** Unit heading on the xz plane. */
+  x: number;
+  z: number;
+  /** Ground rise the chosen step has to cover; above BOT_STEP_UP it is a wall
+   *  and the caller may have to cut or go round it. */
+  rise: number;
+  /** Whether a body-sized cell at the probe was occupied. */
+  blocked: boolean;
+}
+
+/**
+ * Pick a heading: the flattest, most direct way on within 90° of the goal, in
+ * 15° steps. The old steering tried the goal and one 45° pair, so a wall that
+ * needed a wider detour (a crater lip, a built parapet, the end of a sap
+ * trench) left the body pressed into it; this scores every heading on how much
+ * ground it makes toward the goal minus the step it costs.
+ *
+ * A cell needed for headroom is checked through `blocked` because a step of
+ * one voxel can still be a doorway too low to walk through.
+ */
+export function chooseHeading(
+  from: { x: number; y: number; z: number },
+  goal: { x: number; z: number },
+  groundAt: GroundProbe,
+  blocked?: (x: number, y: number, z: number) => boolean,
+  lookahead = BOT_STEER_LOOKAHEAD,
+): BotHeading | null {
+  const gx = goal.x - from.x;
+  const gz = goal.z - from.z;
+  const glide = Math.hypot(gx, gz) || 1;
+  const gdx = gx / glide;
+  const gdz = gz / glide;
+  const base = Math.atan2(gdx, gdz);
+  let best: BotHeading | null = null;
+  // A perpendicular heading scores zero: round a wall is better than into it,
+  // so it has to be allowed to win when the straight line is the wall.
+  let bestScore = -0.5;
+  for (let deg = 0; deg <= 90; deg += 15) {
+    // Zero is the straight line, then each pair of wings — so a tie goes to
+    // the shorter way round.
+    const offsets = deg === 0 ? [0] : [deg, -deg];
+    for (const offset of offsets) {
+      const angle = base + (offset * Math.PI) / 180;
+      const dx = Math.sin(angle);
+      const dz = Math.cos(angle);
+      const px = from.x + dx * lookahead;
+      const pz = from.z + dz * lookahead;
+      const ground = groundAt(px, pz);
+      const rise = ground - from.y;
+      const wall = rise > BOT_STEP_UP;
+      const cellX = Math.round(px);
+      const cellZ = Math.round(pz);
+      const cellY = Math.floor(Math.max(from.y, ground)) + 1;
+      const occupied = blocked ? blocked(cellX, cellY, cellZ) : false;
+      let score = (dx * gdx + dz * gdz) * 2;
+      if (wall) score -= 1.6 + (rise - BOT_STEP_UP) * 1.2;
+      if (occupied) score -= 3;
+      // A long drop is a fall into a pit or a trench: worth walking round.
+      if (rise < -2.5) score -= 1.4;
+      if (score > bestScore) {
+        bestScore = score;
+        best = { x: dx, z: dz, rise, blocked: occupied };
+      }
+    }
+  }
+  return best;
+}

@@ -13,7 +13,11 @@ import { Player } from './player';
 import { rayVehicleDistance, vehicleBlocksStep, vehicleClear, vehicleExitSpot, vehicleGround, type ClearanceBodies } from '../shared/vehiclePhysics';
 import { SoundManager } from './sounds';
 import { NetworkClient } from './networkClient';
-import { spotPostCoverage, type SpotPostCoverage } from '../shared/spotting';
+import { spotContactRanges, spotPostCoverage, type SpotPostCoverage } from '../shared/spotting';
+import { BOT_STEP_UP, tunnelCutCell } from '../shared/tunnel';
+import {
+  bridgeCell, chooseHeading, flankWaypoint, parapetCells, pitEscape, pitRampCell,
+} from '../shared/botTactics';
 import { liftCameraOverSightLine } from '../shared/spectatorCamera';
 import { PlayerState, Position, PlayerStats, Workshops, JeepSnapshot, WorkshopSnapshot, isLegacyInterestCull } from '../shared/types';
 import { LatencyTracker } from '../shared/latency';
@@ -258,6 +262,23 @@ const BOT_JEEP_COOLDOWN_SECONDS = 30;
 const BOT_JEEP_ARRIVE_RADIUS = 45;
 /** Give up walking to the workshop / driving if the errand stalls this long. */
 const BOT_JEEP_APPROACH_SECONDS = 35;
+/** Walking pace of Dev Mode's digger between pickaxe swings: a body carrying a
+ *  spade does not sprint. */
+const BOT_TUNNEL_SPEED = 5.2;
+/** Inside this many metres of an enemy the spade is put away and the normal AI
+ *  fights; the dig picks its line back up once the enemy is gone. */
+const BOT_TUNNEL_FIGHT_RANGE = 9;
+/** How long a body sits at the bottom of a crater before the spade comes out:
+ *  the walker's own jump and step-up get first refusal. */
+const BOT_ESCAPE_DELAY = 0.35;
+/** An enemy this close is the fight, not the wall: a body digging its way out
+ *  under fire only dies tired. */
+const BOT_ESCAPE_FIGHT_RANGE = 12;
+/** Pace across the floor of a pit toward its lowest rim. */
+const BOT_ESCAPE_STEP_SPEED = 4.4;
+/** How often a body that is not already escaping spends a probe on the ground
+ *  around it: each sample walks a whole column, so this stays coarse. */
+const BOT_ESCAPE_PROBE_SECONDS = 0.4;
 // The jeep collides with infantry exactly as it does on the server, so a
 // crowded midfield costs a wait or a wide route. The window allows for that
 // without letting a genuinely stuck errand run forever.
@@ -478,6 +499,10 @@ export interface GameState {
   damageIndicators: number[];
   /** Enemies currently inside a friendly spotting post's radius. */
   spotContacts: SpotMarker[];
+  /** Range to each of those enemies, nearest first, for a crewed gun's HUD.
+   *  `spotContacts` is culled to the view; a gunner aimed at the ground is
+   *  not, so the metres come from this list instead of the markers. */
+  spotRanges: Array<{ id: string; team: Team; distance: number }>;
   /** This team's live spotting post, or null when it has none. */
   spotPost: SpotPostCoverage | null;
   /** Round-trip latency in ms; 0 when offline or not measured yet. */
@@ -575,6 +600,15 @@ interface Bot {
   memoryTimer: number;
   flankRoute: Array<{ x: number; z: number }> | null;
   flankProgress: number;
+  /** Which side of the stand this body runs its flank from: +1 or -1, or 0
+   *  for a body that walks its lane straight in. */
+  flankSide: number;
+  /** Seconds spent at the bottom of a hole, and the clock of its next spade
+   *  swing or block on the way out. */
+  pitTimer: number;
+  escapeSwingAt: number;
+  /** Local clock of the next ground probe for a hole, throttled. */
+  pitProbeAt: number;
   squadId: number;
   isLeading: boolean;
   // Building behavior properties
@@ -603,6 +637,12 @@ interface Bot {
   /** Separate workshop-logistics assignment: the offline stand-in for the
    *  server's miners, so the shop has an income above the HQ trickle. */
   logistics: boolean;
+  /** Dev Mode's digger: one bot a side mines its way along the straight line
+   *  to the enemy flag instead of walking the squad's lanes. */
+  tunnelRat: boolean;
+  /** localTime of the next pickaxe swing on the tunnel face, so a hill is a
+   *  few tool cooldowns of work rather than one frame of clearing. */
+  tunnelNextSwingAt: number;
   speechText?: string;
   speechTimer: number;
   combatJumpCooldown: number;
@@ -2642,6 +2682,166 @@ export class Game {
     return !hit || !hit.hit || hit.distance >= length - 0.6;
   }
 
+  /**
+   * Dev Mode's digger: one bot a side walks the straight line to the enemy flag
+   * and cuts the top cell off every column in its way, a sap trench at the
+   * pickaxe's pace. Because the walker snaps a bot to the top of the column it
+   * enters, the cut comes from the top down (`tunnelCutCell`), one swing per
+   * tool cooldown, and the bot moves into the one-cell drop it just made. A
+   * column held up by a placed block is left to the walker and the breachers:
+   * a digger that chewed its own team's trench would be a liability.
+   */
+  private updateBotTunnel(bot: Bot, dt: number): boolean {
+    if (!this.devMode || !bot.tunnelRat) return false;
+    if (bot.carryingFlag) return false;
+    const flag = bot.team === 'blue' ? this.redFlag : this.blueFlag;
+    if (!flag) return false;
+    const dx = flag.currentPos.x - bot.position.x;
+    const dz = flag.currentPos.z - bot.position.z;
+    const distance = Math.hypot(dx, dz);
+    // On the stand the flag rules take the body over: pick the flag up, run it
+    // home. Digging there would only undermine the stand.
+    if (distance < 2.5) return false;
+    // In a firefight a spade is the wrong tool. The normal AI fights this out
+    // and the next quiet frame picks the line back up.
+    const pressed = this.bots.some((other) => !other.isDead && other.team !== bot.team
+      && Math.hypot(other.position.x - bot.position.x, other.position.z - bot.position.z) < BOT_TUNNEL_FIGHT_RANGE);
+    if (pressed) return false;
+
+    const dir = { x: dx / distance, z: dz / distance };
+    const cut = tunnelCutCell(bot.position, dir, (x, z) => this.world.getGroundHeight(x, z));
+    if (cut) {
+      const voxel = this.world.getVoxel(cut.x, cut.y, cut.z);
+      if (!voxel || voxel.type === VOXEL_BUILT || isWorkshopProtectedCell(cut.x, cut.z)) return false;
+      bot.mesh.rotation.y = Math.atan2(-dir.x, -dir.z);
+      bot.isDigging = true;
+      bot.digTarget = cut;
+      if (bot.bodyParts) {
+        bot.bodyParts.spadeGroup.visible = true;
+        bot.bodyParts.weaponGroup.visible = false;
+        bot.bodyParts.blockGroup.visible = false;
+      }
+      this.updateBotNameTag(bot, '⛏️ DIGGING TO THE FLAG', '#ffab00');
+      if (this.localTime >= bot.tunnelNextSwingAt) {
+        // The player's own pickaxe swing, block for block: dig the cell, then
+        // let anything it was holding up fall.
+        bot.tunnelNextSwingAt = this.localTime + TOOLS.pickaxe.cooldown;
+        const result = this.world.damageVoxel(cut.x, cut.y, cut.z, TOOLS.pickaxe.damage, false);
+        if (result.destroyed) this.world.collapseDisconnected(cut.x, cut.y, cut.z);
+      }
+      return true;
+    }
+
+    bot.isDigging = false;
+    bot.digTarget = null;
+    if (bot.bodyParts) {
+      bot.bodyParts.spadeGroup.visible = false;
+      bot.bodyParts.weaponGroup.visible = true;
+    }
+    this.updateBotNameTag(bot, '🚩 TUNNEL TO THE FLAG', '#ffd700');
+    this.walkBotToward(bot, flag.currentPos.x, flag.currentPos.z, BOT_TUNNEL_SPEED, dt);
+    return true;
+  }
+
+  /** Hand a body back from an escape with its tool put away. */
+  private clearBotEscape(bot: Bot): void {
+    bot.pitTimer = 0;
+    bot.isDigging = false;
+    bot.digTarget = null;
+    if (bot.bodyParts && !bot.isBuilding) {
+      bot.bodyParts.spadeGroup.visible = false;
+      bot.bodyParts.blockGroup.visible = false;
+      bot.bodyParts.weaponGroup.visible = true;
+    }
+  }
+
+  /**
+   * A body at the bottom of a hole: every way out within a couple of metres
+   * stands higher than the walker can step, so pressing on only grinds it into
+   * the wall. It lowers the cheapest rim with the spade, one swing per cooldown,
+   * until that rim is a step it can take; where the rim cannot be cut (a placed
+   * build, the workshop apron) it stacks a block on the pit floor and climbs
+   * out that way. Returns true when the frame belonged to getting out.
+   */
+  private updateBotEscape(bot: Bot, dt: number): boolean {
+    if (bot.isDead || bot.nestId || bot.isBuilding || !bot.grounded) return false;
+    // Probing the ground around a body is not free (each sample walks a whole
+    // column), so a body that is not already escaping looks a few times a
+    // second instead of every frame.
+    if (bot.pitTimer <= 0) {
+      if (this.localTime < bot.pitProbeAt) return false;
+      bot.pitProbeAt = this.localTime + BOT_ESCAPE_PROBE_SECONDS;
+    }
+    const escape = pitEscape(bot.position, (x, z) => this.world.getGroundHeight(x, z));
+    if (!escape) {
+      if (bot.pitTimer > 0) this.clearBotEscape(bot);
+      return false;
+    }
+    bot.pitTimer += dt;
+    // The walker's own jump, lane shift and breach get the first go.
+    if (bot.pitTimer < BOT_ESCAPE_DELAY) return false;
+    const pressed = this.bots.some((other) => !other.isDead && other.team !== bot.team
+      && Math.hypot(other.position.x - bot.position.x, other.position.z - bot.position.z) < BOT_ESCAPE_FIGHT_RANGE);
+    if (pressed) return false;
+
+    if (!escape.wall) {
+      // Floor to cross before the rim: walk it, and the same probe finds the
+      // wall the next frame, one cell closer.
+      bot.mesh.rotation.y = Math.atan2(-escape.dirX, -escape.dirZ);
+      this.updateBotNameTag(bot, '🪜 CLIMBING OUT', '#ffab00');
+      this.walkBotToward(bot, bot.position.x + escape.dirX * 4, bot.position.z + escape.dirZ * 4,
+        BOT_ESCAPE_STEP_SPEED, dt);
+      return true;
+    }
+
+    const voxel = this.world.getVoxel(escape.wall.x, escape.wall.y, escape.wall.z);
+    // A placed build is climbed, not chewed: the same rule the digger keeps
+    // for its own team's trench works for a parapet somebody is behind.
+    if (voxel && voxel.type !== 0 && voxel.type !== VOXEL_BUILT
+      && !isWorkshopProtectedCell(escape.wall.x, escape.wall.z)) {
+      bot.mesh.rotation.y = Math.atan2(-escape.dirX, -escape.dirZ);
+      bot.isDigging = true;
+      bot.digTarget = escape.wall;
+      if (bot.bodyParts) {
+        bot.bodyParts.spadeGroup.visible = true;
+        bot.bodyParts.weaponGroup.visible = false;
+        bot.bodyParts.blockGroup.visible = false;
+      }
+      this.updateBotNameTag(bot, '⛏️ DIGGING OUT', '#ffab00');
+      if (this.localTime >= bot.escapeSwingAt) {
+        // The player's own pickaxe swing: dig the cell, then drop whatever it
+        // was holding up.
+        bot.escapeSwingAt = this.localTime + TOOLS.pickaxe.cooldown;
+        const result = this.world.damageVoxel(escape.wall.x, escape.wall.y, escape.wall.z,
+          TOOLS.pickaxe.damage, false);
+        if (result.destroyed) this.world.collapseDisconnected(escape.wall.x, escape.wall.y, escape.wall.z);
+      }
+      return true;
+    }
+
+    // The rim is something the spade may not take: stack a block on the pit
+    // floor and climb it instead.
+    const ramp = pitRampCell(bot.position, escape, (x, z) => this.world.getGroundHeight(x, z));
+    if (ramp && bot.inventoryBlocks > 0 && this.localTime >= bot.escapeSwingAt
+      && this.canPlaceBlock(ramp.x, ramp.y, ramp.z, bot)) {
+      bot.escapeSwingAt = this.localTime + 0.3;
+      this.world.setVoxel(ramp.x, ramp.y, ramp.z, VOXEL_BUILT);
+      this.sounds.buildPlace();
+      bot.inventoryBlocks--;
+      if (bot.bodyParts) {
+        bot.bodyParts.blockGroup.visible = true;
+        bot.bodyParts.weaponGroup.visible = false;
+        bot.bodyParts.spadeGroup.visible = false;
+      }
+      this.updateBotNameTag(bot, '🧱 BUILDING OUT', '#00e676');
+      // Climb onto the block just laid, and the next frame puts the next one
+      // in: a few of them are a staircase up the pit wall.
+      this.walkBotToward(bot, ramp.x + 0.5, ramp.z + 0.5, BOT_ESCAPE_STEP_SPEED, dt);
+      return true;
+    }
+    return false;
+  }
+
   /** MG post duty for one bot. Returns true when the frame belonged to a nest,
    *  so the infantry AI does not also walk or shoot the body out of the seat. */
   private updateBotNest(bot: Bot, dt: number): boolean {
@@ -2707,6 +2907,9 @@ export class Game {
     }
 
     if (bot.isDead || bot.carryingFlag || bot.nestCooldown > 0) return false;
+    // The digger's one job is the tunnel: it is not recruited into a seat,
+    // a crate or a build site on the way.
+    if (bot.tunnelRat) return false;
 
     // A forward engineer equips the line before taking a seat. The offline AI
     // cannot crew a cannon or mortar, but a supply crate needs no crew: it is
@@ -3714,7 +3917,8 @@ export class Game {
       const canBuy = this.localSpendTurnIs(team, 'jeep');
       if (!waiting && (!canBuy || this.workshops[team].stock < spec.cost || live >= spec.teamLimit)) continue;
       const candidates = this.bots.filter(bot => bot.team === team && !bot.isDead && !bot.carryingFlag &&
-        !this.botJeepMissions.has(bot.name) && Math.hypot(bot.position.x - workshop.x, bot.position.z - workshop.z) < 140);
+        !bot.tunnelRat && !this.botJeepMissions.has(bot.name) &&
+        Math.hypot(bot.position.x - workshop.x, bot.position.z - workshop.z) < 140);
       if (candidates.length === 0) continue;
       candidates.sort((a, b) => Math.hypot(a.position.x - workshop.x, a.position.z - workshop.z) -
         Math.hypot(b.position.x - workshop.x, b.position.z - workshop.z));
@@ -3731,6 +3935,28 @@ export class Game {
     }
   }
 
+  /**
+   * Where a flag runner aims: its lane by default, or the flank that curves in
+   * on the stand from the side this body was given. A carrier heading home
+   * keeps to the lane — the flank is for approaches, not for the run back.
+   */
+  private botRunTarget(
+    bot: Bot,
+    flag: { x: number; z: number },
+    blend: number,
+    laneScale = 0.25,
+  ): { x: number; z: number } {
+    if (bot.flankSide === 0 || bot.carryingFlag) {
+      return { x: flag.x + bot.laneOffset * laneScale * blend, z: flag.z };
+    }
+    const point = flankWaypoint(bot.position, flag, bot.flankSide);
+    const half = WORLD_SIZE / 2 - 12;
+    return {
+      x: Math.max(-half, Math.min(half, point.x)),
+      z: Math.max(-half, Math.min(half, point.z)),
+    };
+  }
+
   /** March a bot toward a point, stepping over one voxel and sliding around a
    *  wall. Returns false when both the direct and the slide line are blocked. */
   private walkBotToward(bot: Bot, tx: number, tz: number, speed: number, dt: number): boolean {
@@ -3741,12 +3967,12 @@ export class Game {
     let nx = bot.position.x + (dx / distance) * step;
     let nz = bot.position.z + (dz / distance) * step;
     let ground = this.world.getGroundHeight(nx, nz);
-    if (ground - bot.position.y > 1.2) {
+    if (ground - bot.position.y > BOT_STEP_UP) {
       const side = Math.sin(this.localTime + bot.laneOffset) > 0 ? 1 : -1;
       nx = bot.position.x + (-dz / distance) * step * side;
       nz = bot.position.z + (dx / distance) * step * side;
       ground = this.world.getGroundHeight(nx, nz);
-      if (ground - bot.position.y > 1.2) return false;
+      if (ground - bot.position.y > BOT_STEP_UP) return false;
     }
     bot.position.set(nx, ground, nz);
     bot.mesh.position.copy(bot.position);
@@ -4836,6 +5062,12 @@ export class Game {
         memoryTimer: 0,
         flankRoute: null,
         flankProgress: 0,
+        // Two attackers a side run a flank, and the two teams' wings are
+        // opposite, so the two flanks do not meet head-on on one side of the map.
+        flankSide: (i === 1 || i === 5) ? (team === 'blue' ? 1 : -1) : 0,
+        pitTimer: 0,
+        escapeSwingAt: 0,
+        pitProbeAt: 0,
         squadId: Math.floor(i / 3),
         isLeading: i % 3 === 0,
         tacticalState: initialTacticalState,
@@ -4848,6 +5080,11 @@ export class Game {
         archetype,
         // Two miners a side, like the server, kept off the firebase engineers.
         logistics: count >= 6 ? i >= count - 2 : i === 1,
+        // Dev Mode always fields one digger a side, a breacher that owns no
+        // other duty, so the straight-line route through the ridge is always
+        // being tried by somebody. Other modes keep to the lanes.
+        tunnelRat: this.devMode && i === 3,
+        tunnelNextSwingAt: 0,
         speechText: undefined,
         speechTimer: 0,
         combatJumpCooldown: 1.0 + Math.random() * 2,
@@ -9544,6 +9781,9 @@ export class Game {
           bot.isInTrench = false;
           bot.flankRoute = null;
           bot.flankProgress = 0;
+          bot.pitTimer = 0;
+          bot.escapeSwingAt = 0;
+          bot.pitProbeAt = 0;
           bot.inventoryBlocks = this.devMode
             ? DEV_MODE_BOT_BLOCKS
             : (this.betaDev ? 50 : 14 + Math.floor(Math.random() * 10));
@@ -9589,6 +9829,15 @@ export class Game {
       // the workshop, boarding, or driving, which is the whole point of it.
       const jeepMission = this.botJeepMissions.get(bot.name);
       if (jeepMission) { this.updateBotJeepMission(bot, jeepMission, dt); continue; }
+
+      // Dev Mode's digger owns the frame the way a jeep errand does: it cuts
+      // the straight line to the flag instead of walking the squad's lanes.
+      if (this.updateBotTunnel(bot, dt)) continue;
+
+      // A body at the bottom of a crater gets itself out before the rest of
+      // the AI decides where to be: cut the lowest rim down, or stack a block
+      // and climb where the rim may not be cut.
+      if (this.updateBotEscape(bot, dt)) continue;
 
       // MG post duty: a bot manning a nest spends the frame shooting from it,
       // and one standing by a free nest climbs in. Both skip the foot AI.
@@ -9697,8 +9946,12 @@ export class Game {
       const flagApproachBlend = Math.max(0, Math.min(1, (distToEFlag - 5) / 25));
       const homeApproachBlend = Math.max(0, Math.min(1, (distToHome - 5) / 25));
 
-      if (bot.tacticalState === 'capturing') {
-        bot.targetPos.set(eFlag.currentPos.x + bot.laneOffset * 0.25 * flagApproachBlend, 0, eFlag.currentPos.z);
+      if (bot.tacticalState === 'capturing' || bot.tacticalState === 'flanking') {
+        const run = this.botRunTarget(bot, eFlag.currentPos, flagApproachBlend);
+        bot.targetPos.set(run.x, 0, run.z);
+        if (bot.tacticalState === 'flanking' && bot.flankSide !== 0) {
+          this.updateBotNameTag(bot, bot.flankSide > 0 ? '🏹 FLANKING LEFT' : '🏹 FLANKING RIGHT', '#b388ff');
+        }
       } else if (bot.tacticalState === 'returning') {
         bot.targetPos.set(homeBasePos.x + bot.laneOffset * 0.25 * homeApproachBlend, 0, homeBasePos.z);
       }
@@ -9807,9 +10060,17 @@ export class Game {
             const wingZ = Math.round(frontZ + perp.z);
             const wingY = Math.floor(this.world.getGroundHeightBelow(wingX, bot.position.y, wingZ)) + 1;
 
+            // A parapet with a firing notch, not two loose blocks: the
+            // shoulder course keeps the body behind cover while the centre
+            // stays low enough to shoot over. A body short of blocks keeps
+            // the old two-block cover.
+            const plan = bot.inventoryBlocks >= 10
+              ? parapetCells(bot.position, toEnemy, (x, z) => this.world.getGroundHeightBelow(x, bot.position.y, z))
+              : [{ x: frontX, y: frontY, z: frontZ }, { x: wingX, y: wingY, z: wingZ }];
             const queued: Array<{ x: number; y: number; z: number }> = [];
-            if (this.canPlaceBlock(frontX, frontY, frontZ)) queued.push({ x: frontX, y: frontY, z: frontZ });
-            if (this.canPlaceBlock(wingX, wingY, wingZ)) queued.push({ x: wingX, y: wingY, z: wingZ });
+            for (const cell of plan) {
+              if (this.canPlaceBlock(cell.x, cell.y, cell.z, bot)) queued.push(cell);
+            }
 
             if (queued.length > 0) {
               bot.tacticalState = 'building';
@@ -9864,27 +10125,31 @@ export class Game {
               if (roll < 0.90) {
                 bot.tacticalState = 'capturing';
                 bot.tacticalStateTimer = 10 + Math.random() * 5;
-                bot.targetPos.set(eFlag.currentPos.x + bot.laneOffset * 0.25, 0, eFlag.currentPos.z);
+                const run = this.botRunTarget(bot, eFlag.currentPos, 1);
+                bot.targetPos.set(run.x, 0, run.z);
                 this.updateBotNameTag(bot, '🚩 RUSHING FLAG', '#ffd700');
               } else {
                 bot.tacticalState = 'flanking';
                 bot.tacticalStateTimer = 6 + Math.random() * 3;
+                // A body that was walking its lane straight in picks a wing
+                // for this run, so the detour is a real flank and not the
+                // same line with a different name.
+                if (bot.flankSide === 0) bot.flankSide = bot.strafeDirection;
                 this.updateBotNameTag(bot, '🏹 FLANKING', '#b388ff');
               }
             } else if (bot.role === 'defender') {
               if (roll < 0.45 && bot.inventoryBlocks > 0 && bot.buildCooldown <= 0) {
-                const fwd = new THREE.Vector3(0, 0, bot.team === 'blue' ? 1 : -1);
-                const perp = new THREE.Vector3(-fwd.z, 0, fwd.x);
-                const bx = Math.round(bot.position.x + fwd.x * 2.0);
-                const bz = Math.round(bot.position.z + fwd.z * 2.0);
-                const by = Math.floor(this.world.getGroundHeight(bx, bz)) + 1;
-                const wx = Math.round(bx + perp.x);
-                const wz = Math.round(bz + perp.z);
-                const wy = Math.floor(this.world.getGroundHeight(wx, wz)) + 1;
-
+                // A parapet across the enemy-facing side of the stand: one
+                // base course with a notch between two shoulder courses, not
+                // two blocks beside whichever spot the roll happened to pick.
+                const towardFlag = new THREE.Vector3(
+                  eFlag.currentPos.x - bot.position.x, 0, eFlag.currentPos.z - bot.position.z).normalize();
+                const plan = parapetCells(bot.position, towardFlag,
+                  (x, z) => this.world.getGroundHeight(x, z), 3, 2.4);
                 const queued: Array<{ x: number; y: number; z: number }> = [];
-                if (this.canPlaceBlock(bx, by, bz)) queued.push({ x: bx, y: by, z: bz });
-                if (this.canPlaceBlock(wx, wy, wz)) queued.push({ x: wx, y: wy, z: wz });
+                for (const cell of plan) {
+                  if (this.canPlaceBlock(cell.x, cell.y, cell.z, bot)) queued.push(cell);
+                }
 
                 if (queued.length > 0) {
                   bot.tacticalState = 'building';
@@ -10160,6 +10425,19 @@ export class Game {
           ? BUILD_STEP_HEIGHT
           : probeGround - bot.position.y;
 
+        // A deep drop ahead is a trench or a shell crater. Bridge it at foot
+        // level with one block instead of walking in and having to climb back
+        // out: a runner that keeps its line is worth more than the block.
+        if (probeGround - bot.position.y < -2.5 && bot.inventoryBlocks > 4 && bot.buildCooldown <= 0) {
+          const bridge = bridgeCell(bot.position, moveDir.x, moveDir.z);
+          if (this.canPlaceBlock(bridge.x, bridge.y, bridge.z, bot)) {
+            this.world.setVoxel(bridge.x, bridge.y, bridge.z, VOXEL_BUILT);
+            this.sounds.buildPlace();
+            bot.inventoryBlocks--;
+            bot.buildCooldown = 1.2;
+          }
+        }
+
         // Proactive running jump over 1-block obstacles while sprinting
         if (bot.grounded && bot.jumpCooldown <= 0 && stepHeight >= 0.4 && stepHeight <= 1.25 && speed > 3.0) {
           bot.velocity.y = 7.0;
@@ -10201,25 +10479,19 @@ export class Game {
             }
           }
 
-          const cos45 = 0.7071;
-          const sin45 = 0.7071;
-          const leftDirX = moveDir.x * cos45 - moveDir.z * sin45;
-          const leftDirZ = moveDir.x * sin45 + moveDir.z * cos45;
-          const rightDirX = moveDir.x * cos45 + moveDir.z * sin45;
-          const rightDirZ = -moveDir.x * sin45 + moveDir.z * cos45;
-
-          const leftGround = this.world.getGroundHeightBelow(bot.position.x + leftDirX * 0.9, bot.position.y, bot.position.z + leftDirZ * 0.9);
-          const rightGround = this.world.getGroundHeightBelow(bot.position.x + rightDirX * 0.9, bot.position.y, bot.position.z + rightDirZ * 0.9);
-
-          const leftClimb = leftGround - bot.position.y;
-          const rightClimb = rightGround - bot.position.y;
-
-          if (leftClimb <= 1.25 && (leftClimb < rightClimb || rightClimb > 1.25)) {
-            moveDir.x = leftDirX;
-            moveDir.z = leftDirZ;
-          } else if (rightClimb <= 1.25) {
-            moveDir.x = rightDirX;
-            moveDir.z = rightDirZ;
+          // No wall worth striking: the heading planner takes the flattest
+          // way round within 90° of the goal. The old fixed 45° pair could not
+          // see past a crater lip or the end of a sap trench, which is how a
+          // body ended up grinding against the same wall.
+          const heading = chooseHeading(
+            bot.position,
+            bot.targetPos,
+            (x, z) => this.world.getGroundHeightBelow(x, bot.position.y, z),
+            (x, y, z) => this.checkBotVoxelCollision(x, y, z, bot.name),
+          );
+          if (heading) {
+            moveDir.x = heading.x;
+            moveDir.z = heading.z;
           } else {
             const perpX = -moveDir.z * bot.strafeDirection;
             const perpZ = moveDir.x * bot.strafeDirection;
@@ -10300,7 +10572,8 @@ export class Game {
             if (bot.carryingFlag) {
               bot.targetPos.set(homeBasePos.x + bot.laneOffset * 0.25, 0, homeBasePos.z);
             } else if (bot.tacticalState === 'capturing') {
-              bot.targetPos.set(eFlag.currentPos.x + bot.laneOffset * 0.25, 0, eFlag.currentPos.z);
+              const run = this.botRunTarget(bot, eFlag.currentPos, 1);
+              bot.targetPos.set(run.x, 0, run.z);
             }
           }
           // Stage 3: Destructive breach! Clear obstacles directly in front
@@ -10845,12 +11118,17 @@ export class Game {
     return contacts;
   }
 
-  /** Project spotted enemies to HUD percentages, dropping anything behind the
-   *  camera or off screen. A report older than 1.5 s means the post is gone. */
-  private spotContactsForHud(): SpotMarker[] {
-    const contacts = this.gameMode === 'online'
+  /** Every enemy a friendly post is currently marking, online or offline. A
+   *  report older than 1.5 s means the online post is gone. */
+  private currentSpotContacts(): SpotContact[] {
+    return this.gameMode === 'online'
       ? (performance.now() - this.spotReportAt < 1500 ? this.spottedContacts : [])
       : this.localSpotContacts();
+  }
+
+  /** Project spotted enemies to HUD percentages, dropping anything behind the
+   *  camera or off screen. */
+  private spotContactsForHud(contacts: SpotContact[]): SpotMarker[] {
     if (contacts.length === 0) return [];
     const camera = this.player.camera;
     camera.updateMatrixWorld();
@@ -10978,6 +11256,9 @@ export class Game {
             return counts;
           }, {});
 
+      // One post report feeds both HUD views: the markers are culled to the
+      // view, the gunner ranges are not.
+      const spotContacts = this.currentSpotContacts();
       const state: GameState = {
         hp: this.player.hp,
         maxHp: this.player.maxHp,
@@ -11076,7 +11357,8 @@ export class Game {
         roundWinnerNote: this.roundWinnerNote,
         killfeed: this.killfeed,
         damageIndicators,
-        spotContacts: this.spotContactsForHud(),
+        spotContacts: this.spotContactsForHud(spotContacts),
+        spotRanges: spotContactRanges(spotContacts, this.player.position),
         spotPost: this.spotPostForHud(),
         pingMs: this.latency.read(Date.now()),
         spawnProtected: this.spawnProtected,

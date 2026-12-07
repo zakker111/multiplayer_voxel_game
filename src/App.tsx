@@ -479,6 +479,7 @@ function App() {
     killfeed: [],
     damageIndicators: [],
     spotContacts: [],
+    spotRanges: [],
     spotPost: null,
     pingMs: 0,
     spawnProtected: false,
@@ -2063,6 +2064,15 @@ function App() {
                   {gameState.manningKind === 'mortar' && gameState.manningAim && (
                     <div className="mt-0.5 font-mono text-xs text-sky-200">
                       TARGET X {gameState.manningAim.x.toFixed(1)} · Z {gameState.manningAim.z.toFixed(1)} · {Math.round(gameState.manningAim.range)}m
+                    </div>
+                  )}
+                  {gameState.spotRanges.length > 0 && (
+                    <div
+                      className="mt-0.5 font-mono text-xs text-emerald-300"
+                      title="Enemies your team's spotting post is marking, nearest first"
+                    >
+                      ◈ SPOTTED {gameState.spotRanges.slice(0, 3).map((spot) => `${spot.distance}m`).join(' · ')}
+                      {gameState.spotRanges.length > 3 ? ` +${gameState.spotRanges.length - 3}` : ''}
                     </div>
                   )}
                 </div>

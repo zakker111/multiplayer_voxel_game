@@ -1,0 +1,211 @@
+// The shared tactical geometry the offline bots steer with: getting out of a
+// crater, running a flank, laying a parapet and choosing a heading. The
+// escape loop is driven through the real Game method, in the style of
+// localBotTunnel.test.mjs.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { readFileSync } from 'node:fs';
+import * as THREE from 'three';
+const require = createRequire(import.meta.url);
+const { Game } = require('../dist/tests/gameRound.cjs');
+const {
+  BOT_STEER_LOOKAHEAD, bridgeCell, chooseHeading, flankWaypoint, parapetCells, pitEscape, pitRampCell,
+} = require('../dist/tests/botTactics.cjs');
+const { VOXEL_BUILT } = require('../dist/tests/sharedTypes.cjs');
+
+const at = (x, y, z) => ({ x, y, z });
+const SOURCE = readFileSync(new URL('../src/game/game.ts', import.meta.url), 'utf8');
+const FLAT = 8.5;
+const RIM = 11.5;
+
+/** A height map from a predicate, defaulting to the rim height. */
+function heights(inside, outside = RIM) {
+  return (x, z) => (inside(Math.round(x), Math.round(z)) ? FLAT : outside);
+}
+
+test('flat ground and a one-sided drop are not a hole', () => {
+  assert.equal(pitEscape(at(0, FLAT, 0), () => FLAT), null, 'level field: nothing to escape');
+  // A trench one cell deep with a low side is stepped out of on the way past.
+  assert.equal(pitEscape(at(0, FLAT, 0), heights((x) => x < 0, FLAT)), null, 'an open side is a way out');
+  assert.equal(pitEscape(at(0, FLAT, 0), () => 0), null, 'air is a fall, not a wall');
+});
+
+test('a crater is a hole, and the cheapest rim is the way out', () => {
+  // A three-wide crater three blocks deep, with one rim a block lower.
+  const ground = (x, z) => {
+    if (Math.abs(x) <= 1 && Math.abs(z) <= 1) return FLAT;
+    if (x === 2 && z === 0) return RIM - 1;
+    return RIM;
+  };
+  const escape = pitEscape(at(0, FLAT, 0), ground);
+  assert.ok(escape, 'every rim stands higher than the walker can step');
+  assert.deepEqual([escape.dirX, escape.dirZ], [1, 0], 'the one-block-lower rim is the chosen side');
+  assert.equal(escape.rise, RIM - 1 - FLAT, 'the rim it has to reach, in metres');
+  assert.equal(escape.wall, null, 'the pit floor comes first: this frame walks toward it');
+
+  // Standing beside the rim, the same probe names the column to cut.
+  const beside = pitEscape(at(1, FLAT, 0), ground);
+  assert.ok(beside);
+  assert.deepEqual(beside.wall, { x: 2, y: 10, z: 0 }, 'the top cell of the rim column, one swing down');
+});
+
+test('a one-cell shaft has no room to build: only the spade fits', () => {
+  const ground = heights((x, z) => x === 0 && z === 0);
+  const escape = pitEscape(at(0, FLAT, 0), ground);
+  assert.ok(escape);
+  assert.deepEqual(escape.wall, { x: 1, y: 11, z: 0 }, 'the wall itself is in reach');
+  const shaftGround = heights((x, z) => x === 0 && z === 0);
+  assert.equal(pitRampCell(at(0, FLAT, 0), escape, shaftGround), null, 'the shaft has no level cell to build on');
+
+  const wideGround = heights((x, z) => Math.abs(x) <= 1 && Math.abs(z) <= 1);
+  const wide = pitEscape(at(0, FLAT, 0), wideGround);
+  assert.equal(wide.wall, null);
+  const ramp = pitRampCell(at(0, FLAT, 0), wide, wideGround);
+  assert.deepEqual(ramp, { x: 0, y: 9, z: 1 }, 'one block on the level floor beside the body, one step up');
+});
+
+test('the flank holds a wing at range and turns onto the stand up close', () => {
+  const flag = { x: 0, z: 175 };
+  const far = flankWaypoint({ x: 0, z: -100 }, flag, 1);
+  assert.ok(Math.abs(far.x) >= 20, `wide at range (x ${far.x.toFixed(1)})`);
+  assert.ok(far.z > 100, 'still ahead of the runner: the flank is an approach, not a detour home');
+  assert.ok(Math.hypot(far.x - flag.x, far.z - flag.z) < 275, 'closer to the stand than the runner started');
+  const mirror = flankWaypoint({ x: 0, z: -100 }, flag, -1);
+  assert.equal(mirror.z, far.z, 'both wings are the same distance up the field');
+  assert.equal(Math.sign(mirror.x), -Math.sign(far.x), 'the two sides are opposite');
+
+  const near = flankWaypoint({ x: 0.4, z: 166 }, flag, 1);
+  assert.ok(Math.hypot(near.x - flag.x, near.z - flag.z) < 10,
+    'within a few metres of the stand the wing closes in, so the flag is still touched');
+  assert.deepEqual(flankWaypoint({ x: 0, z: 175 }, flag, 1), flag, 'on the stand: go straight at it');
+});
+
+test('the parapet is a base course with a firing notch between the shoulders', () => {
+  const cells = parapetCells(at(0, 0), { x: 0, z: 1 }, () => FLAT);
+  assert.equal(cells.length, 5, 'three base cells and two shoulder cells');
+  const top = cells.filter((cell) => cell.y === Math.floor(FLAT) + 2);
+  assert.deepEqual(top.map((cell) => cell.x).sort((a, b) => a - b), [-1, 1],
+    'the centre stays one course low: that gap is the firing slit');
+  assert.ok(cells.every((cell) => cell.y >= Math.floor(FLAT) + 1), 'nothing is placed at the body\'s feet');
+  const wide = parapetCells(at(0, 0), { x: 0, z: 1 }, () => FLAT, 5);
+  assert.equal(wide.length, 9, 'a five-wide line is nine blocks');
+});
+
+test('the heading planner takes the way round a wall instead of into it', () => {
+  const goal = { x: 0, z: -30 };
+  const walled = (x, z) => (z <= -1 && z >= -4 && Math.abs(x) <= 1 ? RIM : FLAT);
+  const heading = chooseHeading(at(0, FLAT, 0), goal, walled);
+  assert.ok(heading, 'a route exists');
+  assert.ok(Math.abs(heading.x) > 0.6, `turns out of the wall (x ${heading.x.toFixed(2)})`);
+  assert.ok(heading.rise <= 1.2, 'and the chosen step is one the walker can take');
+
+  const open = chooseHeading(at(0, FLAT, 0), goal, () => FLAT);
+  assert.ok(open);
+  assert.ok(Math.abs(open.x) < 0.05 && open.z < -0.99, 'open ground: straight at the goal');
+
+  const boxed = chooseHeading(at(0, FLAT, 0), goal, () => RIM);
+  assert.equal(boxed, null, 'walled in on every heading: the caller keeps its own fallback');
+  assert.ok(BOT_STEER_LOOKAHEAD >= 1, 'the probe reaches past the body');
+});
+
+test('the bridge cell is level with the feet, one step along', () => {
+  assert.deepEqual(bridgeCell(at(0, FLAT, 0), 0, -1), { x: 0, y: 8, z: -1 },
+    'a block whose top is exactly the floor the body already stands on');
+});
+
+/**
+ * A blue body at the bottom of a three-wide, three-deep crater whose rim is
+ * real terrain: a swing lowers the column it strikes.
+ */
+function harness({ type = 1, rim = RIM } = {}) {
+  const swings = [];
+  const placed = [];
+  const columns = new Map();
+  const key = (x, z) => `${x},${z}`;
+  const ground = (x, z) => columns.get(key(Math.round(x), Math.round(z)))
+    ?? (Math.abs(Math.round(x)) <= 1 && Math.abs(Math.round(z)) <= 1 ? FLAT : rim);
+  const game = Object.create(Game.prototype);
+  const bot = {
+    name: 'bot7', team: 'blue', isDead: false, grounded: true, nestId: null, isBuilding: false,
+    isDigging: false, digTarget: null, pitTimer: 0, escapeSwingAt: 0, pitProbeAt: 0, inventoryBlocks: 12,
+    flankSide: 0, carryingFlag: false, laneOffset: 0,
+    position: new THREE.Vector3(0, FLAT, 0),
+    mesh: { position: new THREE.Vector3(0, FLAT, 0), rotation: { y: 0 } },
+  };
+  const world = {
+    getGroundHeight: ground,
+    getVoxel: () => ({ type }),
+    setVoxel: (x, y, z) => placed.push({ x, y, z }),
+    damageVoxel: (x, y, z) => {
+      swings.push({ x, y, z });
+      columns.set(key(x, z), ground(x, z) - 1);
+      return { destroyed: true, collapsed: 0, collapsedVoxels: [] };
+    },
+    collapseDisconnected: () => ({ count: 0, voxels: [] }),
+  };
+  Object.assign(game, {
+    devMode: true,
+    localTime: 10,
+    bots: [bot],
+    world,
+    updateBotNameTag: () => {},
+    canPlaceBlock: () => true,
+    sounds: { buildPlace: () => {} },
+  });
+  return { game, bot, swings, placed, ground };
+}
+
+test('the escape cuts the rim down until the body can walk out', () => {
+  const { game, bot, swings, ground } = harness();
+  assert.equal(game.updateBotEscape(bot, 0.2), false, 'the walker gets first refusal');
+  let ticks = 0;
+  while (swings.length === 0 && ticks < 12) {
+    game.localTime += 0.2;
+    game.updateBotEscape(bot, 0.2);
+    ticks++;
+  }
+  assert.ok(swings.length >= 1, 'the spade comes out once the pit floor is crossed');
+  assert.equal(bot.isDigging, true, 'and the body knows it is digging');
+
+  for (let tick = 0; tick < 40; tick++) {
+    game.localTime += 0.2;
+    game.updateBotEscape(bot, 0.2);
+  }
+  const rimNow = Math.min(ground(2, 0), ground(-2, 0), ground(0, 2), ground(0, -2));
+  assert.ok(rimNow - FLAT <= 1.2, `a rim is a step now (${(rimNow - FLAT).toFixed(1)} m)`);
+  assert.equal(game.updateBotEscape(bot, 0.2), false, 'and the body is handed back to the squad AI');
+  assert.equal(bot.isDigging, false, 'with the spade put away');
+});
+
+test('a rim a spade may not take is climbed with a block instead', () => {
+  const { game, bot, placed } = harness({ type: VOXEL_BUILT, rim: RIM });
+  let ticks = 0;
+  while (placed.length === 0 && ticks < 12) {
+    game.localTime += 0.2;
+    game.updateBotEscape(bot, 0.2);
+    ticks++;
+  }
+  assert.equal(placed.length, 1, 'one block goes down');
+  assert.equal(placed[0].y, Math.floor(FLAT) + 1, 'on the pit floor, one step up');
+  assert.equal(bot.inventoryBlocks, 11, 'and it comes out of the body\'s stack');
+});
+
+test('an enemy in reach is the fight, not the wall', () => {
+  const { game, bot, swings } = harness();
+  game.bots.push({ name: 'enemy', team: 'red', isDead: false, position: new THREE.Vector3(6, FLAT, 0) });
+  for (let tick = 0; tick < 6; tick++) {
+    game.localTime += 0.2;
+    assert.equal(game.updateBotEscape(bot, 0.2), false, 'the normal AI fights this one out');
+  }
+  assert.equal(swings.length, 0);
+});
+
+test('the offline AI wires the tactics in: escape, flank, parapet, heading plan', () => {
+  assert.match(SOURCE, /pitEscape, pitRampCell/, 'the shared geometry is imported');
+  assert.match(SOURCE, /if \(this\.updateBotEscape\(bot, dt\)\) continue;/, 'a trapped body gets the frame before the squad AI');
+  assert.match(SOURCE, /flankSide: \(i === 1 \|\| i === 5\)/, 'two attackers a side are given a wing');
+  assert.match(SOURCE, /parapetCells\(bot\.position, towardFlag/, 'the base is fortified with a real parapet');
+  assert.match(SOURCE, /const heading = chooseHeading\(/, 'a blocked step is steered by the heading planner');
+  assert.match(SOURCE, /bridgeCell\(bot\.position, moveDir\.x, moveDir\.z\)/, 'a deep drop is bridged, not fallen into');
+});

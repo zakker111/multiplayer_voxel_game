@@ -8,6 +8,14 @@ export interface SpotPostCoverage {
   bearing: number;
 }
 
+/** One spotted enemy's ground range, for a crewed gun's HUD. */
+export interface SpotRange {
+  id: string;
+  team: 'red' | 'blue';
+  /** Ground distance from the gunner, rounded to whole metres. */
+  distance: number;
+}
+
 /** The parts of a placed emplacement the HUD coverage picker needs. */
 interface SpotPostLike {
   kind: string;
@@ -36,4 +44,25 @@ export function spotPostCoverage(
     };
   }
   return null;
+}
+
+/**
+ * Every enemy a friendly post is marking, nearest first, as ranges rather than
+ * screen markers. The markers are culled to the view, so a gunner aimed at the
+ * ground (a mortar's landing ring) or looking away from a contact would lose
+ * the metres that the post exists to give them.
+ */
+export function spotContactRanges(
+  contacts: Iterable<{ id: string; team: 'red' | 'blue'; position: Position }>,
+  from: Position,
+): SpotRange[] {
+  const ranges: SpotRange[] = [];
+  for (const contact of contacts) {
+    ranges.push({
+      id: contact.id,
+      team: contact.team,
+      distance: Math.round(Math.hypot(contact.position.x - from.x, contact.position.z - from.z)),
+    });
+  }
+  return ranges.sort((a, b) => a.distance - b.distance);
 }
