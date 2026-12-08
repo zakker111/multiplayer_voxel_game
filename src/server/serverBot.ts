@@ -2331,6 +2331,15 @@ export class ServerBot extends ServerPlayer {
    * count, because digging back out is the only way recovery can open a step.
    */
   private isEnclosed(ctx: BotContext): boolean {
+    // The shared rule the offline crew uses: a hole is a place with no walk out
+    // on any heading. Reading just the four neighbours at 1.4 m missed a body
+    // standing on a ledge beside a deeper crater floor — that side tested
+    // "clear" because it was air, so the body held its post (or ground its
+    // wheel) at the bottom of a crater for the rest of the round instead of
+    // taking the spade to the rim above it.
+    if (pitEscape(this.position, (x, z) => ctx.world.getGroundHeight(x, z))) return true;
+    // A roofed cell is not a hole to walk out of but it is still no firing
+    // position: keep the voxel-clearance test as well.
     const reach = 1.4; // the movement probe's look-ahead
     return (
       !this.stepClear(ctx, this.position.x + reach, this.position.z) &&

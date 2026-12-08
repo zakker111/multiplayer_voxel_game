@@ -61,7 +61,7 @@ import {
   VOXEL_MAX_DURABILITY, VOXEL_SHOT_DAMAGE,
   emplacementSpec, emplacementDismantleRefund, EMPLACEMENTS, EMPLACEMENT_DISMANTLE_SECONDS, type EmplacementKind, type BlueprintSlots, type BlueprintCounts, type EmplacementSnapshot,
   MANNED_EMPLACEMENTS, EMPLACEMENT_MOUNT_REACH, EMPLACEMENT_SHELL_GRAVITY,
-  emplacementTeamLimit, emplacementAmmoCap, AMMO_CACHE_RADIUS, EMPLACEMENT_LABELS,
+  emplacementTeamLimit, emplacementLimitNote, emplacementAmmoCap, AMMO_CACHE_RADIUS, EMPLACEMENT_LABELS,
   EMPLACEMENT_USE_REACH, EMPLACEMENT_MAX_PITCH, EMPLACEMENT_GUN_HEIGHT, emplacedShotDirection,
   emplacementMgSpread, roundStrikesBody,
   CANNON_BLAST_RADIUS, MORTAR_BLAST_RADIUS, CANNON_BLAST_DAMAGE, MORTAR_BLAST_DAMAGE,
@@ -2379,7 +2379,6 @@ export class Game {
     this.cancelBlueprint();
     // Slot numbers are the HUD keys (5/6/7), never the 0-based array index.
     this.showMessage(`🏗️ ${kind} placed · slot ${slot + 5} spent`);
-    this.releaseUnplaceableLocalBlueprints();
   }
 
   /** Offline mirror of the server's HQ trickle. Fractions accumulate per team so
@@ -2792,7 +2791,10 @@ export class Game {
     }
 
     const built = this.localEmplacements.filter(e => !e.wreck && e.team === team && e.kind === kind).length;
-    if (built >= emplacementTeamLimit(spec.kind, this.betaRules)) return { ok: false, reason: 'Team limit for that build reached' };
+    const limit = emplacementTeamLimit(spec.kind, this.betaRules);
+    // The red ghost names the same count the bench refuses with, so "the slots
+    // are full" always says how full and what frees one.
+    if (built >= limit) return { ok: false, reason: emplacementLimitNote(spec.kind, built, limit) };
     return { ok: true, spec, spot, rotation };
   }
 
@@ -2841,7 +2843,7 @@ export class Game {
     const spares = this.craftedSlots.filter(entry => entry === kind).length;
     if (built + spares >= limit) {
       this.showBenchMessage(built >= limit
-        ? `Team already has ${built}/${limit} ${EMPLACEMENT_LABELS[kind]} — dismantle one first`
+        ? emplacementLimitNote(kind, built, limit)
         : `${EMPLACEMENT_LABELS[kind]} already in slot ${this.craftedSlots.indexOf(kind) + 5} — place it before crafting another`);
       return;
     }
@@ -3235,7 +3237,7 @@ export class Game {
    * out that way. Returns true when the frame belonged to getting out.
    */
   private updateBotEscape(bot: Bot, dt: number): boolean {
-    if (bot.isDead || bot.nestId || bot.isBuilding || !bot.grounded) return false;
+    if (bot.isDead || bot.nestId || bot.isBuilding) return false;
     // Probing the ground around a body is not free (each sample walks a whole
     // column), so a body that is not already escaping looks a few times a
     // second instead of every frame.
@@ -3254,6 +3256,11 @@ export class Game {
     }
     bot.escapeRim = { x: escape.dirX, z: escape.dirZ };
     bot.pitTimer += dt;
+    // Mid-air in a hole is the bounce, not a jump: the walker's own jump and
+    // the gravity block both live in the frame this returns from, so the probe
+    // still marks the hole and the jump stages below stop re-launching the body.
+    // It lands where the spade and the ramp can work.
+    if (!bot.grounded) return false;
     if (bot.pitTimer <= dt * 1.5) {
       this.pitLog(bot, `engaged: rim +${escape.rise.toFixed(1)} m at ${escape.distance} cells, ${escape.wall ? 'cut it' : 'walk the floor first'}`);
     }
@@ -3525,7 +3532,9 @@ export class Game {
     };
     this.localEmplacements.push(built);
     this.applyEmplacements(this.localEmplacements);
-    this.releaseUnplaceableLocalBlueprints();
+    // A build landing — a bot's or the player's — never clears a crafted
+    // blueprint out of a slot: the limit refuses the next placement instead,
+    // and the bench's return is the way to get the blocks back.
     return built;
   }
 
@@ -7399,7 +7408,7 @@ export class Game {
     if (!kind) {
       this.clearGhost();
       this.blueprintIndex = null;
-      this.showMessage(`Slot ${index + 1} is empty — press B at the bench to craft it`);
+      this.showMessage(`Slot ${index + 5} is empty — press B at the bench to craft it`);
       return;
     }
     if (this.blueprintIndex === index) { this.cancelBlueprint(); return; }
@@ -7407,6 +7416,15 @@ export class Game {
     const spec = emplacementSpec(kind);
     if (!spec) return;
     this.blueprintIndex = index;
+    // A team already at its limit can still free a slot by dismantling one, so
+    // the ghost stays armed — but say it now, instead of letting a red ghost be
+    // the first the player hears of it.
+    const armLimit = emplacementTeamLimit(kind, this.betaRules);
+    const armBuilt = (this.gameMode === 'online' ? [...this.emplacedSnapshots.values()] : this.localEmplacements)
+      .filter(entry => !entry.wreck && entry.team === this.playerTeam && entry.kind === kind).length;
+    if (armBuilt >= armLimit) {
+      this.showMessage(`⚠️ ${EMPLACEMENT_LABELS[kind]} blueprint armed — ${emplacementLimitNote(kind, armBuilt, armLimit)}`);
+    }
     // Armed builds start facing the enemy so a mortar never has to be spun
     // around before it is useful; Q still nudges the facing.
     const enemyFlag = this.playerTeam === 'blue' ? RED_FLAG_POS : BLUE_FLAG_POS;
@@ -7509,27 +7527,6 @@ export class Game {
     if (this.blueprintIndex === slot) this.cancelBlueprint();
     const refund = this.refundLocalWorkshop(this.playerTeam, emplacementSpec(kind)?.cost ?? 0);
     this.showBenchMessage(`↩ Returned ${EMPLACEMENT_LABELS[kind]} to team stock (+${refund} blocks)`);
-  }
-
-  /** Offline mirror of the server rule: a bot build can fill the allowance after
-   *  a spare was paid for, and a spare that can never be placed is dead stock. */
-  private releaseUnplaceableLocalBlueprints(): void {
-    const held = this.craftedSlots.filter((entry): entry is EmplacementKind => entry !== null);
-    for (const kind of new Set(held)) {
-      const limit = emplacementTeamLimit(kind, this.betaRules);
-      const built = this.localEmplacements
-        .filter(entry => !entry.wreck && entry.team === this.playerTeam && entry.kind === kind).length;
-      let excess = built + this.craftedSlots.filter(entry => entry === kind).length - limit;
-      while (excess > 0) {
-        const slot = this.craftedSlots.lastIndexOf(kind);
-        if (slot === -1) break;
-        this.craftedSlots[slot] = null;
-        if (this.blueprintIndex === slot) this.cancelBlueprint();
-        const refund = this.refundLocalWorkshop(this.playerTeam, emplacementSpec(kind)!.cost);
-        this.showMessage(`Team limit reached — ${EMPLACEMENT_LABELS[kind]} blueprint returned to stock (+${refund} blocks)`);
-        excess--;
-      }
-    }
   }
 
   /** Buy one magazine at the bench. Online the server validates reach, team
@@ -10931,7 +10928,7 @@ export class Game {
       }
 
       // Combat agility: dynamic bunny-hop jumps during firefights
-      if (enemyTarget && distToEnemy < 35 && bot.grounded && bot.combatJumpCooldown <= 0) {
+      if (enemyTarget && distToEnemy < 35 && bot.grounded && bot.combatJumpCooldown <= 0 && bot.pitTimer <= 0) {
         if (bot.archetype === 'assault' || Math.random() < 0.35) {
           bot.velocity.y = 6.8;
           bot.grounded = false;
@@ -11463,7 +11460,7 @@ export class Game {
         }
 
         // Proactive running jump over 1-block obstacles while sprinting
-        if (bot.grounded && bot.jumpCooldown <= 0 && stepHeight >= 0.4 && stepHeight <= 1.25 && speed > 3.0) {
+        if (bot.grounded && bot.jumpCooldown <= 0 && stepHeight >= 0.4 && stepHeight <= 1.25 && speed > 3.0 && bot.pitTimer <= 0) {
           bot.velocity.y = 7.0;
           bot.grounded = false;
           bot.jumpCooldown = 0.85;
@@ -11580,7 +11577,7 @@ export class Game {
         if (distMoved < 0.035) {
           bot.stuckTimer += dt;
           // Stage 1: Jump over foot obstacles with forward impulse
-          if (bot.stuckTimer > 0.22 && bot.grounded && bot.jumpCooldown <= 0) {
+          if (bot.stuckTimer > 0.22 && bot.grounded && bot.jumpCooldown <= 0 && bot.pitTimer <= 0) {
             bot.velocity.y = 7.5;
             bot.grounded = false;
             bot.jumpCooldown = 0.75;
@@ -11632,7 +11629,9 @@ export class Game {
             const testY = this.world.getGroundHeight(testX, testZ);
             if (!this.checkBotVoxelCollision(testX, testY, testZ, bot.name)) {
               bot.position.set(testX, testY, testZ);
-            } else {
+            } else if (bot.pitTimer <= 0) {
+              // An escape owns the way out of a hole; launching the body here
+              // was what kept it bouncing at the bottom of a crater.
               bot.velocity.y = 8.0;
               bot.grounded = false;
             }

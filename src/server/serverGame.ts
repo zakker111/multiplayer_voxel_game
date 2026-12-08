@@ -130,7 +130,7 @@ import {
   SHELL_PACK_COST, SHELL_PACK_LIMIT, SHELL_PACK_ROUNDS, WRECK_LIFETIME_SECONDS, JEEP_IDLE_LIFETIME_SECONDS,
   emplacementAmmoCap, emplacementDismantleRefund, EMPLACEMENT_DISMANTLE_SECONDS,
   EMPLACEMENT_DISMANTLE_HOLD_GRACE,
-  emplacementTeamLimit, AMMO_CACHE_RADIUS, EMPLACEMENT_LABELS,
+  emplacementTeamLimit, emplacementLimitNote, AMMO_CACHE_RADIUS, EMPLACEMENT_LABELS,
   EMPLACEMENT_FIRE_INTERVAL, EMPLACEMENT_ROUND_DAMAGE, EMPLACEMENT_MAX_PITCH, EMPLACEMENT_GUN_HEIGHT, emplacedShotDirection,
   emplacementMgSpread, roundStrikesBody,
   EMPLACEMENT_SHELL_GRAVITY, CANNON_BLAST_RADIUS, CANNON_BLAST_DAMAGE, MORTAR_BLAST_RADIUS, MORTAR_BLAST_DAMAGE,
@@ -523,8 +523,12 @@ export class ServerGame {
       }
     }
 
-    if (this.builtCount(player.team, spec.kind) >= emplacementTeamLimit(spec.kind, this.betaDev)) {
-      return { ok: false, reason: 'Team limit for that build reached' };
+    const limit = emplacementTeamLimit(spec.kind, this.betaDev);
+    const built = this.builtCount(player.team, spec.kind);
+    // Same sentence the bench refuses with: the ghost says how full the team is
+    // and what frees a slot, instead of a bare "limit reached".
+    if (built >= limit) {
+      return { ok: false, reason: emplacementLimitNote(spec.kind, built, limit) };
     }
 
     return { ok: true, spec, spot, rotation };
@@ -600,9 +604,11 @@ export class ServerGame {
     };
     this.emplacements.set(emplacement.id, emplacement);
     this.broadcastEmplacements();
-    // Every build that lands — placed or bot-built — can push the team past
-    // what its spare blueprints of that kind can still place.
-    this.releaseUnplaceableBlueprints(team, spec.kind);
+    // A crafted blueprint is the player's own purchase: a build landing after
+    // the fact — a bot's, a teammate's — never takes it out of their slot. The
+    // team limit refuses the placement (and says so in the spot verdict) until
+    // one of the builds is gone, and the bench's return refunds it whenever the
+    // holder wants the blocks back.
     return emplacement;
   }
 
@@ -877,31 +883,6 @@ export class ServerGame {
         playerId,
         `↩ Returned ${EMPLACEMENT_LABELS[back.kind]} to team stock (${ServerGame.blocksNote(back.refund)})`,
       );
-    }
-  }
-
-  /** A build that never came through a slot (bot construction) can fill the
-   *  team's allowance after a spare of that kind was paid for. That spare can no
-   *  longer go down, so its cost goes back instead of sitting dead in the slot;
-   *  every spare that still fits stays. Only the kind that just landed can
-   *  overflow, so the caller names it instead of rescanning the catalogue. */
-  private releaseUnplaceableBlueprints(team: 'red' | 'blue', kind: EmplacementKind): void {
-    const limit = emplacementTeamLimit(kind, this.betaDev);
-    let excess = this.builtCount(team, kind) + this.spareCount(team, kind) - limit;
-    while (excess > 0) {
-      // Whichever holder the map yields first gives its spare up; that is
-      // deterministic per round and never touches a slot that still fits.
-      const holder = [...this.craftedBlueprints.entries()]
-        .find(([id, slots]) => this.players.get(id)?.team === team && slots.includes(kind));
-      if (!holder) break;
-      const [holderId, holderSlots] = holder;
-      const back = this.giveBackBlueprint(holderId, holderSlots.lastIndexOf(kind));
-      if (!back) break;
-      this.emplacementMessage(
-        holderId,
-        `Team limit reached — ${EMPLACEMENT_LABELS[kind]} blueprint returned to stock (${ServerGame.blocksNote(back.refund)})`,
-      );
-      excess--;
     }
   }
 
@@ -2037,7 +2018,7 @@ export class ServerGame {
       return this.emplacementMessage(
         playerId,
         built >= limit
-          ? `Team already has ${built}/${limit} ${EMPLACEMENT_LABELS[spec.kind]} — dismantle one first`
+          ? emplacementLimitNote(spec.kind, built, limit)
           : spareSlot !== -1
             ? `${EMPLACEMENT_LABELS[spec.kind]} already in slot ${spareSlot + 5} — place it before crafting another`
             : `A teammate is holding ${spares} ${EMPLACEMENT_LABELS[spec.kind]} blueprint${spares === 1 ? '' : 's'} — the team limit is full`,

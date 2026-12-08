@@ -88,6 +88,31 @@ test('a wide shell crater is a hole even from its middle', () => {
   assert.equal(pitEscape(at(0, FLAT, 0), hill), null, 'one hill does not make a pit');
 });
 
+test('a hillside bowl is walked up, not dug through', () => {
+  // One block of rise per cell on every heading: a shallow valley. The probe
+  // used to compare each cell against the body's own feet, so all four sides
+  // read as walls and a bot at the foot of a hill spent the match digging at a
+  // slope instead of walking up it.
+  const bowl = (x, z) => FLAT + Math.min(4, Math.max(Math.abs(Math.round(x)), Math.abs(Math.round(z))));
+  assert.equal(pitEscape(at(0, FLAT, 0), bowl), null, 'a walkable rise is not a hole');
+
+  // The same bowl behind a two-block face is a hole on every heading again.
+  const cliffs = (x, z) => (Math.abs(Math.round(x)) >= 1 || Math.abs(Math.round(z)) >= 1 ? RIM : FLAT);
+  assert.ok(pitEscape(at(0, FLAT, 0), cliffs), 'a face on every heading is still a hole');
+});
+
+test('a crater dug below sea level is still a hole', () => {
+  // Mining reaches under zero and the height probe answers 0 only for air.
+  // Reading every negative height as sky told a body at the bottom of a deep
+  // dug-out that the walls were open ground, so it never picked the spade up.
+  const FLOOR = -8.5;
+  const ground = (x, z) => (Math.abs(Math.round(x)) <= 1 && Math.abs(Math.round(z)) <= 1 ? FLOOR : RIM);
+  const escape = pitEscape(at(0, FLOOR, 0), ground);
+  assert.ok(escape, 'the dug floor is ground, not open sky');
+  assert.equal(escape.rise, RIM - FLOOR, 'and the rim above it is what has to come down');
+  assert.equal(pitEscape(at(0, FLOOR, 0), () => 0), null, 'true air is still a fall, not a wall');
+});
+
 test('a one-cell shaft has no room to build: only the spade fits', () => {
   const ground = heights((x, z) => x === 0 && z === 0);
   const escape = pitEscape(at(0, FLAT, 0), ground);
@@ -299,6 +324,25 @@ function harness({ type = 1, rim = RIM, floorRadius = 1 } = {}) {
   });
   return { game, bot, swings, placed, ground };
 }
+
+test('a hole is still read while the body is in the air', () => {
+  // A body that hopped at the wall was airborne on most frames, and the escape
+  // probe was skipped entirely unless it was on the floor — so it never probed,
+  // never picked the spade up, and bounced for the rest of the match.
+  const { game, bot } = harness();
+  bot.grounded = false;
+  game.updateBotEscape(bot, 0.2);
+  assert.ok(bot.pitTimer > 0, 'the probe marks the hole from mid-air');
+  assert.equal(bot.velocity, undefined, 'and nothing launches the body out of it');
+  bot.grounded = true;
+  let ticks = 0;
+  while (!bot.isDigging && ticks < 20) {
+    game.localTime += 0.2;
+    game.updateBotEscape(bot, 0.2);
+    ticks++;
+  }
+  assert.equal(bot.isDigging, true, 'on the floor the spade takes over');
+});
 
 test('the escape cuts the rim down until the body can walk out', () => {
   const { game, bot, swings, ground } = harness();

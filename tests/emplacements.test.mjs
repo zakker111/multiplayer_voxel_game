@@ -372,12 +372,12 @@ test('a blueprint in a craft slot counts alongside the placed builds', () => {
   assert.equal(game.workshopStock.blue, stock, 'the refused spare costs the team nothing');
   assert.deepEqual(game.craftedBlueprints.get(id), ['mgNest', null, null], 'and fills no slot');
 
-  // A second build outside the bench fills the allowance, which leaves the
-  // spare with nothing to claim: it goes back to stock rather than sitting in
-  // the slot as dead team blocks.
+  // A second build outside the bench fills the allowance. The spare is still
+  // the buyer's: it stays in the slot until it is placed (a build comes down)
+  // or handed back at the bench — it is never taken out of the inventory.
   game.createEmplacement('blue', nest, spots[1], 0);
-  assert.deepEqual(game.craftedBlueprints.get(id), [null, null, null], 'the spare is released, not stranded');
-  assert.equal(game.workshopStock.blue, stock + nest.cost, 'and its cost came back');
+  assert.deepEqual(game.craftedBlueprints.get(id), ['mgNest', null, null], 'the spare stays, not stranded and not vanished');
+  assert.equal(game.workshopStock.blue, stock, 'and no refund moves blocks behind the buyer');
 
   // With the placed count at the limit, the refusal names the builds.
   craft(game, id, 'mgNest', 1);
@@ -385,7 +385,7 @@ test('a blueprint in a craft slot counts alongside the placed builds', () => {
     frames.some((f) => f.type === 'emplacementMessage' && /Team already has 2\/2/.test(f.message)),
     'the placed builds are named once they alone fill the allowance',
   );
-  assert.equal(game.workshopStock.blue, stock + nest.cost, 'still nothing spent');
+  assert.equal(game.workshopStock.blue, stock, 'still nothing spent');
   assert.equal(game.craftedBlueprints.get(id)?.[1], null, 'and still no slot filled');
 });
 
@@ -420,15 +420,19 @@ test('a teammate holding a blueprint fills the team limit for everyone', () => {
   );
 });
 
-test('a spare the team limit outgrows is returned to stock', () => {
+test('a spare the team limit outgrows stays in the holder\'s slot', () => {
   // Bot construction never came through a slot, so it can fill the allowance
-  // after a spare was paid for. That spare can no longer go down: holding its
-  // cost in a dead slot is the same as throwing team blocks away.
+  // after a spare was paid for. The spare is still the player's purchase: it
+  // stays in the slot (the HUD keeps showing it), the limit refuses the
+  // placement until a build is gone, and the bench's return is how the holder
+  // gets the blocks back. It used to be yanked out of the inventory with the
+  // refund dropped into team stock, which read as "my blueprint just vanished".
   const { game, id, frames } = setup();
   const spec = emplacementSpec('mgNest');
   const spots = findSpots(game, 3);
   assert.ok(spots.length >= 3, 'needs three flat spots');
   game.workshopStock.blue = 190;
+  assert.equal(spec.teamLimit, 2, 'this test relies on a two-per-team build');
 
   craft(game, id, 'mgNest', 0);
   const spent = game.workshopStock.blue;
@@ -436,17 +440,28 @@ test('a spare the team limit outgrows is returned to stock', () => {
   assert.deepEqual(game.craftedBlueprints.get(id), ['mgNest', null, null], 'one build still leaves the spare a place');
 
   game.createEmplacement('blue', spec, spots[1], 0);
-  assert.deepEqual(game.craftedBlueprints.get(id), [null, null, null], 'the spare no longer fits, so the slot opens');
-  assert.equal(game.workshopStock.blue, spent + spec.cost, 'and its cost is back in the stockpile');
+  assert.deepEqual(game.craftedBlueprints.get(id), ['mgNest', null, null], 'the spare survives the team limit filling up');
+  assert.equal(game.workshopStock.blue, spent, 'and no silent refund moves blocks around');
+  assert.equal(frames.filter((f) => f.type === 'blueprintsUpdated').at(-1)?.teamBlueprints?.mgNest, 1,
+    'the team tally still counts the held spare');
+
+  // The limit refuses the placement, with the count in the reason.
+  place(game, id, 'mgNest', spots[2], 0, 0);
+  assert.deepEqual(game.craftedBlueprints.get(id), ['mgNest', null, null], 'a refused placement spends nothing');
   assert.ok(
-    frames.some((f) => f.type === 'emplacementMessage' && /returned to stock/.test(f.message)),
-    `expected a return message, got: ${frames.filter((f) => f.type === 'emplacementMessage').map((f) => f.message).join(', ')}`,
+    frames.some((f) => f.type === 'emplacementMessage' && /Team already has 2\/2/.test(f.message)),
+    `expected a limit refusal, got: ${frames.filter((f) => f.type === 'emplacementMessage').map((f) => f.message).join(', ')}`,
   );
-  assert.equal(frames.filter((f) => f.type === 'blueprintsUpdated').at(-1)?.teamBlueprints?.mgNest, undefined,
-    'the released spare also leaves the team tally');
 
   const standing = () => [...game.emplacements.values()].filter((e) => !e.wreck && e.kind === 'mgNest').length;
   assert.equal(standing(), 2, 'the allowance stays full');
+
+  // Once a build is gone the held spare can go down, so nothing is dead stock.
+  const wrecked = [...game.emplacements.values()].find((e) => e.kind === 'mgNest');
+  wrecked.wreck = true;
+  place(game, id, 'mgNest', spots[2], 0, 0);
+  assert.deepEqual(game.craftedBlueprints.get(id), [null, null, null], 'the held spare is placed after all');
+  assert.equal(standing(), 2, 'and the line is back to its allowance');
 });
 
 test('a crafted blueprint can be returned at the bench for its cost', () => {

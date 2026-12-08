@@ -2079,14 +2079,29 @@ function App() {
                       <div className="text-[10px] uppercase tracking-wider text-gray-500">5 / 6 / 7 place</div>
                     </div>
                     <div className="mt-1 space-y-0.5">
-                      {gameState.blueprints.map((crafted, index) => (
+                      {gameState.blueprints.map((crafted, index) => {
+                        // A blueprint whose team slot is already taken still
+                        // sits in the slot, but placing it will be refused until
+                        // one is dismantled. Say so on the row instead of
+                        // showing "ready" and letting a red ghost explain it.
+                        const teamFull = crafted
+                          ? (gameState.teamBuildCounts[crafted] ?? 0) >= emplacementTeamLimit(crafted, gameState.betaDev)
+                          : false;
+                        return (
                         <div key={index} className="flex items-baseline gap-2 text-gray-400">
                           <span className="font-mono w-3 text-gray-500">{index + 5}</span>
                           {crafted ? (
                             <>
                               <span className="truncate text-gray-100">{EMPLACEMENT_LABELS[crafted]}</span>
-                              <span className="ml-auto rounded bg-emerald-500/15 px-1.5 text-[10px] font-bold uppercase tracking-wide text-emerald-300">
-                                ready
+                              <span
+                                className={`ml-auto rounded px-1.5 text-[10px] font-bold uppercase tracking-wide ${
+                                  teamFull ? 'bg-rose-500/15 text-rose-300' : 'bg-emerald-500/15 text-emerald-300'
+                                }`}
+                                title={teamFull
+                                  ? `The team already fields its whole allowance of ${EMPLACEMENT_LABELS[crafted]} — dismantle one before placing this`
+                                  : 'Placing this is allowed: the ground still decides where'}
+                              >
+                                {teamFull ? 'team full' : 'ready'}
                               </span>
                             </>
                           ) : (
@@ -2096,7 +2111,8 @@ function App() {
                             </>
                           )}
                         </div>
-                      ))}
+                        );
+                      })}
                     </div>
                     <div className="text-[11px] text-gray-400 mt-1 border-t border-gray-700 pt-1">
                       {gameState.benchOpen

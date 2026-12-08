@@ -633,6 +633,19 @@ export function emplacementTeamLimit(kind: EmplacementKind, beta: boolean): numb
   return beta ? BETA_STRUCTURE_LIMIT : EMPLACEMENTS[kind].teamLimit;
 }
 
+/**
+ * The one sentence a team-limit refusal uses. The bench, the ghost preview and
+ * the placement click all build it here, so a player reads the same count and
+ * the same way out wherever the refusal lands instead of "limit reached" from
+ * the ghost and a named count from the bench.
+ */
+export function emplacementLimitNote(kind: EmplacementKind, built: number, limit: number): string {
+  const label = EMPLACEMENT_LABELS[kind];
+  if (built >= limit) return `Team already has ${built}/${limit} ${label} — dismantle one first`;
+  const held = limit - built;
+  return `Team already has ${built}/${limit} ${label} — ${held} paid for in a blueprint slot, place one first`;
+}
+
 /** How far an ammo cache hands rounds to the team's guns. */
 export const AMMO_CACHE_RADIUS = 12;
 

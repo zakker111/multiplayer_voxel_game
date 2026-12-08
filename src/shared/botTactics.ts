@@ -70,43 +70,62 @@ export function pitEscape(
   // of reaching one and cutting it. Only an opened side sends it looking again.
   if (committed) {
     const kept = scanSide(from, groundAt, reach, committed);
-    return kept ? rimEscape(from, groundAt, kept) : null;
+    return kept.kind === 'wall' ? rimEscape(from, groundAt, kept.wall) : null;
   }
-  // Every cell of a side is scanned rather than one far ring: a ring alone
-  // looks straight through the wall between the body and the far floor and
-  // reads a deep crater as open ground. An open side is the way out on foot,
-  // so this is not a hole at all.
-  const [first, ...rest] = PIT_SIDES;
-  let best = scanSide(from, groundAt, reach, first);
-  if (!best) return null;
-  for (const side of rest) {
-    const wall = scanSide(from, groundAt, reach, side);
-    if (!wall) return null;
+  // A body is only in a hole while *no* heading is a walk out. Each side is
+  // walked cell by cell and a face is a step the walker cannot take (ground
+  // rising more than `BOT_STEP_UP` between two cells), not merely ground that
+  // ends up higher than the body: the old test compared every cell to the
+  // body's own feet, so a hillside — one block of rise at a time — read as a
+  // wall on all four sides and the bot spent the match digging at a slope.
+  // An open side (air, or a drop the walker takes) still means "not a hole".
+  const walls: SideWall[] = [];
+  for (const side of PIT_SIDES) {
+    const scan = scanSide(from, groundAt, reach, side);
+    if (scan.kind !== 'wall') return null;
+    walls.push(scan.wall);
+  }
+  // The lowest rim is the cheapest way out.
+  let best = walls[0];
+  for (const wall of walls) {
     if (wall.rise < best.rise) best = wall;
   }
   return rimEscape(from, groundAt, best);
 }
 
-/** The first cell along `side` standing more than a step above the body, or
- *  null when the side is open ground (or air) all the way out. */
+/** How one heading reads: a face the walker cannot step up (a rim), open air or
+ *  a drop it walks out on, or ground its feet can follow all the way out. */
+type SideScan =
+  | { kind: 'wall'; wall: SideWall }
+  | { kind: 'open' }
+  | { kind: 'walk' };
+
+/** Walk one side cell by cell: the first step the body cannot take is the rim,
+ *  air (or a drop) means the side is a way out on foot, and reaching the probe's
+ *  edge without either means the ground is walkable the whole way out. */
 function scanSide(
   from: TacticalPoint,
   groundAt: GroundProbe,
   reach: number,
   side: { x: number; z: number },
-): SideWall | null {
+): SideScan {
+  let previous = from.y;
   for (let d = 1; d <= reach; d++) {
     const x = Math.round(from.x + side.x * d);
     const z = Math.round(from.z + side.z * d);
     const ground = groundAt(x, z);
     // Air is not a wall: an open side is a fall the walker takes, and the void
-    // check already kills a body that goes off the map.
-    if (ground <= 0) return null;
-    if (ground - from.y > BOT_STEP_UP) {
-      return { dirX: side.x, dirZ: side.z, x, z, rise: ground - from.y, distance: d };
+    // check already kills a body that goes off the map. Only true air is the
+    // sentinel — a floor dug below sea level is solid ground, and reading every
+    // negative height as air made a crate floor look like open sky.
+    if (ground === 0) return { kind: 'open' };
+    // A drop is walked out; it never walls the body in.
+    if (ground - previous > BOT_STEP_UP) {
+      return { kind: 'wall', wall: { dirX: side.x, dirZ: side.z, x, z, rise: ground - from.y, distance: d } };
     }
+    previous = ground;
   }
-  return null;
+  return { kind: 'walk' };
 }
 
 /** A walled side as an escape: the rim is the wall, and the column to cut is the

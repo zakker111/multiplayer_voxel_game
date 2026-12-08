@@ -261,10 +261,14 @@ test('firing a gun dry and rebuilding it costs the belt instead of reloading fre
   assert.equal(game.workshopStock.blue, start - spec.cost, 'the first cannon is paid for');
 
   // gunAt spawns the stand-in directly, standing in for a build that used the
-  // cannon's one team place. The spare blueprint can no longer be placed, so the
-  // bench hands its cost straight back — the slot does not stay stranded.
+  // cannon's one team place. The spare stays in the buyer's slot — a build
+  // landing never empties an inventory — so the bench's return is how its cost
+  // comes back.
   const gun = gunAt(game, 'cannon');
-  assert.deepEqual(game.craftedBlueprints.get(id), [null, null, null], 'the spare is returned, not stranded');
+  assert.deepEqual(game.craftedBlueprints.get(id), ['cannon', null, null], 'the spare stays in the slot');
+  player.position = { ...benchPosition(game.getWorkshops().blue.position) };
+  game.handleMessage(id, { type: 'returnBlueprint', slot: 0 });
+  assert.deepEqual(game.craftedBlueprints.get(id), [null, null, null], 'returning at the bench frees the slot');
   assert.equal(game.workshopStock.blue, start, 'and its cost is back');
   player.position = { ...gun.position };
   gun.gunnerId = id;
