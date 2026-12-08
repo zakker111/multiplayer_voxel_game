@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from 'react';
 // a megabyte of WebGL code has downloaded.
 import type { Game, GameState } from './game/game';
 import { GAME_VERSION, WORKSHOP_REACH, WORKSHOP_TRICKLE_PER_SECOND, JEEP_COST, JEEP_MAX_HP, JEEP_TEAM_LIMIT, TANK_COST, TANK_MAX_HP, TANK_TEAM_LIMIT, TANK_CANNON_ROUNDS, TANK_MG_CLIPS, TANK_MG_CLIP_SIZE, SUPPLY_CRATE_CAPACITY, SUPPLY_CRATE_DRAW, SHELL_PACK_COST, SHELL_PACK_LIMIT, EMPLACEMENT_DISMANTLE_SECONDS, EMPLACEMENT_LABELS, emplacementSpec, emplacementTeamLimit, type EmplacementKind } from './shared/types';
-import { Globe, Shield, ArrowLeft, Play, Check, Crosshair, Copy, Link2, Volume2, VolumeX, RadioTower, RefreshCw, Lock, Settings } from 'lucide-react';
+import { Globe, Shield, ArrowLeft, Play, Check, Crosshair, Copy, Link2, Volume2, VolumeX, RadioTower, RefreshCw, Lock, Settings, HelpCircle } from 'lucide-react';
 import { httpAddressBlockReason } from './game/networkClient';
 
 /** What each bench build is for, so the menu explains itself. */
@@ -106,10 +106,189 @@ const KEY_BINDINGS: { group: string; rows: Array<[string, string]> }[] = [
     group: 'Match',
     rows: [
       ['Tab (hold)', 'Scoreboard'],
-      ['Esc', 'Close the bench or this panel'],
+      ['F1', 'Help: how this game works'],
+      ['Esc', 'Close the bench, help or settings'],
     ],
   },
 ];
+
+/** The builds the bench sells, in bench order, for the help page's list. The
+ *  beta-only ammo cache is left out because only a beta server shows it. */
+const HELP_BUILDS: EmplacementKind[] = ['mgNest', 'cannon', 'mortar', 'supplyCrate', 'spottingPost'];
+
+/** F1's field manual: one scrollable page that explains the match, the block
+ *  economy, the bench, the guns, the vehicles and the modes, then repeats the
+ *  keys. The engine keeps the round running behind it, so this is a read-only
+ *  overlay: it covers the canvas and closes on F1, Esc or its own button. */
+function HelpPanel({ onClose }: { onClose: () => void }) {
+  const heading = 'mb-1 text-[10px] font-bold uppercase tracking-[0.2em] text-emerald-400';
+  const body = 'text-gray-300';
+  return (
+    <div
+      className="absolute inset-0 z-40 overflow-y-auto bg-black/70 p-4 backdrop-blur-sm"
+      role="dialog"
+      aria-modal="true"
+      aria-label="How this game works"
+    >
+      <div className="mx-auto my-4 w-[min(960px,96vw)] rounded-2xl border border-gray-700 bg-gray-950/95 p-5 text-gray-200 shadow-2xl">
+        <div className="mb-3 flex items-start justify-between gap-3 border-b border-gray-800 pb-3">
+          <div>
+            <h2 className="text-lg font-bold text-white">🎮 How this game works</h2>
+            <p className="text-[11px] text-gray-500">
+              Red vs Blue, capture the flag · <b className="text-gray-300">F1</b> or <b className="text-gray-300">Esc</b> closes this page · the round keeps running behind it
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="shrink-0 cursor-pointer rounded-lg bg-gray-800 px-3 py-1.5 text-xs font-bold text-gray-200 hover:bg-gray-700"
+          >
+            Close
+          </button>
+        </div>
+
+        <div className="grid gap-x-6 gap-y-4 text-[12px] leading-5 md:grid-cols-2">
+          <section>
+            <h3 className={heading}>The match</h3>
+            <p className={body}>
+              Each team holds a flag stand at opposite ends of the map. Touch the enemy flag to lift it and carry it
+              onto <b className="text-gray-100">your own stand</b> to capture it. Dying while carrying drops the flag
+              where you fell; a loose flag goes home when either side touches it.
+            </p>
+            <p className={`mt-1 ${body}`}>
+              A round lasts 30 minutes by default (<code className="text-emerald-300">ROUND_MINUTES</code> on a server).
+              At the whistle it goes to whoever led on captures, then enemy-flag touches, then returns of their own
+              flag, then kills — level on all four is a draw. Flags reset and a 20-second intermission follows. You
+              respawn at your base a few seconds after dying, with a moment of spawn protection.
+            </p>
+          </section>
+
+          <section>
+            <h3 className={heading}>Blocks and the workshop</h3>
+            <p className={body}>
+              ⛏️ Mine terrain with the pickaxe (<b className="text-gray-100">4</b>) and bank the blocks you carry at
+              your team's workshop with <b className="text-gray-100">E</b> (within {Math.round(WORKSHOP_REACH)} m). The
+              workshop also earns on its own — {WORKSHOP_TRICKLE_PER_SECOND} blocks a second — and fills to its cap.
+            </p>
+            <p className={`mt-1 ${body}`}>
+              That shared team stock pays for <b className="text-gray-100">everything</b>: builds, jeeps, the tank,
+              shells and ammo. A supply crate holds {SUPPLY_CRATE_CAPACITY} blocks and lets the squad stock a forward
+              position, so nobody has to run back to the garage.
+            </p>
+          </section>
+
+          <section>
+            <h3 className={heading}>The bench and its builds</h3>
+            <p className={body}>
+              Press <b className="text-gray-100">B</b> at your team's blueprint bench to craft a build with team
+              stock into slot <b className="text-gray-100">5</b>, <b className="text-gray-100">6</b> or{' '}
+              <b className="text-gray-100">7</b>. <b className="text-gray-100">Q</b> turns the ghost, left click
+              places it (placing is free once crafted) and right click cancels. Hold <b className="text-gray-100">X</b>{' '}
+              for {EMPLACEMENT_DISMANTLE_SECONDS}s to tear a friendly build down; its cost comes back to the workshop.
+            </p>
+            <ul className="mt-1 space-y-0.5">
+              {HELP_BUILDS.map((kind) => (
+                <li key={kind} className={body}>
+                  <b className="text-gray-100">{EMPLACEMENT_LABELS[kind]}</b>{' '}
+                  <span className="text-gray-500">{emplacementSpec(kind)?.cost ?? 0} blocks</span> — {BLUEPRINT_HINTS[kind]}
+                </li>
+              ))}
+            </ul>
+          </section>
+
+          <section>
+            <h3 className={heading}>Weapons, ammo and frags</h3>
+            <p className={body}>
+              <b className="text-gray-100">1</b> rifle, <b className="text-gray-100">2</b> SMG,{' '}
+              <b className="text-gray-100">3</b> spade, <b className="text-gray-100">4</b> pickaxe; the wheel cycles
+              through them. <b className="text-gray-100">R</b> reloads, or loads a shell pack into a friendly cannon or
+              mortar you are standing beside. Right click is iron sights with a gun and a tighter zoom on a manned
+              cannon or mortar.
+            </p>
+            <p className={`mt-1 ${body}`}>
+              Ammunition is bought at the bench with team stock: a rifle magazine for 3 blocks, an SMG magazine for 2
+              and a shell pack ({SHELL_PACK_COST} blocks) for five cannon shells or three mortar bombs. A Bot Match
+              keeps unlimited ammo. Dev Mode also gives you three frag grenades a life — <b className="text-gray-100">G</b>{' '}
+              throws one anywhere except at the workshop or a crate, where G keeps its build/draw action.
+            </p>
+          </section>
+
+          <section>
+            <h3 className={heading}>Vehicles</h3>
+            <p className={body}>
+              🚙 <b className="text-gray-100">Jeep</b> — <b className="text-gray-100">G</b> at your workshop,{' '}
+              {JEEP_COST} blocks, {JEEP_MAX_HP} HP, {JEEP_TEAM_LIMIT} per team. The driver steers and the passenger
+              rides the MG; fast, but a few rifle rounds or one shell wreck it.
+            </p>
+            <p className={`mt-1 ${body}`}>
+              🛡️ <b className="text-gray-100">Tank</b> — <b className="text-gray-100">H</b> at your workshop,{' '}
+              {TANK_COST} blocks (the whole workshop cap), {TANK_MAX_HP} HP, {TANK_TEAM_LIMIT} live per team, and{' '}
+              <b className="text-gray-100"> only in the dev bot battle</b>. It is slow (7 m/s) but rifle fire, MG fire
+              and frags bounce off its armour; only shells hurt it. The driver aims the cannon ({TANK_CANNON_ROUNDS}{' '}
+              rounds, and no reloading) and the gunner mans the MG ({TANK_MG_CLIPS} clips of {TANK_MG_CLIP_SIZE}).
+            </p>
+            <p className={`mt-1 ${body}`}>
+              <b className="text-gray-100">F</b> boards a team vehicle in reach (first body in drives, the second takes
+              the gun) and <b className="text-gray-100">F</b> again steps out where there is room.
+            </p>
+          </section>
+
+          <section>
+            <h3 className={heading}>Guns you man</h3>
+            <p className={body}>
+              MG nests, cannons, mortars and spotting posts are crafted at the bench and placed in the field.{' '}
+              <b className="text-gray-100">F</b> mans a friendly gun: left click fires, right click zooms a cannon or
+              mortar, <b className="text-gray-100">R</b> loads a shell pack, F steps out. Each gun has fixed ammo and a
+              fixed arc, and a spotting post marks enemies for the whole team.
+            </p>
+          </section>
+
+          <section>
+            <h3 className={heading}>Modes</h3>
+            <ul className={`space-y-0.5 ${body}`}>
+              <li>
+                <b className="text-gray-100">Online</b> — a game server owns the round, damage, builds and the roster;
+                join one from the lobby.
+              </li>
+              <li>
+                <b className="text-gray-100">Bot Match</b> — offline, no server; bots fill both teams.
+              </li>
+              <li>
+                <b className="text-gray-100">Dev Mode</b> — the offline 15v15 bot battle, the page-side twin of the
+                dev server on :3355. It is the only mode with the tank and frags, and where you can hand the round
+                over with <b className="text-gray-100">N</b> or run the clock at 60× with{' '}
+                <b className="text-gray-100">K</b>.
+              </li>
+            </ul>
+            <p className={`mt-1 ${body}`}>
+              <b className="text-gray-100">Tab</b> (hold) is the scoreboard; <b className="text-gray-100">P</b> is the
+              spectator camera where the server allows it; <b className="text-gray-100">M</b> mutes all audio.
+            </p>
+          </section>
+        </div>
+
+        <div className="mt-4 border-t border-gray-800 pt-3">
+          <h3 className={heading}>Keys</h3>
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+            {KEY_BINDINGS.map(({ group, rows }) => (
+              <section key={group}>
+                <h4 className="mb-1 text-[10px] font-bold uppercase tracking-[0.15em] text-gray-500">{group}</h4>
+                <dl className="grid grid-cols-[5.5rem_1fr] gap-x-2 text-[11px] leading-4">
+                  {rows.map(([keys, action]) => (
+                    <div key={keys} className="contents">
+                      <dt className="font-mono font-bold text-gray-100">{keys}</dt>
+                      <dd className="text-gray-400">{action}</dd>
+                    </div>
+                  ))}
+                </dl>
+              </section>
+            ))}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
 
 /** Servers this player has joined before, newest first, as http(s) origins. */
 function readSavedServers(): string[] {
@@ -454,7 +633,7 @@ function App() {
     benchDistance: null, benchOpen: false,
     blueprints: [null, null, null],
     blueprintCatalogue: ['mgNest', 'supplyCrate', 'spottingPost'],
-    benchMenuOpen: false, betaDev: false, teamBuildCounts: {}, teamBlueprints: {}, benchFeedback: '',
+    benchMenuOpen: false, helpOpen: false, betaDev: false, teamBuildCounts: {}, teamBlueprints: {}, benchFeedback: '',
     manningEmplacement: false, manningKind: null, manningAmmo: null, manningAim: null, emplacementNearby: false,
     crateNearby: false, crateStock: null, dismantleTarget: null, dismantleProgress: null, dismantleLabel: null,
     shellPacks: 0, shellGunNearby: false, grenades: 0, grenadeCooldown: 0,
@@ -1406,6 +1585,21 @@ function App() {
               )}
               <button
                 type="button"
+                onClick={() => gameRef.current?.toggleHelp()}
+                className={`px-2.5 py-2 rounded-xl border shadow-lg transition-colors cursor-pointer flex items-center gap-1.5 text-xs font-bold ${
+                  gameState.helpOpen
+                    ? 'bg-emerald-600 hover:bg-emerald-500 text-white border-emerald-400'
+                    : 'bg-gray-900/90 hover:bg-gray-800 text-gray-300 border-gray-700'
+                }`}
+                title="How this game works (F1)"
+                aria-label="How this game works"
+                aria-expanded={gameState.helpOpen}
+              >
+                <HelpCircle className="w-4 h-4" />
+                <span className="hidden sm:inline">Help</span>
+              </button>
+              <button
+                type="button"
                 onClick={() => setSettingsOpen((open) => !open)}
                 className={`px-2.5 py-2 rounded-xl border shadow-lg transition-colors cursor-pointer flex items-center gap-1.5 text-xs font-bold ${
                   settingsOpen
@@ -1419,6 +1613,32 @@ function App() {
                 <Settings className="w-4 h-4" />
                 <span className="hidden sm:inline">Settings</span>
               </button>
+            </div>
+
+            {/* Server status and the live inventory belong to this column, not
+                to their own absolute corners: at top-14 and top-16 they sat on
+                top of each other in an online match, and the inventory card
+                clipped the gear dropdown on short screens. Flowing them under
+                the buttons keeps the whole corner collision-free at any size. */}
+            {gameMode === 'online' && (
+              <div className="flex items-center gap-2.5 rounded-xl border border-purple-500/50 bg-gray-900/90 px-3 py-1.5 text-xs text-white shadow-xl backdrop-blur-md [@media(max-width:639px)]:hidden">
+                <span className={`h-2 w-2 rounded-full ${gameState.isNetworkConnected ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'}`}></span>
+                <span className="font-semibold">
+                  {gameState.isNetworkConnected ? `Live: ${gameState.connectedPlayersCount || 1}` : 'Connecting...'}
+                </span>
+                {gameState.transportName && (
+                  <span className="rounded bg-gray-800 px-1.5 py-0.5 font-mono text-[10px] font-bold text-purple-300">
+                    {gameState.transportName}
+                  </span>
+                )}
+                <span className={`rounded px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider ${selectedTeam === 'blue' ? 'border border-blue-800 bg-blue-950 text-blue-300' : 'border border-red-800 bg-red-950 text-red-300'}`}>
+                  {selectedTeam}
+                </span>
+              </div>
+            )}
+            <div className="hidden rounded-xl border border-gray-700 bg-gray-900/80 px-3 py-1 text-right backdrop-blur-md sm:block">
+              <div className="text-[10px] uppercase tracking-wider text-gray-400">Inventory</div>
+              <div className="text-base font-bold text-white">📦 {gameState.inventory}</div>
             </div>
 
             {settingsOpen && (
@@ -1498,7 +1718,7 @@ function App() {
             {!isPointerLocked && !gameState.isSpectating && (
               <div 
                 onClick={handleCanvasClick}
-                className="bg-gray-900/90 backdrop-blur-md px-3.5 py-2 rounded-xl border border-gray-700 text-xs text-gray-300 flex items-center gap-2 whitespace-nowrap cursor-pointer hover:bg-gray-800 transition-colors shadow-lg"
+                className="hidden lg:flex bg-gray-900/90 backdrop-blur-md px-3.5 py-2 rounded-xl border border-gray-700 text-xs text-gray-300 items-center gap-2 whitespace-nowrap cursor-pointer hover:bg-gray-800 transition-colors shadow-lg"
                 title="Click anywhere to lock pointer aim"
               >
                 <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
@@ -1526,7 +1746,7 @@ function App() {
               volume={gameState.audioVolume}
               onToggleMute={() => gameRef.current?.sounds.toggleMuted()}
               onVolumeChange={(value) => gameRef.current?.sounds.setVolume(value)}
-              className="bg-gray-900/90 backdrop-blur-md pl-2 pr-3 py-1.5 rounded-xl border border-gray-700 shadow-lg"
+              className="hidden md:flex bg-gray-900/90 backdrop-blur-md pl-2 pr-3 py-1.5 rounded-xl border border-gray-700 shadow-lg"
             />
 
             {gameMode === 'online' && (
@@ -1596,44 +1816,25 @@ function App() {
             </div>
           )}
 
-          {/* Online Multiplayer Live Status (below the settings button) */}
-          {gameMode === 'online' && (
-            <div className="absolute top-14 right-4 z-30 flex flex-col items-end gap-2 pointer-events-auto">
-              <div className="bg-gray-900/90 backdrop-blur-md px-3.5 py-2 rounded-xl border border-purple-500/50 shadow-xl flex items-center gap-2.5 text-xs text-white">
-                <span className={`w-2.5 h-2.5 rounded-full ${gameState.isNetworkConnected ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'}`}></span>
-                <span className="font-semibold">
-                  {gameState.isNetworkConnected ? `Live: ${gameState.connectedPlayersCount || 1} Player${(gameState.connectedPlayersCount || 1) > 1 ? 's' : ''}` : 'Connecting...'}
-                </span>
-                {gameState.transportName && (
-                  <span className="text-[10px] px-1.5 py-0.5 bg-gray-800 text-purple-300 rounded font-mono font-bold">
-                    {gameState.transportName}
-                  </span>
-                )}
-                <span className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider ${selectedTeam === 'blue' ? 'bg-blue-950 text-blue-300 border border-blue-800' : 'bg-red-950 text-red-300 border border-red-800'}`}>
-                  {selectedTeam} Team
-                </span>
-              </div>
-            </div>
-          )}
           {/* Scoreboard - only in multiplayer. It sits below the top-left
               toolbar row: at top-4 the volume control and the DEV MODE badge
               overlapped the score card and clipped its team labels. */}
           {fieldSystems && (
-            <div className="absolute top-16 left-1/2 -translate-x-1/2 z-10">
-              <div className="flex flex-col items-center gap-2">
+            <div className="absolute top-[3.75rem] left-1/2 -translate-x-1/2 z-10">
+              <div className="flex flex-col items-center gap-1">
                 {gameMode === 'dev' && (
                   <div
-                    className="bg-emerald-900/80 rounded-xl px-4 py-1 border-2 border-emerald-600 shadow"
+                    className="bg-emerald-900/80 rounded-lg px-2.5 py-0.5 border border-emerald-600 shadow"
                     title="N hands the round over now (end the live round, or start the next one during the intermission). K runs the live round clock at 60× and back; the intermission stays real time."
                   >
-                    <span className="text-emerald-200 font-bold text-xs">🧪 DEV MODE — 15v15 BOTS · N HAND-OFF · K 60×</span>
+                    <span className="text-emerald-200 font-bold text-[10px]">🧪 DEV MODE — 15v15 BOTS · N HAND-OFF · K 60×</span>
                   </div>
                 )}
                 {/* Round clock: from the server online, from the local match
                     clock offline, so both show rounds where they happen. */}
                 {gameState.roundsEnabled && (
                   <div
-                    className="flex items-center gap-3 px-4 py-1.5 bg-gray-900/90 rounded-xl border border-gray-700 text-xs font-semibold"
+                    className="flex items-center gap-2 px-2.5 py-0.5 bg-gray-900/90 rounded-lg border border-gray-700 text-[10px] font-semibold"
                     title="Round clock and rounds won this session"
                   >
                     <span className="text-gray-300">ROUND {gameState.roundNumber}</span>
@@ -1651,6 +1852,14 @@ function App() {
                     <span className="text-blue-300">BLUE {gameState.roundWins.blue}</span>
                     <span className="text-gray-500">–</span>
                     <span className="text-red-300">{gameState.roundWins.red} RED</span>
+                    {/* The winner banner needs more width than a narrow window
+                        leaves for the centre band, so below lg the clock line
+                        carries the result instead of the stack growing wider. */}
+                    {gameState.roundWinner && (
+                      <span className="text-amber-300 lg:hidden">
+                        · {gameState.roundWinner === 'draw' ? 'DRAW' : `${gameState.roundWinner.toUpperCase()} WINS`}
+                      </span>
+                    )}
                   </div>
                 )}
                 {/* Round result: it stays up for the whole intermission — the
@@ -1660,16 +1869,16 @@ function App() {
                     names the tiebreak that decided the round, so a 0-capture
                     result explains itself instead of looking arbitrary. */}
                 {gameState.roundsEnabled && gameState.roundWinner && (
-                  <div className="flex items-baseline gap-3 px-5 py-1.5 rounded-xl border-2 border-amber-400 bg-amber-950/90 text-amber-100 shadow-lg">
-                    <span className="text-sm font-black uppercase tracking-[0.15em]">
+                  <div className="flex items-baseline gap-2 px-3 py-1 rounded-lg border border-amber-400 bg-amber-950/90 text-amber-100 shadow-lg [@media(max-width:1023px)]:hidden">
+                    <span className="text-xs font-black uppercase tracking-[0.15em]">
                       {gameState.roundWinner === 'draw'
                         ? 'ROUND DRAWN'
                         : `${gameState.roundWinner.toUpperCase()} WINS THE ROUND`}
                     </span>
                     {gameState.roundWinnerNote && (
-                      <span className="text-xs font-semibold text-amber-200/90">· {gameState.roundWinnerNote}</span>
+                      <span className="text-[10px] font-semibold text-amber-200/90">· {gameState.roundWinnerNote}</span>
                     )}
-                    <span className="font-mono text-[11px] font-bold text-amber-300/90">
+                    <span className="font-mono text-[10px] font-bold text-amber-300/90">
                       BLUE {gameState.blueCaptures} – {gameState.redCaptures} RED
                     </span>
                   </div>
@@ -1679,39 +1888,42 @@ function App() {
                     🧪 BETA DEV — trying unreleased changes
                   </div>
                 )}
-                <div className="flex items-center bg-gray-900/90 rounded-xl overflow-hidden border-2 border-gray-700">
-                  <div className="px-5 py-2 bg-blue-900/40 flex flex-col items-center gap-1">
-                    <span className="text-blue-300 font-bold text-sm">BLUE</span>
-                    <div className="flex items-center gap-3">
-                      <div className="flex flex-col items-center">
-                        <span className="text-gray-400 text-xs">Kills</span>
-                        <span className="text-white font-bold text-xl">{gameState.blueKills}</span>
-                      </div>
-                      <div className="flex flex-col items-center">
-                        <span className="text-gray-400 text-xs">Flags</span>
-                        <span className="text-yellow-400 font-bold text-xl">{gameState.blueCaptures}</span>
-                      </div>
+                {/* Kills and flags: one compact strip, small enough to sit at
+                    the top edge without covering the play area, and short
+                    enough that it stays clear of the left toolbar and the
+                    right-hand column at every width. */}
+                <div
+                  className="flex items-stretch overflow-hidden rounded-lg border border-gray-700 bg-gray-900/90 shadow-sm"
+                  title="Kills and flag captures, blue and red"
+                >
+                  <div className="flex items-center gap-2 bg-blue-900/40 px-2.5 py-1">
+                    <span className="hidden text-[9px] font-bold uppercase tracking-wider text-blue-300 sm:inline">BLUE</span>
+                    <div className="flex flex-col items-center leading-none">
+                      <span className="text-[9px] uppercase tracking-wide text-gray-400">Kills</span>
+                      <span className="text-base font-bold text-white">{gameState.blueKills}</span>
+                    </div>
+                    <div className="flex flex-col items-center leading-none">
+                      <span className="text-[9px] uppercase tracking-wide text-gray-400">Flags</span>
+                      <span className="text-base font-bold text-yellow-400">{gameState.blueCaptures}</span>
                     </div>
                   </div>
-                  <div className="px-3 py-2 text-gray-500 font-bold">VS</div>
-                  <div className="px-5 py-2 bg-red-900/40 flex flex-col items-center gap-1">
-                    <span className="text-red-300 font-bold text-sm">RED</span>
-                    <div className="flex items-center gap-3">
-                      <div className="flex flex-col items-center">
-                        <span className="text-gray-400 text-xs">Kills</span>
-                        <span className="text-white font-bold text-xl">{gameState.redKills}</span>
-                      </div>
-                      <div className="flex flex-col items-center">
-                        <span className="text-gray-400 text-xs">Flags</span>
-                        <span className="text-yellow-400 font-bold text-xl">{gameState.redCaptures}</span>
-                      </div>
+                  <div className="flex items-center px-1.5 text-[9px] font-bold uppercase text-gray-500">vs</div>
+                  <div className="flex items-center gap-2 bg-red-900/40 px-2.5 py-1">
+                    <div className="flex flex-col items-center leading-none">
+                      <span className="text-[9px] uppercase tracking-wide text-gray-400">Kills</span>
+                      <span className="text-base font-bold text-white">{gameState.redKills}</span>
                     </div>
+                    <div className="flex flex-col items-center leading-none">
+                      <span className="text-[9px] uppercase tracking-wide text-gray-400">Flags</span>
+                      <span className="text-base font-bold text-yellow-400">{gameState.redCaptures}</span>
+                    </div>
+                    <span className="hidden text-[9px] font-bold uppercase tracking-wider text-red-300 sm:inline">RED</span>
                   </div>
                 </div>
 
                 {/* Tactical Flag Status Badges */}
-                <div className="flex items-center gap-2">
-                  <div className={`px-3 py-1 rounded-lg text-xs font-semibold flex items-center gap-1.5 border shadow-sm ${
+                <div className="flex items-center gap-2 [@media(max-width:1023px)]:hidden">
+                  <div className={`px-2 py-0.5 rounded text-[10px] font-semibold flex items-center gap-1 border shadow-sm ${
                     gameState.blueFlagStatus === 'captured' ? 'bg-purple-950/80 text-purple-300 border-purple-500 animate-pulse' :
                     gameState.blueFlagStatus === 'carried' ? 'bg-amber-950/80 text-amber-300 border-amber-500' :
                     gameState.blueFlagStatus === 'dropped' ? 'bg-red-950/80 text-red-300 border-red-500 animate-pulse' :
@@ -1725,7 +1937,7 @@ function App() {
                        '🛡️ At Base'}
                     </span>
                   </div>
-                  <div className={`px-3 py-1 rounded-lg text-xs font-semibold flex items-center gap-1.5 border shadow-sm ${
+                  <div className={`px-2 py-0.5 rounded text-[10px] font-semibold flex items-center gap-1 border shadow-sm ${
                     gameState.redFlagStatus === 'captured' ? 'bg-purple-950/80 text-purple-300 border-purple-500 animate-pulse' :
                     gameState.redFlagStatus === 'carried' ? 'bg-amber-950/80 text-amber-300 border-amber-500' :
                     gameState.redFlagStatus === 'dropped' ? 'bg-red-950/80 text-red-300 border-red-500 animate-pulse' :
@@ -1743,8 +1955,8 @@ function App() {
                 
                 {/* Flag carrier indicator */}
                 {gameState.flagCarrierName && (
-                  <div className="bg-yellow-900/90 px-4 py-2 rounded-lg border-2 border-yellow-500 animate-pulse">
-                    <span className="text-yellow-300 font-bold text-sm">
+                  <div className="bg-yellow-900/90 px-3 py-1 rounded-lg border border-yellow-500 animate-pulse [@media(max-width:1023px)]:hidden">
+                    <span className="text-yellow-300 font-bold text-xs">
                       🚩 Flag Carrier: {gameState.flagCarrierName}
                     </span>
                   </div>
@@ -1857,8 +2069,67 @@ function App() {
                   claim bottom-8/left-8 independently, so the workshop panel
                   covered the health bar on narrow screens. */}
               <div className="absolute bottom-8 left-8 z-10 flex flex-col items-start gap-2">
-                {fieldSystems && gameState.workshopDistance !== null && (
-                  <div className={`bg-gray-900/90 rounded-xl px-4 py-3 border border-amber-500/50 text-sm text-gray-200 max-w-xs ${gameState.manningEmplacement ? 'hidden xl:block' : ''}`}>
+              {/* The blueprint slots ride in the same column as health and
+                  the workshop. As its own bottom-64 card it collided with this
+                  stack as soon as the spawn-shield row made the stack taller. */}
+                {fieldSystems && (
+                  <div className="w-64 bg-gray-900/90 backdrop-blur-sm rounded-xl px-4 py-3 border border-sky-500/50 text-sm text-gray-200 [@media(max-height:699px)]:hidden [@media(max-width:767px)]:hidden">
+                    <div className="flex items-baseline justify-between gap-2">
+                      <div className="font-bold text-sky-300">BLUEPRINT BENCH</div>
+                      <div className="text-[10px] uppercase tracking-wider text-gray-500">5 / 6 / 7 place</div>
+                    </div>
+                    <div className="mt-1 space-y-0.5">
+                      {gameState.blueprints.map((crafted, index) => (
+                        <div key={index} className="flex items-baseline gap-2 text-gray-400">
+                          <span className="font-mono w-3 text-gray-500">{index + 5}</span>
+                          {crafted ? (
+                            <>
+                              <span className="truncate text-gray-100">{EMPLACEMENT_LABELS[crafted]}</span>
+                              <span className="ml-auto rounded bg-emerald-500/15 px-1.5 text-[10px] font-bold uppercase tracking-wide text-emerald-300">
+                                ready
+                              </span>
+                            </>
+                          ) : (
+                            <>
+                              <span className="truncate text-gray-500">empty slot</span>
+                              <span className="ml-auto text-[10px] uppercase tracking-wide text-gray-600">craft at bench</span>
+                            </>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                    <div className="text-[11px] text-gray-400 mt-1 border-t border-gray-700 pt-1">
+                      {gameState.benchOpen
+                        ? 'At the bench · crafting pays team stock · placing is free'
+                        : `Bench ${Math.round(gameState.benchDistance ?? 0)}m away · press B to craft`}
+                    </div>
+                    {gameState.spotPost && (
+                      <div
+                        className="mt-1 flex items-center gap-1.5 border-t border-gray-700 pt-1 text-[10px] font-bold uppercase tracking-wider text-emerald-300"
+                        title="Your team's spotting post is providing the contact markers"
+                      >
+                        <RadioTower className="h-3.5 w-3.5 shrink-0" />
+                        <span>Spotting coverage</span>
+                        <span className="ml-auto font-mono text-[11px] font-semibold normal-case tracking-normal text-gray-200">
+                          {gameState.spotPost.distance}m
+                        </span>
+                        <span
+                          className="inline-block text-[11px] leading-none"
+                          style={{ transform: `rotate(${gameState.spotPost.bearing}deg)` }}
+                          title={`Coverage bearing ${gameState.spotPost.bearing}°`}
+                          aria-hidden="true"
+                        >
+                          ▲
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+  
+
+              {fieldSystems && gameState.workshopDistance !== null && (
+                  <div className={`bg-gray-900/90 rounded-xl px-4 py-3 border border-amber-500/50 text-sm text-gray-200 w-56 max-w-xs xl:w-auto ${gameState.manningEmplacement ? 'hidden xl:block' : ''}`}>
                     {/* The mounted-gun bar is bottom-center; below xl it would sit on
                         this panel, so the gunner HUD wins that corner. */}
                     <div className="font-bold text-amber-300">{selectedTeam.toUpperCase()} WORKSHOP</div>
@@ -1919,9 +2190,44 @@ function App() {
                 </div>
               </div>
 
-              {/* Equipment */}
-              <div className="absolute bottom-8 right-8 z-10">
-                <div className="bg-gray-900/80 backdrop-blur-sm rounded-xl px-5 py-3 border-2 border-gray-700">
+              {/* Equipment and ammo share one bottom-right column. They used to
+                  be two absolute cards (bottom-8 and bottom-32); once the
+                  weapon list grew, the ammo card landed inside its box. */}
+              <div className="absolute bottom-8 right-8 z-10 flex flex-col items-end gap-2 [@media(max-width:639px)]:hidden">
+                {(gameState.equipment === 'rifle' || gameState.equipment === 'smg') && (
+                  <div className="bg-gray-900/80 backdrop-blur-sm rounded-xl px-4 py-2 border-2 border-gray-700">
+                    <div className="text-gray-400 text-[10px] uppercase tracking-wider">Ammo</div>
+                    <div className="flex items-baseline gap-1.5">
+                      <span className={`text-xl font-bold ${
+                        (gameState.currentAmmo ?? 0) === 0 ? 'text-red-500' :
+                        (gameState.currentAmmo ?? 0) < (gameState.magazineSize ?? 10) * 0.3 ? 'text-yellow-500' :
+                        'text-white'
+                      }`}>
+                        {gameState.currentAmmo ?? 0}
+                      </span>
+                      <span className="text-gray-500 text-xs">/ {gameState.magazineSize ?? 0}</span>
+                    </div>
+                    {ammoEconomy && gameState.ammoCost !== null && (
+                      <div className={`text-[11px] ${gameState.ammoReserve <= 0 ? 'text-red-400' : 'text-gray-400'}`}>
+                        Pouch <span className="font-mono text-gray-200">{gameState.ammoReserve}</span> rounds
+                      </div>
+                    )}
+                    {/* Dry: say where the resupply actually is. The bench sits
+                        beside the team workshop, which can be a long walk from
+                        the spawn, and nothing else refills a pouch. */}
+                    {ammoEconomy && (gameState.currentAmmo ?? 0) === 0 && gameState.ammoReserve <= 0 && (
+                      <div className="text-[11px] text-red-400">
+                        Out of ammo · bench {gameState.benchDistance != null ? `${Math.round(gameState.benchDistance)} m` : '…'} · press B there to buy
+                      </div>
+                    )}
+                    {gameState.isReloading && (
+                      <div className="text-[11px] text-yellow-500 animate-pulse">
+                        🔄 Reloading...
+                      </div>
+                    )}
+                  </div>
+                )}
+                <div className="bg-gray-900/80 backdrop-blur-sm rounded-xl px-4 py-2 border-2 border-gray-700">
                   <div className="space-y-1">
                     {(['rifle', 'smg', 'spade', 'pickaxe'] as const).map((item) => (
                       <div key={item} className={`flex items-center gap-2 px-2 py-1 rounded text-sm ${
@@ -1958,207 +2264,115 @@ function App() {
                 </div>
               </div>
 
-              {/* Ammo Counter */}
-              {(gameState.equipment === 'rifle' || gameState.equipment === 'smg') && (
-                <div className="absolute bottom-32 right-8 z-10">
-                  <div className="bg-gray-900/80 backdrop-blur-sm rounded-xl px-5 py-3 border-2 border-gray-700">
-                    <div className="text-gray-400 text-xs mb-1">Ammo</div>
-                    <div className="flex items-baseline gap-2">
-                      <span className={`text-2xl font-bold ${
-                        (gameState.currentAmmo ?? 0) === 0 ? 'text-red-500' : 
-                        (gameState.currentAmmo ?? 0) < (gameState.magazineSize ?? 10) * 0.3 ? 'text-yellow-500' : 
-                        'text-white'
-                      }`}>
-                        {gameState.currentAmmo ?? 0}
-                      </span>
-                      <span className="text-gray-500 text-sm">/ {gameState.magazineSize ?? 0}</span>
-                    </div>
-                    {ammoEconomy && gameState.ammoCost !== null && (
-                      <div className={`text-xs mt-0.5 ${gameState.ammoReserve <= 0 ? 'text-red-400' : 'text-gray-400'}`}>
-                        Pouch <span className="font-mono text-gray-200">{gameState.ammoReserve}</span> rounds
-                      </div>
-                    )}
-                    {/* Dry: say where the resupply actually is. The bench sits
-                        beside the team workshop, which can be a long walk from
-                        the spawn, and nothing else refills a pouch. */}
-                    {ammoEconomy && (gameState.currentAmmo ?? 0) === 0 && gameState.ammoReserve <= 0 && (
-                      <div className="text-xs mt-1 text-red-400">
-                        Out of ammo · bench {gameState.benchDistance != null ? `${Math.round(gameState.benchDistance)} m` : '…'} · press B there to buy
-                      </div>
-                    )}
-                    {gameState.isReloading && (
-                      <div className="text-xs text-yellow-500 mt-1 animate-pulse">
-                        🔄 Reloading...
-                      </div>
-                    )}
-                  </div>
-                </div>
-              )}
 
-              {/* Sits above the bottom-8 health/workshop stack so it clears it
-                  even with the jeep prompt and spawn shield showing at once. */}
-              {fieldSystems && (
-                <div className="absolute bottom-72 left-8 z-10 w-64 bg-gray-900/90 backdrop-blur-sm rounded-xl px-4 py-3 border border-sky-500/50 text-sm text-gray-200">
-                  <div className="flex items-baseline justify-between gap-2">
-                    <div className="font-bold text-sky-300">BLUEPRINT BENCH</div>
-                    <div className="text-[10px] uppercase tracking-wider text-gray-500">5 / 6 / 7 place</div>
-                  </div>
-                  <div className="mt-1 space-y-0.5">
-                    {gameState.blueprints.map((crafted, index) => (
-                      <div key={index} className="flex items-baseline gap-2 text-gray-400">
-                        <span className="font-mono w-3 text-gray-500">{index + 5}</span>
-                        {crafted ? (
-                          <>
-                            <span className="truncate text-gray-100">{EMPLACEMENT_LABELS[crafted]}</span>
-                            <span className="ml-auto rounded bg-emerald-500/15 px-1.5 text-[10px] font-bold uppercase tracking-wide text-emerald-300">
-                              ready
-                            </span>
-                          </>
-                        ) : (
-                          <>
-                            <span className="truncate text-gray-500">empty slot</span>
-                            <span className="ml-auto text-[10px] uppercase tracking-wide text-gray-600">craft at bench</span>
-                          </>
-                        )}
+              {/* Centre prompt stack: every contextual prompt shares one column
+                  anchored above the bottom HUD, so two of them can never land
+                  on each other however their text wraps — the boarding prompt
+                  and "man the gun" used to be two cards on the same bottom-28
+                  rung, and a two-line seat bar reached up into the crate
+                  prompt. Column-reverse keeps the most immediate action
+                  (a seat or a gun) lowest and the workshop hint highest. */}
+              <div className="pointer-events-none absolute bottom-24 left-1/2 z-20 flex w-[min(36rem,max(14rem,calc(100vw-36rem)))] -translate-x-1/2 flex-col-reverse items-center gap-1 [@media(max-width:639px)]:hidden">
+                {fieldSystems && gameState.manningEmplacement && (
+                  <div className="max-w-full rounded-xl border border-sky-500/50 bg-gray-900/90 px-3 py-1.5 text-center text-xs text-white">
+                    {(gameState.manningKind ? EMPLACEMENT_LABELS[gameState.manningKind] : 'GUN').toUpperCase()} · {gameState.manningAmmo ?? 0} rounds ·{' '}
+                    {gameState.manningKind === 'mortar'
+                      ? 'aim the landing ring, click to fire · right-click zoom · F to step out'
+                      : gameState.manningKind === 'cannon'
+                        ? 'look at the target, click to fire (heavy splash) · right-click zoom · F to step out'
+                        : 'hold click to fire · move mouse to aim · F to step out'}
+                    {gameState.manningKind === 'cannon' || gameState.manningKind === 'mortar'
+                      ? ` · R loads a shell pack (${gameState.shellPacks} carried)`
+                      : ''}
+                    {gameState.manningKind === 'mortar' && gameState.manningAim && (
+                      <div className="mt-0.5 font-mono text-xs text-sky-200">
+                        TARGET X {gameState.manningAim.x.toFixed(1)} · Z {gameState.manningAim.z.toFixed(1)} · {Math.round(gameState.manningAim.range)}m
                       </div>
-                    ))}
-                  </div>
-                  <div className="text-[11px] text-gray-400 mt-1 border-t border-gray-700 pt-1">
-                    {gameState.benchOpen
-                      ? 'At the bench · crafting pays team stock · placing is free'
-                      : `Bench ${Math.round(gameState.benchDistance ?? 0)}m away · press B to craft`}
-                  </div>
-                  {gameState.spotPost && (
-                    <div
-                      className="mt-1 flex items-center gap-1.5 border-t border-gray-700 pt-1 text-[10px] font-bold uppercase tracking-wider text-emerald-300"
-                      title="Your team's spotting post is providing the contact markers"
-                    >
-                      <RadioTower className="h-3.5 w-3.5 shrink-0" />
-                      <span>Spotting coverage</span>
-                      <span className="ml-auto font-mono text-[11px] font-semibold normal-case tracking-normal text-gray-200">
-                        {gameState.spotPost.distance}m
-                      </span>
-                      <span
-                        className="inline-block text-[11px] leading-none"
-                        style={{ transform: `rotate(${gameState.spotPost.bearing}deg)` }}
-                        title={`Coverage bearing ${gameState.spotPost.bearing}°`}
-                        aria-hidden="true"
+                    )}
+                    {gameState.spotRanges.length > 0 && (
+                      <div
+                        className="mt-0.5 font-mono text-xs text-emerald-300"
+                        title="Enemies your team's spotting post is marking, nearest first"
                       >
-                        ▲
-                      </span>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {fieldSystems && gameState.manningEmplacement && (
-                <div className="absolute bottom-28 left-1/2 -translate-x-1/2 z-20 max-w-lg bg-gray-900/90 border border-sky-500/50 rounded-xl px-4 py-2 text-sm text-white text-center">
-                  {(gameState.manningKind ? EMPLACEMENT_LABELS[gameState.manningKind] : 'GUN').toUpperCase()} · {gameState.manningAmmo ?? 0} rounds ·{' '}
-                  {gameState.manningKind === 'mortar'
-                    ? 'aim the landing ring, click to fire · right-click zoom · F to step out'
-                    : gameState.manningKind === 'cannon'
-                      ? 'look at the target, click to fire (heavy splash) · right-click zoom · F to step out'
-                      : 'hold click to fire · move mouse to aim · F to step out'}
-                  {gameState.manningKind === 'cannon' || gameState.manningKind === 'mortar'
-                    ? ` · R loads a shell pack (${gameState.shellPacks} carried)`
-                    : ''}
-                  {gameState.manningKind === 'mortar' && gameState.manningAim && (
-                    <div className="mt-0.5 font-mono text-xs text-sky-200">
-                      TARGET X {gameState.manningAim.x.toFixed(1)} · Z {gameState.manningAim.z.toFixed(1)} · {Math.round(gameState.manningAim.range)}m
-                    </div>
-                  )}
-                  {gameState.spotRanges.length > 0 && (
-                    <div
-                      className="mt-0.5 font-mono text-xs text-emerald-300"
-                      title="Enemies your team's spotting post is marking, nearest first"
-                    >
-                      ◈ SPOTTED {gameState.spotRanges.slice(0, 3).map((spot) => `${spot.distance}m`).join(' · ')}
-                      {gameState.spotRanges.length > 3 ? ` +${gameState.spotRanges.length - 3}` : ''}
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {fieldSystems && !gameState.manningEmplacement && gameState.emplacementNearby && (
-                <div className="absolute bottom-28 left-1/2 -translate-x-1/2 z-20 max-w-lg bg-gray-900/90 border border-sky-500/50 rounded-xl px-4 py-2 text-sm text-white text-center">
-                  Press F to man the gun
-                  {gameState.shellGunNearby ? ` · R loads a shell pack (${SHELL_PACK_COST} blocks)` : ''}
-                </div>
-              )}
-
-              {fieldSystems && gameState.dismantleTarget && (
-                <div className="absolute bottom-52 left-1/2 -translate-x-1/2 z-20 bg-gray-900/90 border border-rose-500/50 rounded-xl px-4 py-2 text-sm text-white text-center">
-                  {gameState.dismantleProgress != null ? (
-                    <>
-                      <div className="mb-1">DISMANTLING {gameState.dismantleLabel ?? 'BUILD'}…</div>
-                      <div className="mx-auto h-2 w-56 overflow-hidden rounded-full bg-gray-700">
-                        <div
-                          className="h-full rounded-full bg-rose-400 transition-[width] duration-100"
-                          style={{ width: `${Math.round(gameState.dismantleProgress * 100)}%` }}
-                        />
+                        ◈ SPOTTED {gameState.spotRanges.slice(0, 3).map((spot) => `${spot.distance}m`).join(' · ')}
+                        {gameState.spotRanges.length > 3 ? ` +${gameState.spotRanges.length - 3}` : ''}
                       </div>
-                    </>
-                  ) : gameState.dismantleTarget === 'jeep'
-                    ? 'Press X to scuttle this vehicle · cost returns to the workshop'
-                    : `Press X to dismantle this build · ${EMPLACEMENT_DISMANTLE_SECONDS}s · cost returns to the workshop`}
-                </div>
-              )}
+                    )}
+                  </div>
+                )}
 
-              {fieldSystems && !gameState.manningEmplacement && gameState.crateNearby && (
-                <div className="absolute bottom-40 left-1/2 -translate-x-1/2 z-20 bg-gray-900/90 border border-amber-500/50 rounded-xl px-4 py-2 text-sm text-white text-center">
-                  SUPPLY CRATE · {gameState.crateStock ?? 0}/{SUPPLY_CRATE_CAPACITY} blocks
-                  {crateCanAcceptMined ? ' · Press E to deposit mined blocks' : ''}
-                  {gameState.crateStock === SUPPLY_CRATE_CAPACITY ? ' · crate full' : ''}
-                  {' · G to take '}{SUPPLY_CRATE_DRAW}
-                </div>
-              )}
+                {fieldSystems && !gameState.manningEmplacement && gameState.emplacementNearby && (
+                  <div className="max-w-full rounded-xl border border-sky-500/50 bg-gray-900/90 px-3 py-1.5 text-center text-xs text-white">
+                    Press F to man the gun
+                    {gameState.shellGunNearby ? ` · R loads a shell pack (${SHELL_PACK_COST} blocks)` : ''}
+                  </div>
+                )}
 
-              {/* While manning, F steps out of the gun, not into a jeep. Keep the
-                  boarding prompt out of the mounted-gun bar's bottom-center slot,
-                  the same way the nearby-gun and crate prompts are gated. */}
-              {fieldSystems && !gameState.manningEmplacement
-                && (gameState.vehicleKind === 'tank' || gameState.jeepDriving || gameState.jeepRiding || gameState.jeepNearby) && (
-                <div className="absolute bottom-28 left-1/2 -translate-x-1/2 z-20 bg-gray-900/90 border border-amber-500/50 rounded-xl px-4 py-2 text-sm text-white text-center">
-                  {gameState.vehicleKind === 'tank'
-                    ? `TANK ${Math.ceil(gameState.jeepHp)}/${TANK_MAX_HP} HP · ${gameState.vehicleRole === 'driver' ? 'CANNON' : 'MG'} · CANNON ${gameState.cannonRounds ?? 0}/${TANK_CANNON_ROUNDS} · MG ${gameState.mgClips ?? 0} clips (${gameState.mgRounds ?? 0}/${TANK_MG_CLIPS * TANK_MG_CLIP_SIZE}) · ${gameState.vehicleRole === 'driver' ? 'WASD drive · LMB cannon' : 'LMB machine gun'} · F exit`
-                    : gameState.jeepDriving
-                    ? `JEEP ${Math.ceil(gameState.jeepHp)}/${JEEP_MAX_HP} HP · ${Math.round(Math.abs(gameState.jeepSpeed))} m/s · WASD drive · Space brake · F exit`
-                    : gameState.jeepRiding
-                    ? 'RIDING SHOTGUN · F exit'
-                    : 'Press F to board your team’s jeep (no flag carriers)'}
-                </div>
-              )}
+                {fieldSystems && gameState.dismantleTarget && (
+                  <div className="max-w-full rounded-xl border border-rose-500/50 bg-gray-900/90 px-3 py-1.5 text-center text-xs text-white [@media(max-height:699px)]:hidden">
+                    {gameState.dismantleProgress != null ? (
+                      <>
+                        <div className="mb-1">DISMANTLING {gameState.dismantleLabel ?? 'BUILD'}…</div>
+                        <div className="mx-auto h-2 w-56 overflow-hidden rounded-full bg-gray-700">
+                          <div
+                            className="h-full rounded-full bg-rose-400 transition-[width] duration-100"
+                            style={{ width: `${Math.round(gameState.dismantleProgress * 100)}%` }}
+                          />
+                        </div>
+                      </>
+                    ) : gameState.dismantleTarget === 'jeep'
+                      ? 'Press X to scuttle this vehicle · cost returns to the workshop'
+                      : `Press X to dismantle this build · ${EMPLACEMENT_DISMANTLE_SECONDS}s · cost returns to the workshop`}
+                  </div>
+                )}
 
-              {/* At the bench: the one key that opens it, called out the way the
-                  jeep and gun prompts call out F. The bottom-left panel already
-                  carries the distance and the prices. */}
-              {fieldSystems && gameState.benchOpen && !gameState.benchMenuOpen
-                && !gameState.isDead && !gameState.isSpectating && !gameState.jeepDriving && (
-                <div className="absolute bottom-64 left-1/2 -translate-x-1/2 z-20 bg-gray-900/90 border border-sky-500/50 rounded-xl px-4 py-2 text-sm text-white text-center">
-                  BLUEPRINT BENCH · {gameState.workshopStock} blocks in team stock · Press B to craft
-                  {craftedSlotKeys.length > 0 ? ` · Press ${craftedSlotKeys.join('/')} to place` : ''}
-                </div>
-              )}
+                {fieldSystems && !gameState.manningEmplacement && gameState.crateNearby && (
+                  <div className="max-w-full rounded-xl border border-amber-500/50 bg-gray-900/90 px-3 py-1.5 text-center text-xs text-white [@media(max-height:699px)]:hidden">
+                    SUPPLY CRATE · {gameState.crateStock ?? 0}/{SUPPLY_CRATE_CAPACITY} blocks
+                    {crateCanAcceptMined ? ' · Press E to deposit mined blocks' : ''}
+                    {gameState.crateStock === SUPPLY_CRATE_CAPACITY ? ' · crate full' : ''}
+                    {' · G to take '}{SUPPLY_CRATE_DRAW}
+                  </div>
+                )}
 
-              {/* Standing at the workshop carrying blocks: the one action that
-                  pays the team, called out like the jeep and gun prompts. */}
-              {fieldSystems && !gameState.isDead && !gameState.isSpectating && !gameState.jeepDriving
-                && gameState.workshopDistance !== null && gameState.workshopDistance <= WORKSHOP_REACH
-                && bankableBlocks > 0 && (
-                <div className="absolute bottom-[19rem] left-1/2 -translate-x-1/2 z-20 bg-gray-900/95 border border-amber-400/70 rounded-xl px-4 py-2 text-sm text-white text-center shadow-lg">
-                  🏭 WORKSHOP · {gameState.workshopStock >= gameState.workshopCapacity
-                    ? 'Workshop full — spend team stock before depositing'
-                    : <>Press <b>E</b> to deposit <b>{depositCount}</b> block{depositPlural}</>}
-                </div>
-              )}
+                {/* While manning, F steps out of the gun, not into a jeep. Keep the
+                    boarding prompt out of the mounted-gun bar's bottom-center slot,
+                    the same way the nearby-gun and crate prompts are gated. */}
+                {fieldSystems && !gameState.manningEmplacement
+                  && (gameState.vehicleKind === 'tank' || gameState.jeepDriving || gameState.jeepRiding || gameState.jeepNearby) && (
+                  <div className="max-w-full rounded-xl border border-amber-500/50 bg-gray-900/90 px-3 py-1.5 text-center text-xs text-white">
+                    {gameState.vehicleKind === 'tank'
+                      ? `TANK ${Math.ceil(gameState.jeepHp)}/${TANK_MAX_HP} HP · ${gameState.vehicleRole === 'driver' ? 'CANNON' : 'MG'} · CANNON ${gameState.cannonRounds ?? 0}/${TANK_CANNON_ROUNDS} · MG ${gameState.mgClips ?? 0} clips (${gameState.mgRounds ?? 0}/${TANK_MG_CLIPS * TANK_MG_CLIP_SIZE}) · ${gameState.vehicleRole === 'driver' ? 'WASD drive · LMB cannon' : 'LMB machine gun'} · F exit`
+                      : gameState.jeepDriving
+                      ? `JEEP ${Math.ceil(gameState.jeepHp)}/${JEEP_MAX_HP} HP · ${Math.round(Math.abs(gameState.jeepSpeed))} m/s · WASD drive · Space brake · F exit`
+                      : gameState.jeepRiding
+                      ? 'RIDING SHOTGUN · F exit'
+                      : 'Press F to board your team’s jeep (no flag carriers)'}
+                  </div>
+                )}
 
-              {/* Inventory: below the Settings row in the same corner, so the
-                  gear and FPS badge never sit on top of it. */}
-              <div className="absolute top-16 right-8 z-10">
-                <div className="bg-gray-900/80 backdrop-blur-sm rounded-xl px-5 py-3 border-2 border-gray-700">
-                  <div className="text-gray-400 text-xs">Inventory</div>
-                  <div className="text-white font-bold text-xl">📦 {gameState.inventory}</div>
-                </div>
+                {/* At the bench: the one key that opens it, called out the way the
+                    jeep and gun prompts call out F. The bottom-left panel already
+                    carries the distance and the prices. */}
+                {fieldSystems && gameState.benchOpen && !gameState.benchMenuOpen
+                  && !gameState.isDead && !gameState.isSpectating && !gameState.jeepDriving && (
+                  <div className="max-w-full rounded-xl border border-sky-500/50 bg-gray-900/90 px-3 py-1.5 text-center text-xs text-white">
+                    BLUEPRINT BENCH · {gameState.workshopStock} blocks in team stock · Press B to craft
+                    {craftedSlotKeys.length > 0 ? ` · Press ${craftedSlotKeys.join('/')} to place` : ''}
+                  </div>
+                )}
+
+                {/* Standing at the workshop carrying blocks: the one action that
+                    pays the team, called out like the jeep and gun prompts. */}
+                {fieldSystems && !gameState.isDead && !gameState.isSpectating && !gameState.jeepDriving
+                  && gameState.workshopDistance !== null && gameState.workshopDistance <= WORKSHOP_REACH
+                  && bankableBlocks > 0 && (
+                  <div className="max-w-full rounded-xl border border-amber-400/70 bg-gray-900/95 px-3 py-1.5 text-center text-xs text-white shadow-lg [@media(max-height:699px)]:hidden">
+                    🏭 WORKSHOP · {gameState.workshopStock >= gameState.workshopCapacity
+                      ? 'Workshop full — spend team stock before depositing'
+                      : <>Press <b>E</b> to deposit <b>{depositCount}</b> block{depositPlural}</>}
+                  </div>
+                )}
               </div>
 
               {/* Bench menu: five builds, their prices, and a craft button per
@@ -2469,9 +2683,11 @@ function App() {
 
           {/* Message */}
           {gameState.message && (
-            <div className="absolute top-1/3 left-1/2 -translate-x-1/2 z-10 pointer-events-none">
-              <div className="bg-gray-900/80 backdrop-blur-sm rounded-xl px-6 py-3 border border-gray-700">
-                <p className="text-white font-medium text-center">{gameState.message}</p>
+            <div className="absolute top-1/3 lg:top-[max(33.333%,16.5rem)] left-1/2 -translate-x-1/2 z-10 pointer-events-none">
+              {/* Sized to the band between the top stack and the reticle so the
+                  banner never lands on either, even on a short window. */}
+              <div className="max-w-[min(26rem,max(12rem,calc(100vw-34rem)))] rounded-lg border border-gray-700 bg-gray-900/80 px-3 py-1.5 backdrop-blur-sm">
+                <p className="text-center text-xs font-medium leading-snug text-white">{gameState.message}</p>
               </div>
             </div>
           )}
@@ -2506,6 +2722,10 @@ function App() {
               rowsScope={serverBacked ? 'session' : 'round'}
             />
           )}
+          {/* F1's field manual, drawn last so the page covers the death screen,
+              the scoreboard and the bench alike. The engine owns whether it is
+              up, so the button and the key share one source of truth. */}
+          {gameState.helpOpen && <HelpPanel onClose={() => gameRef.current?.closeHelp()} />}
         </>
       )}
     </div>

@@ -64,6 +64,7 @@ A high-performance, full-stack 3D voxel first-person shooter with Red vs Blue Ca
 | **Crouch** | `C` or `Ctrl` | Lowers profile, tightens spread, speeds up footsteps interval |
 | **Mute Audio** | `M` | Toggles all game audio; HUD slider sets master volume (persisted) |
 | **Spectate** | `P` | Cinematic battle-tracking camera |
+| **Help** | `F1` | The field manual: the match, the block economy, the bench and its builds, weapons and ammo, vehicles, guns, the modes and the key list; `Esc` or the Help button closes it and the round keeps running behind it |
 | **Scoreboard** | `Tab` (hold) | Every combatant's rank, kills, deaths, captures and K/D, own team first; 🏅 marks the top capturer; rows are the round's offline, the session's online; release to close |
 | **Settings** | Gear (top right) | Master audio, the FPS and ping switches and the key reference; `Esc` closes it |
 | **FPS counter** | Settings → **Show FPS** | Frame-rate badge beside the gear; remembered per browser |

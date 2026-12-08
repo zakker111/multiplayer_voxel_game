@@ -449,6 +449,9 @@ export interface GameState {
   blueprintCatalogue: EmplacementKind[];
   /** The bench menu overlay is up; the cursor is free and the game keys idle. */
   benchMenuOpen: boolean;
+  /** The F1 help page is up; the match keeps running but the keys and the
+   *  mouse belong to the page until it closes. */
+  helpOpen: boolean;
   /** Beta development rules (`?mode=beta`): beta-only builds appear at the bench. */
   betaDev: boolean;
   /** Live (non-wreck) builds this player's team holds, by kind. The bench
@@ -924,6 +927,8 @@ export class Game {
   private serverWorkshopIncome: number | null = null;
   private benchOpen = false;
   private benchMenuOpen = false;
+  /** F1's field manual: drawn by the HUD, and the only key owner while it is up. */
+  private helpOpen = false;
   /** Last craft success/refusal, mirrored into the menu overlay. */
   private benchFeedback = '';
   /** Online pouch rounds, mirrored from the server's own PlayerState. */
@@ -7445,6 +7450,32 @@ export class Game {
     if (!document.pointerLockElement) this.tryPointerLock();
   }
 
+  /** F1's help page. The match keeps running behind it, so opening frees the
+   *  cursor for the page's scrollbar (and a drag on the page cannot turn the
+   *  camera) and closing hands the mouse back the way the bench menu does. */
+  toggleHelp(): void {
+    if (this.helpOpen) { this.closeHelp(); return; }
+    this.helpOpen = true;
+    // A ghost left up would place a build on the next click after closing.
+    this.cancelBlueprint();
+    // The bench menu is a smaller panel on the same pointer; the help page
+    // replaces it rather than stacking two overlays.
+    if (this.benchMenuOpen) {
+      this.benchMenuOpen = false;
+      this.benchFeedback = '';
+    }
+    if (document.pointerLockElement) document.exitPointerLock();
+  }
+
+  /** Close the help page and hand the mouse back to the game. */
+  closeHelp(): void {
+    if (!this.helpOpen) return;
+    this.helpOpen = false;
+    // Re-locking needs a user gesture; closing from the page's button has one
+    // and closing from F1/Esc falls back to the canvas click path.
+    if (!document.pointerLockElement) this.tryPointerLock();
+  }
+
   /** Show craft feedback in the bench menu as well as the normal HUD line. The
    *  overlay covers the message banner, so a refusal would otherwise look like
    *  a dead click. */
@@ -8284,6 +8315,8 @@ export class Game {
   }
 
   private onMouseDown(e: MouseEvent): void {
+    // The help page covers the canvas and owns the pointer while it is up.
+    if (this.helpOpen) return;
     // A tank seat owns the mouse: LMB is the mounted weapon, never the rifle.
     if (this.tankSeatState()) {
       if (e.button === 0) {
@@ -8406,6 +8439,19 @@ export class Game {
     if (e.code === 'Tab') {
       e.preventDefault();
       this.tabHeld = true;
+      return;
+    }
+    // F1 is the field manual. It opens in any state — playing, dead or
+    // spectating — and while it is up it owns the keyboard, so no game or
+    // spectator key fires behind the page.
+    if (e.code === 'F1') {
+      e.preventDefault();
+      this.toggleHelp();
+      return;
+    }
+    if (this.helpOpen) {
+      if (e.code === 'Escape') this.closeHelp();
+      e.preventDefault();
       return;
     }
     if (e.code === 'KeyP') {
@@ -8648,6 +8694,8 @@ export class Game {
   }
 
   private onMouseMove(e: MouseEvent): void {
+    // The help page owns the pointer; a drag on it scrolls, it never aims.
+    if (this.helpOpen) return;
     if (this.isSpectating) {
       // Spectator mode: rotate camera with mouse (yaw and pitch)
       // Works both with pointer lock and by dragging with mouse
@@ -8800,7 +8848,7 @@ export class Game {
   }
 
   private performAction(): void {
-    if (this.player.isDead || this.benchMenuOpen) return;
+    if (this.player.isDead || this.benchMenuOpen || this.helpOpen) return;
     if (this.blueprintIndex !== null) return; // ghost up: no shooting or mining
     const now = performance.now() / 1000;
     if (this.equipment === 'rifle' || this.equipment === 'smg') {
@@ -9943,7 +9991,7 @@ export class Game {
     if (this.isLeftDown && !this.player.isDead && this.tankSeatState()) {
       this.fireTankWeapon();
     }
-    if (this.isLeftDown && !this.player.isDead && !this.benchMenuOpen && !this.mountedEmplacementId && !this.tankSeatState()) {
+    if (this.isLeftDown && !this.player.isDead && !this.benchMenuOpen && !this.helpOpen && !this.mountedEmplacementId && !this.tankSeatState()) {
       if (this.equipment === 'smg' || this.equipment === 'pickaxe' || this.equipment === 'spade') {
         this.performAction();
       }
@@ -12274,6 +12322,7 @@ export class Game {
         teamBlueprints,
         blueprintCatalogue: this.blueprintCatalogue,
         benchMenuOpen: this.benchMenuOpen,
+        helpOpen: this.helpOpen,
         betaDev: this.betaRules,
         teamBuildCounts,
         benchFeedback: this.benchMenuOpen ? this.benchFeedback : '',
