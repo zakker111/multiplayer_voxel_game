@@ -4,7 +4,7 @@
  * The build version shown in the HUD and `/api/status`. One home on purpose:
  * `package.json` mirrors it and `tests/integrity.test.mjs` fails when they drift.
  */
-export const GAME_VERSION = '2.5.1';
+export const GAME_VERSION = '2.6.0';
 
 export interface Position {
   x: number;
@@ -484,11 +484,8 @@ export interface VehicleSpec extends Footprint {
   /** Speed at which steering reaches full authority. */
   fullTurnSpeed: number;
   /** Highest ground step the hull can take in one move, in voxels. Default 1.
-   *  A tracked tank climbs a two-block fold a wheeled jeep is stopped by. */
+   *  Both vehicles are capped at one voxel; a drop is unlimited. */
   maxClimb?: number;
-  /** Ground level difference the hull may straddle across its footprint, in
-   *  voxels. Default 1. A six-metre hull bridges folds that stop a jeep. */
-  maxSpread?: number;
   /** Only an armoured hull ignores small arms. A vehicle that omits this is
    *  light-skinned and takes every source as it did before tanks existed. */
   armor?: 'armored';
@@ -513,13 +510,16 @@ export const VEHICLES: Record<VehicleKind, VehicleSpec> = {
     kind: 'tank', cost: 200, maxHp: 900, teamLimit: 1,
     halfWidth: 2, halfLength: 3, height: 2.2, enterReach: 5,
     topSpeed: 7, reverseSpeed: 3.5, acceleration: 4, turnRate: 0.75, fullTurnSpeed: 3,
-    // Tracks and a long hull: it takes a two-block step and bridges a
-    // two-block fold, where the smaller wheeled jeep still refuses both.
-    maxClimb: 2, maxSpread: 2,
+    // Tracks do not buy a taller step: like the jeep it climbs one voxel, but a
+    // drop off a ledge is unlimited for both.
+    maxClimb: 1,
     armor: 'armored',
     cannon: {
+      // Wider than the old forward arc and with a higher elevation ceiling: the
+      // cannon covers most of the circle and can still lob over a ridge, while
+      // the cupola MG keeps the wider arc it is supposed to have.
       rounds: 10, fireInterval: 3, damage: 105, blastRadius: 5.5,
-      arc: Math.PI * 0.8, minPitch: -0.1, maxPitch: 0.6,
+      arc: Math.PI, minPitch: -0.15, maxPitch: 0.85,
     },
     mg: {
       clips: 3, clipSize: 30, fireInterval: 0.1, damage: 30, maxRange: 110,
@@ -581,12 +581,10 @@ export interface EmplacementSpec extends Footprint {
 }
 
 export const EMPLACEMENTS: Record<EmplacementKind, EmplacementSpec> = {
-  // Was 90 m. The nest is the belt-fed hose, so it reaches further than it did
-  // while the cannon keeps the longer direct shot. Measured with
-  // scripts/measure-mg-nest.mjs (130 HP bot, cone opening 0.012 -> 0.022 rad):
-  // a burst drops it in ~2.8 s at 75 m, ~3.6 s at 88 m and ~7 s at this 110 m
-  // edge, where the wide cone makes the nest a sustained hose, not a sniper.
-  mgNest: { kind: 'mgNest', cost: 70, maxHp: 300, teamLimit: 2, halfWidth: 1.1, halfLength: 1.1, height: 1.6, arc: Math.PI, fireInterval: 0.09, ammo: 200, minRange: 0, maxRange: 110 },
+  // Was 90 m, then 110. The belt-fed hose now reaches 130 m so a nest covers
+  // the same ground the cannon does without out-ranging the mortar; the wide
+  // cone still makes it a sustained hose, not a sniper.
+  mgNest: { kind: 'mgNest', cost: 70, maxHp: 300, teamLimit: 2, halfWidth: 1.1, halfLength: 1.1, height: 1.6, arc: Math.PI, fireInterval: 0.09, ammo: 200, minRange: 0, maxRange: 130 },
   cannon: { kind: 'cannon', cost: 90, maxHp: 350, teamLimit: 1, halfWidth: 1.2, halfLength: 1.6, height: 1.5, arc: Math.PI / 3, fireInterval: 2.5, ammo: 10, minRange: 8, maxRange: 120 },
   // The mortar out-ranges the cannon on purpose: it is the lobbed area-fire
   // piece, so its band reaches further while the cannon stays a direct shot.

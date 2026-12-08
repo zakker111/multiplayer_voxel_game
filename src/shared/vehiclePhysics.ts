@@ -295,39 +295,35 @@ export function vehicleBlocksStep(
 export interface RideSurface extends Footprint {
   /** Highest step the hull can climb in one move, in voxels (default 1). */
   maxClimb?: number;
-  /** Level difference it may straddle across the footprint (default 1). */
-  maxSpread?: number;
 }
 
 /**
- * Surface a vehicle body would rest on: the highest cell under its footprint,
- * provided the footprint is within the hull's spread and within its climb of
- * where the body is now. Taking the highest cell means the body rises onto the
- * step before it reaches it. The tolerances are per-vehicle because a long
- * tracked tank straddles folds a short wheeled jeep cannot: the jeep keeps the
- * original one-voxel rules, while the tank may bridge a two-voxel fold and
- * climb a two-voxel step. Null when the spot is not drivable.
+ * Surface a vehicle body would rest on: the highest cell under its footprint.
+ * A rise is capped at the hull's climb, so neither vehicle can mount a wall
+ * more than one voxel high; a drop is not capped at all, so driving off a cliff
+ * falls the whole way instead of stopping the body at the lip. Taking the
+ * highest cell means the body rises onto a step before it reaches it. Null when
+ * no ground exists under the footprint.
  */
 export function vehicleGround(sampler: SolidSampler, position: Position, yaw: number, spec: RideSurface): number | null {
   const climb = Math.max(1, spec.maxClimb ?? 1);
-  const spread = Math.max(1, spec.maxSpread ?? 1);
   fillProjection(SELF, position.x, position.z, yaw, spec);
   footprintCells(SELF);
-  let high = -Infinity, low = Infinity;
+  let high = -Infinity;
   for (let i = 0; i < cellCount; i++) {
     const x = cellXZ[i * 2], z = cellXZ[i * 2 + 1];
     let top: number | null = null;
     // Start above the highest step the hull can take: a step up has to lift it
     // before the body touches the step, or the body clips the step and the move
-    // is refused.
-    for (let y = Math.floor(position.y + climb + 0.5); y >= Math.floor(position.y - 2.5); y--) {
+    // is refused. Then search all the way down to the world floor: the drop
+    // that follows is the vehicle's fall, not a refusal.
+    for (let y = Math.floor(position.y + climb + 0.5); y >= 0; y--) {
       if (sampler.isSolid(x, y, z)) { top = y + 0.5; break; }
     }
     if (top === null) return null;
     high = Math.max(high, top);
-    low = Math.min(low, top);
   }
-  return high - low <= spread && Math.abs(high - position.y) <= climb ? high : null;
+  return high - position.y <= climb ? high : null;
 }
 
 /**

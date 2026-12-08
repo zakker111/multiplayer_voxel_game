@@ -88,33 +88,31 @@ test('vehicleGround refuses a wall taller than one voxel', () => {
   assert.equal(vehicleGround(wall, at(0, 0.5, 0), 0, JEEP), null);
 });
 
-test('vehicleGround refuses a drop taller than one voxel', () => {
-  // Ground two voxels below the body: not a step down, a cliff.
-  assert.equal(vehicleGround(terrain(-2), at(0, 0.5, 0), 0, JEEP), null);
+test('a vehicle can drop any height, jeep or tank', () => {
+  // A ledge is not a refusal: the body falls the whole way to the ground below.
+  // The body sits high so the landing stays inside the world floor at y = 0.
+  for (const kind of ['jeep', 'tank']) {
+    const spec = VEHICLES[kind];
+    assert.equal(vehicleGround(terrain(8), at(0, 20.5, 0), 0, spec), 8.5, `${kind} drops twelve blocks`);
+    assert.equal(vehicleGround(terrain(0), at(0, 20.5, 0), 0, spec), 0.5, `${kind} drops twenty blocks`);
+    assert.equal(vehicleGround(terrain(19), at(0, 20.5, 0), 0, spec), 19.5, `${kind} drops one block`);
+  }
 });
 
-test('vehicleGround allows a body to sit one voxel above lower ground', () => {
-  // Same height difference as the cliff, within the one-voxel tolerance.
-  assert.equal(vehicleGround(terrain(-1), at(0, 0.5, 0), 0, JEEP), -0.5);
-});
+test('neither vehicle can climb more than one voxel', () => {
+  const step = terrain(0, [[1, 1, 0]]);
+  assert.equal(vehicleGround(step, at(0, 0.5, 0), 0, JEEP), 1.5, 'the jeep takes one voxel');
+  assert.equal(vehicleGround(step, at(0, 0.5, 0), 0, VEHICLES.tank), 1.5, 'the tank takes one voxel too');
 
-test('a tank climbs and bridges a two-voxel fold that stops the jeep', () => {
-  // The tank is 4x6 m with tracks; its spec allows a two-voxel step and a
-  // two-voxel spread. The smaller wheeled jeep keeps the original one-voxel
-  // rules, so the terrain that used to pin the tank still stops a jeep.
-  const step = terrain(0, [[1, 1, 0], [1, 2, 0]]);
-  assert.equal(vehicleGround(step, at(0, 0.5, 0), 0, JEEP), null, 'the jeep still refuses two voxels');
-  assert.equal(vehicleGround(step, at(0, 0.5, 0), 0, VEHICLES.tank), 2.5, 'the tank climbs it');
+  const tall = terrain(0, [[1, 1, 0], [1, 2, 0]]);
+  assert.equal(vehicleGround(tall, at(0, 0.5, 0), 0, JEEP), null, 'two voxels stop the jeep');
+  assert.equal(vehicleGround(tall, at(0, 0.5, 0), 0, VEHICLES.tank), null, 'two voxels stop the tank too');
 
-  // High rails at x = ±1 with a two-voxel dip between them: the tank's long
-  // hull bridges the fold, while the jeep's level test still refuses it.
-  const span = { isSolid: (x, y) => (Math.abs(Math.round(x)) === 1 ? y <= 0 : y <= -2) };
-  assert.equal(vehicleGround(span, at(0, 0.5, 0), 0, JEEP), null, 'a jeep cannot straddle it');
-  assert.equal(vehicleGround(span, at(0, 0.5, 0), 0, VEHICLES.tank), 0.5, 'the tank rides the high rail');
-
-  // A three-voxel wall is still a wall, for both.
-  const wall = terrain(0, [[1, 1, 0], [1, 2, 0], [1, 3, 0]]);
-  assert.equal(vehicleGround(wall, at(0, 0.5, 0), 0, VEHICLES.tank), null, 'a cliff still stops the tank');
+  // Uneven ground under one footprint still rides its highest cell; a drop in
+  // the middle is a fold to drive over, not a wall.
+  const span = { isSolid: (x, y) => (Math.abs(Math.round(x)) === 1 ? y <= 2 : y <= 0) };
+  assert.equal(vehicleGround(span, at(0, 2.5, 0), 0, JEEP), 2.5, 'the jeep rides the high rail');
+  assert.equal(vehicleGround(span, at(0, 2.5, 0), 0, VEHICLES.tank), 2.5, 'the tank rides it too');
 });
 
 /* ---------- footprint ---------- */

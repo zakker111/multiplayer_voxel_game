@@ -142,7 +142,7 @@ import {
 } from '../shared/types';
 import { rayVehicleDistance, surfaceGround, vehicleBlocksStep, vehicleClear, vehicleExitSpot, vehicleGround, vehicleRectsOverlap } from '../shared/vehiclePhysics';
 import { shellThreat } from '../shared/incoming';
-import { CANNON_SHELL_SPEED, MORTAR_SHELL_SPEED, SHELL_IMPACT_SAMPLE, ballisticVelocity, blastBuildHits, blastDistance, blastFalloff, blastVoxelHits, mortarImpactPoint, shellHitsObstacle, shellStopsAt, type ShellObstacle } from '../shared/ballistics';
+import { CANNON_SHELL_SPEED, MORTAR_SHELL_SPEED, SHELL_IMPACT_SAMPLE, ballisticVelocity, blastBuildHits, blastDistance, blastFalloff, blastVoxelHits, droppedShotImpact, mortarImpactPoint, shellHitsObstacle, shellStopsAt, type ShellObstacle } from '../shared/ballistics';
 import { gunWantsShellPack } from '../shared/gunSupply';
 
 export interface GameConnection {
@@ -1158,6 +1158,11 @@ export class ServerGame {
     if (terrainHit && terrainHit.distance < blockerDistance) {
       const { x, y, z } = terrainHit.voxelPos;
       this.damageVoxelAndBroadcast(x, y, z, VOXEL_SHOT_DAMAGE);
+    } else if (!terrainHit && blockerDistance === Infinity) {
+      // Nothing was in the way and the ground was out of reach: the round falls
+      // short instead of ending in mid-air, and chips where it lands.
+      const drop = droppedShotImpact(origin, direction, spec.maxRange, (o, d, max) => this.world.raycast(o, d, max));
+      if (drop) this.damageVoxelAndBroadcast(drop.voxel.x, drop.voxel.y, drop.voxel.z, VOXEL_SHOT_DAMAGE);
     }
   }
 

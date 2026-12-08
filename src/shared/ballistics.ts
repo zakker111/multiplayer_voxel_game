@@ -26,6 +26,71 @@ export const MORTAR_DISPERSION = 2.5;
 /** `high` lobs over cover (mortar), `low` is the flat solution (cannon). */
 export type BallisticArc = 'high' | 'low';
 
+/** A world raycast as both hosts expose it: distance along the ray plus the
+ *  voxel the ray entered. */
+export interface ShotRaycastHit {
+  distance: number;
+  voxelPos: { x: number; y: number; z: number };
+}
+export type ShotRaycast = (origin: Position, direction: Position, maxDistance: number) => ShotRaycastHit | null;
+
+export interface DroppedShot {
+  /** Where the round lands, on the ground rather than in mid-air. */
+  point: Position;
+  /** Direction from the muzzle to that landing point. */
+  direction: Position;
+  distance: number;
+  voxel: { x: number; y: number; z: number };
+}
+
+/**
+ * Where an MG nest round that strikes nothing comes down. A straight miss used
+ * to end in mid-air — the tracer vanished there, and the client popped a spark
+ * at the spot. Instead keep the horizontal aim and drop the round onto the
+ * ground under the end of its range: the belt visibly falls short and chips the
+ * tile it lands on. Both hosts call this so the tracer and the chipped voxel
+ * agree.
+ */
+export function droppedShotImpact(
+  origin: Position,
+  direction: Position,
+  maxRange: number,
+  raycast: ShotRaycast,
+  floorY = 0,
+): DroppedShot | null {
+  const direct = raycast(origin, direction, maxRange);
+  if (direct) {
+    return {
+      point: {
+        x: origin.x + direction.x * direct.distance,
+        y: origin.y + direction.y * direct.distance,
+        z: origin.z + direction.z * direct.distance,
+      },
+      direction,
+      distance: direct.distance,
+      voxel: direct.voxelPos,
+    };
+  }
+  const end = {
+    x: origin.x + direction.x * maxRange,
+    y: origin.y + direction.y * maxRange,
+    z: origin.z + direction.z * maxRange,
+  };
+  const reach = Math.max(1, end.y - floorY);
+  const drop = raycast(end, { x: 0, y: -1, z: 0 }, reach);
+  if (!drop) return null;
+  const point = { x: end.x, y: end.y - drop.distance, z: end.z };
+  const dx = point.x - origin.x, dy = point.y - origin.y, dz = point.z - origin.z;
+  const distance = Math.hypot(dx, dy, dz);
+  if (!(distance > 0.5)) return null;
+  return {
+    point,
+    direction: { x: dx / distance, y: dy / distance, z: dz / distance },
+    distance,
+    voxel: drop.voxelPos,
+  };
+}
+
 export interface ShellVelocity {
   x: number;
   y: number;

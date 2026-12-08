@@ -2375,6 +2375,23 @@ function App() {
                       : gameState.jeepRiding
                       ? 'RIDING SHOTGUN · F exit'
                       : 'Press F to board your team’s jeep (no flag carriers)'}
+                    {/* A shell or frag that gets past the armour has to be
+                        readable at a glance, not only as a change in the HP
+                        number. The bar is the crew's hull health. */}
+                    {(gameState.vehicleKind === 'tank' || gameState.jeepDriving || gameState.jeepRiding) && (() => {
+                      const maxHp = gameState.vehicleKind === 'tank' ? TANK_MAX_HP : JEEP_MAX_HP;
+                      const ratio = Math.max(0, Math.min(1, gameState.jeepHp / maxHp));
+                      return (
+                        <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-gray-700"
+                          role="progressbar" aria-label="Vehicle hull" aria-valuemin={0} aria-valuemax={maxHp}
+                          aria-valuenow={Math.ceil(gameState.jeepHp)}>
+                          <div
+                            className={`h-full rounded-full transition-[width] duration-150 ${ratio > 0.5 ? 'bg-emerald-400' : ratio > 0.25 ? 'bg-amber-400' : 'bg-red-500'}`}
+                            style={{ width: `${ratio * 100}%` }}
+                          />
+                        </div>
+                      );
+                    })()}
                   </div>
                 )}
 

@@ -84,7 +84,7 @@ import {
 } from '../shared/types';
 import {
   CANNON_SHELL_SPEED, MORTAR_SHELL_SPEED, ballisticVelocity, lobVelocity, blastVoxelHits, shellArc, mortarImpactPoint,
-  ballisticRange, grenadeThrowFlightSeconds, leadPoint, ledShellPoint, measuredVelocity,
+  ballisticRange, grenadeThrowFlightSeconds, droppedShotImpact, leadPoint, ledShellPoint, measuredVelocity,
   shellStopsAt, type ShellObstacle,
 } from '../shared/ballistics';
 import {
@@ -1090,6 +1090,8 @@ export class Game {
     maxLife: number;
     hasWhizzed: boolean;
     hasImpacted: boolean;
+    /** False for a round that vanished in the air: no burst at its endpoint. */
+    sparkAtEnd?: boolean;
     targetDistance?: number;
     startPos?: THREE.Vector3;
   }> = [];
@@ -1097,6 +1099,9 @@ export class Game {
   /** Landing bursts, stepped in one pass so a spraying nest cannot spawn a
    *  requestAnimationFrame loop per round. */
   private impactBursts: ImpactBurst[] = [];
+  /** Last hull burst per vehicle, so a hit that arrives both as an attributed
+   *  `jeepDamaged` and as an HP drop in the next snapshot bursts once. */
+  private hullBurstGuards = new Map<string, number>();
   /** Visual-only debris chips thrown by a blast: see voxelDebris.ts. */
   private readonly voxelDebris: VoxelDebrisSystem;
   /** Visual-only whole blocks that lost their support: see fallingBlocks.ts. */
@@ -1550,6 +1555,7 @@ export class Game {
       }
     }
     for (const state of states) {
+      const priorHp = this.jeeps.get(state.id)?.state.hp;
       let jeep = this.jeeps.get(state.id);
       if (!jeep) {
         const mesh = new THREE.Group();
@@ -1697,6 +1703,9 @@ export class Game {
         jeep = { state, mesh, seats, wheels, turret, mgMount, charred: false }; this.jeeps.set(state.id, jeep);
       }
       jeep.state = state;
+      // Splash and bot fire never send `jeepDamaged` (the server keeps those
+      // unattributed), so the crew's own HP drop is the hull-hit signal.
+      this.noteCrewHullDrop(state.id, priorHp, state);
       jeep.seats.driver.visible = showSeatFigure(state.driverId, localId, state.wreck);
       jeep.seats.passenger.visible = showSeatFigure(state.passengerId, localId, state.wreck);
       if (state.wreck) {
@@ -3919,9 +3928,31 @@ export class Game {
       this.world.damageVoxel(x, y, z, VOXEL_SHOT_DAMAGE);
     }
 
-    const tracerDist = best ? best.distance : maxDist;
+    // A round that strikes nothing falls short onto the ground under the end
+    // of its range and chips the tile it lands on, rather than ending in
+    // mid-air with a spark hanging there.
+    let tracerDir = rayDir;
+    let tracerDist = best ? best.distance : maxDist;
+    let sparkAtEnd = !!best || !!terrainHit;
+    if (!best && !terrainHit) {
+      const drop = droppedShotImpact(origin, direction, spec.maxRange,
+        (dropOrigin, dropDirection, max) => this.world.raycast(
+          new THREE.Vector3(dropOrigin.x, dropOrigin.y, dropOrigin.z),
+          new THREE.Vector3(dropDirection.x, dropDirection.y, dropDirection.z),
+          max,
+        ));
+      if (drop) {
+        tracerDir = new THREE.Vector3(drop.direction.x, drop.direction.y, drop.direction.z);
+        tracerDist = drop.distance;
+        sparkAtEnd = true;
+        this.world.damageVoxel(drop.voxel.x, drop.voxel.y, drop.voxel.z, VOXEL_SHOT_DAMAGE);
+      } else {
+        tracerDist = Math.min(spec.maxRange, 60);
+        sparkAtEnd = false;
+      }
+    }
     this.createMuzzleFlash(muzzle, rayDir);
-    this.createBulletTracer(muzzle, rayDir, tracerDist, 300);
+    this.createBulletTracer(muzzle, tracerDir, tracerDist, 300, sparkAtEnd);
     if (!best) return;
     const impact = muzzle.clone().add(rayDir.clone().multiplyScalar(best.distance));
     this.createImpactSparks(impact);
@@ -4384,6 +4415,9 @@ export class Game {
     if (!(taken > 0)) return;
     // Vehicles keep whole HP, so a fractional hit is rounded once here.
     jeep.hp = Math.max(0, jeep.hp - Math.max(1, Math.round(taken)));
+    // Every source that gets through the armour leaves a mark on the hull: a
+    // frag burst beside a tank still has to look like it did something.
+    this.burstHullSparks(jeep.id, jeep.position);
     if (source === 'smallArms') {
       const { distance, pan } = this.soundsAt(jeep.position);
       this.sounds.jeepHullHit(distance, pan);
@@ -6749,6 +6783,9 @@ export class Game {
       if (!msg.position) return;
       const { distance, pan } = this.soundsAt(msg.position);
       this.sounds.jeepHullHit(distance, pan);
+      // A round ringing off the hull has to read on screen as well as in the
+      // crew's HP line: a burst at the armour is where the eye is looking.
+      this.burstHullSparks(msg.jeepId, msg.position);
       // The shooter still gets the body-style hit marker, but through this
       // dedicated vehicle event rather than a fake player hit.
       if (msg.shooterId === this.localPlayerId) {
@@ -7533,7 +7570,32 @@ export class Game {
     // A shell's flight is drawn from where the server spawned it; only the
     // flash moves to the barrel.
     const tracerStart = weaponType === 'cannon' || weaponType === 'mortar' ? o : muzzlePos;
-    this.createBulletTracer(tracerStart, d, maxDist, speed);
+    if (weaponType === 'mgNest') {
+      // A belt round that strikes nothing falls short onto the ground: the
+      // tracer ends where it lands and bursts there, never in mid-air. The
+      // server chips the same tile, so both hosts agree on the landing.
+      const range = EMPLACEMENTS.mgNest.maxRange;
+      const drop = droppedShotImpact(origin, direction, range,
+        (dropOrigin, dropDirection, max) => this.world.raycast(
+          new THREE.Vector3(dropOrigin.x, dropOrigin.y, dropOrigin.z),
+          new THREE.Vector3(dropDirection.x, dropDirection.y, dropDirection.z),
+          max,
+        ));
+      if (drop) {
+        this.createBulletTracer(
+          tracerStart,
+          new THREE.Vector3(drop.direction.x, drop.direction.y, drop.direction.z),
+          drop.distance,
+          speed,
+        );
+      } else {
+        // Fired over the void with no ground under its range: fade out with no
+        // impact burst rather than sparking in empty air.
+        this.createBulletTracer(tracerStart, d, Math.min(range, 60), speed, false);
+      }
+    } else {
+      this.createBulletTracer(tracerStart, d, maxDist, speed);
+    }
     // A belt-fed nest throws brass too, but its receiver is inside the model.
     if (weaponType !== 'mgNest') this.createBulletShell(receiverPos, d, true);
     if (weaponType === 'smg') {
@@ -9629,6 +9691,29 @@ export class Game {
     requestAnimationFrame(fadeOut);
   }
 
+  /** Burst at a vehicle's hull and remember when, so the same hit cannot burst
+   *  twice: an attributed `jeepDamaged` arrives just before the snapshot whose
+   *  lower HP the crew also reacts to. */
+  private burstHullSparks(vehicleId: string, position: Position): void {
+    this.hullBurstGuards.set(vehicleId, Date.now());
+    this.createImpactSparks(new THREE.Vector3(position.x, position.y + 1.2, position.z));
+  }
+
+  /** Crew hull feedback from the vehicle snapshot alone. Online, a cannon or
+   *  mortar burst and enemy bot fire take HP without a `jeepDamaged` event, so
+   *  the drop in the snapshot the crew already receives is the only cue. A
+   *  jeep already reads correctly through the attributed path and its blast
+   *  effects, so this reacts for the seated tank only. */
+  private noteCrewHullDrop(vehicleId: string, priorHp: number | undefined, state: JeepSnapshot): void {
+    if (this.gameMode !== 'online' || state.kind !== 'tank') return;
+    if (vehicleId !== this.drivingJeepId && vehicleId !== this.ridingJeepId) return;
+    // A first snapshot (just boarded) has no baseline, and a wreck has its own
+    // explosion and smoke.
+    if (priorHp === undefined || !(priorHp > 0) || state.hp >= priorHp || state.wreck) return;
+    if (Date.now() - (this.hullBurstGuards.get(vehicleId) ?? 0) < 250) return;
+    this.burstHullSparks(vehicleId, state.position);
+  }
+
   /** Mark where a round landed: a bright flash, a ring on the surface and a few
    *  debris chips. Big enough to read a spraying nest at range. */
   private createImpactSparks(position: THREE.Vector3, normal?: THREE.Vector3): void {
@@ -9800,7 +9885,7 @@ export class Game {
     this.muzzleFlashPool.trimSparks(this.muzzleFlashes);
   }
 
-  private createBulletTracer(origin: THREE.Vector3, direction: THREE.Vector3, maxDistance: number = 350, speed: number = 280): void {
+  private createBulletTracer(origin: THREE.Vector3, direction: THREE.Vector3, maxDistance: number = 350, speed: number = 280, sparkAtEnd = true): void {
     // High-visibility luminous tracer projectile: a bar aimed down the shot.
     // The bar's long axis is +Z, the axis `lookAt` used to point at the target.
     const quaternion = new THREE.Quaternion().setFromUnitVectors(EFFECT_FORWARD, direction.clone().normalize());
@@ -9821,6 +9906,7 @@ export class Game {
       maxLife,
       hasWhizzed: false,
       hasImpacted: false,
+      sparkAtEnd,
       targetDistance: maxDistance,
       startPos: origin.clone()
     }, MAX_LIVE_TRACERS);
@@ -10066,9 +10152,10 @@ export class Game {
     // a chase camera outside it; the passenger sits in the cockpit.
     // A tank crew sits inside the hull, so it must not fill the gunner's view
     // either: the driver's sight is in the turret and the MG's in the cupola.
-    const rideHull = seatedPassenger
-      ? seatedPassenger.mesh
-      : (seatedJeep && seatedJeep.state.kind === 'tank' ? seatedJeep.mesh : null);
+    // A tank driver's sight sits above the turret, so the hull and the cannon
+    // stay in view: the gun being aimed is the gun on screen. Only a passenger
+    // hides the ridden hull, as the cupola and cockpit cameras sit inside it.
+    const rideHull = seatedPassenger ? seatedPassenger.mesh : null;
     for (const { state, mesh, wheels, turret, mgMount } of this.jeeps.values()) {
       mesh.position.lerp(new THREE.Vector3(state.position.x, state.position.y, state.position.z), Math.min(dt * 14, 1));
       const delta = Math.atan2(Math.sin(state.yaw - mesh.rotation.y), Math.cos(state.yaw - mesh.rotation.y));
@@ -10261,7 +10348,7 @@ export class Game {
       }
 
       if (tracer.life >= tracer.maxLife) {
-        if (tracer.targetDistance && tracer.targetDistance < 340 && !tracer.hasImpacted) {
+        if (tracer.sparkAtEnd !== false && tracer.targetDistance && tracer.targetDistance < 340 && !tracer.hasImpacted) {
           tracer.hasImpacted = true;
           this.createImpactSparks(tracer.position);
         }

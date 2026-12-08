@@ -9,7 +9,7 @@ const { ServerGame } = require('../dist/tests/serverGame.cjs');
 const { ServerBot } = require('../dist/tests/serverBot.cjs');
 const {
   emplacementSpec, EMPLACEMENT_SHELL_GRAVITY, CANNON_BLAST_RADIUS, CANNON_BLAST_DAMAGE,
-  MORTAR_BLAST_RADIUS, MANNED_EMPLACEMENTS, EMPLACEMENT_MG_SPREAD, EMPLACEMENT_MG_SPREAD_MAX,
+  MORTAR_BLAST_RADIUS, MANNED_EMPLACEMENTS, EMPLACEMENTS, EMPLACEMENT_MG_SPREAD, EMPLACEMENT_MG_SPREAD_MAX,
   EMPLACEMENT_ROUND_DAMAGE, emplacementMgSpread, emplacedShotDirection,
   WEAPONS, vehicleSpec, VOXEL_STONE, VOXEL_SHOT_DAMAGE, VOXEL_MAX_DURABILITY,
 } = require('../dist/tests/sharedTypes.cjs');
@@ -414,7 +414,7 @@ test('a held MG nest trigger fans its rounds instead of drilling one line', () =
 
 test('the nest cone opens with the distance the burst has to cover', () => {
   assert.equal(emplacementMgSpread(0), EMPLACEMENT_MG_SPREAD, 'at the muzzle the gun is tight');
-  assert.equal(emplacementMgSpread(110), EMPLACEMENT_MG_SPREAD_MAX, 'at the band edge it is widest');
+  assert.equal(emplacementMgSpread(emplacementSpec('mgNest').maxRange), EMPLACEMENT_MG_SPREAD_MAX, 'at the band edge it is widest');
   assert.ok(emplacementMgSpread(500) === EMPLACEMENT_MG_SPREAD_MAX, 'past the band it stays clamped');
   assert.ok(emplacementMgSpread(80) > emplacementMgSpread(20), 'and grows on the way out');
 
@@ -484,9 +484,9 @@ test('the nest cone opens with the distance the burst has to cover', () => {
   };
 
   const near = burstAngle(8);
-  const far = burstAngle(88);
+  const far = burstAngle(110);
   assert.ok(near < EMPLACEMENT_MG_SPREAD * 1.5, `an 8m burst stays tight (${near.toFixed(4)} rad)`);
-  assert.ok(far > near * 1.4, `an 88m burst opens up (${near.toFixed(4)} -> ${far.toFixed(4)} rad)`);
+  assert.ok(far > near * 1.4, `a 110m burst opens up (${near.toFixed(4)} -> ${far.toFixed(4)} rad)`);
   assert.ok(far < EMPLACEMENT_MG_SPREAD_MAX * 1.5, 'but never leaves the widest cone');
 });
 
@@ -735,6 +735,30 @@ test('an MG nest chips the terrain it hits', () => {
     gunner.frames.some((f) => f.type === 'voxelChanged' && f.change.x === holes[0].x && f.change.y === holes[0].y && f.change.z === holes[0].z),
     'clients are told the block broke',
   );
+});
+
+test('an MG nest round that strikes nothing falls onto the ground', () => {
+  const game = new ServerGame();
+  const { gun, gunner } = manGun(game, 'mgNest');
+  // Aim up: the straight line clears every hill inside the band, which is the
+  // case that used to end in mid-air with nothing chipped.
+  game.players.get(gunner.id).rotation.pitch = 0.5;
+  const yaw = gun.yaw;
+  gunner.frames.length = 0;
+  game.handleMessage(gunner.id, { type: 'fireEmplacement' });
+
+  const chip = gunner.frames.find((f) => f.type === 'voxelChanged');
+  assert.ok(chip, 'the round still lands and chips a block');
+  // It comes down under the end of the aimed line: near full range along the
+  // lane, and inside the bullet's cone sideways.
+  const dx = chip.change.x - gun.position.x;
+  const dz = chip.change.z - gun.position.z;
+  const forward = { x: -Math.sin(yaw), z: -Math.cos(yaw) };
+  const along = dx * forward.x + dz * forward.z;
+  const lateral = Math.abs(dx * forward.z - dz * forward.x);
+  assert.ok(along > EMPLACEMENTS.mgNest.maxRange * 0.7 && along <= EMPLACEMENTS.mgNest.maxRange + 1,
+    `it lands near the end of its range (${along.toFixed(1)}m)`);
+  assert.ok(lateral < 8, `inside the cone (${lateral.toFixed(1)}m sideways)`);
 });
 
 test('an MG nest tells clients about chip damage before the block breaks', () => {

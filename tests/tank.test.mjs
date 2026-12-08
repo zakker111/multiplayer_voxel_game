@@ -665,6 +665,117 @@ test('the tank driver aims with the mouse even though the seat also drives', () 
   }
 });
 
+/** A full-HP tank snapshot with the local player in its driver's seat. */
+function crewedTankSnapshot(overrides = {}) {
+  return {
+    id: 'tank_1', kind: 'tank', team: 'blue',
+    position: { x: 4, y: 8.5, z: -6 }, yaw: 0, speed: 0, hp: TANK_MAX_HP,
+    driverId: 'me', passengerId: null, wreck: false, idleSince: null,
+    ...overrides,
+  };
+}
+
+/** The client object `applyJeeps` needs, with the hull burst captured instead of
+ *  drawn. The seated tank is already in the jeep map, so no mesh is built. */
+function crewedTankGame() {
+  const game = Object.create(Game.prototype);
+  const state = crewedTankSnapshot();
+  const sparks = [];
+  Object.assign(game, {
+    gameMode: 'online',
+    localPlayerId: 'me',
+    drivingJeepId: 'tank_1',
+    ridingJeepId: null,
+    jeeps: new Map([['tank_1', {
+      state,
+      mesh: { position: { copy() {}, set() {} }, rotation: {}, visible: true, traverse() {} },
+      seats: { driver: { visible: true }, passenger: { visible: true } },
+      wheels: [], turret: undefined, mgMount: undefined, charred: false,
+    }]]),
+    scene: { add() {}, remove() {} },
+    player: { clearKeys() {} },
+    weaponContainer: { visible: true },
+    isLeftDown: false, isRightDown: false,
+    hullBurstGuards: new Map(),
+  });
+  game.createImpactSparks = (position) => sparks.push(position);
+  return { game, sparks };
+}
+
+test('a crewed tank reads unattributed hull damage from the vehicle snapshot', () => {
+  const { game, sparks } = crewedTankGame();
+  const hurt = TANK_MAX_HP - TANK_DIRECT_CANNON_DAMAGE;
+
+  game.applyJeeps([crewedTankSnapshot({ hp: hurt })]);
+  assert.equal(sparks.length, 1, 'the HP drop in the snapshot bursts at the hull');
+  const burst = sparks[0];
+  assert.equal(burst.x, 4, 'the burst sits at the tank');
+  assert.equal(burst.z, -6);
+  assert.ok(Math.abs(burst.y - 9.7) < 1e-6, 'and at hull height, not at the tracks');
+  assert.equal(game.jeeps.get('tank_1').state.hp, hurt, 'the bar reads the lowered HP');
+
+  // The same snapshot again is not new damage.
+  game.applyJeeps([crewedTankSnapshot({ hp: hurt })]);
+  assert.equal(sparks.length, 1, 'an unchanged snapshot does not burst again');
+
+  // A later splash hit (past the duplicate guard) reads as a second hit.
+  game.hullBurstGuards.clear();
+  game.applyJeeps([crewedTankSnapshot({ hp: hurt - TANK_DIRECT_MORTAR_DAMAGE })]);
+  assert.equal(sparks.length, 2, 'mortar splash after a cannon hit bursts again');
+});
+
+test('the gunner also reads hull damage from the vehicle snapshot', () => {
+  const { game, sparks } = crewedTankGame();
+  game.drivingJeepId = null;
+  game.ridingJeepId = 'tank_1';
+  game.jeeps.get('tank_1').state = crewedTankSnapshot({ driverId: 'bot', passengerId: 'me' });
+  game.applyJeeps([crewedTankSnapshot({ driverId: 'bot', passengerId: 'me', hp: TANK_MAX_HP - 300 })]);
+  assert.equal(sparks.length, 1, 'the passenger seat gets the same hull read');
+});
+
+test('an attributed hull hit and the snapshot drop burst exactly once', () => {
+  const { game, sparks } = crewedTankGame();
+  // What the jeepDamaged handler does for an attributed round.
+  game.burstHullSparks('tank_1', crewedTankSnapshot().position);
+  // The snapshot for the same hit arrives right behind it.
+  game.applyJeeps([crewedTankSnapshot({ hp: TANK_MAX_HP - TANK_DIRECT_CANNON_DAMAGE })]);
+  assert.equal(sparks.length, 1, 'the same hit does not burst twice');
+
+  const gameSrc = readFileSync(new URL('../src/game/game.ts', import.meta.url), 'utf8');
+  const hitHandler = gameSrc.slice(gameSrc.indexOf("onMessage('jeepDamaged'"), gameSrc.indexOf("onMessage('vehicleShot'"));
+  assert.match(hitHandler, /burstHullSparks\(msg\.jeepId/, 'the hit event uses the guarded burst');
+  assert.match(gameSrc, /noteCrewHullDrop\(state\.id, priorHp, state\)/,
+    'the snapshot path checks the crew HP drop');
+});
+
+test('a hull hit past the armour shows sparks and a hull health bar', () => {
+  // Damage that gets through has to read on screen: the attributed hit event
+  // bursts at the armour, an offline shell/frag does the same, and the crew's
+  // HUD carries a bar next to the HP number so a 300-damage shell is obvious.
+  const game = readFileSync(new URL('../src/game/game.ts', import.meta.url), 'utf8');
+  const hitHandler = game.slice(game.indexOf("onMessage('jeepDamaged'"), game.indexOf("onMessage('vehicleShot'"));
+  assert.match(hitHandler, /burstHullSparks\(/, 'an attributed hull hit bursts sparks');
+  const localDamage = game.slice(game.indexOf('private damageLocalJeep('), game.indexOf('private damageLocalJeep(') + 1200);
+  assert.match(localDamage, /burstHullSparks\(/, 'every source that beats the armour marks the hull');
+  assert.doesNotMatch(localDamage, /if \(source === 'smallArms'\) \{[\s\S]{0,80}burstHullSparks/,
+    'a shell or frag is not limited to the small-arms feedback path');
+
+  const app = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
+  assert.match(app, /aria-label="Vehicle hull"/, 'the crew HUD has a hull bar');
+  assert.match(app, /gameState\.jeepHp \/ maxHp/, 'filled from the vehicle HP');
+  assert.match(app, /TANK_MAX_HP : JEEP_MAX_HP/, 'with the right maximum for the vehicle');
+});
+
+test('the tank driver sees the hull and cannon they are aiming', () => {
+  // The driver's sight sits at the turret, and the whole vehicle used to be
+  // hidden for that seat, so the cannon being aimed was invisible.
+  const src = readFileSync(new URL('../src/game/game.ts', import.meta.url), 'utf8');
+  assert.match(src, /const rideHull = seatedPassenger \? seatedPassenger\.mesh : null;/,
+    'only a passenger hides the hull it sits inside');
+  assert.doesNotMatch(src, /seatedJeep\.state\.kind === 'tank' \? seatedJeep\.mesh/,
+    'the tank driver keeps the vehicle in view');
+});
+
 test('a positive cannon pitch lifts the barrel instead of dipping it', () => {
   // The barrel points down local -Z, so its X rotation must be the pitch itself.
   // It used to be negated, which dipped the gun while the camera aimed up.

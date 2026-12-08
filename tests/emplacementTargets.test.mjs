@@ -540,7 +540,8 @@ test('a bot that breaks off and re-engages the same nest gets a fresh standoff w
   // "already waited 6s" and walked straight at the muzzle; a fresh window has
   // it walk to the standoff ring and hold.
   bot.transition('ADVANCE', ctx.serverTime, 1);
-  bot.position = { x: nestPos.x - 120, y: GROUND_LEVEL, z: nestPos.z };
+  // Far outside the gun's reach: the standoff ring has moved out with it.
+  bot.position = { x: nestPos.x - (reach + 20), y: GROUND_LEVEL, z: nestPos.z };
   bot.transition('ENGAGE', ctx.serverTime, 4);
 
   // Five seconds, still inside the fresh 6s cap: no charge.
@@ -563,7 +564,7 @@ test('a bot that switches target and back to the same nest also restarts the clo
   ctx.serverTime += 0.05;
   bot.doEngage(player, 55, ctx, ctx.serverTime);
   // Back on the nest, sighted from far out again.
-  bot.position = { x: nestPos.x - 120, y: GROUND_LEVEL, z: nestPos.z };
+  bot.position = { x: nestPos.x - (reach + 20), y: GROUND_LEVEL, z: nestPos.z };
 
   const again = driveEngage(bot, ctx, target, nestPos, 100);
   assert.ok(again.closest >= reach + 10,

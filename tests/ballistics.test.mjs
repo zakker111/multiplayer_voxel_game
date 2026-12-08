@@ -7,11 +7,41 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const {
   ballisticVelocity, ballisticRange, shellArc, blastBuildHits, blastDistance, blastFalloff, mortarImpactPoint,
+  droppedShotImpact,
   MORTAR_SHELL_SPEED, CANNON_SHELL_SPEED, MORTAR_DISPERSION,
 } = require('../dist/tests/ballistics.cjs');
 const { CANNON_BLAST_RADIUS, CANNON_BLAST_DAMAGE } = require('../dist/tests/sharedTypes.cjs');
 
 const GRAVITY = 18; // EMPLACEMENT_SHELL_GRAVITY
+
+test('an MG nest round that hits nothing lands on the ground below', () => {
+  // A flat shot over open ground: the horizontal ray finds no wall, so the
+  // round drops from the end of its range onto the floor under it.
+  const origin = { x: 0, y: 10, z: 0 };
+  const direction = { x: 1, y: 0, z: 0 };
+  const range = 130;
+  const raycast = (o, d, max) => {
+    if (d.y < -0.5) {
+      const distance = o.y - 0.5;
+      return distance <= max ? { distance, voxelPos: { x: Math.floor(o.x), y: 0, z: Math.floor(o.z) } } : null;
+    }
+    return null;
+  };
+  const drop = droppedShotImpact(origin, direction, range, raycast);
+  assert.ok(drop, 'a miss still comes down somewhere');
+  assert.equal(drop.point.x, range, 'it falls at the end of the range');
+  assert.equal(drop.point.y, 0.5, 'on the ground, not in the air');
+  assert.ok(drop.direction.y < 0, 'the tracer is aimed down at the landing');
+  assert.equal(drop.voxel.y, 0, 'and names the tile it chips');
+  assert.ok(drop.distance > range, 'the flight is the diagonal to the ground');
+
+  // A round that does strike something keeps that hit, not a dropped one.
+  const wall = droppedShotImpact(origin, direction, range, (o, d, max) => (
+    d.y < -0.5 ? null : (max >= 40 ? { distance: 40, voxelPos: { x: 40, y: 5, z: 0 } } : null)
+  ));
+  assert.equal(wall.distance, 40);
+  assert.deepEqual(wall.voxel, { x: 40, y: 5, z: 0 });
+});
 
 test('a mortar solution lands on the point it was aimed at', () => {
   const origin = { x: 0, y: 10, z: 0 };

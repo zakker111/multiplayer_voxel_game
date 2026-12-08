@@ -129,17 +129,24 @@ test('jeep construction, authority, terrain, exits, damage and lifecycle', () =>
     game.handleMessage(id, { type: 'driveJeep', throttle: 1, steering: 0, brake: false });
     game.update(0.05);
   }
-  assert.ok(jeep.position.z < jeepBeforeTrench.z + 4, 'jeep stops before the trench');
-  const blocker = { ...jeep, id: 'blocker', position: { ...jeep.position, x: jeep.position.x + 4 }, driverId: null };
+  // Edges no longer stop a vehicle: it drops into the trench (any depth) and
+  // cannot climb back out, since a climb is capped at one voxel.
+  assert.ok(jeep.position.z > jeepBeforeTrench.z + 0.5 || jeep.position.y < jeepBeforeTrench.y - 0.5,
+    `jeep leaves the lip (z ${jeep.position.z.toFixed(1)} from ${jeepBeforeTrench.z.toFixed(1)}, y ${jeep.position.y.toFixed(1)} from ${jeepBeforeTrench.y.toFixed(1)})`);
+  // Put the hull back where it started for the collision checks: the drop test
+  // above moved it and these assert on a fixed geometry. Facing +z so the x
+  // offset below is a true lateral gap.
+  jeep.position = { ...jeepBeforeTrench };
+  const blocker = { ...jeep, id: 'blocker', yaw: 0, position: { ...jeep.position, x: jeep.position.x + 4 }, driverId: null };
   game.jeeps.set(blocker.id, blocker);
   // The rectangle is 1.3m half-width, so a 3m lateral gap is genuinely passable.
-  assert.equal(game.jeepClear({ ...jeep.position, x: jeep.position.x + 1 }, jeep.yaw, VEHICLES.jeep, jeep.id, id), true, 'a passable lateral gap stays clear');
+  assert.equal(game.jeepClear({ ...jeep.position, x: jeep.position.x + 1 }, 0, VEHICLES.jeep, jeep.id, id), true, 'a passable lateral gap stays clear');
   blocker.position.x = jeep.position.x + 3;
-  assert.equal(game.jeepClear({ ...jeep.position, x: jeep.position.x + 1 }, jeep.yaw, VEHICLES.jeep, jeep.id, id), false, 'vehicle collision');
+  assert.equal(game.jeepClear({ ...jeep.position, x: jeep.position.x + 1 }, 0, VEHICLES.jeep, jeep.id, id), false, 'vehicle collision');
   // The same spot with a wider spec is blocked, so the footprint really comes
   // from the spec rather than a hardcoded jeep size.
   const wideSpec = { ...VEHICLES.jeep, halfWidth: 8, halfLength: 8 };
-  assert.equal(game.jeepClear({ ...jeep.position, x: jeep.position.x + 1 }, jeep.yaw, wideSpec, jeep.id, id), false, 'collision uses the spec footprint');
+  assert.equal(game.jeepClear({ ...jeep.position, x: jeep.position.x + 1 }, 0, wideSpec, jeep.id, id), false, 'collision uses the spec footprint');
   game.jeeps.delete(blocker.id);
   const savedExit = game.safeJeepExit.bind(game);
   game.safeJeepExit = () => null;
