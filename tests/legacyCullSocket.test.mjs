@@ -97,8 +97,11 @@ function partialOnlineGame(serverUrl) {
     redKills: 0,
     showMessage() {},
     applyJeeps() {},
+    applyEmplacements() {},
+    // Labels have no canvas here; the release calls must still be harmless.
+    nameTags: { remove() {} },
     createBotMesh() { return { group: mesh() }; },
-    createNameTag() { return { position: { y: 0 } }; },
+    createNameTag() { return { anchor: { position: { y: 0 } }, cell: 0 }; },
   });
   return game;
 }

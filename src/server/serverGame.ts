@@ -3131,9 +3131,11 @@ export class ServerGame {
       this.dismantles.clear();
       this.emplacementWreckUntil.clear();
       this.emplacementFireAt.clear();
-      this.shells.clear();
       this.broadcastEmplacements();
     }
+    // Shells outlive emplacements: a tank round fired at the whistle would
+    // otherwise land in the next round's fresh map. Nothing stays in flight.
+    this.shells.clear();
     this.jeeps.clear();
     this.broadcastJeeps();
     this.workshopStock = { red: WORKSHOP_START_STOCK, blue: WORKSHOP_START_STOCK };

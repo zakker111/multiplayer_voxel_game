@@ -1626,11 +1626,10 @@ function App() {
               </button>
             </div>
 
-            {/* Server status and the live inventory belong to this column, not
-                to their own absolute corners: at top-14 and top-16 they sat on
-                top of each other in an online match, and the inventory card
-                clipped the gear dropdown on short screens. Flowing them under
-                the buttons keeps the whole corner collision-free at any size. */}
+            {/* Server status belongs to this column, not to its own absolute
+                corner: at top-14 it sat on top of the buttons in an online
+                match. Flowing it under them keeps the corner collision-free at
+                any size. */}
             {gameMode === 'online' && (
               <div className="flex items-center gap-2.5 rounded-xl border border-purple-500/50 bg-gray-900/90 px-3 py-1.5 text-xs text-white shadow-xl backdrop-blur-md [@media(max-width:639px)]:hidden">
                 <span className={`h-2 w-2 rounded-full ${gameState.isNetworkConnected ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'}`}></span>
@@ -1647,11 +1646,6 @@ function App() {
                 </span>
               </div>
             )}
-            <div className="hidden rounded-xl border border-gray-700 bg-gray-900/80 px-3 py-1 text-right backdrop-blur-md sm:block">
-              <div className="text-[10px] uppercase tracking-wider text-gray-400">Inventory</div>
-              <div className="text-base font-bold text-white">📦 {gameState.inventory}</div>
-            </div>
-
             {settingsOpen && (
               <div
                 className="w-80 max-h-[75vh] overflow-y-auto rounded-2xl border border-gray-700 bg-gray-950/95 backdrop-blur-md shadow-2xl p-4 text-gray-200"
@@ -2221,6 +2215,14 @@ function App() {
                   be two absolute cards (bottom-8 and bottom-32); once the
                   weapon list grew, the ammo card landed inside its box. */}
               <div className="absolute bottom-8 right-8 z-10 flex flex-col items-end gap-2 [@media(max-width:639px)]:hidden">
+                {/* Blocks collected: the same count that used to sit under the
+                    top-right buttons, now on the bottom rung of the corner. It
+                    is the first card in this column, so it stacks above ammo
+                    and the weapon list instead of covering them. */}
+                <div className="rounded-xl border border-gray-700 bg-gray-900/80 px-4 py-2 text-right backdrop-blur-sm">
+                  <div className="text-[10px] uppercase tracking-wider text-gray-400">Inventory</div>
+                  <div className="text-base font-bold text-white">📦 {gameState.inventory}</div>
+                </div>
                 {(gameState.equipment === 'rifle' || gameState.equipment === 'smg') && (
                   <div className="bg-gray-900/80 backdrop-blur-sm rounded-xl px-4 py-2 border-2 border-gray-700">
                     <div className="text-gray-400 text-[10px] uppercase tracking-wider">Ammo</div>

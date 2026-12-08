@@ -766,22 +766,41 @@ test('a hull hit past the armour shows sparks and a hull health bar', () => {
   assert.match(app, /TANK_MAX_HP : JEEP_MAX_HP/, 'with the right maximum for the vehicle');
 });
 
-test('the tank driver sees the hull and cannon they are aiming', () => {
-  // The driver's sight sits at the turret, and the whole vehicle used to be
-  // hidden for that seat, so the cannon being aimed was invisible.
+test('a tank crew keeps the tank and its guns in view', () => {
+  // Both tank seats look over the turret, so neither may hide the hull: the
+  // driver aims the cannon and the gunner the cupola MG, and the gun on the
+  // crosshair is the gun on screen. Only a jeep passenger hides the tub it sits
+  // inside.
   const src = readFileSync(new URL('../src/game/game.ts', import.meta.url), 'utf8');
-  assert.match(src, /const rideHull = seatedPassenger \? seatedPassenger\.mesh : null;/,
-    'only a passenger hides the hull it sits inside');
+  assert.match(src, /const rideHull = seatedPassenger && seatedPassenger\.state\.kind !== 'tank' \? seatedPassenger\.mesh : null;/,
+    'only a jeep passenger hides the hull it sits inside');
   assert.doesNotMatch(src, /seatedJeep\.state\.kind === 'tank' \? seatedJeep\.mesh/,
     'the tank driver keeps the vehicle in view');
+  // Both eyes ride the turret. The old cupola eye sat inside the MG post and
+  // the driver's sat on the turret roof, clipping the turret into the view.
+  assert.match(src, /tankSeatEye\(mesh, aim\.yaw, 0, 1\.55, 1\.2\)/, 'the cannon sight sits above the turret roof');
+  assert.match(src, /tankSeatEye\(mesh, aim\.yaw, 0\.72, 2\.0, 1\.7\)/, 'the MG sight sits behind and above the cupola');
+  assert.doesNotMatch(src, /0\.72, 2\.9, 0\.2/, 'no seat camera sits inside the MG post');
+});
+
+test('tank crew stand in their hatches instead of inside the vehicle', () => {
+  const src = readFileSync(new URL('../src/game/game.ts', import.meta.url), 'utf8');
+  assert.match(src, /driver: seatFigure\(-0\.55, 0\.65, 0\.95\), passenger: seatFigure\(0\.72, 0\.95, 0\.95\)/,
+    'both crew figures stand above the turret roof');
+  assert.doesNotMatch(src, /mgBox\(0\.36, 0\.2, 0\.3/, 'no ammo can sits in either sight line');
+  assert.doesNotMatch(src, /gunBox\(0\.55, 0\.4, 0\.5/, 'no mantlet box blocks the cannon sight');
+  assert.match(src, /const seatedHere = state\.driverId === localId \|\| state\.passengerId === localId;/,
+    'a tank seat hides both crew figures from the camera');
+  assert.doesNotMatch(src, /seatFigure\(0\.72, -0\.15, 0\.95\)/, 'the gunner figure is not buried in the hull');
 });
 
 test('a positive cannon pitch lifts the barrel instead of dipping it', () => {
   // The barrel points down local -Z, so its X rotation must be the pitch itself.
   // It used to be negated, which dipped the gun while the camera aimed up.
   const src = readFileSync(new URL('../src/game/game.ts', import.meta.url), 'utf8');
-  assert.match(src, /turret\.rotation\.x = state\.turretPitch \?\? 0;/, 'the turret applies pitch directly');
-  assert.doesNotMatch(src, /turret\.rotation\.x = -\(state\.turretPitch/, 'the barrel is not inverted');
+  assert.match(src, /gun\.rotation\.x = state\.turretPitch \?\? 0;/, 'the gun applies pitch directly');
+  assert.doesNotMatch(src, /gun\.rotation\.x = -\(state\.turretPitch/, 'the barrel is not inverted');
+  assert.doesNotMatch(src, /turret\.rotation\.x = state\.turretPitch/, 'the turret box stays level while the gun elevates');
   assert.match(src, /mgMount\.rotation\.x = state\.mgPitch \?\? 0;/, 'the cupola MG applies pitch directly');
   assert.doesNotMatch(src, /mgMount\.rotation\.x = -\(state\.mgPitch/, 'and is not inverted either');
 });

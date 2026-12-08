@@ -846,6 +846,7 @@ export class Game {
     wheels: THREE.Object3D[];
     /** Tank-only pivots: cannon turret and cupola MG, aimed from snapshots. */
     turret?: THREE.Object3D;
+    gun?: THREE.Object3D;
     mgMount?: THREE.Object3D;
     charred: boolean;
   }>();
@@ -1212,7 +1213,8 @@ export class Game {
    *  frame (RESPAWN_SECONDS). Offline play keeps the shared 4 s default. */
   private respawnSeconds = DEFAULT_RESPAWN_SECONDS;
   remotePlayers: Map<string, {
-    mesh: THREE.Group; state: PlayerState; targetPosition: THREE.Vector3; targetRotation: THREE.Euler;
+    mesh: THREE.Group; /** The body's atlas label; its cell is released when the body is deleted. */
+    nameTag: NameTagHandle; state: PlayerState; targetPosition: THREE.Vector3; targetRotation: THREE.Euler;
     lastShootingTime: number; flagMesh?: THREE.Group; damageFlashTimer: number;
     /** Viewer distance when it last streamed; null until it joins the stream.
      *  An old server's cull check reads this. */
@@ -1423,7 +1425,7 @@ export class Game {
 
     // Create 3D player mesh for third-person rendering when in spectator mode
     const { group: pMesh } = this.createBotMesh(team);
-    const pTag = this.createNameTag(team, 'YOU');
+    const pTag = this.createNameTag(team, 'YOU').anchor;
     pTag.position.y = 2.6;
     pMesh.add(pTag);
     this.localPlayerMesh = pMesh;
@@ -1608,6 +1610,7 @@ export class Game {
         };
         let wheels: THREE.Object3D[] = [];
         let turret: THREE.Object3D | undefined;
+        let gun: THREE.Object3D | undefined;
         let mgMount: THREE.Object3D | undefined;
         if (state.kind === 'tank') {
           // Blocky hull, treads and a two-weapon turret, all from the same
@@ -1638,8 +1641,27 @@ export class Game {
             return part;
           };
           turretBox(2.4, 0.75, 2.6, 0, 0.38, 0, color);
-          turretBox(0.55, 0.4, 0.5, 0, 0.48, -1.35, 0x252930);
-          turretBox(0.38, 0.38, 3.2, 0, 0.48, -2.75, 0x3d434c);
+          // The cannon gets its own elevation group on the turret roof. It used
+          // to sit near the turret floor with the whole turret box tilting for
+          // pitch, so the crew view saw only the roof and the gun was hidden
+          // under it; on the roof the barrel is in frame from the sight.
+          gun = new THREE.Group();
+          gun.position.set(0, 0.9, -0.85);
+          turret.add(gun);
+          const gunBox = (w: number, h: number, d: number, x: number, y: number, z: number, paint: number) => {
+            const part = this.propPart(
+              `tank-gun-${w}x${h}x${d}`,
+              () => new THREE.BoxGeometry(w, h, d),
+              () => new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.8 }),
+              paint,
+            );
+            part.position.set(x, y, z);
+            gun!.add(part);
+          };
+          // A readable gunmetal rather than near-black: from the sight this
+          // barrel fills the lower centre of the frame, and the old shade read
+          // as a black wall against the terrain.
+          gunBox(0.38, 0.38, 3.2, 0, 0, -1.4, 0x66707d);
           mgMount = new THREE.Group();
           mgMount.position.set(0.72, 0.92, 0.15);
           turret.add(mgMount);
@@ -1655,7 +1677,6 @@ export class Game {
           };
           mgBox(0.22, 0.55, 0.22, 0, 0, 0, 0x252930);
           mgBox(0.16, 0.16, 1.25, 0, 0.18, -0.72, 0x3d434c);
-          mgBox(0.36, 0.2, 0.3, 0, 0.45, 0, 0x6b4a2f);
         } else {
           box(2, 0.65, 3.4, 0, 0.9, 0, color);
           box(1.8, 0.45, 1.15, 0, 1.42, -1, color);
@@ -1691,7 +1712,10 @@ export class Game {
         // Side by side inside the cockpit: behind the windshield (z = -0.35)
         // and in front of the rear deck (z = 0.65), not out on the hood.
         const seats = state.kind === 'tank'
-          ? { driver: seatFigure(-0.55, 0.25, 0.65), passenger: seatFigure(0.72, -0.15, 0.95) }
+          // Both crew stand in hatches above the turret roof. The old bases put
+          // the driver inside the turret box and the gunner inside the hull, so
+          // a crewed tank showed no crew at all.
+          ? { driver: seatFigure(-0.55, 0.65, 0.95), passenger: seatFigure(0.72, 0.95, 0.95) }
           : { driver: seatFigure(-0.45, 0.15), passenger: seatFigure(0.45, 0.15) };
         mesh.position.set(state.position.x, state.position.y, state.position.z);
         mesh.rotation.y = state.yaw;
@@ -1700,14 +1724,18 @@ export class Game {
         // the seat visibility rules the update loop already sets.
         mesh.userData.botMeshRoot = true;
         this.registerBotPartSource(mesh);
-        jeep = { state, mesh, seats, wheels, turret, mgMount, charred: false }; this.jeeps.set(state.id, jeep);
+        jeep = { state, mesh, seats, wheels, turret, gun, mgMount, charred: false }; this.jeeps.set(state.id, jeep);
       }
       jeep.state = state;
       // Splash and bot fire never send `jeepDamaged` (the server keeps those
       // unattributed), so the crew's own HP drop is the hull-hit signal.
       this.noteCrewHullDrop(state.id, priorHp, state);
-      jeep.seats.driver.visible = showSeatFigure(state.driverId, localId, state.wreck);
-      jeep.seats.passenger.visible = showSeatFigure(state.passengerId, localId, state.wreck);
+      // From inside the tank neither crew figure is drawn: the seats are
+      // shoulder to shoulder, so the other body's head would sit in your sight.
+      // A player outside still sees both figures in their hatches.
+      const seatedHere = state.driverId === localId || state.passengerId === localId;
+      jeep.seats.driver.visible = !seatedHere && showSeatFigure(state.driverId, localId, state.wreck);
+      jeep.seats.passenger.visible = !seatedHere && showSeatFigure(state.passengerId, localId, state.wreck);
       if (state.wreck) {
         this.syncWreckSmoke(`jeep:${state.id}`, state.position);
         if (!jeep.charred) { jeep.charred = true; this.charMesh(jeep.mesh); }
@@ -2017,6 +2045,20 @@ export class Game {
       yaw: state.yaw + Math.max(-half, Math.min(half, offset)),
       pitch: Math.max(weapon.minPitch, Math.min(weapon.maxPitch, viewPitch)),
     };
+  }
+
+  /** Where a tank crew's eye goes: the turret pivot on the hull, plus an offset
+   *  that turns with the turret (or the cupola mount), so the seated view rides
+   *  the gun it aims. Offsets are local to the turret, +Z being behind it. */
+  private tankSeatEye(mesh: THREE.Object3D, yaw: number, x: number, y: number, z: number): THREE.Vector3 {
+    const up = new THREE.Vector3(0, 1, 0);
+    const pivot = new THREE.Vector3(0, 2.05, 0.15).applyAxisAngle(up, mesh.rotation.y);
+    const eye = new THREE.Vector3(x, y, z).applyAxisAngle(up, yaw);
+    return new THREE.Vector3(
+      mesh.position.x + pivot.x + eye.x,
+      mesh.position.y + pivot.y + eye.y,
+      mesh.position.z + pivot.z + eye.z,
+    );
   }
 
   /** Clamp the player's look to the tank weapon's arc and write the result back
@@ -4346,6 +4388,47 @@ export class Game {
     this.debrisOrigin = null;
   }
 
+  /** A finished round and a brand-new server session both start on the map the
+   *  server booted with: the terrain goes back to pristine, loose and falling
+   *  blocks go, and no grenade or shell stays in the air. */
+  private resetWorldState(): void {
+    // Test harnesses build a Game with Object.create, so the world and its
+    // projectiles can be absent where the handlers still run (a socket test
+    // drives `init`); a real Game always has all of them.
+    if (!this.world) return;
+    this.world.resetTerrain();
+    this.voxelDebris.clear();
+    this.fallingBlocks.clear();
+    this.clearLocalGrenades();
+    this.clearServerShells();
+  }
+
+  /** A fresh session may follow a server restart, and then nothing the client
+   *  still holds from the old session exists on the server any more: its map
+   *  changes and bodies go with it. The server's own voxel changes are applied
+   *  later in the init handler, on top of this clean slate. */
+  private resetSessionState(): void {
+    this.resetWorldState();
+    for (const remote of this.remotePlayers.values()) {
+      this.scene.remove(remote.mesh);
+      // Bodies from the old session are gone for good, and so are their labels.
+      this.nameTags.remove(remote.nameTag);
+    }
+    this.remotePlayers.clear();
+  }
+
+  /** Drop every shell still in the air and its mesh (round restart or a new
+   *  session): the server clears its own shells, so a client that kept them
+   *  would fly last round's rounds across a fresh map. */
+  private clearServerShells(): void {
+    for (const shell of this.shells.values()) {
+      this.scene?.remove(shell.mesh);
+      shell.mesh.geometry.dispose();
+      (shell.mesh.material as THREE.Material).dispose();
+    }
+    this.shells.clear();
+  }
+
   /** Drop every live grenade and its mesh (round restart). */
   private clearLocalGrenades(): void {
     // Test harnesses build a Game without class field initializers; a round
@@ -5457,7 +5540,7 @@ export class Game {
     group.add(light);
 
     // Label sprite
-    const labelSprite = this.createNameTag(team, team === 'blue' ? 'BLUE FLAG' : 'RED FLAG');
+    const labelSprite = this.createNameTag(team, team === 'blue' ? 'BLUE FLAG' : 'RED FLAG').anchor;
     labelSprite.position.set(0, 4.6, 0);
     labelSprite.scale.set(2.4, 0.6, 1);
     group.add(labelSprite);
@@ -6079,10 +6162,11 @@ export class Game {
 
   /**
    * A one-line label anchored to `team`, drawn from the shared atlas. Returns
-   * the anchor only: callers keep setting `position` and `scale` on it exactly
-   * as they did on the sprite it replaces.
+   * its handle: the caller sets `position` and `scale` on `handle.anchor`
+   * exactly as it did on the sprite this replaces, and hands the handle back to
+   * `nameTags.remove` when the body it belongs to is gone for good.
    */
-  private createNameTag(team: Team, name: string): THREE.Object3D {
+  private createNameTag(team: Team, name: string): NameTagHandle {
     const anchor = new THREE.Object3D();
     const tag = this.nameTags.add(anchor, 2, 0.5, 64);
     const color = team === 'blue' ? '#4488ff' : '#ff4444';
@@ -6092,7 +6176,7 @@ export class Game {
       ctx.textAlign = 'center';
       ctx.fillText(name, 128, 40);
     });
-    return anchor;
+    return tag;
   }
 
   private createCaptureFireworks(pos: THREE.Vector3, team: Team): void {
@@ -6286,6 +6370,7 @@ export class Game {
         }
         return;
       }
+      this.resetSessionState();
       this.localPlayerId = msg.playerId;
       // A fresh session's roster replaces whatever the last server listed; it
       // is filled below from the init snapshot's full body list.
@@ -6369,6 +6454,10 @@ export class Game {
         this.renderWorkshops(this.workshops);
       }
       this.applyJeeps(Array.isArray(msg.jeeps) ? msg.jeeps : []);
+      // The init snapshot carries the server's builds too; without this a
+      // restarted server would leave last session's emplacements standing
+      // until an unrelated change happened to rebroadcast them.
+      this.applyEmplacements(Array.isArray(msg.emplacements) ? msg.emplacements : []);
       // Apply authoritative flag snapshot (late-joiner sync)
       if (msg.flags) {
         const applyFlagSnapshot = (team: 'blue' | 'red') => {
@@ -6519,13 +6608,17 @@ export class Game {
         const nextState = { ...remote.state, ...msg.state };
         // If team changed, rebuild mesh and nametag with the correct team colors!
         if (remote.state.team !== nextState.team) {
+          // A new team paints a new label: the old cell goes back to the atlas
+          // instead of being held by a tag nothing draws any more.
           this.scene.remove(remote.mesh);
+          this.nameTags.remove(remote.nameTag);
           const { group: mesh } = this.createBotMesh(nextState.team as Team);
           const nameTag = this.createNameTag(nextState.team as Team, this.remoteBodyName(nextState, msg.playerId));
-          nameTag.position.y = 2.6;
-          mesh.add(nameTag);
+          nameTag.anchor.position.y = 2.6;
+          mesh.add(nameTag.anchor);
           this.scene.add(mesh);
           remote.mesh = mesh;
+          remote.nameTag = nameTag;
         }
         remote.state = nextState;
         remote.mesh.visible = !remote.hiddenByInterest && !nextState.isDead
@@ -6703,9 +6796,7 @@ export class Game {
       // thousand, not the whole 640x640 map), and their chunks rebuild through
       // the normal per-frame budget. `update(true)` here would re-mesh every
       // chunk at once and stall the frame for seconds.
-      this.world.resetTerrain();
-      this.voxelDebris.clear();
-      this.fallingBlocks.clear();
+      this.resetWorldState();
     });
 
     // Handle voxel changes from server
@@ -7381,12 +7472,13 @@ export class Game {
     mesh.position.set(state.position.x, state.position.y, state.position.z);
 
     const nameTag = this.createNameTag(state.team as Team, this.remoteBodyName(state, id));
-    nameTag.position.y = 2.6;
-    mesh.add(nameTag);
+    nameTag.anchor.position.y = 2.6;
+    mesh.add(nameTag.anchor);
 
     this.scene.add(mesh);
     this.remotePlayers.set(id, {
       mesh,
+      nameTag,
       state,
       targetPosition: new THREE.Vector3(state.position.x, state.position.y, state.position.z),
       targetRotation: new THREE.Euler(0, state.rotation.yaw, 0, 'YXZ'),
@@ -7409,8 +7501,12 @@ export class Game {
     const remote = this.remotePlayers.get(id);
     if (remote) {
       const name = this.remoteBodyName(remote.state, id);
-      // A real leave drops the entry: there is no body left to stream back.
+      // A real leave drops the entry: there is no body left to stream back, so
+      // its label cell must go back to the atlas now. The atlas cannot do this
+      // on its own: an interest-culled body is out of the scene too, and comes
+      // back to the same label when it streams again.
       this.scene.remove(remote.mesh);
+      this.nameTags.remove(remote.nameTag);
       this.remotePlayers.delete(id);
       this.showMessage(`${name} left the game.`);
     }
@@ -10155,8 +10251,10 @@ export class Game {
     // A tank driver's sight sits above the turret, so the hull and the cannon
     // stay in view: the gun being aimed is the gun on screen. Only a passenger
     // hides the ridden hull, as the cupola and cockpit cameras sit inside it.
-    const rideHull = seatedPassenger ? seatedPassenger.mesh : null;
-    for (const { state, mesh, wheels, turret, mgMount } of this.jeeps.values()) {
+    // A tank gunner sits above the cupola with the hull in view, unlike a jeep
+    // passenger whose cockpit camera would be filled by the tub.
+    const rideHull = seatedPassenger && seatedPassenger.state.kind !== 'tank' ? seatedPassenger.mesh : null;
+    for (const { state, mesh, wheels, turret, gun, mgMount } of this.jeeps.values()) {
       mesh.position.lerp(new THREE.Vector3(state.position.x, state.position.y, state.position.z), Math.min(dt * 14, 1));
       const delta = Math.atan2(Math.sin(state.yaw - mesh.rotation.y), Math.cos(state.yaw - mesh.rotation.y));
       mesh.rotation.y += delta * Math.min(dt * 14, 1);
@@ -10170,9 +10268,12 @@ export class Game {
       // subtract the hull's target yaw to get the local turret angle.
       if (turret && state.turretYaw !== undefined) {
         turret.rotation.y = Math.atan2(Math.sin(state.turretYaw - state.yaw), Math.cos(state.turretYaw - state.yaw));
-        // The barrel points down local -Z, so a positive X rotation lifts it:
-        // aiming up must raise the barrel, not dip it.
-        turret.rotation.x = state.turretPitch ?? 0;
+      }
+      if (gun && state.turretPitch !== undefined) {
+        // Only the gun elevates; the turret box stays level so the crew, the
+        // cupola MG and the sights do not tip with the barrel. The barrel
+        // points down local -Z, so a positive X rotation lifts it.
+        gun.rotation.x = state.turretPitch ?? 0;
       }
       if (mgMount && state.mgYaw !== undefined) {
         mgMount.rotation.y = Math.atan2(Math.sin(state.mgYaw - state.yaw), Math.cos(state.mgYaw - state.yaw));
@@ -10707,8 +10808,11 @@ export class Game {
       const mesh = seatedJeep.mesh;
       const aim = this.tankSeatAim(seatedJeep.state, 'driver', this.player.yaw, this.player.pitch);
       if (aim) {
-        const turret = new THREE.Vector3(0, 2.85, 0.2).applyAxisAngle(new THREE.Vector3(0, 1, 0), mesh.rotation.y);
-        this.player.camera.position.set(mesh.position.x + turret.x, mesh.position.y + turret.y, mesh.position.z + turret.z);
+        // Sit above the turret roof and behind the barrel, riding the turret as
+        // it traverses. The old eye sat on the roof itself and stayed with the
+        // hull, so the turret filled the lower half of the view and the cannon
+        // could swing out from under the sight.
+        this.player.camera.position.copy(this.tankSeatEye(mesh, aim.yaw, 0, 1.55, 1.2));
         this.player.camera.rotation.set(aim.pitch, aim.yaw, 0, 'YXZ');
       }
     } else if (seatedJeep) {
@@ -10728,8 +10832,10 @@ export class Game {
       const mesh = seatedPassenger.mesh;
       const aim = this.tankSeatAim(seatedPassenger.state, 'passenger', this.player.yaw, this.player.pitch);
       if (aim) {
-        const cupola = new THREE.Vector3(0.72, 2.9, 0.2).applyAxisAngle(new THREE.Vector3(0, 1, 0), mesh.rotation.y);
-        this.player.camera.position.set(mesh.position.x + cupola.x, mesh.position.y + cupola.y, mesh.position.z + cupola.z);
+        // The MG gunner's eye sits behind and above the cupola, on the right
+        // side of the turret, and orbits with the mount so the MG is always in
+        // front of it. The old eye was inside the turret and MG post.
+        this.player.camera.position.copy(this.tankSeatEye(mesh, aim.yaw, 0.72, 2.0, 1.7));
         this.player.camera.rotation.set(aim.pitch, aim.yaw, 0, 'YXZ');
       }
     } else if (seatedPassenger && this.betaDev) {
