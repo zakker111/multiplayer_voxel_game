@@ -8,6 +8,7 @@ const {
   VEHICLES, WEAPONS, jeepRoundDamage, vehicleDamageTaken, vehicleBuildable,
   TANK_COST, TANK_MAX_HP, TANK_ENTER_REACH, TANK_CANNON_ROUNDS,
   TANK_MG_CLIPS, TANK_MG_CLIP_SIZE, TANK_DIRECT_CANNON_DAMAGE, TANK_DIRECT_MORTAR_DAMAGE,
+  GRENADE_BLAST_DAMAGE,
   JEEP_MAX_HP, JEEP_COST, WRECK_LIFETIME_SECONDS, WORKSHOP_CAPACITY,
 } = require('../dist/tests/sharedTypes.cjs');
 const { stepOfflineShells } = require('../dist/tests/localShells.cjs');
@@ -51,7 +52,8 @@ test('the tank spec has one fixed cannon load and three MG clips', () => {
   assert.equal(TANK_MG_CLIPS, 3);
   assert.equal(TANK_MG_CLIP_SIZE, 30);
   assert.equal(vehicleDamageTaken('tank', 'smallArms', 999), 0);
-  assert.equal(vehicleDamageTaken('tank', 'grenade', 999), 0);
+  assert.equal(vehicleDamageTaken('tank', 'grenade', 999), 999,
+    'a frag hurts the hull like the other explosives');
   assert.equal(vehicleDamageTaken('tank', 'mortar', 90), 90);
   assert.equal(vehicleDamageTaken('tank', 'cannon', 300), 300);
   assert.equal(vehicleDamageTaken('jeep', 'smallArms', 62.5), 62.5,
@@ -164,17 +166,19 @@ test('the cannon and MG deplete exactly and refuse dry fire', () => {
   assert.equal(tank.mgRounds, 0, 'an empty MG cannot fire');
 });
 
-test('small arms and frags bounce off the armour; mortar and cannon hurt it', () => {
+test('small arms bounce off the armour; frags, mortar and cannon hurt it', () => {
   const { game, tank } = tankFixture();
   const hp = tank.hp;
   game.damageJeep(tank, jeepRoundDamage(WEAPONS.rifle), undefined, 'smallArms');
   assert.equal(tank.hp, hp, 'a rifle round does nothing');
-  game.damageJeep(tank, 500, undefined, 'grenade');
-  assert.equal(tank.hp, hp, 'a frag does nothing');
+  game.damageJeep(tank, GRENADE_BLAST_DAMAGE, undefined, 'grenade');
+  assert.equal(tank.hp, hp - GRENADE_BLAST_DAMAGE, 'a frag hurts the hull');
   game.damageJeep(tank, TANK_DIRECT_MORTAR_DAMAGE, undefined, 'mortar');
-  assert.equal(tank.hp, hp - TANK_DIRECT_MORTAR_DAMAGE, 'a mortar round hurts');
+  assert.equal(tank.hp, hp - GRENADE_BLAST_DAMAGE - TANK_DIRECT_MORTAR_DAMAGE,
+    'a mortar round hurts');
   game.damageJeep(tank, TANK_DIRECT_CANNON_DAMAGE, undefined, 'cannon');
-  assert.equal(tank.hp, hp - TANK_DIRECT_MORTAR_DAMAGE - TANK_DIRECT_CANNON_DAMAGE, 'a cannon round hurts');
+  assert.equal(tank.hp, hp - GRENADE_BLAST_DAMAGE - TANK_DIRECT_MORTAR_DAMAGE - TANK_DIRECT_CANNON_DAMAGE,
+    'a cannon round hurts');
 
   // Three direct cannon rounds wreck it; the jeep one-shot rule is unchanged.
   const { game: second, tank: fresh } = tankFixture();
@@ -265,6 +269,30 @@ test('offline tank aim clamps each seat to its own traverse arc', () => {
   assert.ok(Math.abs(gunner.yaw) > Math.abs(driver.yaw), 'the MG traverses wider than the cannon');
   assert.equal(gunner.pitch, VEHICLES.tank.mg.maxPitch, 'the MG pitch is clamped');
   assert.equal(state.mgYaw, gunner.yaw);
+});
+
+test('the tank gunner looks where the seat aims: the crosshair is the barrel', () => {
+  // The driver used to get the jeep's chase camera, which ignores mouse look
+  // entirely, so the view never followed the turret and the cannon could not be
+  // pointed at what the player was looking at. The camera must share the same
+  // clamp the round is fired with, for both seats.
+  const game = Object.create(Game.prototype);
+  const tank = { id: 't', kind: 'tank', team: 'blue', position: { x: 0, y: 0, z: 0 }, yaw: 0 };
+
+  const cannon = game.tankSeatAim(tank, 'driver', Math.PI, 1);
+  assert.ok(Math.abs(cannon.yaw - VEHICLES.tank.cannon.arc / 2) < 1e-9,
+    'the driver view stops at the cannon traverse');
+  assert.equal(cannon.pitch, VEHICLES.tank.cannon.maxPitch, 'and at the cannon elevation');
+
+  const mg = game.tankSeatAim(tank, 'passenger', -Math.PI, -1);
+  assert.ok(Math.abs(mg.yaw + VEHICLES.tank.mg.arc / 2) < 1e-9,
+    'the MG view stops at its own wider traverse');
+  assert.equal(mg.pitch, VEHICLES.tank.mg.minPitch, 'and at the MG depression');
+
+  const src = readFileSync(new URL('../src/game/game.ts', import.meta.url), 'utf8');
+  assert.match(src, /seatedJeep\.state\.kind === 'tank'/, 'the tank driver gets a gunner camera');
+  assert.match(src, /seatedPassenger\.state\.kind === 'tank'/, 'the MG seat gets a cupola camera');
+  assert.match(src, /camera\.rotation\.set\(aim\.pitch, aim\.yaw/, 'the view uses the clamped seat aim');
 });
 
 test('the tank is only buildable and boardable in the dev bot battle', () => {

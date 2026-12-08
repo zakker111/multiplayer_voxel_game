@@ -417,8 +417,8 @@ export function benchPosition(workshop: Position): Position {
  *  damage path is shared instead of copied for every new vehicle. */
 export type VehicleKind = 'jeep' | 'tank';
 
-/** What can damage a vehicle. Small arms and frags bounce off tank armour;
- *  mortar and cannon shells are the only things that hurt it. */
+/** What can damage a vehicle. Small arms bounce off tank armour; frags, mortar
+ *  shells and cannon shells all hurt it. */
 export type VehicleDamageSource = 'smallArms' | 'grenade' | 'mortar' | 'cannon';
 
 /** The tank's fixed cannon: a handful of direct-fire rounds, never resupplied. */
@@ -475,8 +475,14 @@ export interface VehicleSpec extends Footprint {
   turnRate: number;
   /** Speed at which steering reaches full authority. */
   fullTurnSpeed: number;
-  /** Only an armoured hull ignores small arms and frags. A vehicle that omits this
-   *  is light-skinned and takes every source as it did before tanks existed. */
+  /** Highest ground step the hull can take in one move, in voxels. Default 1.
+   *  A tracked tank climbs a two-block fold a wheeled jeep is stopped by. */
+  maxClimb?: number;
+  /** Ground level difference the hull may straddle across its footprint, in
+   *  voxels. Default 1. A six-metre hull bridges folds that stop a jeep. */
+  maxSpread?: number;
+  /** Only an armoured hull ignores small arms. A vehicle that omits this is
+   *  light-skinned and takes every source as it did before tanks existed. */
   armor?: 'armored';
   /** Fixed cannon, if this vehicle has one. */
   cannon?: VehicleCannonSpec;
@@ -492,12 +498,16 @@ export const VEHICLES: Record<VehicleKind, VehicleSpec> = {
   },
   // A two-seat armoured vehicle. It is slower and much tougher than a jeep:
   // ten cannon rounds and three MG clips are its whole ammunition load, and
-  // only enemy artillery can open the hull. It is a dev-battle experiment (see
+  // only small arms cannot open the hull — frags, mortar and cannon can. It is
+  // a dev-battle experiment (see
   // vehicleBuildable), so its 200-block price never touches a normal match.
   tank: {
     kind: 'tank', cost: 200, maxHp: 900, teamLimit: 1,
     halfWidth: 2, halfLength: 3, height: 2.2, enterReach: 5,
     topSpeed: 7, reverseSpeed: 3.5, acceleration: 4, turnRate: 0.75, fullTurnSpeed: 3,
+    // Tracks and a long hull: it takes a two-block step and bridges a
+    // two-block fold, where the smaller wheeled jeep still refuses both.
+    maxClimb: 2, maxSpread: 2,
     armor: 'armored',
     cannon: {
       rounds: 10, fireInterval: 3, damage: 105, blastRadius: 5.5,
@@ -527,7 +537,7 @@ export function vehicleBuildable(kind: VehicleKind, devBattle: boolean): boolean
 export function vehicleDamageTaken(kind: VehicleKind, source: VehicleDamageSource, raw: number): number {
   if (!(raw > 0)) return 0;
   const spec = VEHICLES[kind];
-  if (spec?.armor === 'armored' && (source === 'smallArms' || source === 'grenade')) return 0;
+  if (spec?.armor === 'armored' && source === 'smallArms') return 0;
   return raw;
 }
 

@@ -9,6 +9,7 @@ const {
   vehicleGround, vehicleClear, vehicleExitSpot, vehicleRectsOverlap, projectVehicle, projectedRectsOverlap,
   rayVehicleDistance, vehicleBlocksStep,
 } = require('../dist/tests/vehiclePhysics.cjs');
+const { VEHICLES } = require('../dist/tests/sharedTypes.cjs');
 
 const JEEP = { halfWidth: 1.3, halfLength: 2, height: 2 };
 
@@ -95,6 +96,25 @@ test('vehicleGround refuses a drop taller than one voxel', () => {
 test('vehicleGround allows a body to sit one voxel above lower ground', () => {
   // Same height difference as the cliff, within the one-voxel tolerance.
   assert.equal(vehicleGround(terrain(-1), at(0, 0.5, 0), 0, JEEP), -0.5);
+});
+
+test('a tank climbs and bridges a two-voxel fold that stops the jeep', () => {
+  // The tank is 4x6 m with tracks; its spec allows a two-voxel step and a
+  // two-voxel spread. The smaller wheeled jeep keeps the original one-voxel
+  // rules, so the terrain that used to pin the tank still stops a jeep.
+  const step = terrain(0, [[1, 1, 0], [1, 2, 0]]);
+  assert.equal(vehicleGround(step, at(0, 0.5, 0), 0, JEEP), null, 'the jeep still refuses two voxels');
+  assert.equal(vehicleGround(step, at(0, 0.5, 0), 0, VEHICLES.tank), 2.5, 'the tank climbs it');
+
+  // High rails at x = ±1 with a two-voxel dip between them: the tank's long
+  // hull bridges the fold, while the jeep's level test still refuses it.
+  const span = { isSolid: (x, y) => (Math.abs(Math.round(x)) === 1 ? y <= 0 : y <= -2) };
+  assert.equal(vehicleGround(span, at(0, 0.5, 0), 0, JEEP), null, 'a jeep cannot straddle it');
+  assert.equal(vehicleGround(span, at(0, 0.5, 0), 0, VEHICLES.tank), 0.5, 'the tank rides the high rail');
+
+  // A three-voxel wall is still a wall, for both.
+  const wall = terrain(0, [[1, 1, 0], [1, 2, 0], [1, 3, 0]]);
+  assert.equal(vehicleGround(wall, at(0, 0.5, 0), 0, VEHICLES.tank), null, 'a cliff still stops the tank');
 });
 
 /* ---------- footprint ---------- */

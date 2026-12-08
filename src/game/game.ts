@@ -1953,6 +1953,15 @@ export class Game {
     return null;
   }
 
+  /** The local vehicle a bot is riding, if any. */
+  private localBotSeat(name: string): JeepSnapshot | null {
+    for (const jeep of this.localJeeps) {
+      if (jeep.wreck) continue;
+      if (jeep.driverId === name || jeep.passengerId === name) return jeep;
+    }
+    return null;
+  }
+
   /** The tank seat this player holds, online or offline. */
   private tankSeatState(): { state: JeepSnapshot; role: 'driver' | 'passenger' } | null {
     if (this.gameMode === 'online') {
@@ -1977,19 +1986,31 @@ export class Game {
     this.fireLocalTank(seat.state, seat.role);
   }
 
-  /** Clamp the player's look to the tank weapon's arc and write the result back
-   *  into the snapshot the mesh reads. */
-  private localTankAim(state: JeepSnapshot, role: 'driver' | 'passenger'): { yaw: number; pitch: number } | null {
+  /** The seat's clamped world aim from a raw look direction. The camera, the
+   *  offline round and the server's `aimTank` all clamp the same way, so the
+   *  crosshair is always the barrel. */
+  private tankSeatAim(
+    state: JeepSnapshot, role: 'driver' | 'passenger', viewYaw: number, viewPitch: number,
+  ): { yaw: number; pitch: number } | null {
     const spec = vehicleSpec('tank');
     const weapon = role === 'driver' ? spec.cannon : spec.mg;
     if (!weapon) return null;
     const half = weapon.arc / 2;
-    const offset = Math.atan2(Math.sin(this.player.yaw - state.yaw), Math.cos(this.player.yaw - state.yaw));
-    const yaw = state.yaw + Math.max(-half, Math.min(half, offset));
-    const pitch = Math.max(weapon.minPitch, Math.min(weapon.maxPitch, this.player.pitch));
-    if (role === 'driver') { state.turretYaw = yaw; state.turretPitch = pitch; }
-    else { state.mgYaw = yaw; state.mgPitch = pitch; }
-    return { yaw, pitch };
+    const offset = Math.atan2(Math.sin(viewYaw - state.yaw), Math.cos(viewYaw - state.yaw));
+    return {
+      yaw: state.yaw + Math.max(-half, Math.min(half, offset)),
+      pitch: Math.max(weapon.minPitch, Math.min(weapon.maxPitch, viewPitch)),
+    };
+  }
+
+  /** Clamp the player's look to the tank weapon's arc and write the result back
+   *  into the snapshot the mesh reads. */
+  private localTankAim(state: JeepSnapshot, role: 'driver' | 'passenger'): { yaw: number; pitch: number } | null {
+    const aim = this.tankSeatAim(state, role, this.player.yaw, this.player.pitch);
+    if (!aim) return null;
+    if (role === 'driver') { state.turretYaw = aim.yaw; state.turretPitch = aim.pitch; }
+    else { state.mgYaw = aim.yaw; state.mgPitch = aim.pitch; }
+    return aim;
   }
 
   private fireLocalTank(state: JeepSnapshot, role: 'driver' | 'passenger'): void {
@@ -4028,9 +4049,15 @@ export class Game {
       {
         // A round credits the gunner that fired it: a bot in the enemy seat is
         // not the human's kill, and the team counter follows the shell's side.
-        damageBot: (shell, bot, damage) => this.damageLocalBot(bot, damage, false, {
-          team: shell.team, killer: shell.owner,
-        }, 'shell'),
+        damageBot: (shell, bot, damage) => {
+          // A tank's crew sits behind its armour: the shell resolves against the
+          // hull and must never kill the crew through it (the server's blast
+          // loop skips a manned tank for the same reason).
+          if (this.localBotSeat(bot.name)?.kind === 'tank') return;
+          this.damageLocalBot(bot, damage, false, {
+            team: shell.team, killer: shell.owner,
+          }, 'shell');
+        },
         damageJeep: (shell, jeep, damage) => this.damageLocalJeep(jeep, damage, shell.kind),
         damageBuild: (_shell, build, damage) => this.damageLocalEmplacement(build.id, damage),
         onExplode: (shell, impact, radius) => {
@@ -4234,10 +4261,15 @@ export class Game {
         playerTeam: this.playerTeam,
       },
       {
-        damageBot: (grenade, bot, damage) => this.damageLocalBot(bot, damage, false, {
-          team: grenade.team,
-          killer: grenade.owner === 'you' ? 'you' : grenade.owner,
-        }, 'grenade'),
+        damageBot: (grenade, bot, damage) => {
+          // The hull takes the frag; a crewed tank's bot must not take the
+          // anti-personnel blast through the armour as well.
+          if (this.localBotSeat(bot.name)?.kind === 'tank') return;
+          this.damageLocalBot(bot, damage, false, {
+            team: grenade.team,
+            killer: grenade.owner === 'you' ? 'you' : grenade.owner,
+          }, 'grenade');
+        },
         damageJeep: (_grenade, jeep, damage) => this.damageLocalJeep(jeep, damage, 'grenade'),
         damageBuild: (_grenade, build, damage) => this.damageLocalEmplacement(build.id, damage),
         damagePlayer: (grenade, _player, damage) => {
@@ -5101,7 +5133,8 @@ export class Game {
     // errand crossing the whole enemy team died about 200m short every time,
     // so the vehicle roadmap never reached a flag; a jeep is still lost to
     // focused fire, it just has to be focused. The shared armour rule decides
-    // for a tank: rifles and frags stop dead at the hull.
+    // for a tank: rifle rounds stop dead at the hull, while frags, mortar and
+    // cannon still hurt it.
     const taken = vehicleDamageTaken(jeep.kind, 'smallArms', damage);
     if (taken <= 0) return 0;
     jeep.hp = Math.max(0, jeep.hp - Math.max(1, Math.round(taken / 2)));
@@ -9934,7 +9967,11 @@ export class Game {
     this.updateDismantle();
     // Beta: the hull you ride inside must not fill your own view. The driver has
     // a chase camera outside it; the passenger sits in the cockpit.
-    const rideHull = seatedPassenger ? seatedPassenger.mesh : null;
+    // A tank crew sits inside the hull, so it must not fill the gunner's view
+    // either: the driver's sight is in the turret and the MG's in the cupola.
+    const rideHull = seatedPassenger
+      ? seatedPassenger.mesh
+      : (seatedJeep && seatedJeep.state.kind === 'tank' ? seatedJeep.mesh : null);
     for (const { state, mesh, wheels, turret, mgMount } of this.jeeps.values()) {
       mesh.position.lerp(new THREE.Vector3(state.position.x, state.position.y, state.position.z), Math.min(dt * 14, 1));
       const delta = Math.atan2(Math.sin(state.yaw - mesh.rotation.y), Math.cos(state.yaw - mesh.rotation.y));
@@ -10469,6 +10506,19 @@ export class Game {
         const lookTarget = this.spectatorPos.clone().add(forward);
         this.player.camera.lookAt(lookTarget);
       }
+    } else if (seatedJeep && seatedJeep.state.kind === 'tank') {
+      // The cannon is the driver's weapon, so the view is the gunner's sight:
+      // sit at the turret and look with the mouse, clamped to the same forward
+      // arc the round is fired inside. The jeep chase camera ignored the look
+      // entirely, so the barrel swung where the driver could not see and could
+      // never be pointed at the crosshair.
+      const mesh = seatedJeep.mesh;
+      const aim = this.tankSeatAim(seatedJeep.state, 'driver', this.player.yaw, this.player.pitch);
+      if (aim) {
+        const turret = new THREE.Vector3(0, 2.85, 0.2).applyAxisAngle(new THREE.Vector3(0, 1, 0), mesh.rotation.y);
+        this.player.camera.position.set(mesh.position.x + turret.x, mesh.position.y + turret.y, mesh.position.z + turret.z);
+        this.player.camera.rotation.set(aim.pitch, aim.yaw, 0, 'YXZ');
+      }
     } else if (seatedJeep) {
       // Chase camera behind the jeep. The player is pinned to the jeep origin
       // while seated, so a first-person camera here would sit inside the hull.
@@ -10480,6 +10530,16 @@ export class Game {
       const back = new THREE.Vector3(Math.sin(mesh.rotation.y), 0, Math.cos(mesh.rotation.y));
       this.player.camera.position.set(mesh.position.x + back.x * 7, mesh.position.y + 4, mesh.position.z + back.z * 7);
       this.player.camera.lookAt(mesh.position.x - back.x * 3, mesh.position.y + 1.4, mesh.position.z - back.z * 3);
+    } else if (seatedPassenger && seatedPassenger.state.kind === 'tank') {
+      // The cupola MG has its own wider arc; the gunner looks from the mount,
+      // clamped so the crosshair cannot point outside what the gun can cover.
+      const mesh = seatedPassenger.mesh;
+      const aim = this.tankSeatAim(seatedPassenger.state, 'passenger', this.player.yaw, this.player.pitch);
+      if (aim) {
+        const cupola = new THREE.Vector3(0.72, 2.9, 0.2).applyAxisAngle(new THREE.Vector3(0, 1, 0), mesh.rotation.y);
+        this.player.camera.position.set(mesh.position.x + cupola.x, mesh.position.y + cupola.y, mesh.position.z + cupola.z);
+        this.player.camera.rotation.set(aim.pitch, aim.yaw, 0, 'YXZ');
+      }
     } else if (seatedPassenger && this.betaDev) {
       // Beta: sit in the second seat and look where the passenger looks. The mesh
       // transform is used, not the raw snapshot, because the mesh is what the
