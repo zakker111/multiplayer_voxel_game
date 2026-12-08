@@ -16,7 +16,7 @@ import { NetworkClient } from './networkClient';
 import { spotContactRanges, spotPostCoverage, type SpotPostCoverage } from '../shared/spotting';
 import { BOT_STEP_UP, tunnelCutCell } from '../shared/tunnel';
 import {
-  bridgeCell, chooseHeading, nextFlankLeg, parapetCells, pitEscape, pitEscapeReady, pitRampCell, type PitEscape,
+  bridgeCell, chooseHeading, nextFlankLeg, parapetCells, pitEscape, pitEscapeReady, pitRampCell, stepWallCell, type PitEscape,
 } from '../shared/botTactics';
 import {
   GUN_SUPPLY_COOLDOWN_SECONDS, GUN_SUPPLY_ERRAND_SECONDS, GUN_SUPPLY_FIGHT_RANGE,
@@ -606,6 +606,15 @@ interface Bot {
   strafeDirection: number;
   stuckTimer: number;
   lastPos: THREE.Vector3;
+  /** Distance covered over the current slow-progress sample, and its length.
+   *  The per-frame `stuckTimer` only sees a dead stop, so a body sliding along
+   *  rough ground at a crawl read as moving and never handed the frame to the
+   *  heading planner or the spade. */
+  progressMoved: number;
+  progressSeconds: number;
+  /** True while the last sample showed the body barely moving with somewhere
+   *  to be: rough ground rather than a firefight from cover. */
+  slowStuck: boolean;
   /** Where the body stood on the previous frame, for its measured ground speed. */
   trackX: number;
   trackZ: number;
@@ -3246,7 +3255,26 @@ export class Game {
       bot.pitProbeAt = this.localTime + BOT_ESCAPE_PROBE_SECONDS;
     }
     const groundAt = (x: number, z: number) => this.world.getGroundHeight(x, z);
-    const escape = pitEscape(bot.position, groundAt, undefined, bot.escapeRim);
+    let escape = pitEscape(bot.position, groundAt, undefined, bot.escapeRim);
+    // Not a hole, but the body is barely moving: rough ground ahead refuses the
+    // step and the heading planner has no line within reach either. Name the
+    // column on the goal line so the spade can lower it, the same way a crater
+    // rim comes down.
+    if (!escape && bot.slowStuck) {
+      const gx = bot.targetPos.x - bot.position.x;
+      const gz = bot.targetPos.z - bot.position.z;
+      const wall = stepWallCell(bot.position, gx, gz, groundAt);
+      if (wall) {
+        const length = Math.hypot(gx, gz) || 1;
+        escape = {
+          dirX: gx / length,
+          dirZ: gz / length,
+          rise: groundAt(wall.x, wall.z) - bot.position.y,
+          distance: 1,
+          wall,
+        };
+      }
+    }
     if (!escape) {
       // Open ground on every side is the way out: the probe walks the cells
       // between the body and the rim, so it cannot read clear through a wall
@@ -5812,6 +5840,7 @@ export class Game {
         behaviorTimer: 2 + Math.random() * 3,
         strafeDirection: Math.random() > 0.5 ? 1 : -1,
         stuckTimer: 0, lastPos: pos.clone(),
+        progressMoved: 0, progressSeconds: 0, slowStuck: false,
         trackX: pos.x, trackZ: pos.z,
         jumpCooldown: 0,
         skill: devGuest ? 0.95 : (archetype === 'marksman' ? 0.9 : (0.65 + Math.random() * 0.3)),
@@ -10750,6 +10779,9 @@ export class Game {
           bot.position.copy(spawnPos);
           bot.lastPos.copy(spawnPos);
           bot.stuckTimer = 0;
+          bot.progressMoved = 0;
+          bot.progressSeconds = 0;
+          bot.slowStuck = false;
           bot.carryingFlag = false;
           if (bot.flagMesh) bot.flagMesh.visible = false;
           bot.reactionDelay = 0;
@@ -11466,10 +11498,14 @@ export class Game {
           bot.jumpCooldown = 0.85;
         }
 
-        // Steer around high walls (> 1.25m) using 45-degree ray probes, or breach obstacles
-        if (stepHeight > 1.25) {
+        // Steer around high walls (> 1.25m) using 45-degree ray probes, or
+        // breach obstacles. A body flagged as crawling by the slow-progress
+        // sample is steered too, even when the block ahead is only a step: a
+        // ridge that refuses the diagonal leaves it grinding without ever
+        // tripping the tall-wall test.
+        if (stepHeight > 1.25 || bot.slowStuck) {
           // Breacher and assault combatants can actively breach and demolish obstructing blocks
-          if (bot.archetype === 'breacher' || (bot.archetype === 'assault' && Math.random() < 0.4)) {
+          if (stepHeight > 1.25 && (bot.archetype === 'breacher' || (bot.archetype === 'assault' && Math.random() < 0.4))) {
             const obstX = Math.round(probeX);
             const obstZ = Math.round(probeZ);
             const obstY = Math.round(probeGround);
@@ -11510,15 +11546,17 @@ export class Game {
             (x, z) => this.world.getGroundHeightBelow(x, bot.position.y, z),
             (x, y, z) => this.checkBotVoxelCollision(x, y, z, bot.name),
           );
-          if (heading) {
+          if (heading && !heading.blocked && heading.rise <= BOT_STEP_UP) {
             moveDir.x = heading.x;
             moveDir.z = heading.z;
-          } else {
+          } else if (stepHeight > 1.25) {
             const perpX = -moveDir.z * bot.strafeDirection;
             const perpZ = moveDir.x * bot.strafeDirection;
             moveDir.x = perpX;
             moveDir.z = perpZ;
           }
+          // With no walkable heading the escape's spade takes over on the next
+          // frame; pressing on in the old direction would only grind.
         } else if (bot.isBreaching) {
           bot.isBreaching = false;
           if (bot.bodyParts) {
@@ -11574,6 +11612,20 @@ export class Game {
 
         // Advanced 4-Stage Anti-Stuck System:
         const distMoved = Math.hypot(bot.position.x - bot.lastPos.x, bot.position.z - bot.lastPos.z);
+        // Slow-progress sample: this body wants to move (it is in the moving
+        // branch), so a whole second under a walking pace is rough ground or a
+        // ridge, not a firefight from cover. The old per-frame test only saw a
+        // dead stop, which is how a body inching across the edge hills could
+        // keep going for minutes without ever naming the step that stopped it.
+        bot.progressMoved += distMoved;
+        bot.progressSeconds += dt;
+        if (bot.progressSeconds >= 1) {
+          const pace = bot.progressMoved / bot.progressSeconds;
+          bot.slowStuck = pace < 1 && !bot.isBuilding && !bot.isDigging && bot.pitTimer <= 0;
+          if (bot.slowStuck) this.pitLog(bot, `slow ground: ${pace.toFixed(2)} m/s`);
+          bot.progressMoved = 0;
+          bot.progressSeconds = 0;
+        }
         if (distMoved < 0.035) {
           bot.stuckTimer += dt;
           // Stage 1: Jump over foot obstacles with forward impulse
@@ -11655,6 +11707,9 @@ export class Game {
           bot.bodyParts.leftLeg.rotation.x *= 0.85;
           bot.bodyParts.rightLeg.rotation.x *= 0.85;
         }
+        bot.slowStuck = false;
+        bot.progressMoved = 0;
+        bot.progressSeconds = 0;
         bot.lastPos.copy(bot.position);
       }
 

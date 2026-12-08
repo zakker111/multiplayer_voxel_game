@@ -7,9 +7,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert';
 import { createRequire } from 'node:module';
+import { readFileSync } from 'node:fs';
 const require = createRequire(import.meta.url);
 const { ServerBot } = require('../dist/tests/serverBot.cjs');
 const types = require('../dist/tests/sharedTypes.cjs');
+const SOURCE = readFileSync(new URL('../src/server/serverBot.ts', import.meta.url), 'utf8');
 
 const GROUND = 8; // flat mock terrain
 
@@ -218,6 +220,40 @@ test('standing still for two samples triggers recovery', () => {
 
   assert.strictEqual(bot.recoveryAttempts, 1, 'two dead samples should recover once');
   assert.ok(bot.waypoint, 'recovery sets a fresh waypoint');
+});
+
+test('a bot crawling over rough ground turns onto the flattest heading', () => {
+  // A two-block shelf toward the goal with open ground on the other headings:
+  // not a hole, so only the slow-progress sample can catch it. Sliding along
+  // the shelf still counted as progress (>0.6 m) and woke nothing, which is
+  // how a body could crawl along the edge hills for the whole round.
+  const bot = botAt(0, 0);
+  bot.botState = 'ADVANCE';
+  const ground = (x) => (Math.round(x) >= 1 ? GROUND + 2 : GROUND);
+  const ctx = mockCtx({
+    world: {
+      getGroundHeight: ground,
+      getGroundHeightBelow: ground,
+      isSolid: (x, y) => Math.round(x) >= 1 && y >= GROUND && y <= GROUND + 1,
+    },
+  });
+  bot.waypoint = { x: 10, y: GROUND, z: 0 };
+  bot.velocity = { x: 6, y: 0, z: 0 }; // walking at full stride, covering nothing
+  ctx.serverTime = 1;
+  bot.checkProgress(ctx);
+  ctx.serverTime = 2;
+  bot.checkProgress(ctx);
+
+  assert.ok(bot.recoveryAttempts >= 1, 'the crawl woke the recovery');
+  assert.ok(bot.waypoint, 'a fresh leg is cut');
+  assert.ok(Math.abs(bot.waypoint.z) > Math.abs(bot.waypoint.x),
+    'the planner turned off the shelf onto the open heading');
+});
+
+test('the server crawl path is wired to the shared planner and spade', () => {
+  assert.match(SOURCE, /const crawling = wanted > 1 && moved < wanted \* 0\.5;/, 'slow ground is a crawl, not progress');
+  assert.match(SOURCE, /if \(rough && this\.planRoughGround\(ctx, t\)\)/, 'the recovery asks the planner first');
+  assert.match(SOURCE, /stepWallCell\(this\.position, goal\.x - this\.position\.x/, 'and hands the spade the column that stops it');
 });
 
 test('digging and holding states are not treated as stuck', () => {

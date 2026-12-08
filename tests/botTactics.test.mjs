@@ -11,7 +11,7 @@ const require = createRequire(import.meta.url);
 const { Game } = require('../dist/tests/gameRound.cjs');
 const {
   BOT_STEER_LOOKAHEAD, PIT_FIGHT_GRACE_SECONDS, bridgeCell, chooseHeading, flankWaypoint, nextFlankLeg,
-  parapetCells, pitEscape, pitEscapeReady, pitRampCell,
+  parapetCells, pitEscape, pitEscapeReady, pitRampCell, stepWallCell,
 } = require('../dist/tests/botTactics.cjs');
 const { VOXEL_BUILT } = require('../dist/tests/sharedTypes.cjs');
 
@@ -278,6 +278,22 @@ test('the heading planner takes the way round a wall instead of into it', () => 
   assert.ok(BOT_STEER_LOOKAHEAD >= 1, 'the probe reaches past the body');
 });
 
+test('rough ground names the column the walker cannot step, without a hole', () => {
+  // A two-block shelf toward +x with open ground everywhere else: the body is
+  // not enclosed, so the pit probe calls it open ground and nothing takes the
+  // step. The rough-ground probe has to name the shelf column instead.
+  const shelf = (x) => (Math.round(x) >= 1 ? FLAT + 2 : FLAT);
+  assert.deepEqual(stepWallCell(at(0, FLAT, 0), 1, 0, shelf), { x: 1, y: Math.floor(FLAT + 2), z: 0 },
+    'the top cell of the shelf, one swing down');
+  assert.equal(pitEscape(at(0, FLAT, 0), shelf), null, 'the open sides still mean it is not a pit');
+  assert.equal(stepWallCell(at(0, FLAT, 0), -1, 0, shelf), null, 'the open side is a walk');
+
+  // One block of rise per cell is a step the walker takes on its own.
+  const slope = (x) => FLAT + Math.min(2, Math.max(0, Math.round(x)));
+  assert.equal(stepWallCell(at(0, FLAT, 0), 1, 0, slope), null, 'a hillside is walked up, not cut');
+  assert.equal(stepWallCell(at(0, FLAT, 0), 1, 0, () => 0), null, 'air is a fall, not a wall');
+});
+
 test('the bridge cell is level with the feet, one step along', () => {
   assert.deepEqual(bridgeCell(at(0, FLAT, 0), 0, -1), { x: 0, y: 8, z: -1 },
     'a block whose top is exactly the floor the body already stands on');
@@ -439,4 +455,27 @@ test('the offline AI wires the tactics in: escape, flank, parapet, heading plan'
   assert.match(SOURCE, /parapetCells\(bot\.position, towardFlag/, 'the base is fortified with a real parapet');
   assert.match(SOURCE, /const heading = chooseHeading\(/, 'a blocked step is steered by the heading planner');
   assert.match(SOURCE, /bridgeCell\(bot\.position, moveDir\.x, moveDir\.z\)/, 'a deep drop is bridged, not fallen into');
+  assert.match(SOURCE, /bot\.slowStuck = pace < 1/, 'a body crawling with somewhere to be is sampled');
+  assert.match(SOURCE, /if \(stepHeight > 1\.25 \|\| bot\.slowStuck\)/, 'and the heading planner steers it, not only a tall wall');
+  assert.match(SOURCE, /stepWallCell\(bot\.position/, 'the spade is given the rough-ground column when no heading is walkable');
+});
+
+test('a body crawling over rough ground is freed by the spade', () => {
+  // Open ground on three sides and a two-block rise toward the goal: not a
+  // hole, so only the slow-progress flag can put the spade on the shelf. This
+  // is the edge-hills case where the old escape cleared the body and did
+  // nothing, leaving it inching along the ridge for the whole round.
+  const { game, bot, swings } = harness();
+  game.world.getGroundHeight = (x) => (Math.round(x) >= 1 ? FLAT + 2 : FLAT);
+  bot.slowStuck = true;
+  bot.targetPos = new THREE.Vector3(10, FLAT, 0);
+  let ticks = 0;
+  while (swings.length === 0 && ticks < 15) {
+    game.localTime += 0.2;
+    game.updateBotEscape(bot, 0.2);
+    ticks++;
+  }
+  assert.ok(swings.length >= 1, 'the spade takes the column the walker cannot step');
+  assert.equal(swings[0].x, 1, 'on the goal line, one cell ahead');
+  assert.equal(bot.isDigging, true, 'and the body knows it is digging');
 });

@@ -302,6 +302,38 @@ export function bridgeCell(
 /** How far ahead the heading planner probes for a wall, in metres. */
 export const BOT_STEER_LOOKAHEAD = 1.6;
 
+/**
+ * The column that stops a body walking along `dir` over rough ground, even
+ * when it is not in a hole: the first cell within `reach` whose ground stands
+ * more than `BOT_STEP_UP` above the cell before it. A body crossing the edge
+ * hills can be refused a diagonal by one raised cell while every other side
+ * stays technically open, so `pitEscape` calls it no hole and nothing takes
+ * the step; naming that column lets the spade lower it the way a crater rim
+ * comes down. Null when the line ahead is a step the walker can take.
+ */
+export function stepWallCell(
+  from: TacticalPoint,
+  dirX: number,
+  dirZ: number,
+  groundAt: GroundProbe,
+  reach = 2,
+): TacticalPoint | null {
+  const length = Math.hypot(dirX, dirZ) || 1;
+  const fx = dirX / length;
+  const fz = dirZ / length;
+  let previous = from.y;
+  for (let d = 1; d <= reach; d++) {
+    const x = Math.round(from.x + fx * d);
+    const z = Math.round(from.z + fz * d);
+    const ground = groundAt(x, z);
+    // Air is a fall, not a wall, and a drop is walked out.
+    if (ground === 0) return null;
+    if (ground - previous > BOT_STEP_UP) return { x, y: Math.floor(ground), z };
+    previous = ground;
+  }
+  return null;
+}
+
 export interface BotHeading {
   /** Unit heading on the xz plane. */
   x: number;

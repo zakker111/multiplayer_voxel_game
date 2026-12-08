@@ -29,7 +29,8 @@ import {
   GUN_SUPPLY_COOLDOWN_SECONDS, GUN_SUPPLY_FIGHT_RANGE, GUN_SUPPLY_RADIUS,
 } from '../shared/gunSupply';
 import { INBOUND_DODGE_SECONDS, INBOUND_SUPPRESS_SECONDS } from '../shared/incoming';
-import { nextFlankLeg, pitEscape } from '../shared/botTactics';
+import { chooseHeading, nextFlankLeg, pitEscape, stepWallCell } from '../shared/botTactics';
+import { BOT_STEP_UP } from '../shared/tunnel';
 import { ledShellPoint } from '../shared/ballistics';
 
 import {
@@ -2307,7 +2308,15 @@ export class ServerBot extends ServerPlayer {
       this.botState === 'MAN_GUN' ||
       waitingAtStand ||
       stagingPause;
-    if (moved > 0.6) {
+    // A body that wants to walk but covers less than half its stride is not
+    // travelling: sliding along a ridge at a crawl still measured as progress,
+    // so the recovery never fired and the body ground along the rough ground
+    // for the whole round. `wanted` is the speed the last movement asked for;
+    // a body deliberately holding position has none, which keeps posts and
+    // duels out of this test.
+    const wanted = Math.hypot(this.velocity.x, this.velocity.z);
+    const crawling = wanted > 1 && moved < wanted * 0.5;
+    if (moved > 0.6 && !crawling) {
       this.stuckStrikes = 0;
       this.recoveryAttempts = 0;
       return;
@@ -2321,7 +2330,7 @@ export class ServerBot extends ServerPlayer {
     }
     this.lastStuckAt = t;
     this.stuckStrikes++;
-    if (this.stuckStrikes >= 2) this.recoverFromStuck(ctx, t);
+    if (this.stuckStrikes >= 2) this.recoverFromStuck(ctx, t, crawling);
   }
 
   /**
@@ -2354,7 +2363,7 @@ export class ServerBot extends ServerPlayer {
    * fresh waypoint. Attempts are rate-limited and capped; once the cap is hit
    * the bot drops its current task and re-plans instead of retrying forever.
    */
-  private recoverFromStuck(ctx: BotContext, t: number): void {
+  private recoverFromStuck(ctx: BotContext, t: number, rough = false): void {
     this.stuckStrikes = 0;
     if (t - this.lastRecoveryAt < 2.5) return; // no retry storms
     this.lastRecoveryAt = t;
@@ -2375,6 +2384,15 @@ export class ServerBot extends ServerPlayer {
       this.wanderUntil = t + 4;
       this.moveTo(out, dtOf(ctx), ctx, false);
       this.transition('ADVANCE', t, 4);
+      return;
+    }
+
+    // Not a hole, but a body that was crawling on rough ground: let the shared
+    // heading planner find the flattest way on before anything is cut, and hand
+    // the spade the column that stops the goal line when no heading is a step
+    // it can take. This is the open-ground twin of the pit escape above.
+    if (rough && this.planRoughGround(ctx, t)) {
+      if (this.recoveryAttempts >= 4) this.abandonStalledTask(t);
       return;
     }
 
@@ -2435,15 +2453,56 @@ export class ServerBot extends ServerPlayer {
     this.transition('ADVANCE', t, 4);
 
     // 3. Repeated failures: ditch the task, clear plans and re-plan from scratch.
-    if (this.recoveryAttempts >= 4) {
-      this.recoveryAttempts = 0;
-      this.trenchPlan = null;
-      this.buildPlan = null;
-      this.defendPost = null;
-      this.botState = 'ADVANCE';
-      this.stateUntil = t + 5;
-      this.waypoint = null;
+    if (this.recoveryAttempts >= 4) this.abandonStalledTask(t);
+  }
+
+  /** Drop a task that has repeatedly failed to move the body. */
+  private abandonStalledTask(t: number): void {
+    this.recoveryAttempts = 0;
+    this.trenchPlan = null;
+    this.buildPlan = null;
+    this.defendPost = null;
+    this.botState = 'ADVANCE';
+    this.stateUntil = t + 5;
+    this.waypoint = null;
+  }
+
+  /**
+   * Free a body crawling over open, rough ground: the shared heading planner
+   * scores every line within 90° of the goal and picks the flattest one, and
+   * when the goal line itself is a wall no step can take, the spade lowers the
+   * column that stops it. Returns true when this owned the recovery.
+   */
+  private planRoughGround(ctx: BotContext, t: number): boolean {
+    const home = this.team === 'blue' ? BLUE_FLAG_POS : RED_FLAG_POS;
+    const goal = this.carryingFlag
+      ? (this.returnWaypoint ?? home)
+      : (this.waypoint ?? (this.team === 'blue' ? RED_FLAG_POS : BLUE_FLAG_POS));
+    const groundAt = (x: number, z: number) => ctx.world.getGroundHeight(x, z);
+    const blocked = (x: number, y: number, z: number) =>
+      !!ctx.blockedBy?.(x, z, y) || ctx.world.isSolid(x, y, z);
+    const heading = chooseHeading(this.position, goal, groundAt, blocked);
+    if (heading && !heading.blocked && heading.rise <= BOT_STEP_UP) {
+      // Commit a fresh leg along the chosen heading: keeping the old waypoint
+      // would steer straight back into the ridge that stopped the body.
+      this.waypoint = {
+        x: this.position.x + heading.x * 6,
+        y: GROUND_LEVEL,
+        z: this.position.z + heading.z * 6,
+      };
+      this.wanderUntil = t + 4;
+      this.transition('ADVANCE', t, 4);
+      return true;
     }
+    // Every heading within the arc is a wall: cut the column on the goal line,
+    // one course at a time, so the next step is one the walker can take.
+    const wall = stepWallCell(this.position, goal.x - this.position.x, goal.z - this.position.z, groundAt);
+    if (wall && ctx.digBlock && ctx.world.isSolid(wall.x, wall.y, wall.z)) {
+      ctx.digBlock(this, wall);
+      this.detourDir *= -1;
+      return true;
+    }
+    return false;
   }
 
   private doTrench(ctx: BotContext, t: number): void {
