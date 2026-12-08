@@ -343,6 +343,9 @@ host's environment (Render/dashboard, `docker compose`, or `export`); a local
 | `SERVER_PRIVATE` / `SERVER_PASSWORD` | `0` / *(empty)* | Require a join password |
 | `LOG_FILE` | `logs/server.log` | Log file (rotates at 5 MB); empty = terminal only |
 | `LOG_DEATHS` | `0` | Log one audit line per death |
+| `ALERT_WEBHOOK_URL` | *(empty)* | POST crash/error reports off-host (uncaught exception, failed boot or listen, dead game loop, repeated tick failures, failed shutdown steps) to a Discord/Slack/JSON webhook; empty = reporting off |
+| `ALERT_SERVICE` | `voxel-fps-public` / `voxel-fps-dev` | Instance name stamped on reports (default from `NODE_ENV`) |
+| `ALERT_ENVIRONMENT` | `NODE_ENV` | Environment stamped on reports |
 | `SERVER_SETTINGS` | `server-settings.json` | Path to the settings file the server reads |
 
 `.env.example` documents the variables; the server reads the **process environment**,

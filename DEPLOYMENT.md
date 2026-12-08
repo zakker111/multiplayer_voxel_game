@@ -35,6 +35,9 @@ How to get the game live for developers and playtesters. **Render is the primary
 | `LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error` |
 | `LOG_FILE` | `logs/server.log` | Append logs here; empty = terminal only (rotates at 5 MB) |
 | `LOG_DEATHS` | `0` | One audit line per death |
+| `ALERT_WEBHOOK_URL` | *(empty)* | Crash/error reports off-host: POSTs uncaught exceptions, failed boots/listens, a dead game loop (and its recovery) and repeated tick failures to a Discord/Slack/JSON webhook. Empty = off |
+| `ALERT_SERVICE` | `voxel-fps-public` / `voxel-fps-dev` | Instance name in each report (default from `NODE_ENV`) |
+| `ALERT_ENVIRONMENT` | `NODE_ENV` | Environment stamp in each report |
 | `BAN_FILE` | `bans.json` | Persistent ban store path |
 | `WS_MAX_CLIENTS` / `WS_MAX_PER_IP` | `14` / `13` at 12 seats (`MAX_PLAYERS + 2`, one more per IP) | Socket caps (global / per IP), sized from `MAX_PLAYERS` |
 | `CONNECT_RATE_MAX` / `CONNECT_RATE_WINDOW_MS` | `MAX_PLAYERS + 2` (14 at 12 seats, floor 10) / `10000` | New connections per IP inside a sliding window, shared by WS upgrades and SSE streams; stops open/close churn the concurrent caps alone allow, while still letting a lobby on one address arrive at once |
@@ -62,6 +65,35 @@ twelve-seat lobby and the twelfth reconnect of that lobby after a restart. The
 server logs the resolved numbers at startup (`transport caps: 12 seats → SSE 14
 (13/ip), WS 14 (13/ip)`), and `npm run smoke:lobby` boots a throwaway 12-seat
 server, fills it, restarts it and reconnects the same lobby inside these caps.
+
+### Error reporting (public and dev)
+
+Both entry points — `npm run dev` and `npm start` — install the same reporters,
+so the public server and the `:3355` dev unit are covered by one setting:
+
+```bash
+ALERT_WEBHOOK_URL=https://discord.com/api/webhooks/<id>/<token> npm start
+```
+
+The URL can be a Discord or Slack incoming webhook, or any HTTPS endpoint that
+accepts a JSON POST (the body carries `text` and `content` beside structured
+fields). With it unset, reporting is off and the host log stays the only
+record.
+
+What is reported: an **uncaught exception** (reported, then the process exits 1
+the way it would have), an **unhandled rejection** (reported, the round keeps
+running), a **failed boot or listen** — the deploy that never came up, a **game
+loop that stops finishing frames** for the `/api/health` budget (5 s) and its
+recovery, a **tick that throws** (one incident a minute), and a **shutdown step
+that fails**. Identical incidents are folded for a minute and sends are capped
+at five a minute; folded reports ride the next one as `suppressed`. Nothing
+player-identifying is sent (tick context is counts and the round phase), and
+the webhook URL is never logged because it can embed a token.
+
+On Render set `ALERT_WEBHOOK_URL` in the dashboard (the Blueprint declares it as
+a secret); Compose reads it from `.env`; the dev unit passes it in its
+`Environment=`. `/api/health` still drives platform restarts — this is the
+out-of-band copy for a failure the platform does not surface to you.
 
 ---
 

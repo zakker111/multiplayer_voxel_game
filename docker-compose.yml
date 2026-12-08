@@ -19,3 +19,7 @@ services:
       # admin API stays reachable from the server itself only. Put it in a .env
       # file next to this file, never in git.
       - ADMIN_TOKEN=${ADMIN_TOKEN:-}
+      # Optional: out-of-band crash/error reports (Discord, Slack or any JSON
+      # webhook). Empty keeps reporting off; see .env.example.
+      - ALERT_WEBHOOK_URL=${ALERT_WEBHOOK_URL:-}
+      - ALERT_SERVICE=${ALERT_SERVICE:-}

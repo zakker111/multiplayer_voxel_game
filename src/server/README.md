@@ -72,6 +72,9 @@ settings keys. The build version shown in the HUD and `/api/status` is
 | `LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error` |
 | `LOG_FILE` | `logs/server.log` | Also append logs to this file; empty = terminal only |
 | `LOG_DEATHS` | `0` | One audit line per death |
+| `ALERT_WEBHOOK_URL` | *(empty)* | POST crash/error incidents off-host (uncaught exceptions, failed boot, dead loop, tick failures, failed shutdown steps); empty = off |
+| `ALERT_SERVICE` | `voxel-fps-public` / `voxel-fps-dev` | Instance name stamped on reports (default from `NODE_ENV`) |
+| `ALERT_ENVIRONMENT` | `NODE_ENV` | Environment stamped on reports |
 | `TRUST_PROXY` | `0` | `1` only behind a reverse proxy; honours `X-Forwarded-For` for caps and IP bans |
 | `MOVE_VALIDATION` | `on` | `off` disables anti-teleport/speed validation (only for scripted harnesses) |
 | `WS_MAX_CLIENTS` / `WS_MAX_PER_IP` | `64` / `32` | WebSocket socket caps |

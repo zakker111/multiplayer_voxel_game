@@ -24,6 +24,9 @@ import { createGracefulStop, createShutdown } from './src/server/shutdown';
 import { LoopHealth } from './src/server/loopHealth';
 import { cacheControlFor } from './src/server/staticCache';
 import { encodedStatic } from './src/server/compression';
+import {
+  createCrashReporter, describeThrown, installProcessErrorHandlers, startLoopWatchdog,
+} from './src/server/crashReport';
 
 const log = createLogger('server');
 /** Host-facing record; joins/kicks/bans land in the same file as the game log. */
@@ -34,6 +37,25 @@ if (process.argv.includes('--print-config')) {
   console.log(JSON.stringify(activeSettings, null, 2));
   process.exit(0);
 }
+
+// Out-of-band failure reports, configured like ADMIN_TOKEN (process env). Both
+// entry points share this file — `npm run dev` (tsx) and `npm start`
+// (dist/server.cjs) — so the dev unit and the public server are covered by the
+// same handlers, and a boot that dies before the listener is reported too.
+const crashReporter = createCrashReporter({
+  url: process.env.ALERT_WEBHOOK_URL,
+  service: process.env.ALERT_SERVICE,
+  environment: process.env.ALERT_ENVIRONMENT || process.env.NODE_ENV || 'development',
+  release: GAME_VERSION,
+  log: (level, message) => (level === 'error' ? log.error(message) : log.warn(message)),
+});
+installProcessErrorHandlers({
+  reporter: crashReporter,
+  log: (level, message) => (level === 'error' ? log.error(message) : log.warn(message)),
+});
+log.info(crashReporter.enabled
+  ? `error reporting enabled service=${crashReporter.service}`
+  : 'error reporting off (set ALERT_WEBHOOK_URL to report crashes off-host)');
 
 interface AliveWebSocket extends WebSocket {
   isAlive: boolean;
@@ -76,6 +98,13 @@ async function startServer() {
   };
   // Answers /api/health; boot counts as its first beat (see loopHealth.ts).
   const loopHealth = new LoopHealth();
+  // The health endpoint can only tell whoever asks; a loop nobody is watching
+  // needs the report pushed out. One alert per stale episode, plus recovery.
+  const stopLoopWatchdog = startLoopWatchdog({
+    reporter: crashReporter,
+    health: loopHealth,
+    log: (level, message) => log[level](message),
+  });
   for (const warning of settingsWarnings) log.warn(warning);
 
   // Nothing a client needs, and it names the framework for free.
@@ -691,6 +720,19 @@ async function startServer() {
         lastTickErrorLogMs = now;
         log.error('game tick failed', (error as Error)?.stack ?? String(error));
       }
+      // The rate gate above is for the host log; the reporter has its own
+      // dedupe and budget, so a tick failing every frame is one incident, not
+      // twenty a second, and still shows up off-host.
+      const thrown = describeThrown(error);
+      void crashReporter.report({
+        kind: 'tick-failure',
+        ...thrown,
+        context: {
+          sockets: wss.clients.size,
+          ...game.getRosterCounts(),
+          phase: game.getRoundSnapshot().phase,
+        },
+      });
     }
     if (droppedSeconds > 0 && now - lastBehindLogMs >= 10_000) {
       lastBehindLogMs = now;
@@ -820,6 +862,7 @@ async function startServer() {
       detachConsole();
       clearInterval(heartbeatInterval);
       clearInterval(gameInterval);
+      stopLoopWatchdog();
     },
     closeClients: () => {
       // 1001 ("going away") so a browser reads a deploy as an intentional
@@ -855,8 +898,11 @@ async function startServer() {
       process.stdout.write('', drained);
       process.stderr.write('', drained);
     },
-    onError: (step, error) =>
-      log.error(`shutdown step failed: ${step}`, (error as Error)?.stack ?? String(error)),
+    onError: (step, error) => {
+      const thrown = describeThrown(error);
+      log.error(`shutdown step failed: ${step}`, thrown.stack ?? thrown.message);
+      void crashReporter.report({ kind: 'shutdown-step', ...thrown, context: { step } });
+    },
   });
 
   /** Warn every player, then run the ordered exit after the notice. */
@@ -939,7 +985,11 @@ async function startServer() {
   });
 }
 
-startServer().catch((err) => {
-  log.error('failed to start server', (err as Error).stack ?? String(err));
+startServer().catch(async (err) => {
+  const thrown = describeThrown(err);
+  log.error('failed to start server', thrown.stack ?? thrown.message);
+  // A deploy that dies here used to leave one line in the host log and a
+  // platform restart nobody was told about.
+  await crashReporter.report({ kind: 'boot-failure', ...thrown });
   process.exit(1);
 });

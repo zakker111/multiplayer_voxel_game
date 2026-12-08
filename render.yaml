@@ -45,3 +45,8 @@ services:
       # creation; leave it blank to keep the admin API localhost-only.
       - key: ADMIN_TOKEN
         sync: false
+      # Crash/error reports (Discord, Slack or any JSON webhook). Secret: set it
+      # in the dashboard; blank keeps reporting off and the log file the only
+      # record of a failed deploy.
+      - key: ALERT_WEBHOOK_URL
+        sync: false
