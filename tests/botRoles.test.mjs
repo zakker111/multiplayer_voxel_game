@@ -114,6 +114,27 @@ test('a runner waiting at the rally point is not mistaken for a stuck bot', () =
   assert.strictEqual(bot.stateName, 'GRABFLAG', 'the deliberate pause must not read as being stuck');
 });
 
+test('a bot at the stand walks onto the flag instead of duelling beside it', () => {
+  // The flag run kept its lane and its anti-defender swing down to the stand: a
+  // runner with a defender nearby curved 14-34m off the flag and never touched
+  // it. Inside grab range the pickup owns the bot, defender or not.
+  const world = new ServerWorld();
+  const stand = types.RED_FLAG_POS;
+  const bot = new ServerBot('grab-test', { x: stand.x + 13, y: GROUND_Y, z: stand.z + 3 }, 'blue', 'Taker');
+  const enemy = {
+    id: 'e1', position: { x: stand.x + 4, y: GROUND_Y, z: stand.z - 8 },
+    team: 'red', isDead: false, carryingFlag: false,
+  };
+  const ctx = ctxFor(world, [enemy]);
+  const gap = () => Math.hypot(bot.position.x - stand.x, bot.position.z - stand.z);
+  const start = gap();
+  assert.ok(start <= 14 && start > 7, `starts inside grab range, outside pickup (${start.toFixed(1)}m)`);
+
+  run(bot, ctx, 60); // 3s at the server step
+  assert.strictEqual(bot.stateName, 'GRABFLAG', 'the stand is the objective');
+  assert.ok(gap() < 4, `and the body ends on the flag (${start.toFixed(1)} -> ${gap().toFixed(1)}m)`);
+});
+
 test('support bots hold a defensive post in front of their own flag', () => {
   const world = new ServerWorld();
   const bot = new ServerBot('support-test', { x: 0, y: GROUND_Y, z: -120 }, 'blue', 'Holder');

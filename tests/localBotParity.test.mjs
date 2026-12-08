@@ -43,6 +43,29 @@ test('an offline flanker holds its wing point and keeps closing on the stand', (
   assert.ok(gapOf(second) < gapOf(anchored), 'each leg closes on the stand');
 });
 
+test('an offline bot on the stand walks onto the flag instead of around it', () => {
+  // The run's lane and its flank wing both keep their offsets down to the
+  // stand, so a runner that arrived with a fight on could circle the flag it
+  // came for. Inside grab range the flag itself is the target.
+  const game = read('src/game/game.ts');
+  assert.match(game, /const BOT_FLAG_GRAB_RANGE = 14;/, 'the grab range is one named constant');
+  assert.match(
+    game,
+    /const enemyFlagWithinReach = [\s\S]{0,200}distToEFlag <= BOT_FLAG_GRAB_RANGE;/,
+    'the reach test reads the distance to the stand',
+  );
+  assert.match(
+    game,
+    /if \(enemyFlagWithinReach\) \{\s*bot\.targetPos\.set\(eFlag\.currentPos\.x, 0, eFlag\.currentPos\.z\);/,
+    'and the target becomes the flag itself',
+  );
+  assert.match(
+    game,
+    /if \(enemyFlagWithinReach\) \{[\s\S]{0,400}?\} else if \(bot\.carryingFlag\)/,
+    'the grab sits above every other priority: a duel or escort cannot take it',
+  );
+});
+
 test('the scoreboard states the scope its rows and team kills count', () => {
   // A local round's row kills sit beside the match's cumulative team kills; the
   // panel says so, and names the session instead when a server owns the rows.

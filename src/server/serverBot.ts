@@ -203,6 +203,11 @@ const OBJECTIVE_COMMIT_RANGE = 24;
 // Inside this radius of the enemy stand the pickup is worth more than a
 // midfield duel, so bots keep pushing for the flag instead of brawling.
 const OBJECTIVE_PUSH_RANGE = 45;
+// Inside this radius of a pickable enemy flag the pickup owns the bot: it walks
+// the last metres straight at the stand and stays there. The run used to keep
+// its lane and its anti-defender swing right up to the flag, so a runner 12m out
+// with a defender nearby curved 14-34m off the stand and never touched it.
+const FLAG_GRAB_RANGE = 14;
 // A flag runner only abandons the run at this fraction of max HP (normal bots
 // retreat at 25%). Giving up at 25% near the enemy base meant nobody ever
 // arrived with the flag.
@@ -697,6 +702,10 @@ export class ServerBot extends ServerPlayer {
       // The enemy flag is on the ground next to us: pick it up before it goes
       // home. Anything else (a duel, a wander) just delays the objective.
       if (this.botState !== 'GRABFLAG') this.transition('GRABFLAG', t, 20);
+    } else if (!this.carryingFlag && distToEnemyFlag <= FLAG_GRAB_RANGE && this.botState !== 'RETREAT') {
+      // The stand is inside touching distance: take it. A duel or an escort
+      // from here is how a runner ends up circling the flag it came for.
+      if (this.botState !== 'GRABFLAG') this.transition('GRABFLAG', t, 10);
     } else if (
       this.escortCarrierPos &&
       this.botState !== 'RETREAT' &&
@@ -1278,6 +1287,15 @@ export class ServerBot extends ServerPlayer {
     t: number,
   ): void {
     const startDist = Math.hypot(enemyFlag.x - this.position.x, enemyFlag.z - this.position.z);
+    // Close enough to touch it: no lane, no swing, no pause. A bot that has
+    // reached the stand finishes the pickup before anything else.
+    if (startDist <= FLAG_GRAB_RANGE) {
+      this.stagingSince = null;
+      this.moveTo({ x: enemyFlag.x, y: GROUND_LEVEL, z: enemyFlag.z }, dtOf(ctx), ctx, true);
+      const gap = Math.hypot(enemyFlag.x - this.position.x, enemyFlag.z - this.position.z);
+      if (gap < 3) this.velocity = { x: 0, y: 0, z: 0 };
+      return;
+    }
     // Don't trickle into the stand alone: if no teammate is nearby and no
     // enemy is already in our face, pause briefly at the rally point so the
     // next wave can form up. The pause must happen *outside* the nest's reach:

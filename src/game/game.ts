@@ -299,6 +299,11 @@ const BOT_TANK_CANNON_RANGE = 85;
  *  loose enough that the jeep still gets there: at 22 m the errands died in
  *  the defences before they could stop. */
 const BOT_JEEP_ARRIVE_RADIUS = 45;
+/** Inside this radius of a pickable enemy flag the pickup owns the bot: the
+ *  last metres are walked straight at the flag itself. The lane and the flank
+ *  wing both keep their offsets down here, so a runner that reached the stand
+ *  could keep circling it while a fight was on. */
+const BOT_FLAG_GRAB_RANGE = 14;
 /** Give up walking to the workshop / driving if the errand stalls this long. */
 const BOT_JEEP_APPROACH_SECONDS = 35;
 /** Walking pace of Dev Mode's digger between pickaxe swings: a body carrying a
@@ -1690,7 +1695,11 @@ export class Game {
         if (!jeep.charred) { jeep.charred = true; this.charMesh(jeep.mesh); }
       }
     }
-    const occupied = new Set([...states.map(state => state.driverId), ...states.map(state => state.passengerId)]
+    // A wreck has no seats: the hull is a smoking husk and the seat figures
+    // are hidden on it, so a body held off the field for a stale occupant id
+    // would have nothing drawing it — an invisible bot standing in a wreck.
+    const occupied = new Set(states.filter(state => !state.wreck)
+      .flatMap(state => [state.driverId, state.passengerId])
       .filter((id): id is string => !!id));
     for (const [id, remote] of this.remotePlayers) remote.mesh.visible = !remote.state.isDead && !occupied.has(id);
     const driving = states.find(state => state.driverId === localId && !state.wreck);
@@ -3593,6 +3602,11 @@ export class Game {
   private skipUnusableLocalSpendTurns(team: Team): void {
     for (let step = 0; step < LOCAL_SPEND_ORDER.length; step++) {
       const turn = this.localSpendTurn[team];
+      // A tank errand already on its way owns the turn until it pays: the
+      // 200 is still in the shop, and the rotation must not raid it while the
+      // driver walks to the pad.
+      if (turn === 'tank' && [...this.botJeepMissions.entries()].some(([name, mission]) =>
+        mission.kind === 'tank' && this.bots.find(bot => bot.name === name)?.team === team)) return;
       const usable = turn === 'tank'
         // The tank is not in the rotation: the turn only holds while the team
         // is still saving for its one tank.
@@ -4592,6 +4606,21 @@ export class Game {
       }
       if (this.localTime < (this.botJeepTeamReadyAt.get(team) ?? 0)) continue;
       if (!waiting && this.workshops[team].stock < spec.cost) {
+        // A squad with no jeep at all gets the jeep turn through while it
+        // saves. A 200-block reserve held for minutes otherwise starves the
+        // whole rotation, and the tank is the only thing that buys: the jeep
+        // detail is 40 blocks and the reserve takes the shop straight back.
+        const jeepMissing = !this.localJeeps.some(vehicle =>
+          vehicle.kind === 'jeep' && vehicle.team === team && !vehicle.wreck);
+        if (jeepMissing && this.workshops[team].stock >= vehicleSpec('jeep').cost) {
+          // The jeep detail keeps the shop until its hull exists. Taking the
+          // turn back mid-errand is what made the purchase silently never land.
+          if (this.localSpendTurn[team] !== 'jeep') {
+            this.localSpendTurn[team] = 'jeep';
+            this.localSpendTurnAt[team] = this.localTime;
+          }
+          continue;
+        }
         // Saving: hold the turn so nests and jeeps do not spend the tank's
         // 200 while the miners fill the shop.
         if (this.localSpendTurn[team] !== 'tank') {
@@ -4676,9 +4705,31 @@ export class Game {
     return true;
   }
 
-  /** Release the gunner assigned to a tank that is done, wrecked or towed. */
+  /** Release the gunner assigned to a tank that is done, wrecked or towed. A
+   *  gunner already in the cupola is put back on its feet here: the seat is the
+   *  only thing that was hiding its body, so deleting the errand alone left an
+   *  invisible bot standing in the hull. */
   private releaseBotTankGunner(tankId: string): void {
-    for (const [name, errand] of this.botTankGunners) if (errand.tankId === tankId || !errand.tankId) this.botTankGunners.delete(name);
+    for (const [name, errand] of this.botTankGunners) {
+      if (errand.tankId !== tankId && errand.tankId) continue;
+      this.botTankGunners.delete(name);
+      const tank = this.localJeeps.find(vehicle => vehicle.id === tankId);
+      if (tank && tank.passengerId === name) tank.passengerId = null;
+      const bot = this.bots.find(candidate => candidate.name === name);
+      if (!bot || bot.isDead) continue;
+      bot.mesh.visible = true;
+      // Step out beside the hull, unless another seat still holds the body.
+      const stillSeated = this.localJeeps.some(vehicle =>
+        vehicle !== tank && (vehicle.driverId === bot.name || vehicle.passengerId === bot.name));
+      if (tank && !stillSeated && this.world) {
+        const spot = this.localJeepExitSpot(tank, null);
+        if (spot) {
+          bot.position.set(spot.x, spot.y, spot.z);
+          bot.lastPos.copy(bot.position);
+          bot.mesh.position.copy(bot.position);
+        }
+      }
+    }
   }
 
   /**
@@ -6405,7 +6456,8 @@ export class Game {
         }
         remote.state = nextState;
         remote.mesh.visible = !nextState.isDead && ![...this.jeeps.values()].some(jeep =>
-          jeep.state.driverId === msg.playerId || jeep.state.passengerId === msg.playerId);
+          !jeep.state.wreck &&
+          (jeep.state.driverId === msg.playerId || jeep.state.passengerId === msg.playerId));
         remote.targetPosition.set(nextState.position.x, nextState.position.y, nextState.position.z);
         remote.targetRotation.set(0, nextState.rotation.yaw, 0, 'YXZ');
         // Interest streaming, not just a join: an old server's `playerLeft` can
@@ -10921,8 +10973,20 @@ export class Game {
         bot.targetPos.set(homeBasePos.x + bot.laneOffset * 0.25 * homeApproachBlend, 0, homeBasePos.z);
       }
 
-      if (bot.carryingFlag) {
-        // PRIORITY 1: Carrying enemy flag - sprint straight to home base!
+      // Standing on the stand: walk the last metres onto the flag itself,
+      // before a duel, a build or an escort can pull the body off it. The
+      // pickup is automatic once inside its radius, so this step is the whole
+      // difference between taking the flag and circling it.
+      const enemyFlagWithinReach = !bot.carryingFlag && eFlag && !eFlag.carrier && !eFlag.isCaptured
+        && distToEFlag <= BOT_FLAG_GRAB_RANGE;
+      if (enemyFlagWithinReach) {
+        bot.targetPos.set(eFlag.currentPos.x, 0, eFlag.currentPos.z);
+        bot.tacticalState = 'capturing';
+        bot.behaviorState = 'rushFlag';
+        bot.tacticalStateTimer = Math.max(bot.tacticalStateTimer, 2);
+        bot.isCrouching = false;
+        this.updateBotNameTag(bot, '🚩 TAKING THE FLAG', '#ffd700');
+      } else if (bot.carryingFlag) {
         bot.targetPos.set(homeBasePos.x + bot.laneOffset * 0.25 * homeApproachBlend, 0, homeBasePos.z);
         bot.tacticalState = 'returning';
         bot.behaviorState = 'returnFlag';

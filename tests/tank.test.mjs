@@ -388,6 +388,89 @@ test('a Dev Mode squad sends a driver and an MG gunner for its one tank', () => 
   assert.equal(gunner.mesh.visible, false, 'a seated gunner is drawn by the tank, not the field');
 });
 
+test('a tank errand walking to the pad keeps the shop from spending its price', () => {
+  // The save's turn read as unusable once the errand existed (tankWanted is
+  // false while one is on its way), so the rotation resumed and bought a cannon
+  // and a mortar out of the 200 before the driver reached the pad.
+  const game = localTankHarness();
+  game.localTime = 320;
+  game.assignBotTankMissions();
+  const mission = [...game.botJeepMissions.values()][0];
+  assert.equal(mission?.kind, 'tank');
+  assert.equal(mission.phase, 'workshop', 'the driver is still walking');
+
+  game.skipUnusableLocalSpendTurns('blue');
+  assert.equal(game.localSpendTurn.blue, 'tank', 'the price is still reserved while the errand walks');
+  assert.equal(game.workshops.blue.stock, TANK_COST, 'and nothing has spent it');
+});
+
+test('an offline tank gunner gets its body back when the errand ends', () => {
+  // Deleting the gunner errand alone left the bot hidden: the cupola seat was
+  // the only thing suppressing its body, so a finished, wrecked or towed tank
+  // dropped an invisible bot on the field.
+  const game = localTankHarness();
+  game.assignBotTankMissions();
+  const [driverName, driverMission] = [...game.botJeepMissions.entries()].find(([, m]) => m.kind === 'tank');
+  game.updateBotJeepMission(game.bots.find((bot) => bot.name === driverName), driverMission, 0.05);
+  const gunner = game.bots.find((bot) => bot.name === 'bot3');
+  assert.equal(game.updateBotTankGunner(gunner, 0.05), true, 'the gunner walks to the cupola');
+  assert.equal(game.tank.passengerId, 'bot3');
+  assert.equal(gunner.mesh.visible, false, 'a seated gunner is drawn by the hull');
+
+  game.releaseBotTankGunner(game.tank.id);
+  assert.equal(game.tank.passengerId, null, 'the seat is free again');
+  assert.equal(gunner.mesh.visible, true, 'and the body is back on the field');
+  assert.equal(game.botTankGunners.has('bot3'), false, 'the errand is over');
+});
+
+test('a wrecked tank puts its crew out: no invisible bodies in the hull', () => {
+  // The client hides a body held by a vehicle seat, and draws no crew figure on
+  // a wreck. A crew left seated in a destroyed tank is therefore an invisible
+  // bot, so the wreck clears both seats.
+  const { game, id, player, tank } = tankFixture();
+  const riderFrames = [];
+  const riderId = game.addPlayer(conn(riderFrames));
+  game.handleMessage(riderId, { type: 'join', team: 'blue' });
+  const rider = game.players.get(riderId);
+  player.position = { ...tank.position, x: tank.position.x - 4 };
+  game.handleMessage(id, { type: 'enterJeep', vehicleId: tank.id });
+  rider.position = { ...tank.position, x: tank.position.x + 4 };
+  game.handleMessage(riderId, { type: 'enterJeep', vehicleId: tank.id });
+  assert.equal(tank.passengerId, riderId, 'the MG seat is taken');
+
+  tank.hp = 1;
+  game.damageJeep(tank, 900, undefined, 'cannon');
+  assert.equal(tank.wreck, true, 'the hull is destroyed');
+  assert.equal(tank.driverId, null, 'the driver is out of the wreck');
+  assert.equal(tank.passengerId, null, 'and so is the gunner');
+  const snap = game.jeepSnapshots().find((vehicle) => vehicle.id === tank.id);
+  assert.equal(snap.driverId, null);
+  assert.equal(snap.passengerId, null, 'the client sees an empty wreck, not a hidden body');
+});
+
+test('a squad saving for its tank still gets its first jeep', () => {
+  // The reserve holds the shop's turn from 1:40 until 200 blocks, which used to
+  // starve the whole rotation: the jeep turn never came again, so a match could
+  // run with no jeeps at all. A team with no jeep gets that turn through.
+  const game = localTankHarness({ stock: 45 });
+  game.assignBotTankMissions();
+  assert.equal(game.localSpendTurn.blue, 'jeep', 'the jeep turn comes through the save');
+  assert.equal([...game.botJeepMissions.values()].filter(m => m.kind === 'tank').length, 0,
+    'the tank waits for the rest of its price');
+
+  game.assignBotJeepMissions();
+  const [name, mission] = [...game.botJeepMissions.entries()][0] ?? [];
+  assert.ok(name, 'a jeep detail is assigned on the handed-over turn');
+  assert.equal(mission.kind, 'jeep');
+  const driver = game.bots.find(bot => bot.name === name);
+  game.updateBotJeepMission(driver, mission, 0.05);
+  assert.equal(game.workshops.blue.stock, 5, 'the jeep costs its own 40 blocks');
+  assert.equal(game.spawned.length, 1, 'and is built on the pad');
+
+  game.assignBotTankMissions();
+  assert.equal(game.localSpendTurn.blue, 'tank', 'the reserve takes the shop back');
+});
+
 test('the tank errand waits for the opening minutes and the shop saving the price', () => {
   // Well-stocked, but too early: no errand, and the shop is not held back.
   const early = localTankHarness();
@@ -399,7 +482,8 @@ test('the tank errand waits for the opening minutes and the shop saving the pric
 
   // In the window but short of 200: the shop's turn is held on the tank so the
   // miners' blocks are not spent out from under it.
-  const saving = localTankHarness({ stock: 60 });
+  // Below the jeep's own 40, so there is nothing to hand the jeep turn over for.
+  const saving = localTankHarness({ stock: 30 });
   saving.localSpendTurn.blue = 'mgNest';
   saving.assignBotTankMissions();
   assert.equal(saving.localSpendTurn.blue, 'tank', 'the save takes the turn');

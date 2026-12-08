@@ -1747,7 +1747,15 @@ export class ServerGame {
     const step = Math.min(dt, 0.05);
     let removed = false;
     for (const jeep of this.jeeps.values()) {
-      if (jeep.wreck) { if (this.world.serverTime >= jeep.wreckUntil) { this.jeeps.delete(jeep.id); this.botJeepVehicleCooldown.delete(jeep.id); removed = true; } continue; }
+      if (jeep.wreck) {
+        // A wreck has no seats, and the client draws no crew on one. Anyone
+        // still held in a seat here would be pinned to a hull that cannot show
+        // them, which is exactly an invisible body walking nothing.
+        if (jeep.driverId) this.exitJeep(jeep.driverId, true);
+        if (jeep.passengerId) this.exitJeep(jeep.passengerId, true);
+        if (this.world.serverTime >= jeep.wreckUntil) { this.jeeps.delete(jeep.id); this.botJeepVehicleCooldown.delete(jeep.id); removed = true; }
+        continue;
+      }
       // Abandoned and untouched: an empty jeep does not litter the map forever.
       // A crewed jeep never idles out, and structures have no idle rule at all.
       // The leftovers go up in a scuttle blast and burn as a wreck, so the map
