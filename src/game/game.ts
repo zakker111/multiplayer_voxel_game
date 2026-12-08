@@ -16,7 +16,7 @@ import { NetworkClient } from './networkClient';
 import { spotContactRanges, spotPostCoverage, type SpotPostCoverage } from '../shared/spotting';
 import { BOT_STEP_UP, tunnelCutCell } from '../shared/tunnel';
 import {
-  bridgeCell, chooseHeading, nextFlankLeg, parapetCells, pitEscape, pitRampCell, type PitEscape,
+  bridgeCell, chooseHeading, nextFlankLeg, parapetCells, pitEscape, pitEscapeReady, pitRampCell, type PitEscape,
 } from '../shared/botTactics';
 import {
   GUN_SUPPLY_COOLDOWN_SECONDS, GUN_SUPPLY_ERRAND_SECONDS, GUN_SUPPLY_FIGHT_RANGE,
@@ -71,6 +71,9 @@ import {
   GRENADE_BOT_MIN_RANGE, GRENADE_BOT_MAX_RANGE, GRENADE_BOT_CLUSTER_RADIUS,
   MAX_LIVE_GRENADES,
   jeepRoundDamage,
+  vehicleDamageTaken, vehicleBuildable,
+  type VehicleDamageSource,
+  type VehicleKind,
   SUPPLY_CRATE_CAPACITY, SUPPLY_CRATE_DRAW, SPOTTING_POST_RADIUS,
   type EmplacementSpec, type Footprint, type SpotContact,
   isWorkshopProtectedCell,
@@ -89,7 +92,7 @@ import {
   shellThreat, type IncomingThreatSource,
 } from '../shared/incoming';
 import { SHELL_STEP, stepOfflineShells } from './localShells';
-import { botMayThrowGrenade, grenadeThrowClears, stepOfflineGrenades, type OfflineGrenade } from './localGrenades';
+import { botGrenadeThrow, botMayThrowGrenade, grenadeThrowClears, stepOfflineGrenades, type OfflineGrenade } from './localGrenades';
 import {
   BOT_BUILD_SIGHT_RANGE, BOT_EYE_HEIGHT, GUN_RECRUIT_RANGE,
   botCanSee, botShouldAbandonIdleGun, botShouldLeaveGun,
@@ -243,12 +246,22 @@ const BOT_LOGISTICS_MIN_STOCK = 110;
 const BOT_LOGISTICS_MINE_RADIUS = 8;
 
 /** What the offline shop can spend a team's stock on. */
-type LocalPurchase = EmplacementKind | 'jeep';
+type LocalPurchase = EmplacementKind | 'jeep' | 'tank';
 /** The offline shop's spending order (see localSpendTurnIs). The opening turn
  *  is the MG nest, so the 80-block start stock arms the line before a jeep or
  *  a crate can spend it; the guns and the spotting post follow, so the squad
  *  fields the catalogue the way the server's bots do. */
 const LOCAL_SPEND_ORDER: LocalPurchase[] = ['mgNest', 'cannon', 'mortar', 'spottingPost', 'jeep', 'supplyCrate'];
+/** Dev Mode's order opens on the tank: it costs 200, the whole shop cap, so the
+ *  turn has to hold the stock while the squad saves instead of letting a nest
+ *  spend it first. The turn times out like any other, so a squad that cannot
+ *  fund one falls back to the normal catalogue. */
+/** Dev Mode's squads only start saving for a tank after the opening minutes.
+ *  Early on the shop's 80 blocks belong to the nest and the first jeep, and a
+ *  200-block tank at the whistle would starve the line and be waiting at the
+ *  pad before anyone has a position. Late enough to let the opening play out,
+ *  early enough that a 30-minute round still fields one. */
+const BOT_TANK_EARLIEST_SECONDS = 100;
 /** A turn that has not bought in this long is skipped: long enough for any one
  *  purchase to be funded from the 0.4 blocks/s trickle (the nest's 70 takes
  *  175 s) plus spot retries, short enough that a dead engineer or a blocked
@@ -266,6 +279,21 @@ const JEEP_WHEEL_RADIUS = 0.45;
  *  drawn at all. Matches `THREE.Fog(0x87CEEB, 120, 400)` in the constructor. */
 const WORLD_RENDER_RADIUS = 400;
 const BOT_JEEP_COOLDOWN_SECONDS = 30;
+/** Dev Mode's tank detail is rarer than a jeep errand: one per team, and the
+ *  team has to have saved its whole 200-block price. */
+const BOT_TANK_COOLDOWN_SECONDS = 45;
+/** A tank is slower than a jeep, so its errand gets longer to reach the stand. */
+const BOT_TANK_DRIVE_SECONDS = 150;
+/** Drops the crew this far from the enemy stand, wider than a jeep's stop. */
+const BOT_TANK_ARRIVE_RADIUS = 60;
+/** The tank waits at the pad this long for its MG gunner to climb aboard. */
+const BOT_TANK_WAIT_FOR_GUNNER_SECONDS = 12;
+/** How long the assigned gunner may take to walk to the tank before the errand
+ *  carries on with the driver alone. */
+const BOT_TANK_GUNNER_APPROACH_SECONDS = 40;
+/** A bot driver opens fire at the nearest enemy inside this range: direct fire
+ *  from a moving hull is short-ranged, and the traverse arc does the rest. */
+const BOT_TANK_CANNON_RANGE = 85;
 /** A jeep errand ends once it is this close to the enemy flag stand. Tight
  *  enough that the body it drops is inside the base and can run the flag, and
  *  loose enough that the jeep still gets there: at 22 m the errands died in
@@ -296,6 +324,11 @@ const BOT_GUN_SUPPLY_SPEED = 6.2;
 /** How often a body that is not already escaping spends a probe on the ground
  *  around it: each sample walks a whole column, so this stays coarse. */
 const BOT_ESCAPE_PROBE_SECONDS = 0.4;
+/** How long the probe must keep reading "open" before the escape is over. A
+ *  body perched on a rim it just cut reads clear for a frame and walled again
+ *  the next; clearing there reset the fight grace and the patience, so a body
+ *  cut one block per reset and could stay in the hole for minutes. */
+const BOT_ESCAPE_CLEAR_SECONDS = 0.8;
 // The jeep collides with infantry exactly as it does on the server, so a
 // crowded midfield costs a wait or a wide route. The window allows for that
 // without letting a genuinely stuck errand run forever.
@@ -458,6 +491,13 @@ export interface GameState {
   jeepRiding: boolean;
   jeepHp: number;
   jeepSpeed: number;
+  /** Which vehicle kind the local player is in, and which seat. Null on foot. */
+  vehicleKind: VehicleKind | null;
+  vehicleRole: 'driver' | 'passenger' | null;
+  /** Fixed tank loadout for the HUD; null in a jeep or on foot. */
+  cannonRounds: number | null;
+  mgRounds: number | null;
+  mgClips: number | null;
   isDead: boolean;
   respawnTimer: number;
   hitMarker: boolean;
@@ -635,10 +675,21 @@ interface Bot {
    *  turns with the runner, so the approach orbits the stand instead of closing
    *  on it. */
   flankPoint: { x: number; z: number } | null;
-  flankRunKey: string;
   /** Seconds spent at the bottom of a hole, and the clock of its next spade
    *  swing or block on the way out. */
   pitTimer: number;
+  /** Local clock of the first probe that read the hole as open; 0 while it
+   *  still reads walled. The escape only ends once this holds long enough. */
+  pitClearSince?: number;
+  /** The rim this escape committed to, held across frames so the body cannot
+   *  flip between two equal rims and pace instead of cutting one. */
+  escapeDirX?: number;
+  escapeDirZ?: number;
+  /** Where the climbing walk started and when it was last seen to make ground,
+   *  so a body that is "walking" into something it cannot cross cuts instead. */
+  escapeWalkSince?: number;
+  escapeWalkX?: number;
+  escapeWalkZ?: number;
   escapeSwingAt: number;
   /** Local clock of the next ground probe for a hole, throttled. */
   pitProbeAt: number;
@@ -743,8 +794,12 @@ function gaitFor(travelX: number, travelZ: number, yaw: number): Gait {
 /** One offline bot's vehicle errand: walk to the workshop, build or collect a
  *  jeep, drive it at the enemy base, then hand the field back to the AI. */
 interface BotJeepMission {
+  /** A jeep errand in every mode; Dev Mode also sends one tank detail a side. */
+  kind: VehicleKind;
   phase: 'workshop' | 'board' | 'drive';
   jeepId: string | null;
+  /** When the tank reached the pad: it holds there briefly for its gunner. */
+  boardWaitAt: number;
   startedAt: number;
   lastProgressAt: number;
   lastPos: { x: number; z: number };
@@ -783,6 +838,9 @@ export class Game {
     seats: { driver: THREE.Object3D; passenger: THREE.Object3D };
     /** The four wheel pivots, spun from the jeep's speed each frame. */
     wheels: THREE.Object3D[];
+    /** Tank-only pivots: cannon turret and cupola MG, aimed from snapshots. */
+    turret?: THREE.Object3D;
+    mgMount?: THREE.Object3D;
     charred: boolean;
   }>();
   private drivingJeepId: string | null = null;
@@ -818,6 +876,10 @@ export class Game {
     id: string; kind: 'cannon' | 'mortar'; team: Team; owner: string; mesh: THREE.Mesh;
     position: THREE.Vector3; velocity: THREE.Vector3; firedAt: number;
   }> = [];
+  /** Local tank weapon cooldowns, keyed by vehicle id, so a held trigger obeys
+   *  the same intervals the server enforces. */
+  private localTankCannonAt = new Map<string, number>();
+  private localTankMgAt = new Map<string, number>();
   private localShellSeq = 0;
   /** Blast rings in the air this frame (shells and frags), one prediction for
    *  the whole squad: each bot then only has to test its own distance. */
@@ -831,8 +893,10 @@ export class Game {
   /** One shared sphere for every thrown grenade; meshes are removed on burst. */
   private grenadeGeometry: THREE.SphereGeometry | null = null;
   private grenadeMaterial: THREE.MeshLambertMaterial | null = null;
-  /** Bot jeep errands, keyed by bot name, plus a per-team cooldown between them. */
+  /** Bot vehicle errands, keyed by bot name, plus a per-team cooldown between them. */
   private botJeepMissions = new Map<string, BotJeepMission>();
+  /** Dev Mode's second tank crewman: the bot assigned to the cupola MG. */
+  private botTankGunners = new Map<string, { tankId: string; startedAt: number }>();
   private botJeepTeamReadyAt = new Map<Team, number>();
   /** Offline mining trips, keyed by bot name. */
   private botLogistics = new Map<string, BotLogisticsTask>();
@@ -844,6 +908,12 @@ export class Game {
   private botSkimmedColumns = new Set<string>();
   /** Seconds of local match time; the only clock the offline errands need. */
   private localTime = 0;
+  /** Escape diagnostics: `?pitlog=1` prints why a trapped body is not out yet.
+   *  A rare long episode is otherwise invisible — the 322 s one could only be
+   *  pinned down by instrumenting a live match by hand. Off by default. */
+  private readonly pitLogging = typeof window !== 'undefined'
+    && new URLSearchParams(window.location.search).has('pitlog');
+  private readonly pitLogAt = new Map<string, number>();
 
   // ---- Blueprint placement (Phase 4 prototype) ----
   /** What the bench can build into each slot (slot 1..3 = index 0..2). */
@@ -883,6 +953,8 @@ export class Game {
   private mountedEmplacementId: string | null = null;
   /** Gunner zoom while manning a cannon/mortar (right-click). */
   private manningZoom = false;
+  /** Optional zoom from a tank seat; LMB stays the mounted weapon. */
+  private tankZoom = false;
   private lastEmplacementFire = 0;
   /** Predicted shell path and landing ring for the manned cannon/mortar. */
   private shellPreviewLine: THREE.Line | null = null;
@@ -1467,8 +1539,8 @@ export class Game {
       let jeep = this.jeeps.get(state.id);
       if (!jeep) {
         const mesh = new THREE.Group();
-        // Jeeps draw through the instanced batches: one shared geometry and
-        // material per part kind, with this jeep's paint as an instance colour.
+        // Vehicles draw through the instanced batches: one shared geometry and
+        // material per part kind, with this vehicle's paint as an instance colour.
         const box = (w: number, h: number, d: number, x: number, y: number, z: number, color: number) => {
           const part = this.propPart(
             `jeep-${w}x${h}x${d}`,
@@ -1480,39 +1552,9 @@ export class Game {
           mesh.add(part);
         };
         const color = state.team === 'blue' ? 0x335ec4 : 0xb83535;
-        box(2, 0.65, 3.4, 0, 0.9, 0, color);
-        box(1.8, 0.45, 1.15, 0, 1.42, -1, color);
-        box(1.8, 0.4, 0.7, 0, 1.45, 1, color);
-        box(1.65, 0.65, 0.12, 0, 1.8, -0.35, 0xaad8ee);
-        // Wheels are their own pivots so the animate loop can roll them at the
-        // jeep's real speed. The tire is a chunky box, matching the blocky voxel
-        // world rather than a smooth cylinder; the lighter hub sticking out of
-        // both faces is what makes the spin readable.
-        const wheel = (x: number, z: number) => {
-          const pivot = new THREE.Group();
-          pivot.position.set(x, 0.5, z);
-          const tire = this.propPart(
-            'jeep-tire',
-            () => new THREE.BoxGeometry(0.62, JEEP_WHEEL_RADIUS * 2, JEEP_WHEEL_RADIUS * 2),
-            () => new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.95, flatShading: true }),
-            0x252930,
-          );
-          const hub = this.propPart(
-            'jeep-hub',
-            () => new THREE.BoxGeometry(0.7, 0.22, 0.5),
-            () => new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.7 }),
-            0x8a9099,
-          );
-          pivot.add(tire, hub);
-          mesh.add(pivot);
-          return pivot;
-        };
-        const wheels = [wheel(-1.15, -1.1), wheel(1.15, -1.1), wheel(-1.15, 1.1), wheel(1.15, 1.1)];
-        box(0.45, 0.25, 0.12, -0.65, 1, -1.76, 0xffdf77);
-        box(0.45, 0.25, 0.12, 0.65, 1, -1.76, 0xffdf77);
         // Seated crew: a jeep reads as crewed even though the occupant's own
         // body is hidden inside the vehicle. Team colours, helmet on top.
-        const seatFigure = (x: number, z: number) => {
+        const seatFigure = (x: number, z: number, baseY = 0) => {
           const seat = new THREE.Group();
           // Raised so the shoulders clear the tub and the rear deck: a crew
           // reads as two bodies, not two helmets behind the bodywork.
@@ -1539,14 +1581,98 @@ export class Game {
           );
           helmet.position.y = 2.56;
           seat.add(torso, head, helmet);
-          seat.position.set(x, 0, z);
+          seat.position.set(x, baseY, z);
           seat.visible = false;
           mesh.add(seat);
           return seat;
         };
+        let wheels: THREE.Object3D[] = [];
+        let turret: THREE.Object3D | undefined;
+        let mgMount: THREE.Object3D | undefined;
+        if (state.kind === 'tank') {
+          // Blocky hull, treads and a two-weapon turret, all from the same
+          // instanced part batches as the jeep.
+          box(3.6, 1.0, 5.4, 0, 1.1, 0, color);
+          box(3.2, 0.5, 1.6, 0, 1.78, -1.45, color);
+          box(3.0, 0.4, 1.3, 0, 1.78, 1.5, color);
+          for (const side of [-1, 1]) {
+            box(0.72, 0.9, 5.2, side * 2.02, 0.72, 0, 0x252930);
+            for (const z of [-1.9, -0.95, 0, 0.95, 1.9]) {
+              box(0.76, 0.18, 0.34, side * 2.04, 0.38, z, 0x8a9099);
+            }
+          }
+          box(0.45, 0.22, 0.12, -1.1, 1.55, -2.73, 0xffdf77);
+          box(0.45, 0.22, 0.12, 1.1, 1.55, -2.73, 0xffdf77);
+          turret = new THREE.Group();
+          turret.position.set(0, 2.05, 0.15);
+          mesh.add(turret);
+          const turretBox = (w: number, h: number, d: number, x: number, y: number, z: number, paint: number) => {
+            const part = this.propPart(
+              `tank-${w}x${h}x${d}`,
+              () => new THREE.BoxGeometry(w, h, d),
+              () => new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.8 }),
+              paint,
+            );
+            part.position.set(x, y, z);
+            turret!.add(part);
+            return part;
+          };
+          turretBox(2.4, 0.75, 2.6, 0, 0.38, 0, color);
+          turretBox(0.55, 0.4, 0.5, 0, 0.48, -1.35, 0x252930);
+          turretBox(0.38, 0.38, 3.2, 0, 0.48, -2.75, 0x3d434c);
+          mgMount = new THREE.Group();
+          mgMount.position.set(0.72, 0.92, 0.15);
+          turret.add(mgMount);
+          const mgBox = (w: number, h: number, d: number, x: number, y: number, z: number, paint: number) => {
+            const part = this.propPart(
+              `tank-mg-${w}x${h}x${d}`,
+              () => new THREE.BoxGeometry(w, h, d),
+              () => new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.8 }),
+              paint,
+            );
+            part.position.set(x, y, z);
+            mgMount!.add(part);
+          };
+          mgBox(0.22, 0.55, 0.22, 0, 0, 0, 0x252930);
+          mgBox(0.16, 0.16, 1.25, 0, 0.18, -0.72, 0x3d434c);
+          mgBox(0.36, 0.2, 0.3, 0, 0.45, 0, 0x6b4a2f);
+        } else {
+          box(2, 0.65, 3.4, 0, 0.9, 0, color);
+          box(1.8, 0.45, 1.15, 0, 1.42, -1, color);
+          box(1.8, 0.4, 0.7, 0, 1.45, 1, color);
+          box(1.65, 0.65, 0.12, 0, 1.8, -0.35, 0xaad8ee);
+          // Wheels are their own pivots so the animate loop can roll them at the
+          // jeep's real speed. The tire is a chunky box, matching the blocky voxel
+          // world rather than a smooth cylinder; the lighter hub sticking out of
+          // both faces is what makes the spin readable.
+          const wheel = (x: number, z: number) => {
+            const pivot = new THREE.Group();
+            pivot.position.set(x, 0.5, z);
+            const tire = this.propPart(
+              'jeep-tire',
+              () => new THREE.BoxGeometry(0.62, JEEP_WHEEL_RADIUS * 2, JEEP_WHEEL_RADIUS * 2),
+              () => new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.95, flatShading: true }),
+              0x252930,
+            );
+            const hub = this.propPart(
+              'jeep-hub',
+              () => new THREE.BoxGeometry(0.7, 0.22, 0.5),
+              () => new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.7 }),
+              0x8a9099,
+            );
+            pivot.add(tire, hub);
+            mesh.add(pivot);
+            return pivot;
+          };
+          wheels = [wheel(-1.15, -1.1), wheel(1.15, -1.1), wheel(-1.15, 1.1), wheel(1.15, 1.1)];
+          box(0.45, 0.25, 0.12, -0.65, 1, -1.76, 0xffdf77);
+          box(0.45, 0.25, 0.12, 0.65, 1, -1.76, 0xffdf77);
+        }
         // Side by side inside the cockpit: behind the windshield (z = -0.35)
         // and in front of the rear deck (z = 0.65), not out on the hood.
-        const seats = { driver: seatFigure(-0.45, 0.15), passenger: seatFigure(0.45, 0.15) };
+        const seats = state.kind === 'tank'
+          ? { driver: seatFigure(-0.55, 0.25, 0.65), passenger: seatFigure(0.72, -0.15, 0.95) }
+          : { driver: seatFigure(-0.45, 0.15), passenger: seatFigure(0.45, 0.15) };
         mesh.position.set(state.position.x, state.position.y, state.position.z);
         mesh.rotation.y = state.yaw;
         this.scene.add(mesh);
@@ -1554,7 +1680,7 @@ export class Game {
         // the seat visibility rules the update loop already sets.
         mesh.userData.botMeshRoot = true;
         this.registerBotPartSource(mesh);
-        jeep = { state, mesh, seats, wheels, charred: false }; this.jeeps.set(state.id, jeep);
+        jeep = { state, mesh, seats, wheels, turret, mgMount, charred: false }; this.jeeps.set(state.id, jeep);
       }
       jeep.state = state;
       jeep.seats.driver.visible = showSeatFigure(state.driverId, localId, state.wreck);
@@ -1663,7 +1789,8 @@ export class Game {
       if (state.driverId && state.passengerId) continue;
       if (state.driverId === localId || state.passengerId === localId) continue;
       const d = this.player.position.distanceTo(new THREE.Vector3(state.position.x, state.position.y, state.position.z));
-      if (d < distance) { distance = d; closest = state; }
+      const reach = vehicleSpec(state.kind).enterReach;
+      if (d <= reach && (!closest || d < distance)) { distance = d; closest = state; }
     }
     return closest;
   }
@@ -1720,26 +1847,43 @@ export class Game {
 
   /** G at the workshop: spend team stock on a jeep on the garage pad. */
   private buildLocalJeep(): void {
+    this.buildLocalVehicle('jeep');
+  }
+
+  /** H at the workshop: spend team stock on a tank on the garage pad. */
+  private buildLocalTank(): void {
+    this.buildLocalVehicle('tank');
+  }
+
+  private buildLocalVehicle(kind: VehicleKind): void {
     if (!this.workshops || this.player.isDead || this.drivingJeepId) return;
-    const workshop = this.workshops[this.playerTeam];
-    const spec = vehicleSpec('jeep');
-    if (workshop.stock < spec.cost) { this.showMessage('🚙 Not enough workshop blocks'); return; }
-    if (this.localJeeps.filter(jeep => jeep.team === this.playerTeam && !jeep.wreck).length >= spec.teamLimit) {
-      this.showMessage(`🚙 Team jeep limit reached (${spec.teamLimit})`); return;
+    if (!vehicleBuildable(kind, this.devMode)) {
+      this.showMessage('🛡️ The tank is only available in the dev bot battle');
+      return;
     }
-    const jeep = this.spawnLocalJeep(this.playerTeam);
-    if (!jeep) { this.showMessage('🚙 Garage pad is blocked'); return; }
-    this.showMessage(`🚙 Jeep built · -${spec.cost} blocks · press F to board`);
+    const workshop = this.workshops[this.playerTeam];
+    const spec = vehicleSpec(kind);
+    if (workshop.stock < spec.cost) { this.showMessage('🛠️ Not enough workshop blocks'); return; }
+    if (this.localJeeps.filter(jeep => jeep.team === this.playerTeam && jeep.kind === kind && !jeep.wreck).length >= spec.teamLimit) {
+      this.showMessage(`🛠️ Team ${kind} limit reached (${spec.teamLimit})`); return;
+    }
+    const jeep = this.spawnLocalVehicle(this.playerTeam, kind);
+    if (!jeep) { this.showMessage('🛠️ Garage pad is blocked'); return; }
+    this.showMessage(`${kind === 'tank' ? '🛡️ Tank' : '🚙 Jeep'} built · -${spec.cost} blocks · press F to board`);
   }
 
   /** Put a jeep on a team's garage pad, paying from that team's stock. Shared by
    *  the player's G key and the bots' errands so both obey the same rules. */
   private spawnLocalJeep(team: Team): JeepSnapshot | null {
+    return this.spawnLocalVehicle(team, 'jeep');
+  }
+
+  private spawnLocalVehicle(team: Team, kind: VehicleKind): JeepSnapshot | null {
     if (!this.workshops) return null;
     const workshop = this.workshops[team];
-    const spec = vehicleSpec('jeep');
+    const spec = vehicleSpec(kind);
     if (workshop.stock < spec.cost) return null;
-    if (this.localJeeps.filter(jeep => jeep.team === team && !jeep.wreck).length >= spec.teamLimit) return null;
+    if (this.localJeeps.filter(jeep => jeep.team === team && jeep.kind === kind && !jeep.wreck).length >= spec.teamLimit) return null;
     const x = workshop.position.x + 11;
     const z = workshop.position.z;
     const yaw = team === 'blue' ? Math.PI : 0;
@@ -1747,8 +1891,17 @@ export class Game {
     if (y === null || !this.localJeepClear({ x, y, z }, yaw, spec, null)) return null;
     workshop.stock -= spec.cost;
     const jeep: JeepSnapshot = {
-      id: `local_jeep_${++this.localJeepSeq}`,
-      kind: 'jeep', team, position: { x, y, z }, yaw, speed: 0, hp: spec.maxHp, driverId: null, passengerId: null, wreck: false,
+      id: `local_${kind}_${++this.localJeepSeq}`,
+      kind, team, position: { x, y, z }, yaw, speed: 0, hp: spec.maxHp, driverId: null, passengerId: null, wreck: false,
+      ...(spec.cannon || spec.mg ? {
+        cannonRounds: spec.cannon?.rounds ?? 0,
+        mgRounds: spec.mg ? spec.mg.clips * spec.mg.clipSize : 0,
+        mgClips: spec.mg?.clips ?? 0,
+        turretYaw: yaw,
+        turretPitch: 0,
+        mgYaw: yaw,
+        mgPitch: 0,
+      } : {}),
       // Parked empty from the start, so its idle clock runs exactly as the
       // server broadcasts one.
       idleRemaining: JEEP_IDLE_LIFETIME_SECONDS,
@@ -1791,6 +1944,150 @@ export class Game {
     return null;
   }
 
+  /** The tank seat this player holds, online or offline. */
+  private tankSeatState(): { state: JeepSnapshot; role: 'driver' | 'passenger' } | null {
+    if (this.gameMode === 'online') {
+      const id = this.drivingJeepId ?? this.ridingJeepId;
+      const view = id ? this.jeeps.get(id) : undefined;
+      if (view?.state.kind === 'tank') return { state: view.state, role: this.drivingJeepId ? 'driver' : 'passenger' };
+      return null;
+    }
+    const seat = this.localSeat();
+    return seat?.jeep.kind === 'tank' ? { state: seat.jeep, role: seat.seat } : null;
+  }
+
+  /** LMB in a tank. Online the server owns the weapon; offline the client runs
+   *  the same fixed-ammo, clamped-traverse rules. */
+  private fireTankWeapon(): void {
+    const seat = this.tankSeatState();
+    if (!seat) return;
+    if (this.gameMode === 'online') {
+      this.networkClient?.send({ type: 'fireVehicle', weapon: seat.role === 'driver' ? 'cannon' : 'mg' });
+      return;
+    }
+    this.fireLocalTank(seat.state, seat.role);
+  }
+
+  /** Clamp the player's look to the tank weapon's arc and write the result back
+   *  into the snapshot the mesh reads. */
+  private localTankAim(state: JeepSnapshot, role: 'driver' | 'passenger'): { yaw: number; pitch: number } | null {
+    const spec = vehicleSpec('tank');
+    const weapon = role === 'driver' ? spec.cannon : spec.mg;
+    if (!weapon) return null;
+    const half = weapon.arc / 2;
+    const offset = Math.atan2(Math.sin(this.player.yaw - state.yaw), Math.cos(this.player.yaw - state.yaw));
+    const yaw = state.yaw + Math.max(-half, Math.min(half, offset));
+    const pitch = Math.max(weapon.minPitch, Math.min(weapon.maxPitch, this.player.pitch));
+    if (role === 'driver') { state.turretYaw = yaw; state.turretPitch = pitch; }
+    else { state.mgYaw = yaw; state.mgPitch = pitch; }
+    return { yaw, pitch };
+  }
+
+  private fireLocalTank(state: JeepSnapshot, role: 'driver' | 'passenger'): void {
+    const aim = this.localTankAim(state, role);
+    if (!aim) return;
+    this.fireTankRound(state, role, aim.yaw, aim.pitch, this.localPlayerId ?? 'you', true);
+  }
+
+  /** One round from a tank seat. The player's trigger and a bot crew share this
+   *  routine, so rounds, cooldowns, ammo, blast and tracer paths cannot drift. */
+  private fireTankRound(
+    state: JeepSnapshot, role: 'driver' | 'passenger', yaw: number, pitch: number,
+    ownerId: string, player = false,
+  ): boolean {
+    const spec = vehicleSpec('tank');
+    if (role === 'driver' && spec.cannon) {
+      if ((state.cannonRounds ?? 0) <= 0) {
+        if (player) this.showMessage('Cannon out of rounds');
+        return false;
+      }
+      const last = this.localTankCannonAt.get(state.id) ?? -Infinity;
+      if (this.localTime - last < spec.cannon.fireInterval) return false;
+      this.localTankCannonAt.set(state.id, this.localTime);
+      state.cannonRounds = (state.cannonRounds ?? 0) - 1;
+      const forward = { x: -Math.sin(yaw), z: -Math.cos(yaw) };
+      const cosPitch = Math.cos(pitch);
+      const position = new THREE.Vector3(
+        state.position.x + forward.x * 2.9,
+        state.position.y + 2.0,
+        state.position.z + forward.z * 2.9,
+      );
+      const velocity = new THREE.Vector3(
+        forward.x * CANNON_SHELL_SPEED * cosPitch,
+        Math.sin(pitch) * CANNON_SHELL_SPEED,
+        forward.z * CANNON_SHELL_SPEED * cosPitch,
+      );
+      const mesh = new THREE.Mesh(
+        new THREE.SphereGeometry(0.2, 8, 6),
+        new THREE.MeshBasicMaterial({ color: 0x3a3a3a }),
+      );
+      mesh.position.copy(position);
+      this.scene.add(mesh);
+      this.localShells.push({
+        id: `local_shell_${++this.localShellSeq}`,
+        kind: 'cannon', team: state.team, owner: ownerId,
+        mesh, position, velocity, firedAt: this.localTime,
+      });
+      this.sounds.collapse();
+      this.createMuzzleFlash(position, velocity.clone().normalize());
+      this.applyJeeps(this.localJeeps);
+      return true;
+    }
+    if (role !== 'passenger' || !spec.mg) return false;
+    if ((state.mgRounds ?? 0) <= 0) {
+      if (player) this.showMessage('Machine gun out of ammunition');
+      return false;
+    }
+    const last = this.localTankMgAt.get(state.id) ?? -Infinity;
+    if (this.localTime - last < spec.mg.fireInterval) return false;
+    this.localTankMgAt.set(state.id, this.localTime);
+    state.mgRounds = (state.mgRounds ?? 0) - 1;
+    state.mgClips = Math.ceil(state.mgRounds / spec.mg.clipSize);
+    // The nest gun is the same 30-damage, 110 m weapon the tank MG mirrors; the
+    // shared local path keeps infantry, builds and light vehicles consistent.
+    this.fireNestRound({
+      id: `tank_mg_${state.id}`, kind: 'mgNest', team: state.team,
+      // The borrowed nest path hangs its gun at EMPLACEMENT_GUN_HEIGHT; raise
+      // the anchor so the cupola MG fires from the tank's actual gun line.
+      position: { ...state.position, y: state.position.y + 1.1 },
+      yaw, baseYaw: state.yaw,
+      hp: 1, ammo: state.mgRounds, stock: 0, gunnerId: ownerId,
+    }, pitch, { damage: spec.mg.damage, spread: 0 });
+    this.applyJeeps(this.localJeeps);
+    return true;
+  }
+
+  /** A bot crew aims and fires its own seat: the driver's cannon and the MG
+   *  gunner's cupola. Enemies must be inside the seat's traverse arc and range,
+   *  so the turret swings rather than firing through the hull. */
+  private updateBotTankWeapon(tank: JeepSnapshot, bot: Bot, role: 'driver' | 'passenger'): void {
+    const spec = vehicleSpec('tank');
+    const weapon = role === 'driver' ? spec.cannon : spec.mg;
+    if (!weapon) return;
+    const range = role === 'driver' ? BOT_TANK_CANNON_RANGE : spec.mg?.maxRange ?? 0;
+    let target: Bot | null = null;
+    let best = range;
+    for (const other of this.bots) {
+      if (other.team === bot.team || other.isDead) continue;
+      const distance = Math.hypot(other.position.x - tank.position.x, other.position.z - tank.position.z);
+      if (distance > best) continue;
+      best = distance;
+      target = other;
+    }
+    if (!target) return;
+    const dx = target.position.x - tank.position.x;
+    const dz = target.position.z - tank.position.z;
+    const yaw = Math.atan2(-dx, -dz);
+    const offset = Math.atan2(Math.sin(yaw - tank.yaw), Math.cos(yaw - tank.yaw));
+    if (Math.abs(offset) > weapon.arc / 2) return;
+    const flat = Math.hypot(dx, dz);
+    const pitch = Math.max(weapon.minPitch, Math.min(weapon.maxPitch,
+      Math.atan2(target.position.y + 0.8 - (tank.position.y + 1.9), flat)));
+    if (role === 'driver') { tank.turretYaw = yaw; tank.turretPitch = pitch; }
+    else { tank.mgYaw = yaw; tank.mgPitch = pitch; }
+    this.fireTankRound(tank, role, yaw, pitch, bot.name);
+  }
+
   /** The same clearance test without infantry: voxels and other vehicles only,
    *  so a stall can tell a wall it must back away from from a bot that will
    *  simply walk on. */
@@ -1803,6 +2100,7 @@ export class Game {
   private enterLocalJeep(jeep: JeepSnapshot): void {
     const spec = vehicleSpec(jeep.kind);
     if (jeep.wreck || jeep.team !== this.playerTeam) return;
+    if (!vehicleBuildable(jeep.kind, this.devMode)) return;
     if (jeep.driverId && jeep.passengerId) return;
     if (this.localSeat()) return;
     if (this.player.carryingFlag) { this.showMessage('Drop the flag before boarding a jeep'); return; }
@@ -1940,6 +2238,7 @@ export class Game {
         jeep.speed = 0;
         this.player.clearKeys();
       } else {
+        if (jeep.kind === 'tank') this.localTankAim(jeep, 'driver');
         const throttle = (this.player.hasKey('KeyW') ? 1 : 0) - (this.player.hasKey('KeyS') ? 1 : 0);
         const steering = (this.player.hasKey('KeyA') ? 1 : 0) - (this.player.hasKey('KeyD') ? 1 : 0);
         this.stepLocalJeep(jeep, dt, throttle, steering, this.jeepBrake);
@@ -1950,6 +2249,7 @@ export class Game {
       const jeep = seat.jeep;
       if (this.player.isDead || this.isSpectating) jeep.passengerId = null;
       else {
+        if (jeep.kind === 'tank') this.localTankAim(jeep, 'passenger');
         this.player.position.set(jeep.position.x, jeep.position.y, jeep.position.z);
         this.player.velocity.set(0, 0, 0);
       }
@@ -1959,6 +2259,7 @@ export class Game {
     if (this.localJeepSync >= 0.1) {
       this.localJeepSync = 0;
       this.assignBotJeepMissions();
+      this.assignBotTankMissions();
       this.applyJeeps(this.localJeeps);
     }
   }
@@ -1967,6 +2268,8 @@ export class Game {
    *  they ride their bodies are pinned to it like the server's passengers. */
   private updateLocalBotPassengers(): void {
     for (const jeep of this.localJeeps) {
+      // Bots crew jeeps, not tanks, in this pass.
+      if (jeep.kind !== 'jeep') continue;
       if (jeep.passengerId && !jeep.driverId) { this.releaseLocalBotPassenger(jeep); continue; }
       const passenger = jeep.passengerId ? this.bots.find(bot => bot.name === jeep.passengerId) : undefined;
       if (passenger) {
@@ -2116,7 +2419,7 @@ export class Game {
   private assignBotLogisticsTasks(): void {
     if (!this.workshops || this.roundPhase !== 'live') return;
     for (const team of ['blue', 'red'] as const) {
-      if (this.workshops[team].stock >= BOT_LOGISTICS_MIN_STOCK) continue;
+      if (this.workshops[team].stock >= this.logisticsWatermark(team)) continue;
       const active = [...this.botLogistics.keys()]
         .filter(name => this.bots.find(bot => bot.name === name)?.team === team).length;
       if (active >= BOT_LOGISTICS_PER_TEAM) continue;
@@ -2127,6 +2430,18 @@ export class Game {
       const phase: 'bank' | 'gather' = this.devMode && candidate.inventoryBlocks > 0 ? 'bank' : 'gather';
       this.botLogistics.set(candidate.name, { phase, target: null, nextMineAt: 0, carried: 0, mined: new Set() });
     }
+  }
+
+  /** How full the offline engineers keep the shop. Dev Mode raises it to the
+   *  tank's 200-block price while the shop's turn is actually saving for one:
+   *  the cap is 200 too, so a squad that stopped mining at the usual 110 could
+   *  never fund a tank, and mining to 200 on every other turn would make the
+   *  nest and the jeeps wait for nothing. */
+  private logisticsWatermark(team: Team): number {
+    // While a Dev Mode squad is saving for its tank, mining keeps filling the
+    // shop to the 200-block price; otherwise it stops at the usual 110.
+    const saving = Boolean(this.devMode && this.tankWanted?.(team));
+    return saving ? Math.max(BOT_LOGISTICS_MIN_STOCK, vehicleSpec('tank').cost) : BOT_LOGISTICS_MIN_STOCK;
   }
 
   /** Send an attacker a side to top up a dry cannon or mortar on its way out.
@@ -2219,7 +2534,7 @@ export class Game {
       if (task.carried > 0) { task.phase = 'return'; task.target = { ...workshop.position }; }
       else { this.botLogistics.delete(bot.name); return false; }
     }
-    if (task.carried === 0 && workshop.stock >= BOT_LOGISTICS_MIN_STOCK) {
+    if (task.carried === 0 && workshop.stock >= this.logisticsWatermark(bot.team)) {
       this.botLogistics.delete(bot.name);
       return false;
     }
@@ -2228,7 +2543,7 @@ export class Game {
       // stays in the bot's hands for its own fighting positions.
       const spare = Math.min(
         bot.inventoryBlocks,
-        BOT_LOGISTICS_MIN_STOCK - workshop.stock,
+        this.logisticsWatermark(bot.team) - workshop.stock,
         Math.max(0, workshop.capacity - workshop.stock),
       );
       if (spare <= 0) {
@@ -2248,7 +2563,7 @@ export class Game {
     }
 
     if (task.carried >= BOT_LOGISTICS_CAPACITY ||
-      (task.carried > 0 && workshop.stock >= BOT_LOGISTICS_MIN_STOCK)) {
+      (task.carried > 0 && workshop.stock >= this.logisticsWatermark(bot.team))) {
       task.phase = 'return';
       task.target = { ...workshop.position };
     }
@@ -2433,7 +2748,8 @@ export class Game {
     this.releaseLocalJeepCrew(jeep);
     this.localJeeps = this.localJeeps.filter(vehicle => vehicle.id !== id);
     this.applyJeeps(this.localJeeps);
-    this.showMessage(refund > 0 ? `Scuttled jeep (+${refund} blocks)` : 'Scuttled jeep (workshop full)');
+    const label = jeep.kind === 'tank' ? 'tank' : 'jeep';
+    this.showMessage(refund > 0 ? `Scuttled ${label} (+${refund} blocks)` : `Scuttled ${label} (workshop full)`);
   }
 
   /** The server's spot rules, mirrored: map bounds, base and pad clearance,
@@ -2886,9 +3202,26 @@ export class Game {
     return true;
   }
 
+  /** One opt-in escape diagnostic line, throttled to a second per body. */
+  private pitLog(bot: Bot, text: string, force = false): void {
+    if (!this.pitLogging) return;
+    const last = this.pitLogAt.get(bot.name) ?? -Infinity;
+    // The escape is evaluated every frame; one line a second is readable.
+    if (!force && this.localTime - last < 1) return;
+    this.pitLogAt.set(bot.name, this.localTime);
+    console.log(`[pit] t=${this.localTime.toFixed(1)}s ${bot.name} y=${bot.position.y.toFixed(1)} pit=${bot.pitTimer.toFixed(1)}s blocks=${bot.inventoryBlocks} ${text}`);
+  }
+
   /** Hand a body back from an escape with its tool put away. */
   private clearBotEscape(bot: Bot): void {
+    if (bot.pitTimer >= 5) this.pitLog(bot, `cleared after ${bot.pitTimer.toFixed(1)}s`, true);
     bot.pitTimer = 0;
+    bot.pitClearSince = 0;
+    bot.escapeDirX = undefined;
+    bot.escapeDirZ = undefined;
+    bot.escapeWalkSince = undefined;
+    bot.escapeWalkX = undefined;
+    bot.escapeWalkZ = undefined;
     bot.isDigging = false;
     bot.digTarget = null;
     if (bot.bodyParts && !bot.isBuilding) {
@@ -2915,17 +3248,41 @@ export class Game {
       if (this.localTime < bot.pitProbeAt) return false;
       bot.pitProbeAt = this.localTime + BOT_ESCAPE_PROBE_SECONDS;
     }
-    const escape = pitEscape(bot.position, (x, z) => this.world.getGroundHeight(x, z));
+    const groundAt = (x: number, z: number) => this.world.getGroundHeight(x, z);
+    // Stay with the rim this body already picked. Re-picking the lowest rim
+    // every frame made a body standing on a one-block ledge flip sides as its
+    // own height bobbed, and it paced under the crater wall instead of cutting.
+    let escape = bot.escapeDirX !== undefined && bot.escapeDirZ !== undefined
+      ? pitEscape(bot.position, groundAt, undefined, { x: bot.escapeDirX, z: bot.escapeDirZ })
+      : null;
+    if (!escape) escape = pitEscape(bot.position, groundAt);
     if (!escape) {
-      if (bot.pitTimer > 0) this.clearBotEscape(bot);
+      if (bot.pitTimer > 0) {
+        const clearSince = bot.pitClearSince ?? 0;
+        if (clearSince <= 0) bot.pitClearSince = this.localTime;
+        else if (this.localTime - clearSince >= BOT_ESCAPE_CLEAR_SECONDS) this.clearBotEscape(bot);
+        else this.pitLog(bot, 'rim open, checking before clearing');
+      }
       return false;
     }
+    bot.pitClearSince = 0;
+    bot.escapeDirX = escape.dirX;
+    bot.escapeDirZ = escape.dirZ;
     bot.pitTimer += dt;
+    if (bot.pitTimer <= dt * 1.5) {
+      this.pitLog(bot, `engaged: rim +${escape.rise.toFixed(1)} m at ${escape.distance} cells, ${escape.wall ? 'cut it' : 'walk the floor first'}`);
+    }
     // The walker's own jump, lane shift and breach get the first go.
     if (bot.pitTimer < BOT_ESCAPE_DELAY) return false;
     const pressed = this.bots.some((other) => !other.isDead && other.team !== bot.team
       && Math.hypot(other.position.x - bot.position.x, other.position.z - bot.position.z) < BOT_ESCAPE_FIGHT_RANGE);
-    if (pressed) return false;
+    // A fight on the rim gets the first word, but never the whole match: the
+    // spade takes over once the grace is spent, because standing on the floor
+    // of a hole is the worst place to trade shots from.
+    if (!pitEscapeReady(bot.pitTimer, pressed)) {
+      this.pitLog(bot, 'holding: enemy within fight range');
+      return false;
+    }
 
     if (!escape.wall) {
       // Floor to cross before the rim: walk it, and the same probe finds the
@@ -2934,12 +3291,46 @@ export class Game {
       // match — so it falls through to the spade below instead.
       bot.mesh.rotation.y = Math.atan2(-escape.dirX, -escape.dirZ);
       this.updateBotNameTag(bot, '🪜 CLIMBING OUT', '#ffab00');
-      if (this.walkBotToward(bot, bot.position.x + escape.dirX * 4, bot.position.z + escape.dirZ * 4,
-        BOT_ESCAPE_STEP_SPEED, dt)) return true;
+      // Stop on the last floor cell before the rim. Aiming at the rim itself
+      // made the walk refuse the step and sidestep along the wall, so the body
+      // slid past the column it meant to cut and never got beside it; aiming
+      // four metres out overshot small floors entirely.
+      const stride = Math.max(1, Math.min(escape.distance - 1, 3));
+      this.pitLog(bot, `climbing: floor toward the rim (${stride} m, dir ${escape.dirX},${escape.dirZ}, rise ${escape.rise})`);
+      // A floor the walk cannot actually cover (a build or a body in the way, a
+      // drop that keeps resetting the step) used to leave the body "climbing"
+      // in place for the rest of the match. If a walk window covers no ground,
+      // put the spade to the cell ahead instead.
+      if (bot.escapeWalkSince === undefined) {
+        bot.escapeWalkSince = this.localTime;
+        bot.escapeWalkX = bot.position.x;
+        bot.escapeWalkZ = bot.position.z;
+      }
+      const walkAge = this.localTime - bot.escapeWalkSince;
+      const walkMoved = Math.hypot(bot.position.x - (bot.escapeWalkX ?? bot.position.x),
+        bot.position.z - (bot.escapeWalkZ ?? bot.position.z));
+      const walkStalled = walkAge > 1.2 && walkMoved < 0.5;
+      if (walkStalled) {
+        this.pitLog(bot, 'walk made no progress: cutting instead');
+        bot.escapeWalkSince = this.localTime;
+        bot.escapeWalkX = bot.position.x;
+        bot.escapeWalkZ = bot.position.z;
+      } else {
+        if (walkMoved >= 0.5) {
+          bot.escapeWalkSince = this.localTime;
+          bot.escapeWalkX = bot.position.x;
+          bot.escapeWalkZ = bot.position.z;
+        }
+        if (this.walkBotToward(bot, bot.position.x + escape.dirX * stride, bot.position.z + escape.dirZ * stride,
+          BOT_ESCAPE_STEP_SPEED, dt)) return true;
+      }
     }
 
     const cut = escape.wall ?? this.blockingStepCell(bot, escape);
-    if (!cut) return false;
+    if (!cut) {
+      this.pitLog(bot, 'no cut cell and no floor to cross: stuck');
+      return false;
+    }
     const voxel = this.world.getVoxel(cut.x, cut.y, cut.z);
     // A placed build is climbed, not chewed: the same rule the digger keeps
     // for its own team's trench works for a parapet somebody is behind. Past
@@ -2951,6 +3342,7 @@ export class Game {
       bot.mesh.rotation.y = Math.atan2(-escape.dirX, -escape.dirZ);
       bot.isDigging = true;
       bot.digTarget = cut;
+      this.pitLog(bot, `spade: cut (${cut.x},${cut.y},${cut.z}) type ${voxel.type} at rim +${escape.rise.toFixed(1)} m`);
       if (bot.bodyParts) {
         bot.bodyParts.spadeGroup.visible = true;
         bot.bodyParts.weaponGroup.visible = false;
@@ -2971,9 +3363,14 @@ export class Game {
     // The rim is something the spade may not take: stack a block on the pit
     // floor and climb it instead.
     const ramp = pitRampCell(bot.position, escape, (x, z) => this.world.getGroundHeight(x, z));
+    if (!ramp) this.pitLog(bot, 'ramp refused: no level cell beside the body');
+    else if (bot.inventoryBlocks <= 0) this.pitLog(bot, 'ramp refused: no blocks left');
+    else if (this.localTime < bot.escapeSwingAt) this.pitLog(bot, 'ramp waiting: swing cooldown');
+    else if (!this.canPlaceBlock(ramp.x, ramp.y, ramp.z, bot)) this.pitLog(bot, `ramp refused: (${ramp.x},${ramp.y},${ramp.z}) occupied or unsupported`);
     if (ramp && bot.inventoryBlocks > 0 && this.localTime >= bot.escapeSwingAt
       && this.canPlaceBlock(ramp.x, ramp.y, ramp.z, bot)) {
       bot.escapeSwingAt = this.localTime + 0.3;
+      this.pitLog(bot, `ramp: block at (${ramp.x},${ramp.y},${ramp.z})`);
       this.world.setVoxel(ramp.x, ramp.y, ramp.z, VOXEL_BUILT);
       this.sounds.buildPlace();
       bot.inventoryBlocks--;
@@ -3143,7 +3540,7 @@ export class Game {
   private localHardwareKind(team: Team): EmplacementKind | null {
     this.skipUnusableLocalSpendTurns(team);
     const turn = this.localSpendTurn[team];
-    return turn === 'jeep' || turn === 'supplyCrate' ? null : turn;
+    return turn === 'jeep' || turn === 'tank' || turn === 'supplyCrate' ? null : turn;
   }
 
   /** Put a bot-built emplacement into the offline world, and drop any team
@@ -3184,23 +3581,38 @@ export class Game {
   /** Skip a turn the team cannot use: the kind is at its team cap, or the turn
    *  has not bought within the timeout. Keeping one stuck kind from stopping
    *  the shop is what lets a dead engineer's nest turn give way to a jeep. */
+  /** Whether this team still owes the dev battle its one tank: past the opening
+   *  minutes, nothing armoured standing, and no errand already on its way. */
+  private tankWanted(team: Team): boolean {
+    if (!this.devMode || this.roundPhase !== 'live' || !(this.localTime >= BOT_TANK_EARLIEST_SECONDS)) return false;
+    if ((this.localJeeps ?? []).some(vehicle => vehicle.kind === 'tank' && vehicle.team === team && !vehicle.wreck)) return false;
+    return ![...(this.botJeepMissions ?? []).entries()].some(([name, mission]) =>
+      mission.kind === 'tank' && (this.bots ?? []).find(bot => bot.name === name)?.team === team);
+  }
+
   private skipUnusableLocalSpendTurns(team: Team): void {
     for (let step = 0; step < LOCAL_SPEND_ORDER.length; step++) {
       const turn = this.localSpendTurn[team];
-      const usable = turn === 'jeep'
-        ? this.localJeeps.filter(jeep => !jeep.wreck && jeep.team === team).length < vehicleSpec('jeep').teamLimit
-        : this.localEmplacements.filter(e => !e.wreck && e.team === team && e.kind === turn).length
-          < emplacementTeamLimit(turn, this.betaRules);
+      const usable = turn === 'tank'
+        // The tank is not in the rotation: the turn only holds while the team
+        // is still saving for its one tank.
+        ? this.tankWanted(team)
+        : turn === 'jeep'
+          ? this.localJeeps.filter(jeep => !jeep.wreck && jeep.team === team && jeep.kind === 'jeep').length < vehicleSpec('jeep').teamLimit
+          : this.localEmplacements.filter(e => !e.wreck && e.team === team && e.kind === turn).length
+            < emplacementTeamLimit(turn, this.betaRules);
       if (usable && this.localTime - this.localSpendTurnAt[team] < LOCAL_SPEND_TURN_TIMEOUT_SECONDS) return;
       this.localSpendTurn[team] = LOCAL_SPEND_ORDER[(LOCAL_SPEND_ORDER.indexOf(turn) + 1) % LOCAL_SPEND_ORDER.length];
       this.localSpendTurnAt[team] = this.localTime;
     }
   }
 
-  /** After a purchase, hand the turn to the next kind the team can still field. */
+  /** After a purchase, hand the turn on. A finished tank save goes back to the
+   *  top of the normal rotation, since the tank is not one of its turns. */
   private advanceLocalSpendTurn(team: Team): void {
     const turn = this.localSpendTurn[team];
-    this.localSpendTurn[team] = LOCAL_SPEND_ORDER[(LOCAL_SPEND_ORDER.indexOf(turn) + 1) % LOCAL_SPEND_ORDER.length];
+    const index = LOCAL_SPEND_ORDER.indexOf(turn);
+    this.localSpendTurn[team] = LOCAL_SPEND_ORDER[(index + 1) % LOCAL_SPEND_ORDER.length];
     this.localSpendTurnAt[team] = this.localTime;
     this.skipUnusableLocalSpendTurns(team);
   }
@@ -3348,7 +3760,11 @@ export class Game {
   /** One round from a manned MG nest, whoever mans it. The cone, muzzle,
    *  terrain and target rules are shared, so a bot-run nest is the same
    *  weapon balance the player's is. */
-  private fireNestRound(emplacement: EmplacementSnapshot, pitch: number): void {
+  private fireNestRound(
+    emplacement: EmplacementSnapshot,
+    pitch: number,
+    options: { damage?: number; spread?: number } = {},
+  ): void {
     const spec = emplacementSpec(emplacement.kind);
     if (!spec) return;
     const gunnerIsPlayer = emplacement.gunnerId === this.localPlayerId;
@@ -3372,7 +3788,13 @@ export class Game {
     );
     const probeDirection = new THREE.Vector3(aim.x, aim.y, aim.z);
     const engagement = this.nestEngagementRange(probeOrigin, probeDirection, spec.maxRange, emplacement.team);
-    const direction = emplacedShotDirection(emplacement.yaw, pitch, emplacementMgSpread(engagement, spec.maxRange));
+    const direction = emplacedShotDirection(
+      emplacement.yaw,
+      pitch,
+      options.spread ?? emplacementMgSpread(engagement, spec.maxRange),
+    );
+    const damageAt = (distance: number, headshot = false) =>
+      options.damage ?? shooterDamage('nestRound', null, distance, headshot);
     const origin = {
       x: emplacement.position.x + direction.x * 0.9,
       y: emplacement.position.y + EMPLACEMENT_GUN_HEIGHT,
@@ -3413,7 +3835,8 @@ export class Game {
       if (bot.isDead || bot.team === emplacement.team) continue;
       consider(bot.position.x, bot.position.y, bot.position.z, 'bot', bot);
     }
-    if (this.playerTeam !== emplacement.team && !this.player.isDead && !this.isSpectating) {
+    if (this.playerTeam !== emplacement.team && !this.player.isDead && !this.isSpectating
+      && this.localSeat()?.jeep.kind !== 'tank') {
       consider(this.player.position.x, this.player.position.y, this.player.position.z, 'player');
     }
     const best = candidates.length > 0
@@ -3446,14 +3869,14 @@ export class Game {
       this.createMuzzleFlash(muzzle, rayDir);
       this.createBulletTracer(muzzle, rayDir, structureHit.distance, 300);
       this.createImpactSparks(muzzle.clone().add(rayDir.clone().multiplyScalar(structureHit.distance)));
-      this.damageLocalEmplacement(structureHit.build.id, shooterDamage('nestRound', null, structureHit.distance));
+      this.damageLocalEmplacement(structureHit.build.id, damageAt(structureHit.distance));
       return;
     }
 
     if (jeepHit && (!best || jeepHit.distance <= best.distance)) {
       this.createMuzzleFlash(muzzle, rayDir);
       this.createBulletTracer(muzzle, rayDir, jeepHit.distance, 300);
-      this.damageLocalJeep(jeepHit.jeep, shooterDamage('nestRound', null, jeepHit.distance));
+      this.damageLocalJeep(jeepHit.jeep, damageAt(jeepHit.distance), 'smallArms');
       return;
     }
 
@@ -3470,7 +3893,7 @@ export class Game {
     if (!best) return;
     const impact = muzzle.clone().add(rayDir.clone().multiplyScalar(best.distance));
     this.createImpactSparks(impact);
-    const damage = shooterDamage('nestRound', null, best.distance, best.headshot);
+    const damage = damageAt(best.distance, best.headshot);
     if (best.kind === 'bot') {
       this.damageLocalBot(best.bot, damage, best.headshot, {
         team: emplacement.team,
@@ -3604,7 +4027,7 @@ export class Game {
         damageBot: (shell, bot, damage) => this.damageLocalBot(bot, damage, false, {
           team: shell.team, killer: shell.owner,
         }, 'shell'),
-        damageJeep: (_shell, jeep, damage) => this.damageLocalJeep(jeep, damage, 'blast'),
+        damageJeep: (shell, jeep, damage) => this.damageLocalJeep(jeep, damage, shell.kind),
         damageBuild: (_shell, build, damage) => this.damageLocalEmplacement(build.id, damage),
         onExplode: (shell, impact, radius) => {
           this.explodeLocalShell(shell, impact, radius);
@@ -3714,12 +4137,12 @@ export class Game {
     });
   }
 
-  /** A bot lobs at a point it is not looking straight at: solved onto the
-   *  ground with the same high-arc helper the mortar uses, with skill-scaled
-   *  landing error so a marksman is not a mortar. The exact throw is traced
-   *  before it leaves the hand and refused if it would come down on the cover in
-   *  front of the thrower, so a bot boxed in by terrain keeps its frag for a
-   *  throw that actually clears instead of dropping it at its own feet. */
+  /** A bot throws at a point it is not looking straight at: a flat, full-speed
+   *  throw solved onto the ground (botGrenadeThrow), with skill-scaled landing
+   *  error so a marksman is not a mortar. The exact throw is traced before it
+   *  leaves the hand and refused if it would come down on the cover in front of
+   *  the thrower, so a bot boxed in by terrain keeps its frag for a throw that
+   *  actually clears instead of dropping it at its own feet. */
   private throwBotGrenade(bot: Bot, aim: THREE.Vector3): boolean {
     if (!this.devMode || this.localGrenades.length >= MAX_LIVE_GRENADES) return false;
     const origin = bot.position.clone().add(new THREE.Vector3(0, 1.5, 0));
@@ -3730,21 +4153,21 @@ export class Game {
       aim.z + (Math.random() - 0.5) * spread * 2,
     );
     target.y = this.world.getGroundHeight(target.x, target.z) + 0.35;
-    // A full-speed high arc is the throw a soldier makes: it lands where it is
-    // aimed, and the fuse now starts on that landing, so the burst cooks off
-    // on the target instead of the throw racing a release timer.
-    const solved = ballisticVelocity(origin, target, GRENADE_THROW_SPEED, GRENADE_GRAVITY, 'high');
+    // A flat, full-speed throw: inside the 7–30 m band it leaves the hand at
+    // 5–20°, a frag thrown in the target's direction, not lobbed up at 75°. The
+    // fuse starts on the landing, so the burst still cooks off on the target.
+    const solved = botGrenadeThrow(origin, target);
     if (!solved) return false;
     if (!grenadeThrowClears(origin, solved, bot.team, this.world, this.shellObstacles())) return false;
     this.spawnLocalGrenade(bot.team, bot.name, origin, new THREE.Vector3(solved.x, solved.y, solved.z));
     return true;
   }
 
-  /** The enemy bodies a bot could lob at, nearest first: inside the throw band
+  /** The enemy bodies a bot could throw at, nearest first: inside the throw band
    *  and either behind cover (no line of sight) or part of a cluster. Bodies
    *  only; a wall is what the rifle and the bench guns are for. A list rather
    *  than one body, because the throw that clears is worth more than the
-   *  closest body: a blocked lob repositions onto the next one. */
+   *  closest body: a blocked throw repositions onto the next one. */
   private findBotGrenadeAims(bot: Bot): THREE.Vector3[] {
     const candidates: Array<{ pos: THREE.Vector3; velocity: THREE.Vector3; team: Team }> = [];
     if (bot.team !== this.playerTeam && !this.player.isDead) {
@@ -3767,17 +4190,14 @@ export class Game {
       const flat = Math.hypot(candidate.pos.x - bot.position.x, candidate.pos.z - bot.position.z);
       if (flat < GRENADE_BOT_MIN_RANGE || flat > GRENADE_BOT_MAX_RANGE) continue;
       const chest = candidate.pos.clone().add(new THREE.Vector3(0, 1.1, 0));
-      // Lead the lob: the flight is up to two and a half seconds, which is a
-      // dozen metres of a running body's travel. Solved with the arc the throw
+      // Lead the throw: a flat throw is in the air under a second, so the lead
+      // is a stride or two, not a dozen metres. Solved with the arc the throw
       // will actually fly, so the lead is where the frag comes down.
       const landed = (x: number, z: number) => this.world.getGroundHeight(x, z) + 0.35;
       const hand = bot.position.clone().add(new THREE.Vector3(0, 1.5, 0));
       const aimPoint = leadPoint(
         chest, candidate.velocity, hand.y,
-        (point) => ballisticVelocity(
-          hand, { x: point.x, y: landed(point.x, point.z), z: point.z },
-          GRENADE_THROW_SPEED, GRENADE_GRAVITY, 'high',
-        ),
+        (point) => botGrenadeThrow(hand, { x: point.x, y: landed(point.x, point.z), z: point.z }),
         GRENADE_GRAVITY, landed,
       );
       const behindCover = !this.botCanSee(bot, chest);
@@ -3814,9 +4234,14 @@ export class Game {
           team: grenade.team,
           killer: grenade.owner === 'you' ? 'you' : grenade.owner,
         }, 'grenade'),
-        damageJeep: (_grenade, jeep, damage) => this.damageLocalJeep(jeep, damage, 'blast'),
+        damageJeep: (_grenade, jeep, damage) => this.damageLocalJeep(jeep, damage, 'grenade'),
         damageBuild: (_grenade, build, damage) => this.damageLocalEmplacement(build.id, damage),
-        damagePlayer: (grenade, _player, damage) => this.damageLocalPlayerFromGrenade(grenade, damage),
+        damagePlayer: (grenade, _player, damage) => {
+          // A tank hull already took the frag's armour check; the crew inside
+          // must not also take the anti-personnel blast through the armour.
+          if (this.localSeat()?.jeep.kind === 'tank') return;
+          this.damageLocalPlayerFromGrenade(grenade, damage);
+        },
         onBounce: (_grenade, impact, speed) => {
           const { distance, pan } = this.soundsAt(impact);
           this.sounds.grenadeBounce(distance, pan, speed);
@@ -3910,11 +4335,13 @@ export class Game {
   }
 
   /** Damage a client-owned jeep. At zero HP it wrecks and puts its crew out. */
-  private damageLocalJeep(jeep: JeepSnapshot, damage: number, cause: 'gunfire' | 'blast' = 'gunfire'): void {
+  private damageLocalJeep(jeep: JeepSnapshot, damage: number, source: VehicleDamageSource = 'smallArms'): void {
     if (jeep.wreck || !(damage > 0)) return;
+    const taken = vehicleDamageTaken(jeep.kind, source, damage);
+    if (!(taken > 0)) return;
     // Vehicles keep whole HP, so a fractional hit is rounded once here.
-    jeep.hp = Math.max(0, jeep.hp - Math.max(1, Math.round(damage)));
-    if (cause === 'gunfire') {
+    jeep.hp = Math.max(0, jeep.hp - Math.max(1, Math.round(taken)));
+    if (source === 'smallArms') {
       const { distance, pan } = this.soundsAt(jeep.position);
       this.sounds.jeepHullHit(distance, pan);
     }
@@ -4105,11 +4532,11 @@ export class Game {
       const workshop = this.workshops[team].position;
       // A driverless jeep near the shop is fair game, unless the player is
       // standing at it: their build should not be taken out from under them.
-      const waiting = this.localJeeps.find(jeep => jeep.team === team && !jeep.wreck && !jeep.driverId &&
+      const waiting = this.localJeeps.find(jeep => jeep.kind === 'jeep' && jeep.team === team && !jeep.wreck && !jeep.driverId &&
         Math.hypot(jeep.position.x - workshop.x, jeep.position.z - workshop.z) <= 30 &&
         Math.hypot(jeep.position.x - this.player.position.x, jeep.position.z - this.player.position.z) > 12);
       const spec = vehicleSpec('jeep');
-      const live = this.localJeeps.filter(jeep => jeep.team === team && !jeep.wreck).length;
+      const live = this.localJeeps.filter(jeep => jeep.kind === 'jeep' && jeep.team === team && !jeep.wreck).length;
       // A new jeep is bought only on the team's jeep turn; boarding a parked
       // one costs nothing and stays available on any turn.
       const canBuy = this.localSpendTurnIs(team, 'jeep');
@@ -4122,8 +4549,10 @@ export class Game {
         Math.hypot(b.position.x - workshop.x, b.position.z - workshop.z));
       const bot = candidates[0];
       this.botJeepMissions.set(bot.name, {
+        kind: 'jeep',
         phase: waiting ? 'board' : 'workshop',
         jeepId: waiting ? waiting.id : null,
+        boardWaitAt: 0,
         startedAt: this.localTime, lastProgressAt: this.localTime,
         lastPos: { x: bot.position.x, z: bot.position.z }, recoveries: 0, reverseUntil: 0,
         route: [], nextRouteAt: 0, walls: new Set(),
@@ -4131,6 +4560,125 @@ export class Game {
       });
       this.updateBotNameTag(bot, '🚙 JEEP DETAIL', '#fbbf24');
     }
+  }
+
+  /** Dev Mode only: a team sends a driver and an MG gunner to field one tank.
+   *  The tank is a 200-block purchase, so once the opening minutes are over the
+   *  shop's turn is held on the tank while the squad saves, other purchases
+   *  wait, and the errand starts the moment the stock can pay for it. That is
+   *  what keeps a tank from arriving at the whistle or never arriving at all.
+   *  The driver builds and steers, the gunner mans the cupola, and both fire
+   *  the seat they hold. */
+  private assignBotTankMissions(): void {
+    if (!this.devMode || !this.workshops || this.roundPhase !== 'live') return;
+    const spec = vehicleSpec('tank');
+    for (const team of ['blue', 'red'] as const) {
+      const workshopHere = this.workshops[team].position;
+      // A tank whose crew died or bailed is still a tank: the squad re-mans it
+      // near the pad instead of leaving it parked or paying for a second one.
+      const waiting = this.localJeeps.find(vehicle => vehicle.kind === 'tank' && vehicle.team === team &&
+        !vehicle.wreck && !vehicle.driverId && !vehicle.passengerId &&
+        Math.hypot(vehicle.position.x - workshopHere.x, vehicle.position.z - workshopHere.z) <= 120);
+      // An errand already on its way is the answer: its walking, building and
+      // driving must not read as "wanted nothing" and hand the turn back. One
+      // team's detail does not hold the other's.
+      if ([...this.botJeepMissions.entries()].some(([name, mission]) =>
+        mission.kind === 'tank' && this.bots.find(bot => bot.name === name)?.team === team)) continue;
+      if (!waiting && !this.tankWanted(team)) {
+        // Nothing to buy or re-man: a save that finished (or a window that
+        // closed) must not keep holding the shop's turn.
+        if (this.localSpendTurn[team] === 'tank') this.advanceLocalSpendTurn(team);
+        continue;
+      }
+      if (this.localTime < (this.botJeepTeamReadyAt.get(team) ?? 0)) continue;
+      if (!waiting && this.workshops[team].stock < spec.cost) {
+        // Saving: hold the turn so nests and jeeps do not spend the tank's
+        // 200 while the miners fill the shop.
+        if (this.localSpendTurn[team] !== 'tank') {
+          this.localSpendTurn[team] = 'tank';
+          this.localSpendTurnAt[team] = this.localTime;
+        }
+        continue;
+      }
+      const workshop = workshopHere;
+      const free = this.bots.filter(bot => bot.team === team && !bot.isDead && !bot.carryingFlag &&
+        !bot.tunnelRat && !bot.nestId && !this.botJeepMissions.has(bot.name) &&
+        !this.botLogistics.has(bot.name) && !this.botTankGunners.has(bot.name) &&
+        Math.hypot(bot.position.x - workshop.x, bot.position.z - workshop.z) < 140);
+      if (free.length === 0) continue;
+      free.sort((a, b) => Math.hypot(a.position.x - workshop.x, a.position.z - workshop.z) -
+        Math.hypot(b.position.x - workshop.x, b.position.z - workshop.z));
+      const driver = free[0];
+      this.botJeepMissions.set(driver.name, {
+        kind: 'tank',
+        phase: waiting ? 'board' : 'workshop',
+        jeepId: waiting ? waiting.id : null,
+        boardWaitAt: this.localTime,
+        startedAt: this.localTime, lastProgressAt: this.localTime,
+        lastPos: { x: driver.position.x, z: driver.position.z }, recoveries: 0, reverseUntil: 0,
+        route: [], nextRouteAt: 0, walls: new Set(),
+        plannedSteering: 0, plannedThrottle: 1, nextPlanAt: 0,
+      });
+      this.updateBotNameTag(driver, '🛡️ TANK CREW', '#a78bfa');
+      const gunner = free[1];
+      if (gunner) {
+        this.botTankGunners.set(gunner.name, { tankId: '', startedAt: this.localTime });
+        this.updateBotNameTag(gunner, '🛡️ TANK GUNNER', '#a78bfa');
+      }
+    }
+  }
+
+  /** A gunner's half of the tank detail: walk to the tank, climb into the
+   *  cupola, then hold the seat and fire the MG. The errand owns the bot's
+   *  frame while it runs, exactly as the driver's errand does. */
+  private updateBotTankGunner(bot: Bot, dt: number): boolean {
+    const errand = this.botTankGunners.get(bot.name);
+    if (!errand) return false;
+    const drop = (): boolean => { this.botTankGunners.delete(bot.name); return false; };
+    if (bot.isDead || bot.carryingFlag) {
+      const seat = this.localJeeps.find(vehicle => vehicle.passengerId === bot.name);
+      if (seat) this.releaseLocalBotPassenger(seat);
+      return drop();
+    }
+    const tank = errand.tankId
+      ? this.localJeeps.find(vehicle => vehicle.id === errand.tankId)
+      : this.localJeeps.find(vehicle => vehicle.kind === 'tank' && vehicle.team === bot.team && !vehicle.wreck);
+    if (!tank) {
+      // The driver is still walking to the workshop: wait near the pad, and
+      // start the approach clock when the hull appears, not when the errand did.
+      const workshop = this.workshops?.[bot.team].position;
+      if (workshop) this.walkBotToward(bot, workshop.x, workshop.z, 6.2, dt);
+      errand.startedAt = this.localTime;
+      return true;
+    }
+    if (tank.kind !== 'tank' || tank.wreck) return drop();
+    errand.tankId = tank.id;
+    const spec = vehicleSpec('tank');
+    if (tank.passengerId === bot.name) {
+      bot.position.set(tank.position.x, tank.position.y, tank.position.z);
+      bot.mesh.position.copy(bot.position);
+      bot.mesh.visible = false;
+      this.updateBotTankWeapon(tank, bot, 'passenger');
+      return true;
+    }
+    if (tank.passengerId && tank.passengerId !== bot.name) return drop();
+    if (this.localTime - errand.startedAt > BOT_TANK_GUNNER_APPROACH_SECONDS) return drop();
+    const distance = Math.hypot(bot.position.x - tank.position.x, bot.position.z - tank.position.z);
+    if (distance > spec.enterReach - 0.4) {
+      this.walkBotToward(bot, tank.position.x, tank.position.z, 6.2, dt);
+      return true;
+    }
+    tank.passengerId = bot.name;
+    bot.position.set(tank.position.x, tank.position.y, tank.position.z);
+    bot.mesh.position.copy(bot.position);
+    bot.mesh.visible = false;
+    this.applyJeeps(this.localJeeps);
+    return true;
+  }
+
+  /** Release the gunner assigned to a tank that is done, wrecked or towed. */
+  private releaseBotTankGunner(tankId: string): void {
+    for (const [name, errand] of this.botTankGunners) if (errand.tankId === tankId || !errand.tankId) this.botTankGunners.delete(name);
   }
 
   /**
@@ -4148,16 +4696,10 @@ export class Game {
       // Taking the flag ends the approach: the next one is cut from wherever
       // the body comes back to, not resumed from the leg it was carrying on.
       bot.flankPoint = null;
-      bot.flankRunKey = '';
       return { x: flag.x + bot.laneOffset * laneScale * blend, z: flag.z };
     }
-    // A new run (or a new wing) starts a fresh leg; then the point is held
-    // until the body reaches it, so the target does not turn with the runner.
-    const key = `${bot.tacticalState}:${bot.flankSide}`;
-    if (bot.flankRunKey !== key) {
-      bot.flankRunKey = key;
-      bot.flankPoint = null;
-    }
+    // Cut one leg from where the body stands and hold it until it is reached,
+    // so the target does not turn with the runner (see nextFlankLeg).
     const point = nextFlankLeg(bot.flankPoint, bot.position, flag, bot.flankSide);
     bot.flankPoint = point;
     const half = WORLD_SIZE / 2 - 12;
@@ -4192,7 +4734,7 @@ export class Game {
 
   /** Walk to the workshop, build, board, then drive at the enemy flag stand. */
   private updateBotJeepMission(bot: Bot, mission: BotJeepMission, dt: number): void {
-    const spec = vehicleSpec('jeep');
+    const spec = vehicleSpec(mission.kind);
     const workshop = this.workshops?.[bot.team].position;
     if (!workshop) { this.abandonBotJeepMission(bot); return; }
 
@@ -4204,11 +4746,19 @@ export class Game {
           this.walkBotToward(bot, workshop.x, workshop.z, 6.2, dt);
           return;
         }
-        jeep = this.spawnLocalJeep(bot.team) ?? undefined;
+        // A jeep errand walks to the pad before it pays. If the shop's turn
+        // moved on meanwhile — a Dev Mode squad saving for its tank does this —
+        // the errand stands down instead of spending the reserve.
+        if (mission.kind !== 'tank' && !this.localSpendTurnIs(bot.team, 'jeep')) {
+          this.abandonBotJeepMission(bot);
+          return;
+        }
+        jeep = this.spawnLocalVehicle(bot.team, mission.kind) ?? undefined;
         if (!jeep) { this.abandonBotJeepMission(bot); return; }
         this.advanceLocalSpendTurn(bot.team);
         mission.jeepId = jeep.id;
         mission.phase = 'board';
+        mission.boardWaitAt = this.localTime;
       }
       if (!jeep || jeep.wreck || jeep.driverId) { this.abandonBotJeepMission(bot); return; }
       if (Math.hypot(bot.position.x - jeep.position.x, bot.position.z - jeep.position.z) > spec.enterReach - 0.4) {
@@ -4237,8 +4787,19 @@ export class Game {
     const lane = bot.team === 'blue' ? 14 : -14;
     const destination = { x: enemyFlag.x + lane, z: enemyFlag.z };
     const flagDistance = Math.hypot(jeep.position.x - enemyFlag.x, jeep.position.z - enemyFlag.z);
-    if (flagDistance <= BOT_JEEP_ARRIVE_RADIUS || this.localTime - mission.startedAt > BOT_JEEP_DRIVE_SECONDS) {
+    const arriveRadius = mission.kind === 'tank' ? BOT_TANK_ARRIVE_RADIUS : BOT_JEEP_ARRIVE_RADIUS;
+    const driveSeconds = mission.kind === 'tank' ? BOT_TANK_DRIVE_SECONDS : BOT_JEEP_DRIVE_SECONDS;
+    if (flagDistance <= arriveRadius || this.localTime - mission.startedAt > driveSeconds) {
       this.exitBotJeep(bot, jeep);
+      return;
+    }
+    if (mission.kind === 'tank') this.updateBotTankWeapon(jeep, bot, 'driver');
+    // A tank holds at the pad until its gunner has climbed into the cupola, so a
+    // two-crew errand does not leave the MG seat behind at the start line.
+    if (mission.kind === 'tank' && !jeep.passengerId &&
+        this.localTime - mission.boardWaitAt < BOT_TANK_WAIT_FOR_GUNNER_SECONDS) {
+      this.stepLocalJeep(jeep, dt, 0, 0, true);
+      bot.position.set(jeep.position.x, jeep.position.y, jeep.position.z);
       return;
     }
     // A straight line at the flag runs into whatever the bots have built, so
@@ -4452,8 +5013,10 @@ export class Game {
     bot.mesh.visible = true;
     bot.position.set(spot.x, spot.y, spot.z);
     bot.mesh.position.copy(bot.position);
+    this.releaseBotTankGunner(jeep.id);
     this.botJeepMissions.delete(bot.name);
-    this.botJeepTeamReadyAt.set(bot.team, this.localTime + BOT_JEEP_COOLDOWN_SECONDS);
+    this.botJeepTeamReadyAt.set(bot.team, this.localTime +
+      (jeep.kind === 'tank' ? BOT_TANK_COOLDOWN_SECONDS : BOT_JEEP_COOLDOWN_SECONDS));
     this.updateBotNameTag(bot, bot.role === 'defender' ? '🛡️ DEFENDING' : '🎯 PATROLLING', bot.team === 'blue' ? '#60a5fa' : '#f87171');
     this.applyJeeps(this.localJeeps);
   }
@@ -4478,8 +5041,10 @@ export class Game {
       }
       this.applyJeeps(this.localJeeps);
     }
+    if (jeep) this.releaseBotTankGunner(jeep.id);
     this.botJeepMissions.delete(bot.name);
-    this.botJeepTeamReadyAt.set(bot.team, this.localTime + BOT_JEEP_COOLDOWN_SECONDS);
+    this.botJeepTeamReadyAt.set(bot.team, this.localTime +
+      (mission?.kind === 'tank' ? BOT_TANK_COOLDOWN_SECONDS : BOT_JEEP_COOLDOWN_SECONDS));
   }
 
   /** Incoming fire hits the vehicle while a bot is at the wheel, the same way
@@ -4491,8 +5056,11 @@ export class Game {
     // Small arms glance off the bodywork of a moving jeep. Without this an
     // errand crossing the whole enemy team died about 200m short every time,
     // so the vehicle roadmap never reached a flag; a jeep is still lost to
-    // focused fire, it just has to be focused.
-    jeep.hp = Math.max(0, jeep.hp - Math.max(1, Math.round(damage / 2)));
+    // focused fire, it just has to be focused. The shared armour rule decides
+    // for a tank: rifles and frags stop dead at the hull.
+    const taken = vehicleDamageTaken(jeep.kind, 'smallArms', damage);
+    if (taken <= 0) return 0;
+    jeep.hp = Math.max(0, jeep.hp - Math.max(1, Math.round(taken / 2)));
     if (jeep.hp <= 0) {
       jeep.wreck = true;
       jeep.speed = 0;
@@ -5280,7 +5848,6 @@ export class Game {
         // opposite, so the two flanks do not meet head-on on one side of the map.
         flankSide: (i === 1 || i === 5) ? (team === 'blue' ? 1 : -1) : 0,
         flankPoint: null,
-        flankRunKey: '',
         pitTimer: 0,
         escapeSwingAt: 0,
         pitProbeAt: 0,
@@ -6094,6 +6661,19 @@ export class Game {
       if (msg.shooterId === this.localPlayerId) {
         this.hitMarkerTimer = 0.25;
         this.sounds.hitMarker();
+      }
+    });
+    this.networkClient.onMessage('vehicleShot', (msg: any) => {
+      if (!msg.origin || !msg.direction) return;
+      const origin = new THREE.Vector3(msg.origin.x, msg.origin.y, msg.origin.z);
+      const direction = new THREE.Vector3(msg.direction.x, msg.direction.y, msg.direction.z).normalize();
+      this.createMuzzleFlash(origin, direction);
+      if (msg.weapon === 'mg') {
+        this.createBulletTracer(origin, direction, 110, 300);
+        const { distance, pan } = this.soundsAt(origin);
+        this.sounds.playDistantShot('rifle', distance, pan);
+      } else {
+        this.sounds.collapseAt(this.soundsAt(origin).distance, this.soundsAt(origin).pan);
       }
     });
     this.networkClient.onMessage('emplacementPreview', (msg: any) => {
@@ -7701,6 +8281,18 @@ export class Game {
   }
 
   private onMouseDown(e: MouseEvent): void {
+    // A tank seat owns the mouse: LMB is the mounted weapon, never the rifle.
+    if (this.tankSeatState()) {
+      if (e.button === 0) {
+        this.isMouseDown = true;
+        this.isLeftDown = true;
+        this.fireTankWeapon();
+      } else if (e.button === 2) {
+        this.tankZoom = !this.tankZoom;
+        this.showMessage(this.tankZoom ? '🔭 Zoomed in — right-click to zoom out' : '🔭 Zoom out');
+      }
+      return;
+    }
     if (this.drivingJeepId) return;
     if (this.mountedEmplacementId) {
       // The nest owns the trigger: no weapon, no ghost, no voxel building.
@@ -7966,6 +8558,15 @@ export class Game {
         this.buildLocalJeep();
       } else if (crate) {
         this.useLocalSupplyCrate(crate, 'draw');
+      }
+      return;
+    }
+    if (e.code === 'KeyH' && !e.repeat && !this.player.isDead && this.workshops) {
+      const pos = this.workshops[this.playerTeam].position;
+      const atWorkshop = this.player.position.distanceTo(new THREE.Vector3(pos.x, pos.y, pos.z)) <= WORKSHOP_REACH;
+      if (atWorkshop) {
+        if (this.gameMode === 'online') this.networkClient?.send({ type: 'buildVehicle', kind: 'tank' });
+        else this.buildLocalTank();
       }
       return;
     }
@@ -9257,7 +9858,7 @@ export class Game {
     // Beta: the hull you ride inside must not fill your own view. The driver has
     // a chase camera outside it; the passenger sits in the cockpit.
     const rideHull = seatedPassenger ? seatedPassenger.mesh : null;
-    for (const { state, mesh, wheels } of this.jeeps.values()) {
+    for (const { state, mesh, wheels, turret, mgMount } of this.jeeps.values()) {
       mesh.position.lerp(new THREE.Vector3(state.position.x, state.position.y, state.position.z), Math.min(dt * 14, 1));
       const delta = Math.atan2(Math.sin(state.yaw - mesh.rotation.y), Math.cos(state.yaw - mesh.rotation.y));
       mesh.rotation.y += delta * Math.min(dt * 14, 1);
@@ -9267,6 +9868,16 @@ export class Game {
       // the other way.
       const roll = (state.speed / JEEP_WHEEL_RADIUS) * dt;
       for (const wheel of wheels) wheel.rotation.x -= roll;
+      // Tank barrels follow their gunners. The snapshot carries world yaw, so
+      // subtract the hull's target yaw to get the local turret angle.
+      if (turret && state.turretYaw !== undefined) {
+        turret.rotation.y = Math.atan2(Math.sin(state.turretYaw - state.yaw), Math.cos(state.turretYaw - state.yaw));
+        turret.rotation.x = -(state.turretPitch ?? 0);
+      }
+      if (mgMount && state.mgYaw !== undefined) {
+        mgMount.rotation.y = Math.atan2(Math.sin(state.mgYaw - state.yaw), Math.cos(state.mgYaw - state.yaw));
+        mgMount.rotation.x = -(state.mgPitch ?? 0);
+      }
       mesh.visible = mesh !== rideHull;
     }
 
@@ -9324,7 +9935,12 @@ export class Game {
     if (this.mountedEmplacementId && this.isLeftDown && !this.player.isDead) {
       this.fireMannedEmplacement();
     }
-    if (this.isLeftDown && !this.player.isDead && !this.benchMenuOpen && !this.mountedEmplacementId) {
+    // Tank weapons auto-repeat while the trigger is held; the weapon's own
+    // cooldown (and fixed ammo) is what limits the rate.
+    if (this.isLeftDown && !this.player.isDead && this.tankSeatState()) {
+      this.fireTankWeapon();
+    }
+    if (this.isLeftDown && !this.player.isDead && !this.benchMenuOpen && !this.mountedEmplacementId && !this.tankSeatState()) {
       if (this.equipment === 'smg' || this.equipment === 'pickaxe' || this.equipment === 'spade') {
         this.performAction();
       }
@@ -9336,11 +9952,13 @@ export class Game {
     // ADS camera zoom. A manned cannon or mortar gets a tighter gunner zoom so
     // the fall of shot is readable at its 90-120m range.
     if (!this.mountedEmplacementId) this.manningZoom = false;
+    const tankSeat = this.tankSeatState();
+    if (!tankSeat) this.tankZoom = false;
     let targetFov = 75;
-    if (this.manningZoom) targetFov = 40;
+    if (this.manningZoom || this.tankZoom) targetFov = 40;
     // A gun seat owns the view: a rifle ADS left on from before mounting must
     // not shrink the gunner's field of view.
-    else if (this.isAiming && !this.mountedEmplacementId) targetFov = this.equipment === 'rifle' ? 45 : 55;
+    else if (this.isAiming && !this.mountedEmplacementId && !tankSeat) targetFov = this.equipment === 'rifle' ? 45 : 55;
     if (Math.abs(this.player.camera.fov - targetFov) > 0.1) {
       this.player.camera.fov += (targetFov - this.player.camera.fov) * Math.min(dt * 12, 1);
       this.player.camera.updateProjectionMatrix();
@@ -9482,7 +10100,8 @@ export class Game {
     this.updateLocalGrenades(dt);
 
     // Wait for the server to confirm our requested team before sending positions.
-    if (this.networkClient && this.networkClient.isConnected() && this.onlineJoinConfirmed && !this.player.isDead && !this.drivingJeepId) {
+    const tankDriver = !!this.drivingJeepId && this.jeeps.get(this.drivingJeepId)?.state.kind === 'tank';
+    if (this.networkClient && this.networkClient.isConnected() && this.onlineJoinConfirmed && !this.player.isDead && (!this.drivingJeepId || tankDriver)) {
       const now = performance.now();
       if (now - this.lastInputSendTime > this.inputSendRate) {
         this.lastInputSendTime = now;
@@ -10072,6 +10691,7 @@ export class Game {
         const passengerJeep = this.localJeeps.find(vehicle => vehicle.passengerId === bot.name);
         if (passengerJeep) passengerJeep.passengerId = null;
         if (this.botJeepMissions.has(bot.name)) this.abandonBotJeepMission(bot);
+        this.botTankGunners.delete(bot.name);
         this.botGunSupply.delete(bot.name);
         bot.respawnTimer -= dt;
         if (bot.respawnTimer <= 0) {
@@ -10111,8 +10731,13 @@ export class Game {
           bot.flankProgress = 0;
           // A respawn starts a new run, so the leg it died on is dropped too.
           bot.flankPoint = null;
-          bot.flankRunKey = '';
           bot.pitTimer = 0;
+          bot.pitClearSince = 0;
+          bot.escapeDirX = undefined;
+          bot.escapeDirZ = undefined;
+          bot.escapeWalkSince = undefined;
+          bot.escapeWalkX = undefined;
+          bot.escapeWalkZ = undefined;
           bot.escapeSwingAt = 0;
           bot.pitProbeAt = 0;
           bot.inventoryBlocks = this.devMode
@@ -10161,6 +10786,9 @@ export class Game {
       // the workshop, boarding, or driving, which is the whole point of it.
       const jeepMission = this.botJeepMissions.get(bot.name);
       if (jeepMission) { this.updateBotJeepMission(bot, jeepMission, dt); continue; }
+
+      // The tank's second crewman walks to the cupola and then holds that seat.
+      if (this.updateBotTankGunner(bot, dt)) continue;
 
       // Dev Mode's digger owns the frame the way a jeep errand does: it cuts
       // the straight line to the flag instead of walking the squad's lanes.
@@ -11601,6 +12229,7 @@ export class Game {
       // One post report feeds both HUD views: the markers are culled to the
       // view, the gunner ranges are not.
       const spotContacts = this.currentSpotContacts();
+      const tankSeat = this.tankSeatState();
       const state: GameState = {
         hp: this.player.hp,
         maxHp: this.player.maxHp,
@@ -11615,8 +12244,15 @@ export class Game {
         jeepNearby: !!this.nearestJeep(),
         jeepDriving: !!this.drivingJeepId,
         jeepRiding: !!this.ridingJeepId,
-        jeepHp: this.drivingJeepId ? (this.jeeps.get(this.drivingJeepId)?.state.hp ?? 0) : 0,
+        jeepHp: this.drivingJeepId
+          ? (this.jeeps.get(this.drivingJeepId)?.state.hp ?? 0)
+          : this.ridingJeepId ? (this.jeeps.get(this.ridingJeepId)?.state.hp ?? 0) : 0,
         jeepSpeed: this.drivingJeepId ? (this.jeeps.get(this.drivingJeepId)?.state.speed ?? 0) : 0,
+        vehicleKind: tankSeat?.state.kind ?? null,
+        vehicleRole: tankSeat?.role ?? null,
+        cannonRounds: tankSeat?.state.cannonRounds ?? null,
+        mgRounds: tankSeat?.state.mgRounds ?? null,
+        mgClips: tankSeat?.state.mgClips ?? null,
         workshopDistance: this.workshops ? this.player.position.distanceTo(new THREE.Vector3(
           this.workshops[this.playerTeam].position.x,
           this.workshops[this.playerTeam].position.y,

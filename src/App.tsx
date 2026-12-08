@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 // bundle, fetched when a mode is actually deployed, so the lobby paints before
 // a megabyte of WebGL code has downloaded.
 import type { Game, GameState } from './game/game';
-import { GAME_VERSION, WORKSHOP_REACH, WORKSHOP_TRICKLE_PER_SECOND, JEEP_COST, JEEP_MAX_HP, JEEP_TEAM_LIMIT, SUPPLY_CRATE_CAPACITY, SUPPLY_CRATE_DRAW, SHELL_PACK_COST, SHELL_PACK_LIMIT, EMPLACEMENT_DISMANTLE_SECONDS, EMPLACEMENT_LABELS, emplacementSpec, emplacementTeamLimit, type EmplacementKind } from './shared/types';
+import { GAME_VERSION, WORKSHOP_REACH, WORKSHOP_TRICKLE_PER_SECOND, JEEP_COST, JEEP_MAX_HP, JEEP_TEAM_LIMIT, TANK_COST, TANK_MAX_HP, TANK_TEAM_LIMIT, TANK_CANNON_ROUNDS, TANK_MG_CLIPS, TANK_MG_CLIP_SIZE, SUPPLY_CRATE_CAPACITY, SUPPLY_CRATE_DRAW, SHELL_PACK_COST, SHELL_PACK_LIMIT, EMPLACEMENT_DISMANTLE_SECONDS, EMPLACEMENT_LABELS, emplacementSpec, emplacementTeamLimit, type EmplacementKind } from './shared/types';
 import { Globe, Shield, ArrowLeft, Play, Check, Crosshair, Copy, Link2, Volume2, VolumeX, RadioTower, RefreshCw, Lock, Settings } from 'lucide-react';
 import { httpAddressBlockReason } from './game/networkClient';
 
@@ -98,8 +98,8 @@ const KEY_BINDINGS: { group: string; rows: Array<[string, string]> }[] = [
       ['B', 'Blueprint bench'],
       ['5 / 6 / 7', 'Place a crafted blueprint'],
       ['Q', 'Rotate blueprint'],
-      ['E / G', 'Bank blocks / build a jeep'],
-      ['F', 'Man a gun / enter a jeep'],
+      ['E / G / H', 'Bank blocks / build a jeep / build a tank'],
+      ['F', 'Man a gun / enter a vehicle'],
     ],
   },
   {
@@ -188,7 +188,7 @@ const MODE_LOADING: Record<StartMode, { name: string; blurb: string; tips: strin
     blurb: 'Development build for unreleased changes',
     tips: [
       'Everything in the standard game, with a Beta badge for test runs.',
-      'Press F to man a gun or board a jeep; G builds a jeep at the workshop.',
+      'Press F to man a gun or board a vehicle; G builds a jeep and H a tank at the workshop.',
       'Mine blocks with the pickaxe and bank them at your workshop with E.',
     ],
   },
@@ -206,7 +206,7 @@ const MODE_LOADING: Record<StartMode, { name: string; blurb: string; tips: strin
     blurb: 'Offline CTF against tactical bots',
     tips: [
       'Mine blocks, bank them at your workshop (E), then craft at the bench (B).',
-      'Press G at your workshop to build a jeep; F mans guns and boards jeeps.',
+      'Press G at your workshop to build a jeep, H for a tank; F mans guns and boards vehicles.',
       'Grab the enemy flag and carry it back to your own stand.',
     ],
   },
@@ -459,6 +459,7 @@ function App() {
     crateNearby: false, crateStock: null, dismantleTarget: null, dismantleProgress: null, dismantleLabel: null,
     shellPacks: 0, shellGunNearby: false, grenades: 0, grenadeCooldown: 0,
     jeepNearby: false, jeepDriving: false, jeepRiding: false, jeepHp: 0, jeepSpeed: 0,
+    vehicleKind: null, vehicleRole: null, cannonRounds: null, mgRounds: null, mgClips: null,
     isDead: false, respawnTimer: 0, hitMarker: false, targetInfo: '',
     message: '', buildMode: false, buildValid: true,
     blueKills: 0, redKills: 0, blueCaptures: 0, redCaptures: 0, isAiming: false,
@@ -1883,7 +1884,7 @@ function App() {
                               : 'No mined blocks — mine natural terrain with the pickaxe (4), then press E here'}
                         </div>
                         <div className="text-xs text-gray-400 mt-1 border-t border-gray-700 pt-1">
-                          Press G to build a jeep · {JEEP_COST} blocks (max {JEEP_TEAM_LIMIT} per team)
+                          Press G to build a jeep · {JEEP_COST} blocks (max {JEEP_TEAM_LIMIT} per team) · H tank {TANK_COST} blocks (max {TANK_TEAM_LIMIT})
                         </div>
                       </>
                     ) : (
@@ -2098,7 +2099,7 @@ function App() {
                       </div>
                     </>
                   ) : gameState.dismantleTarget === 'jeep'
-                    ? 'Press X to scuttle this jeep · cost returns to the workshop'
+                    ? 'Press X to scuttle this vehicle · cost returns to the workshop'
                     : `Press X to dismantle this build · ${EMPLACEMENT_DISMANTLE_SECONDS}s · cost returns to the workshop`}
                 </div>
               )}
@@ -2116,9 +2117,11 @@ function App() {
                   boarding prompt out of the mounted-gun bar's bottom-center slot,
                   the same way the nearby-gun and crate prompts are gated. */}
               {fieldSystems && !gameState.manningEmplacement
-                && (gameState.jeepDriving || gameState.jeepRiding || gameState.jeepNearby) && (
+                && (gameState.vehicleKind === 'tank' || gameState.jeepDriving || gameState.jeepRiding || gameState.jeepNearby) && (
                 <div className="absolute bottom-28 left-1/2 -translate-x-1/2 z-20 bg-gray-900/90 border border-amber-500/50 rounded-xl px-4 py-2 text-sm text-white text-center">
-                  {gameState.jeepDriving
+                  {gameState.vehicleKind === 'tank'
+                    ? `TANK ${Math.ceil(gameState.jeepHp)}/${TANK_MAX_HP} HP · ${gameState.vehicleRole === 'driver' ? 'CANNON' : 'MG'} · CANNON ${gameState.cannonRounds ?? 0}/${TANK_CANNON_ROUNDS} · MG ${gameState.mgClips ?? 0} clips (${gameState.mgRounds ?? 0}/${TANK_MG_CLIPS * TANK_MG_CLIP_SIZE}) · ${gameState.vehicleRole === 'driver' ? 'WASD drive · LMB cannon' : 'LMB machine gun'} · F exit`
+                    : gameState.jeepDriving
                     ? `JEEP ${Math.ceil(gameState.jeepHp)}/${JEEP_MAX_HP} HP · ${Math.round(Math.abs(gameState.jeepSpeed))} m/s · WASD drive · Space brake · F exit`
                     : gameState.jeepRiding
                     ? 'RIDING SHOTGUN · F exit'

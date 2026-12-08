@@ -134,8 +134,11 @@ import {
   EMPLACEMENT_FIRE_INTERVAL, EMPLACEMENT_ROUND_DAMAGE, EMPLACEMENT_MAX_PITCH, EMPLACEMENT_GUN_HEIGHT, emplacedShotDirection,
   emplacementMgSpread, roundStrikesBody,
   EMPLACEMENT_SHELL_GRAVITY, CANNON_BLAST_RADIUS, CANNON_BLAST_DAMAGE, MORTAR_BLAST_RADIUS, MORTAR_BLAST_DAMAGE,
+  TANK_DIRECT_CANNON_DAMAGE, TANK_DIRECT_MORTAR_DAMAGE, vehicleDamageTaken,
   INTEREST_RADIUS,
   type Footprint, type EmplacementSpec, type EmplacementSnapshot, type BlueprintSlots, type BlueprintCounts, type SpotContact,
+  type VehicleKind, type VehicleDamageSource,
+  vehicleBuildable,
 } from '../shared/types';
 import { rayVehicleDistance, surfaceGround, vehicleBlocksStep, vehicleClear, vehicleExitSpot, vehicleGround, vehicleRectsOverlap } from '../shared/vehiclePhysics';
 import { shellThreat } from '../shared/incoming';
@@ -221,6 +224,17 @@ interface ServerJeep extends JeepSnapshot {
   brake: boolean;
   lastInput: number;
   wreckUntil: number;
+  /** Tank ammunition and the two independent mounted-weapon trains. A jeep
+   *  initialises them to zero and never reads them. */
+  cannonRounds: number;
+  mgRounds: number;
+  mgClips: number;
+  lastCannonAt: number;
+  lastMgAt: number;
+  turretYaw: number;
+  turretPitch: number;
+  mgYaw: number;
+  mgPitch: number;
   /** Server clock when the last occupant left (or the jeep was built). An
    *  empty jeep untouched for JEEP_IDLE_LIFETIME_SECONDS scuttles itself: it
    *  explodes into a wreck, which is towed once WRECK_LIFETIME_SECONDS is up. */
@@ -381,15 +395,27 @@ export class ServerGame {
   readonly botJeepStats = { built: 0, entered: 0, arrived: 0, damagedExits: 0, recoveries: 0, abandoned: 0, humanYields: 0, passengerRides: 0 };
 
   private jeepSnapshots(): JeepSnapshot[] {
-    return [...this.jeeps.values()].map(({ id, kind, team, position, yaw, speed, hp, driverId, passengerId, wreck, idleSince }) =>
-      ({
+    return [...this.jeeps.values()].map((jeep) => {
+      const { id, kind, team, position, yaw, speed, hp, driverId, passengerId, wreck, idleSince } = jeep;
+      const spec = vehicleSpec(kind);
+      return {
         id, kind, team, position: { ...position }, yaw, speed, hp, driverId, passengerId, wreck,
+        ...(spec.cannon || spec.mg ? {
+          cannonRounds: jeep.cannonRounds,
+          mgRounds: jeep.mgRounds,
+          mgClips: jeep.mgClips,
+          turretYaw: jeep.turretYaw,
+          turretPitch: jeep.turretPitch,
+          mgYaw: jeep.mgYaw,
+          mgPitch: jeep.mgPitch,
+        } : {}),
         // The idle clock rides along so a client can warn before the scuttle;
         // it only runs while both seats are empty.
         idleRemaining: wreck || driverId || passengerId
           ? null
           : Math.max(0, JEEP_IDLE_LIFETIME_SECONDS - (this.world.serverTime - idleSince)),
-      }));
+      };
+    });
   }
 
   private broadcastJeeps(): void {
@@ -1362,6 +1388,9 @@ export class ServerGame {
 
     for (const [id, target] of this.players) {
       if (target.isDead || target.isSpectating || target.team === shell.team) continue;
+      // An armoured tank's crew is behind its hull: the shell resolves against
+      // the vehicle below and must never kill the crew through the armour.
+      if (this.jeepOf(id)?.jeep.kind === 'tank') continue;
       const distance = blastDistance(position, { x: target.position.x, y: target.position.y + 1, z: target.position.z }, shell.velocity);
       if (distance > radius) continue;
       this.applyDamage(id, blastFalloff(maxDamage, radius, distance), shell.ownerId, false);
@@ -1375,12 +1404,18 @@ export class ServerGame {
         kind: 'footprint', team: jeep.team, position: jeep.position, footprint: vehicleSpec(jeep.kind),
       });
       if (direct) {
-        this.damageJeep(jeep, jeep.hp);
+        const armored = vehicleSpec(jeep.kind).armor === 'armored';
+        this.damageJeep(
+          jeep,
+          armored ? (isMortar ? TANK_DIRECT_MORTAR_DAMAGE : TANK_DIRECT_CANNON_DAMAGE) : jeep.hp,
+          shell.ownerId,
+          isMortar ? 'mortar' : 'cannon',
+        );
         continue;
       }
       const distance = blastDistance(position, { x: jeep.position.x, y: jeep.position.y + 1, z: jeep.position.z }, shell.velocity);
       if (distance > radius) continue;
-      this.damageJeep(jeep, blastFalloff(maxDamage, radius, distance));
+      this.damageJeep(jeep, blastFalloff(maxDamage, radius, distance), shell.ownerId, isMortar ? 'mortar' : 'cannon');
     }
     // One list of builds, each hit once and already at the shared falloff; a
     // build the shell struck directly is the full-power entry.
@@ -1413,8 +1448,113 @@ export class ServerGame {
     return [...this.jeeps.values()].find(jeep => jeep.driverId === playerId && !jeep.wreck);
   }
 
+  /** Aim the tank weapon owned by this seat, clamped to its traverse arc. */
+  private aimTank(playerId: string, yaw: number, pitch: number): void {
+    const found = this.jeepOf(playerId);
+    if (!found || found.jeep.kind !== 'tank') return;
+    const spec = vehicleSpec('tank');
+    const weapon = found.seat === 'driver' ? spec.cannon : spec.mg;
+    if (!weapon) return;
+    const half = weapon.arc / 2;
+    const offset = Math.atan2(Math.sin(yaw - found.jeep.yaw), Math.cos(yaw - found.jeep.yaw));
+    const clampedYaw = found.jeep.yaw + Math.max(-half, Math.min(half, offset));
+    const clampedPitch = Math.max(weapon.minPitch, Math.min(weapon.maxPitch, pitch));
+    if (found.seat === 'driver') {
+      found.jeep.turretYaw = clampedYaw;
+      found.jeep.turretPitch = clampedPitch;
+    } else {
+      found.jeep.mgYaw = clampedYaw;
+      found.jeep.mgPitch = clampedPitch;
+    }
+  }
+
+  /** One trigger pull from a tank seat. The driver owns the cannon, the second
+   *  seat owns the MG; no other seat or weapon shape can fire. */
+  private fireVehicle(playerId: string, weapon: 'cannon' | 'mg'): void {
+    const found = this.jeepOf(playerId);
+    const player = this.players.get(playerId);
+    if (!found || !player || player.isDead || player.isSpectating || this.roundPhase !== 'live') return;
+    const { jeep, seat } = found;
+    if (jeep.kind !== 'tank' || jeep.wreck) return;
+    const spec = vehicleSpec('tank');
+    if (weapon === 'cannon' && (seat !== 'driver' || !spec.cannon)) return;
+    if (weapon === 'mg' && (seat !== 'passenger' || !spec.mg)) return;
+    const now = this.world.serverTime;
+
+    if (weapon === 'cannon' && spec.cannon) {
+      if (jeep.cannonRounds <= 0) return this.jeepMessage(playerId, 'The cannon is out of rounds');
+      if (now - jeep.lastCannonAt < spec.cannon.fireInterval) return;
+      const yaw = jeep.turretYaw;
+      const pitch = jeep.turretPitch;
+      const forward = { x: -Math.sin(yaw), z: -Math.cos(yaw) };
+      const cosPitch = Math.cos(pitch);
+      const position = {
+        x: jeep.position.x + forward.x * 2.9,
+        y: jeep.position.y + 2.0,
+        z: jeep.position.z + forward.z * 2.9,
+      };
+      const velocity = {
+        x: forward.x * CANNON_SHELL_SPEED * cosPitch,
+        y: Math.sin(pitch) * CANNON_SHELL_SPEED,
+        z: forward.z * CANNON_SHELL_SPEED * cosPitch,
+      };
+      const id = `shell_${++this.shellSequence}`;
+      this.shells.set(id, {
+        id, kind: 'cannon', team: jeep.team, ownerId: playerId, position, velocity, firedAt: now,
+      });
+      jeep.cannonRounds -= 1;
+      jeep.lastCannonAt = now;
+      this.broadcast({ type: 'vehicleShot', vehicleId: jeep.id, seat, weapon, origin: position, direction: velocity });
+      this.broadcast({ type: 'shellFired', id, kind: 'cannon', position: { ...position }, velocity: { ...velocity } });
+      this.broadcastJeeps();
+      return;
+    }
+
+    if (!spec.mg) return;
+    if (jeep.mgRounds <= 0) return this.jeepMessage(playerId, 'The machine gun is out of ammunition');
+    if (now - jeep.lastMgAt < spec.mg.fireInterval) return;
+    const yaw = jeep.mgYaw;
+    const pitch = jeep.mgPitch;
+    const cosPitch = Math.cos(pitch);
+    const direction = { x: -Math.sin(yaw) * cosPitch, y: Math.sin(pitch), z: -Math.cos(yaw) * cosPitch };
+    const origin = { x: jeep.position.x, y: jeep.position.y + 2.6, z: jeep.position.z };
+    const terrain = this.world.raycast(origin, direction, spec.mg.maxRange);
+    let maxDist = terrain ? terrain.distance : spec.mg.maxRange;
+    const vehicleHit = this.hitJeep(origin, direction, maxDist, jeep.team);
+    const structureHit = this.hitEmplacement(origin, direction, maxDist, jeep.team);
+    if (vehicleHit) maxDist = Math.min(maxDist, vehicleHit.distance);
+    if (structureHit) maxDist = Math.min(maxDist, structureHit.distance);
+    let bodyHit: { id: string; distance: number; headshot: boolean } | null = null;
+    for (const [id, target] of this.players) {
+      if (target.isDead || target.isSpectating || target.team === jeep.team) continue;
+      if (this.jeepOf(id)?.jeep.kind === 'tank') continue;
+      const hit = roundStrikesBody(origin, direction, target.position, maxDist);
+      if (hit && (!bodyHit || hit.distance < bodyHit.distance)) bodyHit = { id, distance: hit.distance, headshot: hit.headshot };
+    }
+    jeep.mgRounds -= 1;
+    jeep.mgClips = Math.ceil(jeep.mgRounds / spec.mg.clipSize);
+    jeep.lastMgAt = now;
+    this.broadcast({ type: 'vehicleShot', vehicleId: jeep.id, seat, weapon, origin, direction });
+    if (vehicleHit && vehicleHit.distance <= (bodyHit?.distance ?? maxDist) && vehicleHit.distance <= (structureHit?.distance ?? maxDist)) {
+      this.damageJeep(vehicleHit.jeep, spec.mg.damage, playerId, 'smallArms');
+    } else if (structureHit && structureHit.distance <= (bodyHit?.distance ?? maxDist)) {
+      this.damageEmplacement(structureHit.emplacement.id, spec.mg.damage);
+    } else if (bodyHit) {
+      this.applyDamage(bodyHit.id, spec.mg.damage, playerId, bodyHit.headshot);
+    } else if (terrain?.voxelPos) {
+      this.damageVoxelAndBroadcast(terrain.voxelPos.x, terrain.voxelPos.y, terrain.voxelPos.z, VOXEL_SHOT_DAMAGE);
+    }
+    this.broadcastJeeps();
+  }
+
   private jeepMessage(playerId: string, message: string): void {
     this.sendToPlayer(playerId, { type: 'jeepMessage', message });
+  }
+
+  /** Player-facing vehicle noun: the workshop and scuttle messages read
+   *  "tank" for a tank and keep "jeep" for the jeep. */
+  private vehicleLabel(kind: VehicleKind): string {
+    return kind === 'tank' ? 'tank' : 'jeep';
   }
 
   /** Ground, footprint and body collisions all come from the shared vehicle
@@ -1452,17 +1592,42 @@ export class ServerGame {
   }
 
   private buildJeep(playerId: string): void {
+    this.buildVehicle(playerId, 'jeep');
+  }
+
+  /** Build any VEHICLES kind on the workshop pad. The whole path is shared so
+   *  a tank obeys the same reach, stock, team-limit and clearance rules as a
+   *  jeep, and a new vehicle only needs a data record. */
+  private buildVehicle(playerId: string, kind: VehicleKind): void {
     const player = this.players.get(playerId);
     if (!player || player.isDead || player.isSpectating || this.jeepOf(playerId) || this.roundPhase !== 'live') return;
+    if (kind !== 'jeep' && kind !== 'tank') return;
+    // The tank is a dev-battle experiment; a normal server never issues one.
+    if (!vehicleBuildable(kind, this.devMode)) return this.jeepMessage(playerId, 'The tank is only available in the dev bot battle');
     const workshop = this.getWorkshops()[player.team];
     if (Math.hypot(player.position.x - workshop.position.x, player.position.y - workshop.position.y, player.position.z - workshop.position.z) > WORKSHOP_REACH) return;
-    const spec = vehicleSpec('jeep');
+    const spec = vehicleSpec(kind);
     if (this.workshopStock[player.team] < spec.cost) return this.jeepMessage(playerId, 'Not enough workshop blocks');
-    if ([...this.jeeps.values()].filter(v => v.team === player.team && !v.wreck).length >= spec.teamLimit) return this.jeepMessage(playerId, 'Team jeep limit reached');
+    if ([...this.jeeps.values()].filter(v => v.team === player.team && v.kind === kind && !v.wreck).length >= spec.teamLimit) {
+      return this.jeepMessage(playerId, `Team ${kind} limit reached`);
+    }
     const position = { x: workshop.position.x + 11, y: workshop.position.y, z: workshop.position.z };
     const yaw = player.team === 'blue' ? Math.PI : 0;
     if (this.jeepGround(position, yaw, spec) === null || !this.jeepClear(position, yaw, spec)) return this.jeepMessage(playerId, 'Garage pad is blocked');
-    const jeep: ServerJeep = { id: `jeep_${++this.jeepSequence}`, kind: spec.kind, team: player.team, position, yaw, speed: 0, hp: spec.maxHp, driverId: null, passengerId: null, wreck: false, throttle: 0, steering: 0, brake: false, lastInput: this.world.serverTime, wreckUntil: 0, idleSince: this.world.serverTime };
+    const jeep: ServerJeep = {
+      id: `${kind === 'jeep' ? 'jeep' : 'tank'}_${++this.jeepSequence}`, kind: spec.kind, team: player.team, position, yaw, speed: 0, hp: spec.maxHp,
+      driverId: null, passengerId: null, wreck: false, throttle: 0, steering: 0, brake: false,
+      lastInput: this.world.serverTime, wreckUntil: 0, idleSince: this.world.serverTime,
+      cannonRounds: spec.cannon?.rounds ?? 0,
+      mgRounds: spec.mg ? spec.mg.clips * spec.mg.clipSize : 0,
+      mgClips: spec.mg?.clips ?? 0,
+      lastCannonAt: -Infinity,
+      lastMgAt: -Infinity,
+      turretYaw: yaw,
+      turretPitch: 0,
+      mgYaw: yaw,
+      mgPitch: 0,
+    };
     this.workshopStock[player.team] -= spec.cost;
     this.jeeps.set(jeep.id, jeep);
     this.broadcastWorkshops();
@@ -1478,16 +1643,18 @@ export class ServerGame {
   private scuttleJeep(playerId: string, vehicleId: unknown): void {
     const player = this.players.get(playerId);
     if (!player || player.isDead || player.isSpectating || typeof vehicleId !== 'string') return;
-    if (this.jeepOf(playerId)) return this.jeepMessage(playerId, 'Step out of the jeep before scuttling it');
+    const seated = this.jeepOf(playerId);
+    if (seated) return this.jeepMessage(playerId, `Step out of the ${this.vehicleLabel(seated.jeep.kind)} before scuttling it`);
     const jeep = this.jeeps.get(vehicleId);
     if (!jeep || jeep.wreck) return;
-    if (jeep.team !== player.team) return this.jeepMessage(playerId, 'Only your own team jeeps can be scuttled');
+    const label = this.vehicleLabel(jeep.kind);
+    if (jeep.team !== player.team) return this.jeepMessage(playerId, `Only your own team ${label}s can be scuttled`);
     const distance = Math.hypot(
       player.position.x - jeep.position.x,
       player.position.y - jeep.position.y,
       player.position.z - jeep.position.z,
     );
-    if (distance > EMPLACEMENT_USE_REACH) return this.jeepMessage(playerId, 'Walk up to the jeep to scuttle it');
+    if (distance > EMPLACEMENT_USE_REACH) return this.jeepMessage(playerId, `Walk up to the ${label} to scuttle it`);
 
     const refund = this.creditWorkshop(player.team, vehicleSpec(jeep.kind).cost);
     // The driver's exit puts the passenger out too; a jeep cannot have a
@@ -1496,7 +1663,7 @@ export class ServerGame {
     this.jeeps.delete(jeep.id);
     this.botJeepVehicleCooldown.delete(jeep.id);
     this.broadcastJeeps();
-    this.jeepMessage(playerId, refund > 0 ? `Scuttled jeep (+${refund} blocks)` : 'Scuttled jeep (workshop full)');
+    this.jeepMessage(playerId, refund > 0 ? `Scuttled ${label} (+${refund} blocks)` : `Scuttled ${label} (workshop full)`);
   }
 
   private humanNearJeep(team: 'red' | 'blue', position: Position): boolean {
@@ -1510,6 +1677,7 @@ export class ServerGame {
     if (!(player instanceof ServerBot) && !this.joinedPlayers.has(playerId)) return;
     const jeep = this.jeeps.get(vehicleId);
     if (!jeep || jeep.wreck || jeep.team !== player.team || Math.hypot(player.position.x - jeep.position.x, player.position.y - jeep.position.y, player.position.z - jeep.position.z) > vehicleSpec(jeep.kind).enterReach) return;
+    if (!vehicleBuildable(jeep.kind, this.devMode)) return;
     if (jeep.driverId && !jeep.passengerId && !(player instanceof ServerBot)) {
       const occupant = this.players.get(jeep.driverId);
       const workshop = this.getWorkshops()[player.team].position;
@@ -1620,9 +1788,11 @@ export class ServerGame {
 
   /** Vehicles keep whole HP: a fractional weapon or blast hit is rounded once,
    *  here, so the synced number never shows a part point of damage. */
-  private damageJeep(jeep: ServerJeep, damage: number, shooterId?: string): void {
+  private damageJeep(jeep: ServerJeep, damage: number, shooterId?: string, source: VehicleDamageSource = 'smallArms'): void {
     if (jeep.wreck || !(damage > 0)) return;
-    const applied = Math.max(1, Math.round(damage));
+    const taken = vehicleDamageTaken(jeep.kind, source, damage);
+    if (!(taken > 0)) return;
+    const applied = Math.max(1, Math.round(taken));
     jeep.hp = Math.max(0, jeep.hp - applied);
     // Only attributed fire (a player's round or an MG nest they fired) gets a
     // damage event. Bots and blast splash stay silent, as they have no shooter
@@ -2656,6 +2826,9 @@ export class ServerGame {
     const target = this.players.get(targetId);
     const attacker = this.players.get(attackerId);
     if (!target || target.isDead) return;
+    // Generic last line of defence: no body-damage path can hurt a tank crew
+    // through the hull, whatever routed it here.
+    if (this.jeepOf(targetId)?.jeep.kind === 'tank') return;
     // Shields soak the round: a spawn shield, or the escape window a carrier
     // gets right after taking the flag.
     if (this.isSpawnProtected(targetId) || this.isCarrierEscaped(targetId)) return;
@@ -3077,7 +3250,7 @@ export class ServerGame {
       const workshop = this.getWorkshops()[team].position;
       if (this.humanNearJeep(team, workshop)) continue;
       const jeepSpec = vehicleSpec('jeep');
-      const available = [...this.jeeps.values()].find(j => j.team === team && !j.wreck && j.hp > jeepSpec.maxHp * 0.3 && !j.driverId && this.world.serverTime >= (this.botJeepVehicleCooldown.get(j.id) ?? 0) &&
+      const available = [...this.jeeps.values()].find(j => j.kind === 'jeep' && j.team === team && !j.wreck && j.hp > jeepSpec.maxHp * 0.3 && !j.driverId && this.world.serverTime >= (this.botJeepVehicleCooldown.get(j.id) ?? 0) &&
         Math.hypot(j.position.x - workshop.x, j.position.z - workshop.z) <= 35 && !this.humanNearJeep(team, j.position));
       if (!available && (this.workshopStock[team] < jeepSpec.cost || [...this.jeeps.values()].some(j => j.team === team && !j.wreck && !j.driverId &&
         Math.hypot(j.position.x - workshop.x, j.position.z - workshop.z) <= 35))) continue;
@@ -3137,7 +3310,7 @@ export class ServerGame {
     if (bot.isEngineer || bot.isLogistics) return false;
     if (this.botJeepTasks.has(bot.id) || this.botLogisticsTasks.has(bot.id) || this.botRideTasks.has(bot.id)) return false;
     if (bot.hp <= bot.maxHp * 0.5 || bot.stateName.match(/^(TRENCH|BUILD|RETREAT|RETURN)$/)) return false;
-    const jeep = [...this.jeeps.values()].find(j => j.team === bot.team && !j.wreck && j.driverId && j.driverId !== bot.id &&
+    const jeep = [...this.jeeps.values()].find(j => j.kind === 'jeep' && j.team === bot.team && !j.wreck && j.driverId && j.driverId !== bot.id &&
       !j.passengerId && j.hp > vehicleSpec(j.kind).maxHp * 0.3 &&
       Math.hypot(j.position.x - bot.position.x, j.position.y - bot.position.y, j.position.z - bot.position.z) <= vehicleSpec(j.kind).enterReach - 0.25);
     if (!jeep) return false;
@@ -3898,6 +4071,18 @@ export class ServerGame {
           }
           break;
         }
+        // A tank crew may look around but never walk: the hull owns their
+        // position. Their view is the turret/MG aim, so it must reach the
+        // vehicle even though generic movement is refused below.
+        const tankSeat = this.jeepOf(playerId);
+        if (tankSeat?.jeep.kind === 'tank') {
+          if (Number.isFinite(message.input?.yaw) && Number.isFinite(message.input?.pitch)) {
+            player.rotation.yaw = message.input.yaw;
+            player.rotation.pitch = message.input.pitch;
+            this.aimTank(playerId, message.input.yaw, message.input.pitch);
+          }
+          break;
+        }
         // Reject movement from dead players (prevents ghost position updates
         // while the respawn timer runs) and spectators (no world presence)
         if (message.input && typeof message.input === 'object'
@@ -3923,6 +4108,9 @@ export class ServerGame {
 
       case 'buildJeep':
         this.buildJeep(playerId);
+        break;
+      case 'buildVehicle':
+        this.buildVehicle(playerId, message.kind as VehicleKind);
         break;
       case 'scuttleJeep':
         this.scuttleJeep(playerId, message.vehicleId);
@@ -3971,6 +4159,9 @@ export class ServerGame {
         jeep.idleSince = this.world.serverTime;
         break;
       }
+      case 'fireVehicle':
+        if (message.weapon === 'cannon' || message.weapon === 'mg') this.fireVehicle(playerId, message.weapon);
+        break;
       case 'shoot':
         if (!isVec3(message.origin) || !isVec3(message.direction)) break;
         this.handleShoot(playerId, message.origin, message.direction, message.targetId, message.isHeadshot, message.latencyMs);
@@ -4171,6 +4362,9 @@ export class ServerGame {
   private handleShoot(playerId: string, origin: Position, direction: Position, clientTargetId?: string, clientIsHeadshot?: boolean, clientLatencyMs?: number): void {
     const player = this.players.get(playerId);
     if (!player || player.isDead || player.isSpectating || this.driverJeep(playerId)) return;
+    // Tank crew weapons live on the vehicle; a personal rifle must never fire
+    // from either seat.
+    if (this.jeepOf(playerId)?.jeep.kind === 'tank') return;
 
     // The muzzle position and direction are client-supplied. Require the shot
     // to start at the shooter's own eye position (tolerance covers one tick of
@@ -4335,6 +4529,13 @@ export class ServerGame {
     }
 
     if (confirmedTarget) {
+      // A round that resolves against a tank crew member still belongs to the
+      // hull, never to the body behind the armour.
+      const crewedTank = this.jeepOf(confirmedTarget.id)?.jeep;
+      if (crewedTank?.kind === 'tank') {
+        this.damageJeep(crewedTank, jeepRoundDamage(weapon), playerId, 'smallArms');
+        return;
+      }
       const damage = weaponDamage(weapon, confirmedTarget.isHeadshot, confirmedTarget.distance);
       const target = confirmedTarget.player;
       const targetId = confirmedTarget.id;

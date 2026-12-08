@@ -131,13 +131,18 @@ These are starting choices for playtesting, not final balance numbers.
 
 **Goal:** Add a slower, tougher vehicle with clear counters.
 
-- [ ] Build a chunky, slow tank with a rotating block turret, as a `VEHICLES` record plus its own mesh.
-- [ ] Add a server-controlled cannon, limited fire rate and visible projectile or shot effect, reusing the projectile work from Phase 4.
-- [ ] Make tanks cost more than jeeps and limit their numbers.
+- [x] Build a chunky, slow tank with a rotating block turret, as a `VEHICLES` record plus its own mesh.
+- [x] Add a server-controlled cannon, limited fire rate and visible projectile or shot effect, reusing the projectile work from Phase 4.
+- [x] Make tanks cost more than jeeps and limit their numbers.
+- [x] Keep the tank in the dev bot battle while it is unproven: `vehicleBuildable` lets Dev Mode and the dev server (`SERVER_DEV_MODE=1`) build and board it, and every other mode refuses it. Dev Mode's bots send one tank detail a side — a driver builds and steers it and fires the cannon, a second bot walks to the cupola and fires the MG — while the squad keeps the shop funded to the tank's 200-block price.
+
+**Status:** The tank is playable and bot-crewed in Dev Mode, and its numbers are data in `VEHICLES` (200 blocks, 900 HP, one per team, ten cannon rounds, three 30-round MG clips, small arms and frags do nothing). It still needs its infantry counter and spawn-camping protection before it can leave the dev battle.
 - [ ] Give infantry a practical anti-vehicle counter, such as a workshop-built weapon, before tanks can dominate matches.
 - [ ] Protect spawn areas and garage exits from long-range tank camping.
 
 **Done when:** Tanks support attacks, infantry can counter them, and neither team can lock down the other's spawn.
+
+**Done so far:** Tanks exist, are crewed by bots in Dev Mode and cost four jeeps. The trigger is timed: from 1:40 the shop's turn is held on the tank until its 200 blocks are saved (miners fill to that price, other purchases wait, and a jeep already walking to the pad stands down rather than spend the reserve). In a live Dev Mode match the first tank was built at 2:27 and crewed by a driver and an MG gunner 3 s later, and the second team's arrived once its own shop reached the price. The two remaining items — an infantry counter and spawn protection — are why the tank is still gated to the dev bot battle.
 
 ## Phase 7 — Balance, polish and release
 

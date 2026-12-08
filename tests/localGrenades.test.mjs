@@ -5,7 +5,8 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const {
-  stepOfflineGrenades, botMayThrowGrenade, grenadeThrowClears, GRENADE_BOUNCE_SOUND_MIN_SPEED,
+  stepOfflineGrenades, botMayThrowGrenade, botGrenadeThrow, grenadeThrowClears,
+  GRENADE_BOUNCE_SOUND_MIN_SPEED,
 } = require('../dist/tests/localGrenades.cjs');
 const {
   GRENADE_BLAST_DAMAGE, GRENADE_BLAST_RADIUS, GRENADE_CRATER_POWER,
@@ -230,96 +231,112 @@ test('bots lob only in Dev Mode, with a frag, a ready cooldown and free hands', 
   assert.equal(botMayThrowGrenade({ ...ready, carryingFlag: true }, true), false);
 });
 
-// A full-speed high arc is airborne ~3.9-4.0 s, so the old 3.4 s release fuse
-// airbursted it 8-13 m above the target. With the fuse arming on the landing,
-// the arc can be the full-speed throw and the burst still lands on the body.
-test('a bot lob is the full-speed high arc, and its burst cooks off on the target', () => {
-  for (const range of [14, 21, 30]) {
-    const velocity = ballisticVelocity({ x: 0, y: 1.5, z: 0 }, { x: range, y: 0.35, z: 0 },
-      GRENADE_THROW_SPEED, GRENADE_GRAVITY, 'high');
-    assert.ok(velocity, `the ${range} m lob solves`);
+// A frag is thrown, not lobbed like a mortar bomb. The old bot solve was the
+// high arc: at 24 m/s it leaves the hand at ~75° across the throw band and
+// hangs in the air for four seconds, which reads as a shell rather than a frag
+// thrown in the target's direction. The bot throw is now flat and full speed,
+// and the fuse still arms on the landing so the burst lands on the body.
+test('a bot throw is flat, and its burst cooks off where it lands', () => {
+  const origin = { x: 0, y: 1.5, z: 0 };
+  for (const range of [7, 14, 21, 30]) {
+    const velocity = botGrenadeThrow(origin, { x: range, y: 0.35, z: 0 });
+    assert.ok(velocity, `the ${range} m throw solves`);
     assert.ok(Math.hypot(velocity.x, velocity.y, velocity.z) <= GRENADE_THROW_SPEED + 1e-6,
-      'the lob never asks for more speed than the throw has');
+      'the throw never asks for more speed than the hand has');
+    const angle = (Math.atan2(velocity.y, Math.hypot(velocity.x, velocity.z)) * 180) / Math.PI;
+    assert.ok(angle <= 25, `the ${range} m throw leaves the hand flat (${angle.toFixed(0)}°)`);
 
     const body = { team: 'blue', position: { x: range, y: 0, z: 0 }, isDead: false };
     const { landed, time, explosions, hits } = fly(velocity, { team: 'red', owner: 'bot', bots: [body] });
 
-    assert.ok(landed !== null, `the ${range} m lob lands`);
-    assert.ok(landed > 3.4,
-      `the ${range} m lob is still in the air at the old 3.4 s release fuse (landed at ${landed.toFixed(2)}s)`);
+    assert.ok(landed !== null && landed < 2,
+      `it comes down in the band quickly, not a four-second lob (${landed?.toFixed(2)}s)`);
     assert.equal(explosions.length, 1, 'one burst');
     assert.ok(Math.abs(time - (landed + GRENADE_LANDING_FUSE_SECONDS)) <= 2 / 60,
       'its fuse starts on that landing, not on the release');
     const burst = explosions[0];
     assert.ok(burst.y < 3, `the burst is on the ground, not an airburst (y ${burst.y.toFixed(1)} m)`);
-    const miss = Math.hypot(burst.x - range, burst.y - 1, burst.z);
+    const miss = Math.hypot(burst.x - range, burst.z);
     assert.ok(miss <= GRENADE_BLAST_RADIUS,
       `the ${range} m burst lands ${miss.toFixed(1)} m from the body, inside the ${GRENADE_BLAST_RADIUS} m radius`);
     assert.equal(hits.length, 1, 'the body in the blast takes the hit');
     assert.ok(hits[0].damage > 0, 'with real damage');
   }
+
+  // Up close the target sits below the hand, where the low solution has no
+  // downward branch; the flat fallback still throws it, and still not steeply.
+  const near = { x: 7, y: 0.35, z: 0 };
+  assert.equal(ballisticVelocity(origin, near, GRENADE_THROW_SPEED, GRENADE_GRAVITY, 'low'), null,
+    'the low solve has no answer for a 7 m target below the hand');
+  const closeThrow = botGrenadeThrow(origin, near);
+  assert.ok(closeThrow, 'the throw still goes out');
+  const closeAngle = (Math.atan2(closeThrow.y, Math.hypot(closeThrow.x, closeThrow.z)) * 180) / Math.PI;
+  assert.ok(Math.abs(closeAngle) < 5, `and it is flat too (${closeAngle.toFixed(1)}°)`);
 });
 
 // A bot throw was sometimes dropped at the thrower's own feet: the frag started
 // against a cliff face and its first step was already inside the rock, and only
 // the team-immunity rule kept the burst harmless. The throw is traced before it
 // leaves the hand, with the ground test the stepper itself uses.
-test('a lob that comes down on cover beside the thrower is refused, and the trace agrees with its burst', () => {
+test('a throw that comes down on cover beside the thrower is refused, and the trace agrees with its burst', () => {
   const origin = { x: 0, y: 1.5, z: 0 };
   const cliff = { getGroundHeight: (x) => (x > 0.2 ? 4.5 : 0) };
   const buried = { getGroundHeight: (x, z) => (Math.hypot(x, z) < 1.2 ? 2 : 0) };
   const open = { getGroundHeight: () => 0 };
   const step = { getGroundHeight: (x) => (x > 0.2 ? 1 : 0) };
-  const lob = (world, range) => ballisticVelocity(
+  const throwAt = (world, range) => botGrenadeThrow(
     origin, { x: range, y: world.getGroundHeight(range, 0) + 0.35, z: 0 },
-    GRENADE_THROW_SPEED, GRENADE_GRAVITY, 'high',
   );
 
-  const blocked = lob(cliff, 12);
+  const blocked = throwAt(cliff, 12);
   assert.ok(blocked, 'the cliff throw still solves');
   assert.equal(grenadeThrowClears(origin, blocked, 'red', cliff, noObstacles), false,
     'a lob whose first step is inside the cliff face is not a throw');
 
-  // The trace is not a guess: the stepper drops that exact throw inside the
-  // clearance, which is the frag-on-its-own-feet case being refused.
+  // The trace is not a guess: the stepper's first contact with that exact throw
+  // is inside the clearance, which is the frag-on-its-own-feet case refused. (A
+  // flat throw hits the cliff face and skips along its top before the fuse
+  // fires, so the contact, not the burst, is the distance the clearance names.)
   const live = [grenade({ team: 'red', owner: 'bot', position: { ...origin }, velocity: { ...blocked } })];
   const { hits, handlers } = recorder();
   let time = 0;
+  let contact = null;
   while (live.length && time < 3) {
     time += 1 / 60;
     stepOfflineGrenades(live, 1 / 60, cliff, noObstacles, time,
       { bots: [], jeeps: [], builds: [], player: null, playerTeam: 'red' }, handlers);
+    if (live[0] && contact === null && live[0].landedAt !== null) contact = { ...live[0].position };
   }
   assert.equal(hits.explosions.length, 1, 'the refused throw would have burst');
-  const burst = hits.explosions[0].impact;
-  const feet = Math.hypot(burst.x - origin.x, burst.z - origin.z);
+  assert.ok(contact, 'it does come down');
+  const feet = Math.hypot(contact.x - origin.x, contact.z - origin.z);
   assert.ok(feet < GRENADE_BOT_MIN_THROW_CLEARANCE,
-    `it bursts ${feet.toFixed(1)} m from the thrower, inside the ${GRENADE_BOT_MIN_THROW_CLEARANCE} m clearance`);
+    `it first touches down ${feet.toFixed(1)} m from the thrower, inside the ${GRENADE_BOT_MIN_THROW_CLEARANCE} m clearance`);
 
-  assert.equal(grenadeThrowClears(origin, lob(buried, 12), 'red', buried, noObstacles), false,
+  assert.equal(grenadeThrowClears(origin, throwAt(buried, 12), 'red', buried, noObstacles), false,
     'a throw from a column taller than the bot\u2019s feet starts in the ground');
-  assert.equal(grenadeThrowClears(origin, lob(open, 12), 'red', open, noObstacles), true,
+  assert.equal(grenadeThrowClears(origin, throwAt(open, 12), 'red', open, noObstacles), true,
     'flat ground clears');
-  assert.equal(grenadeThrowClears(origin, lob(open, GRENADE_BOT_MAX_RANGE), 'red', open, noObstacles), true,
+  assert.equal(grenadeThrowClears(origin, throwAt(open, GRENADE_BOT_MAX_RANGE), 'red', open, noObstacles), true,
     'and so does the far end of the band');
-  assert.equal(grenadeThrowClears(origin, lob(step, 12), 'red', step, noObstacles), true,
-    'a one-block step is not cover: the arc rides over it');
+  assert.equal(grenadeThrowClears(origin, throwAt(step, 12), 'red', step, noObstacles), true,
+    'a one-block step is not cover: the throw rides over it');
 });
 
-test('the bot grenade band reaches what the full-speed lob can place', () => {
-  assert.equal(GRENADE_BOT_MIN_RANGE, 7, 'a lob is still a throw, not a melee');
-  assert.equal(GRENADE_BOT_MAX_RANGE, 30, 'the band reaches the full-speed lob');
+test('the bot grenade band is what its throw can place', () => {
+  assert.equal(GRENADE_BOT_MIN_RANGE, 7, 'a frag is still a throw, not a melee');
+  assert.equal(GRENADE_BOT_MAX_RANGE, 30, 'the band stays inside the throw\u2019s ballistic range');
   const origin = { x: 0, y: 1.5, z: 0 };
-  const solve = (x) => ballisticVelocity(origin, { x, y: 0.35, z: 0 }, GRENADE_THROW_SPEED, GRENADE_GRAVITY, 'high');
+  const solve = (x) => botGrenadeThrow(origin, { x, y: 0.35, z: 0 });
   assert.ok(solve(GRENADE_BOT_MIN_RANGE) && solve(GRENADE_BOT_MAX_RANGE), 'both ends of the band solve');
-  assert.equal(solve(60), null, 'a 60 m lob is past the 48 m ballistic range, so it is refused');
+  assert.equal(solve(60), null, 'a 60 m throw is past the 48 m ballistic range, so it is refused');
 });
 
-// A lob over the parapet in front of the bot comes down close to the thrower:
-// the old 7 m clearance refused every one of those, which is the lob a frag is
-// for. The line now sits well inside a blast radius, and this pins it to the
-// constant rather than to whatever it used to be.
-test('a lob clears at 3 m, with the refusal line on the constant', () => {
+// A throw over the parapet in front of the bot comes down close to the
+// thrower: the old 7 m clearance refused every one of those, which is what a
+// frag is for. The line now sits well inside a blast radius, and this pins it
+// to the constant rather than to whatever it used to be.
+test('a throw clears at 3 m, with the refusal line on the constant', () => {
   assert.ok(GRENADE_BOT_MIN_THROW_CLEARANCE > 0, 'a burst at the feet is always refused');
   assert.ok(GRENADE_BOT_MIN_THROW_CLEARANCE < GRENADE_BLAST_RADIUS,
     `the clearance stays inside the blast radius (${GRENADE_BOT_MIN_THROW_CLEARANCE} < ${GRENADE_BLAST_RADIUS})`);

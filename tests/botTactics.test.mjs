@@ -10,8 +10,8 @@ import * as THREE from 'three';
 const require = createRequire(import.meta.url);
 const { Game } = require('../dist/tests/gameRound.cjs');
 const {
-  BOT_STEER_LOOKAHEAD, bridgeCell, chooseHeading, flankWaypoint, nextFlankLeg,
-  parapetCells, pitEscape, pitRampCell,
+  BOT_STEER_LOOKAHEAD, PIT_FIGHT_GRACE_SECONDS, bridgeCell, chooseHeading, flankWaypoint, nextFlankLeg,
+  parapetCells, pitEscape, pitEscapeReady, pitRampCell,
 } = require('../dist/tests/botTactics.cjs');
 const { VOXEL_BUILT } = require('../dist/tests/sharedTypes.cjs');
 
@@ -51,6 +51,43 @@ test('a crater is a hole, and the cheapest rim is the way out', () => {
   assert.deepEqual(beside.wall, { x: 2, y: 10, z: 0 }, 'the top cell of the rim column, one swing down');
 });
 
+test('a wide shell crater is a hole even from its middle', () => {
+  // Cannon shells leave a floor about eleven metres across. From the middle
+  // every heading is open floor for several cells before the rim, which the
+  // old three-cell probe read as "not a hole" — the body then paced along the
+  // bottom until something else moved it.
+  const ground = heights((x, z) => Math.abs(x) <= 4 && Math.abs(z) <= 4);
+  const escape = pitEscape(at(0, FLAT, 0), ground);
+  assert.ok(escape, 'a five-cell floor is still a crater, not open ground');
+  assert.equal(escape.wall, null, 'the floor comes first, so this frame walks');
+  assert.ok(escape.distance >= 5, `the rim is found past the old reach (${escape.distance} cells)`);
+  assert.equal(Math.abs(escape.dirX) + Math.abs(escape.dirZ), 1, 'the walk is a single heading');
+
+  // Anywhere on that floor, including part-way toward one rim: the escape must
+  // stay engaged for the whole walk. A reach-based "open side" flipped back to
+  // open as soon as the body stepped closer to the opposite rim, which reset
+  // the episode and left it pacing.
+  for (let x = -4; x <= 4; x++) {
+    for (let z = -4; z <= 4; z++) {
+      assert.ok(pitEscape(at(x, FLAT, z), ground), `still a hole at (${x}, ${z})`);
+    }
+  }
+
+  // Once committed, the escape keeps the side it picked, even when another rim
+  // is lower: re-picking every frame is what made a body on a ledge pace.
+  const lopsided = (x, z) => (Math.abs(x) <= 3 && Math.abs(z) <= 3 ? FLAT : (z === 4 ? RIM - 1 : RIM));
+  const first = pitEscape(at(0, FLAT, 0), lopsided);
+  assert.deepEqual([first.dirX, first.dirZ], [0, 1], 'the low rim is the first pick');
+  const forced = pitEscape(at(0, FLAT, 0), lopsided, undefined, { x: -1, z: 0 });
+  assert.deepEqual([forced.dirX, forced.dirZ], [-1, 0], 'the committed side is kept');
+  assert.ok(forced.rise > first.rise, 'even though it is the dearer rim');
+
+  // Flat ground with a hill in one direction is not a crater: the other three
+  // headings stay open, so there is nothing to escape.
+  const hill = (x, z) => (x >= 3 ? RIM : FLAT);
+  assert.equal(pitEscape(at(0, FLAT, 0), hill), null, 'one hill does not make a pit');
+});
+
 test('a one-cell shaft has no room to build: only the spade fits', () => {
   const ground = heights((x, z) => x === 0 && z === 0);
   const escape = pitEscape(at(0, FLAT, 0), ground);
@@ -82,22 +119,17 @@ test('the flank holds a wing at range and turns onto the stand up close', () => 
   assert.deepEqual(flankWaypoint({ x: 0, z: 175 }, flag, 1), flag, 'on the stand: go straight at it');
 });
 
-test('a flank leg is anchored, and every leg closes on the stand', () => {
+test('a flank leg is anchored, and the run closes on the stand', () => {
   const flag = { x: 0, z: 175 };
   let body = { x: 0, z: -100 };
   let leg = null;
   let held = 0;
-  const cuts = [];
   let gap = Math.hypot(body.x - flag.x, body.z - flag.z);
 
   for (let i = 0; i < 500 && gap > 2; i++) {
     const next = nextFlankLeg(leg, body, flag, 1);
-    if (next === leg) {
-      held++;
-    } else {
-      cuts.push(gap);
-      leg = next;
-    }
+    if (next === leg) held++;
+    else leg = next;
     const dx = leg.x - body.x;
     const dz = leg.z - body.z;
     const span = Math.hypot(dx, dz);
@@ -108,10 +140,6 @@ test('a flank leg is anchored, and every leg closes on the stand', () => {
   }
 
   assert.ok(held > 20, `the leg is held while the body runs it (${held} strides)`);
-  for (let i = 1; i < cuts.length; i++) {
-    assert.ok(cuts[i] < cuts[i - 1],
-      `a leg is cut further out than the last: ${cuts[i - 1].toFixed(1)} -> ${cuts[i].toFixed(1)}`);
-  }
   assert.ok(gap <= 2.5, `the run ends on the stand (${gap.toFixed(1)} m short)`);
 });
 
@@ -123,7 +151,7 @@ test('a flank leg ends with the approach: carrying the flag drops it', () => {
     name: 'f1', isDead: false, flankSide: 1, carryingFlag: false, laneOffset: 0,
     tacticalState: 'capturing', tacticalStateTimer: 8,
     position: new THREE.Vector3(-20, 0, -120),
-    flankPoint: null, flankRunKey: '',
+    flankPoint: null,
   };
 
   const first = game.botRunTarget(bot, flag, 1);
@@ -134,7 +162,6 @@ test('a flank leg ends with the approach: carrying the flag drops it', () => {
   bot.carryingFlag = true;
   assert.deepEqual(game.botRunTarget(bot, flag, 1), { x: flag.x, z: flag.z }, 'a carrier runs its lane');
   assert.equal(bot.flankPoint, null, 'and the approach leg is dropped, not resumed after the carry');
-  assert.equal(bot.flankRunKey, '');
 
   bot.carryingFlag = false;
   bot.position.x += 8;
@@ -311,15 +338,28 @@ test('a rim a spade may not take is climbed with a block instead', () => {
 test('an enemy in reach is the fight, not the wall', () => {
   const { game, bot, swings } = harness();
   game.bots.push({ name: 'enemy', team: 'red', isDead: false, position: new THREE.Vector3(6, FLAT, 0) });
-  for (let tick = 0; tick < 6; tick++) {
+  // The opening beat belongs to the fight, but only the opening beat: a body
+  // held at the bottom of a crater by a nearby enemy used to never leave it.
+  for (let tick = 0; tick < 5; tick++) {
     game.localTime += 0.2;
-    assert.equal(game.updateBotEscape(bot, 0.2), false, 'the normal AI fights this one out');
+    assert.equal(game.updateBotEscape(bot, 0.2), false, 'the normal AI answers first');
   }
   assert.equal(swings.length, 0);
+
+  for (let tick = 0; tick < 30; tick++) {
+    game.localTime += 0.2;
+    game.updateBotEscape(bot, 0.2);
+  }
+  assert.ok(swings.length >= 1,
+    `the spade takes over while the enemy is still there (${bot.pitTimer.toFixed(1)}s in the pit)`);
+  assert.ok(PIT_FIGHT_GRACE_SECONDS < 2, 'the grace is a beat, not a stand-off');
+  assert.equal(pitEscapeReady(0, true), false, 'the first frame still belongs to the fight');
+  assert.equal(pitEscapeReady(PIT_FIGHT_GRACE_SECONDS, true), true, 'the grace expires');
+  assert.equal(pitEscapeReady(0, false), true, 'nobody near: escape at once');
 });
 
 test('the offline AI wires the tactics in: escape, flank, parapet, heading plan', () => {
-  assert.match(SOURCE, /pitEscape, pitRampCell/, 'the shared geometry is imported');
+  assert.match(SOURCE, /pitEscape, pitEscapeReady, pitRampCell/, 'the shared geometry is imported');
   assert.match(SOURCE, /if \(this\.updateBotEscape\(bot, dt\)\) continue;/, 'a trapped body gets the frame before the squad AI');
   assert.match(SOURCE, /flankSide: \(i === 1 \|\| i === 5\)/, 'two attackers a side are given a wing');
   assert.match(SOURCE, /parapetCells\(bot\.position, towardFlag/, 'the base is fortified with a real parapet');

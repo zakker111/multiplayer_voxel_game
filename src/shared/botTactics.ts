@@ -27,11 +27,11 @@ export const PIT_SIDES: ReadonlyArray<{ x: number; z: number }> = [
   { x: 0, z: -1 },
 ];
 
-/** How many cells out each side is searched for a wall, in cells. A body on
- *  the level has open floor in every direction, so the search walks outward
- *  until it finds a wall or runs out of reach; one cell would call a wide
- *  crater open floor and three of them see any rim worth a spade. */
-export const PIT_WALL_REACH = 3;
+/** How far out a side is searched for its first wall, in cells. The walk has to
+ *  clear the widest hole the game makes: a cannon shell leaves a crater about
+ *  eleven metres across, so twelve cells finds the rim from anywhere on that
+ *  floor, while an open field scans out and finds level ground all the way. */
+export const PIT_WALL_REACH = 12;
 
 export interface PitEscape {
   /** Unit direction toward the lowest rim. */
@@ -62,9 +62,14 @@ export function pitEscape(
   from: TacticalPoint,
   groundAt: GroundProbe,
   reach = PIT_WALL_REACH,
+  only?: { x: number; z: number },
 ): PitEscape | null {
   let best: { dirX: number; dirZ: number; x: number; z: number; rise: number; distance: number } | null = null;
-  for (const side of PIT_SIDES) {
+  // `only` is the side the escape is already committed to. Picking the lowest
+  // rim afresh every frame made a body on a one-block ledge flip between two
+  // rims as its own height bobbed, so it walked back and forth under the
+  // crater wall for minutes instead of reaching one and cutting it.
+  for (const side of only ? [only] : PIT_SIDES) {
     let wall: { x: number; z: number; rise: number; distance: number } | null = null;
     for (let d = 1; d <= reach; d++) {
       const x = Math.round(from.x + side.x * d);
@@ -76,7 +81,11 @@ export function pitEscape(
       const rise = ground - from.y;
       if (rise > BOT_STEP_UP) { wall = { x, z, rise, distance: d }; break; }
     }
-    // Nothing taller than a step along this side: the body walks out of here.
+    // No wall along this whole side: the ground is walkable from here, so the
+    // body can leave on foot and this is not a pit. The side is scanned path by
+    // path rather than sampled at one far ring, because a ring alone looks
+    // straight through the wall between the body and the far floor and reads a
+    // deep crater as open ground.
     if (!wall) return null;
     if (!best || wall.rise < best.rise) best = { dirX: side.x, dirZ: side.z, ...wall };
   }
@@ -153,17 +162,14 @@ export function flankWaypoint(
   };
 }
 
-/** How close a runner has to get to its flank point before the run cuts the
- *  next leg in. */
-export const FLANK_LEG_REACH = 2;
+/** How close a runner has to get to its flank point before the next leg is cut. */
+const FLANK_LEG_REACH = 2;
 
 /**
- * The point the current flank leg runs at. A leg is cut once, from where the
- * body stood when the last one ended, and then held: solving the wing from the
- * live body every frame turns the target as the runner moves, which curves the
- * approach into an orbit around the stand instead of a run at it. Reaching the
- * point cuts the next leg, a little closer in, so the run still ends on the
- * flag.
+ * The point the current flank leg runs at: cut once from where the body stands,
+ * then held until it is reached. Solving the wing from the live body every frame
+ * turned the target as the runner moved and curved the approach into an orbit;
+ * a held leg closes on the stand, one leg at a time.
  */
 export function nextFlankLeg(
   leg: { x: number; z: number } | null,
@@ -206,6 +212,20 @@ export function parapetCells(
     if (width > 1 && i !== 0) cells.push({ x, y: base + 1, z });
   }
   return cells;
+}
+
+/** How long a body at the bottom of a hole may fight before the spade takes
+ *  over. Long enough to answer an enemy that is on top of it, short enough that
+ *  a contested crater cannot hold it: without the bound, any enemy within the
+ *  caller's fight range paused the escape on every frame, and a body could sit
+ *  in a crater for minutes while the front stayed near it (measured: 600
+ *  consecutive frames with no escape, and a 322 s episode in a live match). */
+export const PIT_FIGHT_GRACE_SECONDS = 1.2;
+
+/** Whether the escape owns the frame: always, except in the opening moments of
+ *  a nearby fight, when the normal AI answers first. */
+export function pitEscapeReady(pitSeconds: number, pressed: boolean): boolean {
+  return !pressed || pitSeconds >= PIT_FIGHT_GRACE_SECONDS;
 }
 
 /** The cell a body bridges a deep drop with: level with its own feet, one

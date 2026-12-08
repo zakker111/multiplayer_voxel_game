@@ -108,12 +108,18 @@ export type ClientMessage =
   | { type: 'build'; position: Position }
   | { type: 'depositWorkshop'; team: 'red' | 'blue' }
   | { type: 'buildJeep' }
+  // Build one of the VEHICLES kinds at this team's workshop. `buildJeep` stays
+  // accepted as the older message shape for a jeep.
+  | { type: 'buildVehicle'; kind: VehicleKind }
   // Scuttle a friendly jeep in reach and return its cost to the team stock, so
   // a vehicle wedged in a doorway is not 40 blocks of dead weight all round.
   | { type: 'scuttleJeep'; vehicleId: string }
   | { type: 'enterJeep'; vehicleId: string }
   | { type: 'exitJeep' }
   | { type: 'driveJeep'; throttle: number; steering: number; brake: boolean }
+  // Fire a mounted weapon from a vehicle seat. The server owns the ammo, the
+  // seat role and the aim clamp; the client only pulls the trigger.
+  | { type: 'fireVehicle'; weapon: 'cannon' | 'mg' }
   | { type: 'reload' }
   // Buy one magazine of the equipped gun at this team's blueprint bench, paid
   // from the workshop stock. The server validates reach, stock and pouch space.
@@ -195,6 +201,17 @@ export interface JeepSnapshot {
   /** Second seat: rides along, cannot steer, and leaves with the jeep. */
   passengerId: string | null;
   wreck: boolean;
+  /** Fixed tank weapons: cannon rounds, MG rounds and the clip count shown in
+   *  the HUD. Jeep snapshots leave these unset. */
+  cannonRounds?: number;
+  mgRounds?: number;
+  mgClips?: number;
+  /** World-space aim of the tank cannon and cupola MG, so every client draws
+   *  the barrels where the crew is aiming. Jeep snapshots leave these unset. */
+  turretYaw?: number;
+  turretPitch?: number;
+  mgYaw?: number;
+  mgPitch?: number;
   /** Seconds left before an abandoned jeep scuttles itself. The server computes
    *  it into every broadcast and the offline client fills the same field, so a
    *  warning (and its hiss) reads from one place. Null or absent while the clock
@@ -251,6 +268,8 @@ export type ServerMessage =
   | { type: 'emplacementExited'; position: Position }
   | { type: 'blueprintsUpdated'; blueprints: BlueprintSlots; teamBlueprints?: BlueprintCounts }
   | { type: 'jeepExited'; position: Position }
+  /** A tank crew weapon fired: every client draws its flash and tracer. */
+  | { type: 'vehicleShot'; vehicleId: string; seat: 'driver' | 'passenger'; weapon: 'cannon' | 'mg'; origin: Position; direction: Position }
   | { type: 'jeepMessage'; message: string }
   | { type: 'flagCaptured'; team: 'red' | 'blue'; flagTeam?: 'red' | 'blue'; playerId: string; captures: { red: number; blue: number } }
   | { type: 'flagPickedUp'; playerId: string; flagTeam: 'red' | 'blue' }
@@ -396,7 +415,37 @@ export function benchPosition(workshop: Position): Position {
 /** Vehicles are data, not code: one record per kind carries the workshop cost,
  *  durability, per-team limit and physical footprint, so the build/enter/drive/
  *  damage path is shared instead of copied for every new vehicle. */
-export type VehicleKind = 'jeep';
+export type VehicleKind = 'jeep' | 'tank';
+
+/** What can damage a vehicle. Small arms and frags bounce off tank armour;
+ *  mortar and cannon shells are the only things that hurt it. */
+export type VehicleDamageSource = 'smallArms' | 'grenade' | 'mortar' | 'cannon';
+
+/** The tank's fixed cannon: a handful of direct-fire rounds, never resupplied. */
+export interface VehicleCannonSpec {
+  rounds: number;
+  fireInterval: number;
+  /** Blast damage to infantry, builds and light vehicles. */
+  damage: number;
+  blastRadius: number;
+  /** Total traverse arc centred on the hull, in radians. */
+  arc: number;
+  minPitch: number;
+  maxPitch: number;
+}
+
+/** The tank's cupola machine gun: three fixed clips, no reload. */
+export interface VehicleMgSpec {
+  clips: number;
+  clipSize: number;
+  fireInterval: number;
+  damage: number;
+  maxRange: number;
+  /** Total traverse arc centred on the hull, in radians. */
+  arc: number;
+  minPitch: number;
+  maxPitch: number;
+}
 
 /** Physical shape shared by anything solid the server places in the world:
  *  oriented box half-extents, the same rectangle collision and bullets use. */
@@ -426,6 +475,13 @@ export interface VehicleSpec extends Footprint {
   turnRate: number;
   /** Speed at which steering reaches full authority. */
   fullTurnSpeed: number;
+  /** Only an armoured hull ignores small arms and frags. A vehicle that omits this
+   *  is light-skinned and takes every source as it did before tanks existed. */
+  armor?: 'armored';
+  /** Fixed cannon, if this vehicle has one. */
+  cannon?: VehicleCannonSpec;
+  /** Fixed machine gun, if this vehicle has one. */
+  mg?: VehicleMgSpec;
 }
 
 export const VEHICLES: Record<VehicleKind, VehicleSpec> = {
@@ -434,11 +490,51 @@ export const VEHICLES: Record<VehicleKind, VehicleSpec> = {
     halfWidth: 1.3, halfLength: 2, height: 2, enterReach: 4,
     topSpeed: 12, reverseSpeed: 5, acceleration: 10, turnRate: 1.4, fullTurnSpeed: 4,
   },
+  // A two-seat armoured vehicle. It is slower and much tougher than a jeep:
+  // ten cannon rounds and three MG clips are its whole ammunition load, and
+  // only enemy artillery can open the hull. It is a dev-battle experiment (see
+  // vehicleBuildable), so its 200-block price never touches a normal match.
+  tank: {
+    kind: 'tank', cost: 200, maxHp: 900, teamLimit: 1,
+    halfWidth: 2, halfLength: 3, height: 2.2, enterReach: 5,
+    topSpeed: 7, reverseSpeed: 3.5, acceleration: 4, turnRate: 0.75, fullTurnSpeed: 3,
+    armor: 'armored',
+    cannon: {
+      rounds: 10, fireInterval: 3, damage: 105, blastRadius: 5.5,
+      arc: Math.PI * 0.8, minPitch: -0.1, maxPitch: 0.35,
+    },
+    mg: {
+      clips: 3, clipSize: 30, fireInterval: 0.1, damage: 30, maxRange: 110,
+      arc: Math.PI * 1.2, minPitch: -0.35, maxPitch: 0.5,
+    },
+  },
 };
 
 export function vehicleSpec(kind: VehicleKind): VehicleSpec {
   return VEHICLES[kind];
 }
+
+/** What a mode may build and board. The jeep is part of the game everywhere;
+ *  the tank is an experiment that lives only in the dev bot battle — offline
+ *  Dev Mode and the dev server (`SERVER_DEV_MODE=1`) — so a normal online or
+ *  bot match never sees one. Both hosts and the client's H key ask here. */
+export function vehicleBuildable(kind: VehicleKind, devBattle: boolean): boolean {
+  return kind === 'jeep' || (kind === 'tank' && devBattle);
+}
+
+/** The one place armour decides what a hit is worth. Both hosts call this, so
+ *  an online tank and an offline one cannot disagree about what hurts them. */
+export function vehicleDamageTaken(kind: VehicleKind, source: VehicleDamageSource, raw: number): number {
+  if (!(raw > 0)) return 0;
+  const spec = VEHICLES[kind];
+  if (spec?.armor === 'armored' && (source === 'smallArms' || source === 'grenade')) return 0;
+  return raw;
+}
+
+/** Direct hits from the two artillery types. A light vehicle is still wrecked
+ *  in one round; these numbers are what an armoured hull takes instead. */
+export const TANK_DIRECT_CANNON_DAMAGE = 300;
+export const TANK_DIRECT_MORTAR_DAMAGE = 90;
 
 export type EmplacementKind = 'mgNest' | 'cannon' | 'mortar' | 'supplyCrate' | 'spottingPost' | 'ammoCache';
 
@@ -767,6 +863,13 @@ export const JEEP_COST = VEHICLES.jeep.cost;
 export const JEEP_TEAM_LIMIT = VEHICLES.jeep.teamLimit;
 export const JEEP_MAX_HP = VEHICLES.jeep.maxHp;
 export const JEEP_ENTER_REACH = VEHICLES.jeep.enterReach;
+export const TANK_COST = VEHICLES.tank.cost;
+export const TANK_TEAM_LIMIT = VEHICLES.tank.teamLimit;
+export const TANK_MAX_HP = VEHICLES.tank.maxHp;
+export const TANK_ENTER_REACH = VEHICLES.tank.enterReach;
+export const TANK_CANNON_ROUNDS = VEHICLES.tank.cannon?.rounds ?? 0;
+export const TANK_MG_CLIPS = VEHICLES.tank.mg?.clips ?? 0;
+export const TANK_MG_CLIP_SIZE = VEHICLES.tank.mg?.clipSize ?? 0;
 
 export function isWorkshopProtectedCell(x: number, z: number): boolean {
   return Object.values(WORKSHOP_CENTERS).some(

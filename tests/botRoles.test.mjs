@@ -84,8 +84,11 @@ test('a flank run holds its wing point instead of turning with the body', () => 
   bot.position.z = wing.z;
   ctx.serverTime += 0.05;
   bot.doFlank(enemy, gap(), ctx, ctx.serverTime);
-  assert.ok(gap() < Math.hypot(wing.x, wing.z - enemy.position.z),
-    'the next leg is closer to the stand than the one just run');
+  const next = bot.flankPoint;
+  assert.notDeepEqual(next, wing, 'reaching a leg cuts the next one');
+  assert.ok(Math.hypot(next.x - enemy.position.x, next.z - enemy.position.z)
+    < Math.hypot(wing.x - enemy.position.x, wing.z - enemy.position.z),
+    'and the next leg is closer to the stand');
 });
 
 test('a runner waiting at the rally point is not mistaken for a stuck bot', () => {

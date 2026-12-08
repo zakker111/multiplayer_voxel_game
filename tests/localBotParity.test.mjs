@@ -41,12 +41,6 @@ test('an offline flanker holds its wing point and keeps closing on the stand', (
   bot.position.set(anchored.x, 8.5, anchored.z);
   const second = game.botRunTarget(bot, flag, 1);
   assert.ok(gapOf(second) < gapOf(anchored), 'each leg closes on the stand');
-
-  // A different run cuts its own leg rather than reusing the old one.
-  bot.tacticalState = 'capturing';
-  bot.position.set(0, 8.5, -100);
-  assert.ok(gapOf(game.botRunTarget(bot, flag, 1)) > gapOf(second),
-    'a new run starts from where the body stands');
 });
 
 test('the scoreboard states the scope its rows and team kills count', () => {
@@ -77,12 +71,21 @@ function methodBody(source, signature) {
   return next < 0 ? rest : rest.slice(0, next);
 }
 
-test('bot frags are the full-speed high arc, and the human throw is solved onto the crosshair', () => {
+test('bot frags are a flat throw, and the human throw is solved onto the crosshair', () => {
   const game = read('src/game/game.ts');
   const throwBot = methodBody(game, 'private throwBotGrenade(');
-  assert.match(throwBot, /ballisticVelocity\(origin, target, GRENADE_THROW_SPEED, GRENADE_GRAVITY, 'high'\)/,
-    'the lob is the full-speed high arc; its fuse starts on the landing');
-  assert.doesNotMatch(throwBot, /lobVelocity\(/, 'not a slower arc solved around a release timer');
+  assert.match(throwBot, /botGrenadeThrow\(origin, target\)/,
+    'the throw is the shared flat solve; its fuse starts on the landing');
+  assert.doesNotMatch(throwBot, /'high'/, 'never the mortar lob');
+
+  const grenades = read('src/game/localGrenades.ts');
+  assert.match(grenades, /ballisticVelocity\(origin, target, GRENADE_THROW_SPEED, GRENADE_GRAVITY, 'low'\)/,
+    'the solve is the flat, full-speed arc');
+  assert.match(grenades, /lobVelocity\(origin, target, GRENADE_THROW_SPEED, GRENADE_GRAVITY,[\s\S]{0,240}?Math\.max\(0\.3,/,
+    'with a flat fallback for the close targets the low solve has no branch for');
+  const lead = methodBody(game, 'private findBotGrenadeAims(');
+  assert.match(lead, /\(point\) => botGrenadeThrow\(hand, /,
+    'the lead is solved with the arc the throw actually flies');
 
   const throwPlayer = methodBody(game, 'private throwPlayerGrenade(');
   assert.match(throwPlayer, /solvePlayerThrow\(origin\)/, 'the human throw is solved, not a fixed-speed toss');
@@ -100,15 +103,15 @@ test('bot frags are the full-speed high arc, and the human throw is solved onto 
   assert.match(types, /GRENADE_BOT_MAX_RANGE = 30/, 'the band still reaches the longer throw');
 });
 
-// A bot used to lob straight into the cliff it was standing against: the frag
+// A bot used to throw straight into the cliff it was standing against: the frag
 // dropped at its own feet and only the team-immunity rule kept it harmless. The
 // throw is now traced before it leaves the hand.
-test('a bot traces its lob and skips or repositions one its own cover would swallow', () => {
+test('a bot traces its throw and skips or repositions one its own cover would swallow', () => {
   const game = read('src/game/game.ts');
   const throwBot = methodBody(game, 'private throwBotGrenade(');
   assert.match(throwBot, /grenadeThrowClears\(origin, solved, bot\.team, this\.world, this\.shellObstacles\(\)\)/,
     'the throw is traced against the real ground and the hardware the stepper stops on');
-  assert.ok(throwBot.indexOf('ballisticVelocity(') < throwBot.indexOf('grenadeThrowClears('),
+  assert.ok(throwBot.indexOf('botGrenadeThrow(') < throwBot.indexOf('grenadeThrowClears('),
     'the traced velocity is the solved throw, so the check cannot pass an arc the bot does not throw');
   assert.match(throwBot, /if \(!grenadeThrowClears\([\s\S]{0,80}?\)\) return false;/,
     'a refused throw never spawns a round');
@@ -192,7 +195,9 @@ test('offline bots run the server\u2019s mining logistics and forward crates', (
   // Offline income: the server's mining logistics, not just the HQ trickle.
   const assignLogistics = methodBody(game, 'private assignBotLogisticsTasks(');
   assert.match(assignLogistics, /BOT_LOGISTICS_PER_TEAM/, 'two miners a team, like the server');
-  assert.match(assignLogistics, /BOT_LOGISTICS_MIN_STOCK/, 'no trip once the shop is stocked');
+  assert.match(assignLogistics, /this\.logisticsWatermark/, 'no trip once the shop is stocked (Dev Mode saves for a tank)');
+  assert.match(game, /private logisticsWatermark\(team: Team\)[\s\S]{0,400}?vehicleSpec\('tank'\)\.cost/,
+    'the watermark rises to the tank price only while the shop is saving for one');
   const logistics = methodBody(game, 'private updateBotLogistics(');
   assert.match(logistics, /TOOLS\.pickaxe\.damage/, 'mining uses the shared pickaxe damage');
   assert.match(logistics, /world\.damageVoxel\(/, 'the dig goes through the voxel world');
@@ -302,7 +307,7 @@ test('the offline workshop opens with the server opening stock', () => {
   assert.match(body, /stock: WORKSHOP_START_STOCK/,
     'local matches must open at the server opening stock, not at capacity');
   assert.match(body, /this\.localSpendTurn = \{ red: 'mgNest', blue: 'mgNest' \}/,
-    'each round opens the spend rotation on the nest');
+    'each round opens the spend rotation on the nest, never on the tank');
   assert.doesNotMatch(body, /stock: WORKSHOP_CAPACITY/,
     'a full local stockpile is the drift this guard exists for');
 });

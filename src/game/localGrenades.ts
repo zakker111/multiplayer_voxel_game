@@ -13,11 +13,11 @@ import {
   GRENADE_BLAST_DAMAGE, GRENADE_BLAST_RADIUS, GRENADE_BOUNCE_FRICTION,
   GRENADE_BOUNCE_RESTITUTION, GRENADE_BOT_MIN_THROW_CLEARANCE,
   GRENADE_FUSE_BACKSTOP_SECONDS, GRENADE_GRAVITY, GRENADE_LANDING_FUSE_SECONDS,
-  vehicleSpec, type Position, type VehicleKind,
+  GRENADE_THROW_SPEED, vehicleSpec, type Position, type VehicleKind,
 } from '../shared/types';
 import {
-  blastBuildHits, blastDistance, blastFalloff, shellArc, shellStopsAt,
-  type ShellObstacle, type ShellVelocity,
+  ballisticVelocity, blastBuildHits, blastDistance, blastFalloff, lobVelocity,
+  shellArc, shellStopsAt, type ShellObstacle, type ShellVelocity,
 } from '../shared/ballistics';
 
 /** Fixed integration step, fine enough that a 20 m/s lob cannot skip a voxel. */
@@ -260,7 +260,32 @@ export function botMayThrowGrenade(
 }
 
 /**
- * Whether a solved lob clears the thrower's own feet. The throw is traced with
+ * The arc a bot throws its frag on: flat and at full speed wherever the low
+ * solution reaches the point. The high arc is a mortar's, not a hand throw's —
+ * at 24 m/s it leaves the hand at 75° across this band, which hangs in the air
+ * and reads as a shell rather than a frag thrown in the target's direction.
+ *
+ * Close in the low solution has no downward branch (a 7 m target sits below the
+ * hand, so it would have to be thrown down), and it returns null; there a flat
+ * toss on a slightly slower, range-scaled flight time takes over, still under
+ * 5° of launch angle.
+ */
+export function botGrenadeThrow(
+  origin: Position,
+  target: Position,
+): ShellVelocity | null {
+  const low = ballisticVelocity(origin, target, GRENADE_THROW_SPEED, GRENADE_GRAVITY, 'low');
+  if (low) return low;
+  const flat = Math.hypot(target.x - origin.x, target.z - origin.z);
+  // A quarter slower than full speed keeps the toss under the hand's limit and
+  // inside the 5° the close band is worth, without the 0.7 s floor that made a
+  // 7 m throw climb to 14°.
+  return lobVelocity(origin, target, GRENADE_THROW_SPEED, GRENADE_GRAVITY,
+    Math.max(0.3, (flat / GRENADE_THROW_SPEED) * 1.25));
+}
+
+/**
+ * Whether a solved throw clears the thrower's own feet. The throw is traced with
  * the same ground and obstacle tests the stepper uses, but only until it is
  * `clearance` metres out: a lob that comes down before then has hit the cover
  * in front of the thrower, which is a frag dropped on the thrower, not a throw.

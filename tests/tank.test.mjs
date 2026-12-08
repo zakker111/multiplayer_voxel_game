@@ -1,0 +1,496 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+const require = createRequire(import.meta.url);
+const { ServerGame } = require('../dist/tests/serverGame.cjs');
+const {
+  VEHICLES, WEAPONS, jeepRoundDamage, vehicleDamageTaken, vehicleBuildable,
+  TANK_COST, TANK_MAX_HP, TANK_ENTER_REACH, TANK_CANNON_ROUNDS,
+  TANK_MG_CLIPS, TANK_MG_CLIP_SIZE, TANK_DIRECT_CANNON_DAMAGE, TANK_DIRECT_MORTAR_DAMAGE,
+  JEEP_MAX_HP, JEEP_COST, WRECK_LIFETIME_SECONDS, WORKSHOP_CAPACITY,
+} = require('../dist/tests/sharedTypes.cjs');
+const { stepOfflineShells } = require('../dist/tests/localShells.cjs');
+const { Game } = require('../dist/tests/gameRound.cjs');
+process.env.SERVER_BOT_COUNT = '0';
+// Every server fixture in this file is the dev bot battle (`SERVER_DEV_MODE=1`),
+// which is the only place a tank may be built. The gate test unsets it.
+process.env.SERVER_DEV_MODE = '1';
+
+const conn = frames => ({ send: data => frames.push(JSON.parse(data)), isOpen: () => true });
+const workshop = game => game.getWorkshops().blue.position;
+
+function tankFixture() {
+  const game = new ServerGame();
+  const frames = [];
+  const id = game.addPlayer(conn(frames));
+  game.handleMessage(id, { type: 'join', team: 'blue' });
+  const player = game.players.get(id);
+  game.workshopIncomeRate = 0;
+  game.workshopStock.blue = TANK_COST * 2;
+  player.position = { ...workshop(game) };
+  game.handleMessage(id, { type: 'buildVehicle', kind: 'tank' });
+  const tank = [...game.jeeps.values()].find((vehicle) => vehicle.kind === 'tank');
+  assert.ok(tank, 'tank built on the workshop pad');
+  return { game, id, player, tank, frames };
+}
+
+test('the tank spec has one fixed cannon load and three MG clips', () => {
+  assert.equal(VEHICLES.tank.kind, 'tank');
+  assert.equal(VEHICLES.tank.cost, 200, 'the tank costs the whole 200-block shop cap');
+  assert.equal(VEHICLES.tank.maxHp, 900);
+  assert.equal(VEHICLES.tank.teamLimit, 1);
+  assert.equal(VEHICLES.tank.armor, 'armored');
+  assert.equal(VEHICLES.tank.cannon.rounds, 10);
+  assert.equal(VEHICLES.tank.mg.clips, 3);
+  assert.equal(VEHICLES.tank.mg.clipSize, 30);
+  assert.equal(TANK_COST, VEHICLES.tank.cost);
+  assert.equal(TANK_MAX_HP, VEHICLES.tank.maxHp);
+  assert.equal(TANK_ENTER_REACH, VEHICLES.tank.enterReach);
+  assert.equal(TANK_CANNON_ROUNDS, 10);
+  assert.equal(TANK_MG_CLIPS, 3);
+  assert.equal(TANK_MG_CLIP_SIZE, 30);
+  assert.equal(vehicleDamageTaken('tank', 'smallArms', 999), 0);
+  assert.equal(vehicleDamageTaken('tank', 'grenade', 999), 0);
+  assert.equal(vehicleDamageTaken('tank', 'mortar', 90), 90);
+  assert.equal(vehicleDamageTaken('tank', 'cannon', 300), 300);
+  assert.equal(vehicleDamageTaken('jeep', 'smallArms', 62.5), 62.5,
+    'the existing jeep stays vulnerable to rifle fire');
+});
+
+test('tank construction charges the pad, enforces one per team and persists ammo', () => {
+  const { game, id, player, tank, frames } = tankFixture();
+  assert.equal(tank.hp, TANK_MAX_HP);
+  assert.equal(tank.cannonRounds, 10);
+  assert.equal(tank.mgRounds, 90);
+  assert.equal(tank.mgClips, 3);
+  assert.equal(tank.turretYaw, tank.yaw);
+  assert.equal(game.workshopStock.blue, TANK_COST * 2 - TANK_COST);
+
+  player.position = { ...workshop(game) };
+  game.workshopStock.blue = TANK_COST * 2; // enough for a second tank, so the limit is the refusal
+  game.handleMessage(id, { type: 'buildVehicle', kind: 'tank' });
+  assert.equal([...game.jeeps.values()].filter((vehicle) => vehicle.kind === 'tank').length, 1,
+    'a team fields at most one live tank');
+  assert.equal(game.workshopStock.blue, TANK_COST * 2, 'a refused tank costs nothing');
+  assert.ok(frames.some((frame) => frame.type === 'jeepMessage' && /tank limit/i.test(frame.message)));
+
+  const snap = game.jeepSnapshots().find((vehicle) => vehicle.id === tank.id);
+  assert.equal(snap.cannonRounds, 10);
+  assert.equal(snap.mgRounds, 90);
+  assert.equal(snap.mgClips, 3);
+  assert.ok(Number.isFinite(snap.turretYaw));
+});
+
+test('the first boarder drives and fires the cannon, the second mans the MG, a third is refused', () => {
+  const { game, id, player, tank, frames } = tankFixture();
+  const passengerFrames = [], thirdFrames = [];
+  const passengerId = game.addPlayer(conn(passengerFrames));
+  const thirdId = game.addPlayer(conn(thirdFrames));
+  game.handleMessage(passengerId, { type: 'join', team: 'blue' });
+  game.handleMessage(thirdId, { type: 'join', team: 'blue' });
+  const passenger = game.players.get(passengerId), third = game.players.get(thirdId);
+
+  player.position = { ...tank.position, x: tank.position.x - 4 };
+  game.handleMessage(id, { type: 'enterJeep', vehicleId: tank.id });
+  assert.equal(tank.driverId, id, 'the first boarder takes the cannon seat');
+  passenger.position = { ...tank.position, x: tank.position.x + 4 };
+  game.handleMessage(passengerId, { type: 'enterJeep', vehicleId: tank.id });
+  assert.equal(tank.passengerId, passengerId, 'the second boarder takes the MG seat');
+  third.position = { ...tank.position, z: tank.position.z + 4 };
+  game.handleMessage(thirdId, { type: 'enterJeep', vehicleId: tank.id });
+  assert.equal(tank.driverId, id);
+  assert.equal(tank.passengerId, passengerId, 'a third boarder is turned away');
+
+  // Aim while seated updates the vehicle, not a walking body.
+  game.handleMessage(id, { type: 'playerInput', input: { moveX: 1, moveZ: 1, jump: false, crouch: false, sprint: false, yaw: tank.yaw, pitch: 0.1 } });
+  assert.equal(tank.turretPitch, 0.1);
+  const before = { ...player.position };
+  game.update(0.05);
+  assert.deepEqual(player.position, before, 'tank crew is pinned to the hull');
+
+  tank.lastCannonAt = -Infinity;
+  tank.lastMgAt = -Infinity;
+  game.handleMessage(id, { type: 'fireVehicle', weapon: 'cannon' });
+  assert.equal(tank.cannonRounds, 9, 'the driver fires the cannon');
+  game.handleMessage(passengerId, { type: 'fireVehicle', weapon: 'cannon' });
+  assert.equal(tank.cannonRounds, 9, 'the MG seat cannot fire the cannon');
+  game.handleMessage(passengerId, { type: 'fireVehicle', weapon: 'mg' });
+  assert.equal(tank.mgRounds, 89, 'the second seat fires the MG');
+  game.handleMessage(id, { type: 'fireVehicle', weapon: 'mg' });
+  assert.equal(tank.mgRounds, 89, 'the cannon seat cannot fire the MG');
+
+  // A personal rifle never fires from either tank seat.
+  passenger.changeEquipment('rifle');
+  const enemyId = game.addPlayer(conn([]));
+  game.handleMessage(enemyId, { type: 'join', team: 'red' });
+  const enemy = game.players.get(enemyId);
+  enemy.position = { x: tank.position.x, y: tank.position.y, z: tank.position.z + 10 };
+  const hp = enemy.hp;
+  game.handleShoot(passengerId, { x: tank.position.x, y: tank.position.y + 1.6, z: tank.position.z }, { x: 0, y: 0, z: 1 });
+  assert.equal(enemy.hp, hp, 'tank crew cannot use the infantry rifle from the seat');
+});
+
+test('the cannon and MG deplete exactly and refuse dry fire', () => {
+  const { game, id, player, tank } = tankFixture();
+  player.position = { ...tank.position, x: tank.position.x - 4 };
+  game.handleMessage(id, { type: 'enterJeep', vehicleId: tank.id });
+  game.handleMessage(id, { type: 'playerInput', input: { moveX: 0, moveZ: 0, yaw: tank.yaw, pitch: 0 } });
+
+  for (let i = 0; i < 10; i++) {
+    tank.lastCannonAt = -Infinity;
+    game.handleMessage(id, { type: 'fireVehicle', weapon: 'cannon' });
+  }
+  assert.equal(tank.cannonRounds, 0);
+  tank.lastCannonAt = -Infinity;
+  game.handleMessage(id, { type: 'fireVehicle', weapon: 'cannon' });
+  assert.equal(tank.cannonRounds, 0, 'an empty cannon cannot fire');
+
+  // The MG is the passenger's weapon.
+  const passengerId = game.addPlayer(conn([]));
+  game.handleMessage(passengerId, { type: 'join', team: 'blue' });
+  const passenger = game.players.get(passengerId);
+  passenger.position = { ...tank.position, x: tank.position.x + 4 };
+  game.handleMessage(passengerId, { type: 'enterJeep', vehicleId: tank.id });
+  game.handleMessage(passengerId, { type: 'playerInput', input: { moveX: 0, moveZ: 0, yaw: tank.yaw, pitch: 0 } });
+  for (let i = 0; i < 90; i++) {
+    tank.lastMgAt = -Infinity;
+    game.handleMessage(passengerId, { type: 'fireVehicle', weapon: 'mg' });
+  }
+  assert.equal(tank.mgRounds, 0);
+  assert.equal(tank.mgClips, 0);
+  tank.lastMgAt = -Infinity;
+  game.handleMessage(passengerId, { type: 'fireVehicle', weapon: 'mg' });
+  assert.equal(tank.mgRounds, 0, 'an empty MG cannot fire');
+});
+
+test('small arms and frags bounce off the armour; mortar and cannon hurt it', () => {
+  const { game, tank } = tankFixture();
+  const hp = tank.hp;
+  game.damageJeep(tank, jeepRoundDamage(WEAPONS.rifle), undefined, 'smallArms');
+  assert.equal(tank.hp, hp, 'a rifle round does nothing');
+  game.damageJeep(tank, 500, undefined, 'grenade');
+  assert.equal(tank.hp, hp, 'a frag does nothing');
+  game.damageJeep(tank, TANK_DIRECT_MORTAR_DAMAGE, undefined, 'mortar');
+  assert.equal(tank.hp, hp - TANK_DIRECT_MORTAR_DAMAGE, 'a mortar round hurts');
+  game.damageJeep(tank, TANK_DIRECT_CANNON_DAMAGE, undefined, 'cannon');
+  assert.equal(tank.hp, hp - TANK_DIRECT_MORTAR_DAMAGE - TANK_DIRECT_CANNON_DAMAGE, 'a cannon round hurts');
+
+  // Three direct cannon rounds wreck it; the jeep one-shot rule is unchanged.
+  const { game: second, tank: fresh } = tankFixture();
+  for (let i = 0; i < 3; i++) second.damageJeep(fresh, 900, undefined, 'cannon');
+  assert.equal(fresh.hp, 0);
+  assert.equal(fresh.wreck, true);
+  assert.equal(fresh.driverId, null);
+  assert.equal(JEEP_MAX_HP, 250, 'the light jeep keeps its old hull value');
+  assert.equal(vehicleDamageTaken('jeep', 'cannon', JEEP_MAX_HP), JEEP_MAX_HP);
+});
+
+test('a shell on the hull never damages the crew through the armour', () => {
+  const { game, id, player, tank } = tankFixture();
+  const passengerId = game.addPlayer(conn([]));
+  game.handleMessage(passengerId, { type: 'join', team: 'blue' });
+  const passenger = game.players.get(passengerId);
+  player.position = { ...tank.position, x: tank.position.x - 4 };
+  game.handleMessage(id, { type: 'enterJeep', vehicleId: tank.id });
+  passenger.position = { ...tank.position, x: tank.position.x + 4 };
+  game.handleMessage(passengerId, { type: 'enterJeep', vehicleId: tank.id });
+  player.hp = 100; passenger.hp = 100;
+  const enemyId = game.addPlayer(conn([]));
+  game.handleMessage(enemyId, { type: 'join', team: 'red' });
+  const hp = tank.hp;
+  game.explodeShell(
+    { id: 'test-shell', kind: 'cannon', team: 'red', ownerId: enemyId, position: { ...tank.position }, velocity: { x: 0, y: 0, z: -1 }, firedAt: 0 },
+    { ...tank.position },
+  );
+  assert.equal(tank.hp, hp - TANK_DIRECT_CANNON_DAMAGE, 'the hull takes the cannon round');
+  assert.equal(player.hp, 100, 'the driver does not take the blast through the hull');
+  assert.equal(passenger.hp, 100, 'the MG gunner does not take the blast through the hull');
+
+  // Even a headshot routed straight at a seated body stops at the armour.
+  game.clearSpawnProtection(id);
+  game.applyDamage(id, 65, enemyId, true);
+  assert.equal(player.hp, 100, 'body damage cannot reach a tank crew member');
+
+  game.damageJeep(tank, TANK_MAX_HP, undefined, 'cannon');
+  assert.equal(tank.wreck, true);
+  assert.equal(tank.driverId, null);
+  assert.equal(tank.passengerId, null, 'wrecking the tank puts both crew out');
+});
+
+test('offline shell resolution applies the same armoured direct hit', () => {
+  const tank = { id: 'tank', team: 'blue', kind: 'tank', position: { x: 0, y: 0, z: 0 }, hp: 900, wreck: false };
+  const jeep = { id: 'jeep', team: 'blue', kind: 'jeep', position: { x: 30, y: 0, z: 0 }, hp: 250, wreck: false };
+  const hits = [];
+  const shell = { kind: 'cannon', team: 'red', owner: 'enemy', position: { x: 0, y: 0, z: 0 }, velocity: { x: 0, y: 0, z: -1 }, firedAt: 0 };
+  stepOfflineShells(
+    [shell], 0.025,
+    { getGroundHeight: () => 0 },
+    [], 0,
+    { bots: [], jeeps: [tank, jeep], builds: [] },
+    {
+      damageBot: () => {}, damageBuild: () => {},
+      damageJeep: (_shell, target, damage) => hits.push({ id: target.id, kind: target.kind, damage }),
+      onExplode: () => {},
+    },
+  );
+  const tankHit = hits.find((hit) => hit.id === 'tank');
+  assert.ok(tankHit, 'the tank is hit');
+  assert.equal(tankHit.damage, TANK_DIRECT_CANNON_DAMAGE, 'direct cannon damage is fixed, not the whole hull');
+  assert.ok(!hits.some((hit) => hit.id === 'jeep'), 'a nearby jeep is outside the blast');
+});
+
+test('the offline client uses the shared armour rule and builds/fires tanks', () => {
+  const src = readFileSync(new URL('../src/game/game.ts', import.meta.url), 'utf8');
+  assert.match(src, /vehicleDamageTaken\(/, 'offline damage goes through the shared armour rule');
+  assert.match(src, /buildLocalTank\(/, 'H builds a local tank');
+  assert.match(src, /fireVehicle/, 'the client sends the mounted fire message');
+  assert.match(src, /fireLocalTank\(/, 'offline tank weapons have a local path');
+  assert.match(src, /kind === 'tank'/, 'tank meshes and seats are kind-aware');
+});
+
+test('offline tank aim clamps each seat to its own traverse arc', () => {
+  const game = Object.create(Game.prototype);
+  game.player = { yaw: Math.PI, pitch: 1 };
+  const state = { id: 'local_tank_1', kind: 'tank', team: 'blue', position: { x: 0, y: 0, z: 0 }, yaw: 0 };
+
+  const driver = game.localTankAim(state, 'driver');
+  assert.ok(driver, 'the driver has a cannon aim');
+  assert.ok(Math.abs(driver.yaw - VEHICLES.tank.cannon.arc / 2) < 1e-9, 'the cannon stops at its forward arc');
+  assert.equal(driver.pitch, VEHICLES.tank.cannon.maxPitch, 'the cannon pitch is clamped');
+  assert.equal(state.turretYaw, driver.yaw);
+
+  const gunner = game.localTankAim(state, 'passenger');
+  assert.ok(gunner, 'the passenger has an MG aim');
+  assert.ok(Math.abs(gunner.yaw) > Math.abs(driver.yaw), 'the MG traverses wider than the cannon');
+  assert.equal(gunner.pitch, VEHICLES.tank.mg.maxPitch, 'the MG pitch is clamped');
+  assert.equal(state.mgYaw, gunner.yaw);
+});
+
+test('the tank is only buildable and boardable in the dev bot battle', () => {
+  assert.equal(vehicleBuildable('jeep', false), true, 'the jeep is part of every mode');
+  assert.equal(vehicleBuildable('jeep', true), true);
+  assert.equal(vehicleBuildable('tank', false), false, 'a normal match may not have one');
+  assert.equal(vehicleBuildable('tank', true), true, 'the dev bot battle may');
+
+  delete process.env.SERVER_DEV_MODE;
+  try {
+    const game = new ServerGame();
+    const frames = [];
+    const id = game.addPlayer(conn(frames));
+    game.handleMessage(id, { type: 'join', team: 'blue' });
+    const player = game.players.get(id);
+    game.workshopIncomeRate = 0;
+    game.workshopStock.blue = TANK_COST;
+    player.position = { ...workshop(game) };
+    game.handleMessage(id, { type: 'buildVehicle', kind: 'tank' });
+    assert.equal([...game.jeeps.values()].filter((vehicle) => vehicle.kind === 'tank').length, 0,
+      'a normal server refuses the tank');
+    assert.equal(game.workshopStock.blue, TANK_COST, 'and charges nothing for it');
+    assert.ok(frames.some((frame) => frame.type === 'jeepMessage' && /dev bot battle/i.test(frame.message)));
+
+    game.workshopStock.blue = JEEP_COST;
+    game.handleMessage(id, { type: 'buildVehicle', kind: 'jeep' });
+    assert.equal([...game.jeeps.values()].filter((vehicle) => vehicle.kind === 'jeep').length, 1,
+      'the jeep is untouched by the gate');
+  } finally {
+    process.env.SERVER_DEV_MODE = '1';
+  }
+});
+
+/** An offline Game stub with only the fields the Dev Mode tank errand reads. */
+function localTankHarness({ devMode = true, stock = TANK_COST } = {}) {
+  const game = Object.create(Game.prototype);
+  const spot = (x, y, z) => {
+    const point = { x, y, z };
+    point.set = (nx, ny, nz) => { point.x = nx; point.y = ny; point.z = nz; };
+    point.copy = (other) => { point.x = other.x; point.y = other.y; point.z = other.z; };
+    return point;
+  };
+  const bot = (name, x, z) => ({
+    name, team: 'blue', role: 'attacker', isDead: false, carryingFlag: false, tunnelRat: false, nestId: null,
+    position: spot(x, 0, z), mesh: { position: { copy() {} }, visible: true },
+  });
+  const tank = {
+    id: 'local_tank_1', kind: 'tank', team: 'blue', position: { x: 1, y: 0, z: 1 }, yaw: 0, speed: 0,
+    hp: TANK_MAX_HP, driverId: null, passengerId: null, wreck: false,
+    cannonRounds: 10, mgRounds: 90, mgClips: 3,
+    turretYaw: 0, turretPitch: 0, mgYaw: 0, mgPitch: 0,
+  };
+  Object.assign(game, {
+    devMode, gameMode: devMode ? 'dev' : 'bot', roundPhase: 'live',
+    bots: [bot('bot2', 1, 1), bot('bot3', 3, 1)],
+    localJeeps: [], localEmplacements: [], localShells: [], localShellSeq: 0,
+    workshops: {
+      blue: { position: { x: 0, y: 0, z: 0 }, stock, capacity: WORKSHOP_CAPACITY },
+      red: { position: { x: 0, y: 0, z: 100 }, stock: 0, capacity: WORKSHOP_CAPACITY },
+    },
+    // Past the opening window, and late enough that a first cannon round is
+    // off cooldown.
+    localTime: 200,
+    localSpendTurn: { blue: 'tank', red: 'tank' }, localSpendTurnAt: { blue: 0, red: 0 },
+    botJeepMissions: new Map(), botTankGunners: new Map(), botJeepTeamReadyAt: new Map(),
+    botLogistics: new Map(), botGunSupply: new Map(),
+    localTankCannonAt: new Map(), localTankMgAt: new Map(),
+    localPlayerId: 'you', player: { position: spot(999, 0, 999), isDead: false },
+    messages: [], nestShots: [], spawned: [], tracers: [],
+    seedTank: tank,
+    showMessage(message) { this.messages.push(message); },
+    updateBotNameTag() {},
+    applyJeeps() {},
+    walkBotToward() {},
+    stepLocalJeep() {},
+    createMuzzleFlash() {},
+    markLocalJeepWreck() {},
+    releaseLocalJeepCrew() {},
+    sounds: { collapse() {} },
+    scene: { add() {} },
+    fireNestRound(snapshot, pitch, options) { this.nestShots.push({ snapshot, pitch, options }); },
+    spawnLocalVehicle(team, kind) {
+      const spec = VEHICLES[kind];
+      this.workshops[team].stock -= spec.cost;
+      const tank = { ...this.seedTank, kind };
+      this.localJeeps.push(tank);
+      this.spawned.push(tank);
+      // Keep the fixture handle on the live object the mission holds.
+      this.tank = tank;
+      return tank;
+    },
+  });
+  // `betaRules` is a getter on the real class; a stub only needs it to read false.
+  Object.defineProperty(game, 'betaRules', { value: false, configurable: true });
+  game.tank = tank;
+  return game;
+}
+
+
+test('a Dev Mode squad sends a driver and an MG gunner for its one tank', () => {
+  const game = localTankHarness();
+  game.assignBotTankMissions();
+  const drivers = [...game.botJeepMissions.entries()].filter(([, mission]) => mission.kind === 'tank');
+  assert.equal(drivers.length, 1, 'one tank detail is assigned');
+  assert.equal(drivers[0][1].phase, 'workshop');
+  assert.deepEqual([...game.botTankGunners.keys()], ['bot3'], 'a second bot is assigned the MG');
+
+  // The driver builds it at the pad, then boards; the mission goes on to drive.
+  const driverBot = game.bots.find((bot) => bot.name === drivers[0][0]);
+  const mission = drivers[0][1];
+  game.updateBotJeepMission(driverBot, mission, 0.05);
+  assert.equal(game.workshops.blue.stock, 0, 'the tank is charged to the team stock');
+  assert.equal(game.spawned.length, 1, 'a tank was built');
+  assert.equal(game.tank.driverId, driverBot.name, 'the first bot boards and drives');
+  assert.equal(mission.phase, 'drive');
+
+  // The gunner walks over and takes the cupola.
+  const gunner = game.bots.find((bot) => bot.name === 'bot3');
+  assert.equal(game.updateBotTankGunner(gunner, 0.05), true);
+  assert.equal(game.tank.passengerId, 'bot3', 'the second bot mans the MG');
+  assert.equal(gunner.mesh.visible, false, 'a seated gunner is drawn by the tank, not the field');
+});
+
+test('the tank errand waits for the opening minutes and the shop saving the price', () => {
+  // Well-stocked, but too early: no errand, and the shop is not held back.
+  const early = localTankHarness();
+  early.localTime = 30;
+  early.localSpendTurn.blue = 'mgNest';
+  early.assignBotTankMissions();
+  assert.equal(early.botJeepMissions.size, 0, 'no tank at the whistle');
+  assert.equal(early.localSpendTurn.blue, 'mgNest', 'the nest turn is untouched');
+
+  // In the window but short of 200: the shop's turn is held on the tank so the
+  // miners' blocks are not spent out from under it.
+  const saving = localTankHarness({ stock: 60 });
+  saving.localSpendTurn.blue = 'mgNest';
+  saving.assignBotTankMissions();
+  assert.equal(saving.localSpendTurn.blue, 'tank', 'the save takes the turn');
+  assert.equal(saving.botJeepMissions.size, 0, 'and no bot walks off with a half-funded plan');
+  assert.equal(saving.localSpendTurnIs('blue', 'mgNest'), false,
+    'other purchases wait while the tank is being saved for');
+  assert.equal(saving.logisticsWatermark('blue'), TANK_COST,
+    'miners fill the shop to the tank price, not the usual 110');
+
+  // Funded: the errand starts, and the nest turn can resume once it is built.
+  saving.workshops.blue.stock = TANK_COST;
+  saving.assignBotTankMissions();
+  const mission = [...saving.botJeepMissions.values()][0];
+  assert.equal(mission?.kind, 'tank');
+  const driver = saving.bots.find((bot) => bot.name === 'bot2');
+  saving.updateBotJeepMission(driver, mission, 0.05);
+  assert.equal(saving.tank.driverId, 'bot2');
+  assert.notEqual(saving.localSpendTurn.blue, 'tank', 'the finished save hands the turn on');
+  assert.equal(saving.logisticsWatermark('blue'), 110, 'and mining returns to 110');
+});
+
+test('a jeep errand cannot spend the tank reserve', () => {
+  const game = localTankHarness({ stock: 60 });
+  game.localSpendTurn.blue = 'tank';
+  const jeepMission = {
+    kind: 'jeep', phase: 'workshop', jeepId: null, boardWaitAt: 0,
+    startedAt: game.localTime, lastProgressAt: game.localTime,
+    lastPos: { x: 1, z: 1 }, recoveries: 0, reverseUntil: 0,
+    route: [], nextRouteAt: 0, walls: new Set(),
+    plannedSteering: 0, plannedThrottle: 1, nextPlanAt: 0,
+  };
+  const bot = game.bots[0];
+  game.botJeepMissions.set(bot.name, jeepMission);
+  game.updateBotJeepMission(bot, jeepMission, 0.05);
+  assert.equal(game.spawned.length, 0, 'the jeep is not bought on the tank turn');
+  assert.equal(game.workshops.blue.stock, 60, 'the reserve is untouched');
+  assert.equal(game.botJeepMissions.has(bot.name), false, 'the stale errand stands down');
+});
+
+test('only Dev Mode fields a tank: other offline modes never send one', () => {
+  const game = localTankHarness({ devMode: false });
+  game.assignBotTankMissions();
+  assert.equal(game.botJeepMissions.size, 0, 'no tank errand');
+  assert.equal(game.botTankGunners.size, 0);
+  game.buildLocalVehicle('tank');
+  assert.equal(game.localJeeps.length, 0, 'and the H key refuses');
+  assert.ok(game.messages.some((message) => /dev bot battle/i.test(message)));
+});
+
+test('the tank driver fires the cannon and the gunner fires the MG at an enemy ahead', () => {
+  const game = localTankHarness();
+  const enemy = { name: 'enemy', team: 'red', isDead: false, position: { x: 21, y: 0, z: -30 } };
+  game.bots.push(enemy);
+  const tank = game.tank;
+  game.updateBotTankWeapon(tank, game.bots[0], 'driver');
+  assert.equal(tank.cannonRounds, 9, 'the driver spends a cannon round');
+  assert.equal(game.localShells.length, 1, 'a cannon shell is in the air');
+  assert.equal(game.localShells[0].owner, 'bot2', 'the round belongs to the bot that fired it');
+  assert.ok(tank.turretYaw !== 0, 'the turret turned onto the enemy');
+
+  game.updateBotTankWeapon(tank, game.bots[1], 'passenger');
+  assert.equal(tank.mgRounds, 89, 'the gunner spends an MG round');
+  assert.equal(game.nestShots.length, 1);
+  assert.equal(game.nestShots[0].snapshot.gunnerId, 'bot3');
+
+  // Behind the hull is outside the cannon arc: no round, no wasted ammo.
+  game.localTime = 20;
+  tank.cannonRounds = 10;
+  const behind = { name: 'behind', team: 'red', isDead: false, position: { x: 1, y: 0, z: 40 } };
+  game.bots.length = 0;
+  game.bots.push(behind);
+  game.updateBotTankWeapon(tank, { name: 'driver', team: 'blue', isDead: false }, 'driver');
+  assert.equal(tank.cannonRounds, 10, 'the turret does not fire through the hull');
+});
+
+test('rifle fire stops at the tank hull and never reaches its bot crew', () => {
+  const game = localTankHarness();
+  game.localJeeps.push(game.tank);
+  game.tank.driverId = 'bot2';
+  game.tank.passengerId = 'bot3';
+  const hp = game.tank.hp;
+  assert.equal(game.absorbJeepDamage(game.bots[0], 60), 0, 'a rifle round is absorbed whole');
+  assert.equal(game.tank.hp, hp, 'and does not chip the armour');
+  assert.equal(game.absorbJeepDamage({ name: 'walking' }, 60), 60, 'a body on foot still takes it');
+});
+
+test('wrecked tanks keep the normal smoking-wreck lifetime', () => {
+  const { game, tank } = tankFixture();
+  game.damageJeep(tank, TANK_MAX_HP, undefined, 'cannon');
+  assert.equal(tank.wreck, true);
+  assert.ok(tank.wreckUntil >= game.world.serverTime + WRECK_LIFETIME_SECONDS - 1);
+  game.update(WRECK_LIFETIME_SECONDS + 1);
+  assert.equal(game.jeeps.has(tank.id), false, 'the wreck is towed once its time is up');
+});

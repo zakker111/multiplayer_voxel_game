@@ -33,7 +33,7 @@ test('offline bots build and crew the whole emplacement catalogue', () => {
 
   const turn = methodBody(game, 'private localHardwareKind(');
   assert.match(turn, /this\.skipUnusableLocalSpendTurns\(team\)/, 'a capped or stuck kind is skipped');
-  assert.match(turn, /turn === 'jeep' \|\| turn === 'supplyCrate'/, 'jeep and crate turns are not hardware');
+  assert.match(turn, /turn === 'jeep' \|\| turn === 'tank' \|\| turn === 'supplyCrate'/, 'jeep, tank and crate turns are not hardware');
 
   const nest = methodBody(game, 'private updateBotNest(');
   assert.match(nest, /MANNED_EMPLACEMENTS\.includes\(e\.kind\)/, 'a bot takes any free manned gun, not just a nest');
