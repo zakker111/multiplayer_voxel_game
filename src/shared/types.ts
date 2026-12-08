@@ -4,7 +4,7 @@
  * The build version shown in the HUD and `/api/status`. One home on purpose:
  * `package.json` mirrors it and `tests/integrity.test.mjs` fails when they drift.
  */
-export const GAME_VERSION = '2.4.2';
+export const GAME_VERSION = '2.5.0';
 
 export interface Position {
   x: number;
@@ -132,6 +132,9 @@ export type ClientMessage =
   // Round-trip probe: the server echoes `t` straight back so the client can
   // measure latency without relying on WebSocket protocol pings.
   | { type: 'ping'; t: number }
+  /** Server latency probe bounced straight back, so the host can measure this
+   *  client's round trip for everyone's Tab scoreboard row. */
+  | { type: 'latencyProbeReply'; t: number }
   | { type: 'disconnect' };
 
 export interface PlayerInput {
@@ -243,6 +246,11 @@ export type ServerMessage =
   | { type: 'playerDamaged'; playerId: string; damage: number; attackerId?: string }
   | { type: 'playerDied'; playerId: string; killerId?: string; weapon?: string; isHeadshot?: boolean }
   | { type: 'pong'; t: number }
+  /** Host's round-trip probe: the client echoes the timestamp as
+   *  `latencyProbeReply` and the host times it. */
+  | { type: 'latencyProbe'; t: number }
+  /** Latest measured round trip per player id, for the Tab scoreboard. */
+  | { type: 'pings'; pings: Record<string, number> }
   | { type: 'scoreUpdate'; scores: { red: number; blue: number } }
   | { type: 'statsUpdate'; stats: Record<string, PlayerStats> }
   | { type: 'playerRespawned'; playerId: string; position: Position }
@@ -511,7 +519,7 @@ export const VEHICLES: Record<VehicleKind, VehicleSpec> = {
     armor: 'armored',
     cannon: {
       rounds: 10, fireInterval: 3, damage: 105, blastRadius: 5.5,
-      arc: Math.PI * 0.8, minPitch: -0.1, maxPitch: 0.35,
+      arc: Math.PI * 0.8, minPitch: -0.1, maxPitch: 0.6,
     },
     mg: {
       clips: 3, clipSize: 30, fireInterval: 0.1, damage: 30, maxRange: 110,
@@ -910,8 +918,10 @@ export const INTERMISSION_SECONDS = 20;
 
 /** How far a server tells a client about other bodies, in metres. Shared so a
  *  client can recognise an older server's distance cull, which predates the
- *  `playerHidden` message and arrives as `playerLeft`. */
-export const INTEREST_RADIUS = 190;
+ *  `playerHidden` message and arrives as `playerLeft`. It covers the whole
+ *  fog-limited sight line: at 190 m a walking bot or a manned gun simply
+ *  vanished while still being a visible target on screen. */
+export const INTEREST_RADIUS = 400;
 
 /** How close to the interest edge a body's last stream must sit to read an old
  *  server's `playerLeft` as a cull: a tick of movement plus a little client

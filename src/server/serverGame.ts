@@ -2298,18 +2298,50 @@ export class ServerGame {
   private positionHistory = new Map<string, Array<{ t: number; x: number; y: number; z: number }>>();
   /** Latency the client last reported with a shot, in milliseconds. */
   private reportedLatency = new Map<string, number>();
+  /** Round trip measured by the host's own probe, per player id. This is the
+   *  number every client sees for every other player on the Tab scoreboard, so
+   *  it is timed host-side instead of trusting a client's self-report. */
+  private latencyByPlayer = new Map<string, number>();
+  private latencyProbeAt = 0;
 
   /** Names for every bot the server spawns itself — the opening roster, the
    *  backfill for a vacated seat, and the stand-in for a spectating human.
-   *  Numbered (`bot1`, `bot2`, …) rather than themed: the lowest free number
-   *  keeps names unique while bots come and go, and nobody mistaking a bot for
-   *  a human player on the scoreboard. */
+   *  Callsigns, so a roster reads as soldiers rather than a numbered list;
+   *  numbering stays only as the fallback once the pool is used up. */
+  private static readonly BOT_CALLSIGNS = [
+    'Ash', 'Bishop', 'Cobalt', 'Delta', 'Ember', 'Falcon', 'Ghost', 'Havoc',
+    'Ironside', 'Juno', 'Kestrel', 'Lancer', 'Maverick', 'Nomad', 'Onyx', 'Pilot',
+    'Quill', 'Raven', 'Saber', 'Talon', 'Umber', 'Vandal', 'Warden', 'Xenon',
+    'Yeti', 'Zulu', 'Anvil', 'Bastion', 'Cinder', 'Drift', 'Echo', 'Flint',
+    'Granite', 'Hollow', 'Ivory', 'Jasper', 'Kite', 'Lynx', 'Meteor', 'Nova',
+    'Osprey', 'Pike', 'Quarry', 'Rogue', 'Sparrow', 'Tundra', 'Ursa', 'Viper',
+    'Wraith', 'Zenith',
+  ];
+
+  /** Name for a new bot: a callsign prefixed Bot, unique against the roster. */
   private nextBotName(): string {
-    const taken = new Set([...this.players.values()].map((p) => p.name ?? ''));
-    for (let n = 1; n < 10000; n++) {
-      if (!taken.has(`bot${n}`)) return `bot${n}`;
+    const taken = new Set([...this.players.values()].map((p) => (p.name ?? '').toLowerCase()));
+    const pool = ServerGame.BOT_CALLSIGNS;
+    for (let attempt = 0; attempt < 200; attempt++) {
+      const call = pool[Math.floor(Math.random() * pool.length)];
+      const name = `Bot ${call}`;
+      if (!taken.has(name.toLowerCase())) return name;
     }
-    return `bot${taken.size + 1}`;
+    for (let n = 2; n < 10000; n++) {
+      const name = `Bot ${pool[n % pool.length]} ${Math.floor(n / pool.length) + 1}`;
+      if (!taken.has(name.toLowerCase())) return name;
+    }
+    return `Bot ${taken.size + 1}`;
+  }
+
+  /** A player who typed no name still joins as a soldier, never as "unnamed". */
+  private defaultSoldierName(): string {
+    const taken = new Set([...this.players.values()].map((p) => (p.name ?? '').toLowerCase()));
+    for (let attempt = 0; attempt < 200; attempt++) {
+      const name = `Soldier_${100 + Math.floor(Math.random() * 900)}`;
+      if (!taken.has(name.toLowerCase())) return name;
+    }
+    return `Soldier_${Date.now().toString(36).slice(-4)}`;
   }
 
   /** Keep the last second of every body's positions, so a shot can be tested
@@ -2360,10 +2392,11 @@ export class ServerGame {
   /** Spawn a balanced set of AI bots (flank / camp / build / trench behaviors).
    *  Default fills the match to 12v12; humans replacing bots via makeRoomForHuman(). */
   spawnDefaultBots(countPerTeam: number = Number(process.env.SERVER_BOT_COUNT ?? 12)): void {
-    for (const team of ['blue', 'red'] as const) {
-      for (let n = 0; n < countPerTeam; n++) {
-        this.addBot(team, this.nextBotName());
-      }
+    // Interleave the sides rather than filling blue first, so a half-started
+    // roster is not lopsided and the last bot added is not always a blue one.
+    for (let n = 0; n < countPerTeam; n++) {
+      this.addBot('blue', this.nextBotName());
+      this.addBot('red', this.nextBotName());
     }
   }
 
@@ -3164,6 +3197,14 @@ export class ServerGame {
     return s;
   }
 
+  /** Push the host-measured round trip per player, so the Tab scoreboard can
+   *  show everyone's ping, not only the viewer's own. */
+  private broadcastPings(): void {
+    const pings: Record<string, number> = {};
+    for (const [id, ms] of this.latencyByPlayer) pings[id] = ms;
+    this.broadcast({ type: 'pings', pings });
+  }
+
   /** Push authoritative per-player K/D/captures to every client so the Tab
    *  scoreboard stays in sync across all viewers (not just local estimates). */
   private broadcastStats(): void {
@@ -3743,6 +3784,7 @@ export class ServerGame {
     this.spectatorReplacements.delete(playerId);
     this.positionHistory.delete(playerId);
     this.reportedLatency.delete(playerId);
+    this.latencyByPlayer.delete(playerId);
     const joinedAt = this.joinedAt.get(playerId);
     this.joinedAt.delete(playerId);
     if (joinedAt) {
@@ -4010,6 +4052,10 @@ export class ServerGame {
               this.kickPlayer(playerId, `Banned account: ${nameBan.reason}`, false);
               return;
             }
+          } else if (!player.name || player.name === 'unnamed') {
+            // No name typed: the server still needs a soldier to report. A
+            // reconnect that omits the name keeps the one it already has.
+            player.name = this.defaultSoldierName();
           }
           // Never accept a client-selected spawn: it could bypass workshop reach
           // and other server-side proximity checks.
@@ -4341,6 +4387,18 @@ export class ServerGame {
         // Echo the client's timestamp back for a latency readout (no state).
         this.sendToPlayer(playerId, { type: 'pong', t: message.t });
         break;
+
+      case 'latencyProbeReply': {
+        // The host's own probe came back: the elapsed time is this player's
+        // round trip, independent of the client's clock or honesty.
+        const sentAt = Number(message.t);
+        if (!Number.isFinite(sentAt)) break;
+        const rtt = Math.round(Date.now() - sentAt);
+        if (rtt < 0 || rtt > 5000) break;
+        this.latencyByPlayer.set(playerId, Math.max(1, rtt));
+        this.broadcastPings();
+        break;
+      }
 
       case 'disconnect':
         this.removePlayer(playerId);
@@ -5153,6 +5211,21 @@ export class ServerGame {
   update(dt: number): void {
     // Advance authoritative server clock (used for footstep throttling etc.)
     this.world.updateTime(dt);
+
+    // Every two seconds bounce a timestamp off each human client and time the
+    // answer, so every scoreboard row has a host-measured ping. Bots have no
+    // network leg and are left out.
+    const nowMs = Date.now();
+    if (nowMs >= this.latencyProbeAt) {
+      this.latencyProbeAt = nowMs + 2000;
+      for (const [id, conn] of this.connections) {
+        const player = this.players.get(id);
+        if (!player || player instanceof ServerBot || !this.joinedPlayers.has(id)) continue;
+        if (!this.isConnOpen(conn)) continue;
+        this.sendToPlayer(id, { type: 'latencyProbe', t: nowMs });
+      }
+      this.broadcastPings();
+    }
 
     // Round clock + phase transitions (live -> intermission -> next round)
     this.updateRound(dt);

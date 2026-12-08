@@ -525,7 +525,14 @@ function AudioControl({ muted, volume, onToggleMute, onVolumeChange, className =
   );
 }
 
-const SCOREBOARD_COLUMNS = 'grid grid-cols-[1.3rem_1fr_2.1rem_2.1rem_2.1rem_2.6rem] items-center gap-1 px-3';
+const SCOREBOARD_COLUMNS = 'grid grid-cols-[1.3rem_1fr_2.1rem_2.1rem_2.1rem_2.6rem_3.4rem] items-center gap-1 px-3';
+/** Ping colour, matching the HUD chip's thresholds (0 is "not measured"). */
+function pingTone(ms?: number): string {
+  if (!ms || ms <= 0) return 'text-gray-500';
+  if (ms < 80) return 'text-emerald-300';
+  if (ms < 150) return 'text-amber-300';
+  return 'text-red-300';
+}
 /** Panel and row colours per side, so the human's highlighted row reads in its
  *  own team's colour. */
 const SCOREBOARD_TEAM_STYLES = {
@@ -593,6 +600,7 @@ function ScoreboardPanel({ data, rowsScope }: {
                   <span className="text-right">D</span>
                   <span className="text-right">C</span>
                   <span className="text-right">K/D</span>
+                  <span className="text-right">Ping</span>
                 </div>
                 <ol className="pb-1">
                   {team.rows.map((row, index) => (
@@ -610,6 +618,9 @@ function ScoreboardPanel({ data, rowsScope }: {
                       <span className="text-right">{row.deaths}</span>
                       <span className="text-right">{row.captures}</span>
                       <span className="text-right text-gray-400">{row.kd}</span>
+                      <span className={`text-right ${row.isBot ? 'text-gray-500' : pingTone(row.pingMs)}`}>
+                        {row.isBot ? 'BOT' : row.pingMs ? `${row.pingMs} ms` : '—'}
+                      </span>
                     </li>
                   ))}
                 </ol>

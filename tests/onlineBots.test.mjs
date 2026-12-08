@@ -10,6 +10,7 @@ import assert from 'node:assert';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
+const { INTEREST_RADIUS } = require('../dist/tests/sharedTypes.cjs');
 
 const isBot = (entry) => entry.id.startsWith('bot_');
 
@@ -142,7 +143,8 @@ test('bot positions keep streaming for the bodies in range, and only those', () 
   for (const update of updates) {
     const body = game.players.get(update.playerId).position;
     const distance = Math.hypot(body.x - me.x, body.z - me.z);
-    assert.ok(distance <= 190.001, `${update.playerId} streamed from ${Math.round(distance)} m away`);
+    assert.ok(distance <= INTEREST_RADIUS + 0.001,
+      `${update.playerId} streamed from ${Math.round(distance)} m away`);
   }
   for (const update of botUpdates) {
     assert.ok(update.state?.position, 'a first update carries a position to render at');

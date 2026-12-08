@@ -9,6 +9,7 @@ import { createRequire } from 'node:module';
 process.env.SERVER_BOT_COUNT = process.env.SERVER_BOT_COUNT || '4';
 const require = createRequire(import.meta.url);
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
+const { INTEREST_RADIUS } = require('../dist/tests/sharedTypes.cjs');
 
 const STEP = 1 / 20;
 
@@ -71,7 +72,7 @@ test('a body outside the interest radius is dropped once and announced', () => {
   assert.equal(updates(game.tickMessagesFor(viewer), other).length, 1, 'in range to start with');
 
   const rosterBefore = game.getRosterCounts().total;
-  otherPlayer.position.x = viewerPlayer.position.x + 400;
+  otherPlayer.position.x = viewerPlayer.position.x + INTEREST_RADIUS + 20;
   const leaving = parse(game.tickMessagesFor(viewer));
   assert.equal(game.getRosterCounts().total, rosterBefore,
     'a hidden body is still in the match, so the scoreboard roster does not lose it');
@@ -107,10 +108,11 @@ test('a keyframe carries full states again', () => {
 
 test('interest filtering keeps a client from receiving the whole roster', () => {
   const { game, ids } = match();
-  // Two groups at opposite ends of the map: nobody sees the other group.
+  // Two groups past opposite edges of one interest radius: nobody sees the
+  // other group. (Offset from the radius, not a fixed 300 m, which now fits.)
   ids.forEach((id, index) => {
     const body = game.players.get(id).position;
-    body.x = index % 2 === 0 ? 0 : 300;
+    body.x = index % 2 === 0 ? 0 : INTEREST_RADIUS + 60;
     body.z = 0;
   });
   const perClient = ids.map((id) => game.tickMessagesFor(id).length);

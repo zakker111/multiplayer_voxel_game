@@ -381,6 +381,9 @@ export interface ScoreboardRow {
   kd: number;
   isLocalPlayer: boolean;
   isTopCapturer: boolean;
+  /** Round trip in ms, host-measured for online play (the local row reads the
+   *  same tracker as the HUD chip). Absent offline and for bots. */
+  pingMs?: number;
 }
 
 export interface ScoreboardTeamPanel {
@@ -1020,6 +1023,8 @@ export class Game {
   /** Round-trip readout: samples come from the pongs the wall-clock probe asks for. */
   private latency = new LatencyTracker();
   private latencyProbe: ReturnType<typeof setInterval> | null = null;
+  /** Host-measured round trip per online player id, for the Tab scoreboard. */
+  private playerPings = new Map<string, number>();
   private spawnProtected: boolean = false;
   message: string = '';
   messageTimer: number = 0;
@@ -6475,7 +6480,7 @@ export class Game {
         if (remote.state.team !== nextState.team) {
           this.scene.remove(remote.mesh);
           const { group: mesh } = this.createBotMesh(nextState.team as Team);
-          const nameTag = this.createNameTag(nextState.team as Team, `Player ${msg.playerId.slice(-4)}`);
+          const nameTag = this.createNameTag(nextState.team as Team, this.remoteBodyName(nextState, msg.playerId));
           nameTag.position.y = 2.6;
           mesh.add(nameTag);
           this.scene.add(mesh);
@@ -7049,6 +7054,20 @@ export class Game {
       if (typeof msg?.t === 'number') this.latency.sample(msg.t, Date.now());
     });
 
+    this.networkClient.onMessage('latencyProbe', (msg: any) => {
+      // The host times the round trip itself, so echo the stamp straight back.
+      if (typeof msg?.t === 'number') {
+        this.networkClient?.send({ type: 'latencyProbeReply', t: msg.t });
+      }
+    });
+
+    this.networkClient.onMessage('pings', (msg: any) => {
+      const table: Record<string, number> = msg?.pings ?? {};
+      this.playerPings = new Map(
+        Object.entries(table).map(([id, ms]) => [id, Number(ms)] as [string, number]),
+      );
+    });
+
     this.networkClient.onMessage('footstep', (msg: any) => {
       // Play footstep sound for other players using SoundManager
       const pan = Math.sin(Math.atan2(msg.position?.x || 0, msg.position?.z || 0) - this.player.yaw);
@@ -7245,13 +7264,23 @@ export class Game {
    *  streaming empties as bodies leave the draw radius. */
   private rememberRosterBody(id: string, state: PlayerState): void {
     this.onlineRoster.set(id, {
-      name: state.name || `Player ${id.slice(-4)}`,
+      name: this.remoteBodyName(state, id),
       team: state.team === 'red' ? 'red' : 'blue',
       isBot: !!state.isBot,
     });
     // Create the tally now so a body that was out of range when the server's
     // statsUpdate arrived still has a zeroed row rather than none.
     this.statFor(id);
+  }
+
+  /** Whether a body sits in a live vehicle seat: its crew figure is drawn on
+   *  the hull, so its own mesh is hidden while a jeep/tank snapshot owns it. */
+  private remoteBodySeated(id: string): boolean {
+    for (const jeep of this.jeeps.values()) {
+      if (jeep.state.wreck) continue;
+      if (jeep.state.driverId === id || jeep.state.passengerId === id) return true;
+    }
+    return false;
   }
 
   /** The interest radius stopped drawing a body: drop the mesh only. */
@@ -7267,7 +7296,7 @@ export class Game {
     const { group: mesh } = this.createBotMesh(state.team as Team);
     mesh.position.set(state.position.x, state.position.y, state.position.z);
 
-    const nameTag = this.createNameTag(state.team as Team, `Player ${id.slice(-4)}`);
+    const nameTag = this.createNameTag(state.team as Team, this.remoteBodyName(state, id));
     nameTag.position.y = 2.6;
     mesh.add(nameTag);
 
@@ -7281,14 +7310,22 @@ export class Game {
       damageFlashTimer: 0,
       lastViewerDistance: null,
     });
-    this.showMessage(`🎮 Player ${id.slice(-4)} (${state.team.toUpperCase()}) joined!`);
+    this.showMessage(`🎮 ${this.remoteBodyName(state, id)} (${state.team.toUpperCase()}) joined!`);
+  }
+
+  /** A body's display name: the server sends the soldier's or bot's own name;
+   *  an old server that sends none still gets a readable tag, never an id. */
+  private remoteBodyName(state: PlayerState, id: string): string {
+    const name = typeof state.name === 'string' ? state.name.trim() : '';
+    return name || `Soldier ${id.slice(-4)}`;
   }
 
   private removeRemotePlayer(id: string): void {
     const remote = this.remotePlayers.get(id);
     if (remote) {
+      const name = this.remoteBodyName(remote.state, id);
       this.hideRemotePlayer(id);
-      this.showMessage(`Player ${id.slice(-4)} left the game.`);
+      this.showMessage(`${name} left the game.`);
     }
   }
 
@@ -7334,6 +7371,7 @@ export class Game {
           kd: st.deaths > 0 ? Math.round((st.kills / st.deaths) * 100) / 100 : st.kills,
           isLocalPlayer: false,
           isTopCapturer: false,
+          pingMs: body.isBot ? undefined : this.playerPings?.get(id),
           team: body.team,
         });
       }
@@ -7346,6 +7384,7 @@ export class Game {
         kd: meSt.deaths > 0 ? Math.round((meSt.kills / meSt.deaths) * 100) / 100 : meSt.kills,
         isLocalPlayer: true,
         isTopCapturer: false,
+        pingMs: this.latency?.read?.(Date.now()),
         team: this.playerTeam,
       });
     } else {
@@ -8769,6 +8808,14 @@ export class Game {
       }
       return;
     }
+    // A tank crew aims its mounted weapon with the look, and the driver holds
+    // `drivingJeepId`; the seat must be read before the driving return or the
+    // turret camera never turns.
+    if (this.tankSeatState()) {
+      if (document.pointerLockElement) this.player.handleMouseMove(e.movementX, e.movementY);
+      else if (this.isMouseDown) this.player.handleMouseMove(e.movementX * 1.5, e.movementY * 1.5);
+      return;
+    }
     if (this.drivingJeepId) return;
     if (document.pointerLockElement) {
       this.player.handleMouseMove(e.movementX, e.movementY);
@@ -9986,11 +10033,13 @@ export class Game {
       // subtract the hull's target yaw to get the local turret angle.
       if (turret && state.turretYaw !== undefined) {
         turret.rotation.y = Math.atan2(Math.sin(state.turretYaw - state.yaw), Math.cos(state.turretYaw - state.yaw));
-        turret.rotation.x = -(state.turretPitch ?? 0);
+        // The barrel points down local -Z, so a positive X rotation lifts it:
+        // aiming up must raise the barrel, not dip it.
+        turret.rotation.x = state.turretPitch ?? 0;
       }
       if (mgMount && state.mgYaw !== undefined) {
         mgMount.rotation.y = Math.atan2(Math.sin(state.mgYaw - state.yaw), Math.cos(state.mgYaw - state.yaw));
-        mgMount.rotation.x = -(state.mgPitch ?? 0);
+        mgMount.rotation.x = state.mgPitch ?? 0;
       }
       mesh.visible = mesh !== rideHull;
     }
@@ -10235,7 +10284,11 @@ export class Game {
     }
 
     // Smoothly interpolate remote players
-    for (const [, remote] of this.remotePlayers) {
+    for (const [id, remote] of this.remotePlayers) {
+      // Recompute every frame, not only when the jeep snapshot lands: a body
+      // that steps out of a seat must come back even if another jeep message
+      // never follows, and a walking or gun-manned body is always drawn.
+      remote.mesh.visible = !remote.state.isDead && !this.remoteBodySeated(id);
       remote.mesh.position.lerp(remote.targetPosition, Math.min(dt * 15, 1));
       remote.mesh.rotation.y = remote.targetRotation.y;
 

@@ -12,6 +12,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 
 const require = createRequire(import.meta.url);
 const { Game } = require('../dist/tests/gameRound.cjs');
+const { INTEREST_RADIUS } = require('../dist/tests/sharedTypes.cjs');
 
 const PLAYER_STATE = (overrides) => ({
   name: 'Soldier',
@@ -167,7 +168,7 @@ test('a legacy playerLeft cull at the interest edge keeps the scoreboard row', a
     // CullBot was last streamed at the edge, then the old server sent the same
     // `playerLeft` it uses for a real leave. LeaveBot was only ever in init,
     // so its playerLeft is a real leave — the control in the same batch.
-    send({ type: 'playerUpdated', playerId: 'cullBot', state: { position: { x: 189, y: 8.5, z: 0 } } });
+    send({ type: 'playerUpdated', playerId: 'cullBot', state: { position: { x: INTEREST_RADIUS - 1, y: 8.5, z: 0 } } });
     send({ type: 'playerLeft', playerId: 'cullBot' });
     send({ type: 'playerLeft', playerId: 'leaveBot' });
 
@@ -224,7 +225,7 @@ test('a new server culls with playerHidden and a playerLeft drops the row', asyn
     send({
       type: 'playerUpdated',
       playerId: 'leaver',
-      state: PLAYER_STATE({ name: 'Leaver', position: { x: 189, y: 8.5, z: 0 } }),
+      state: PLAYER_STATE({ name: 'Leaver', position: { x: INTEREST_RADIUS - 1, y: 8.5, z: 0 } }),
     });
     await waitFor(() => game.remotePlayers.has('leaver'), 'the body streamed again');
     send({ type: 'playerLeft', playerId: 'leaver' });
