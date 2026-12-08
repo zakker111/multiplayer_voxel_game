@@ -613,6 +613,68 @@ test('rifle fire stops at the tank hull and never reaches its bot crew', () => {
   assert.equal(game.absorbJeepDamage({ name: 'walking' }, 60), 60, 'a body on foot still takes it');
 });
 
+test('the tank driver aims with the mouse even though the seat also drives', () => {
+  // The driver holds `drivingJeepId`, and the walking path returns early for a
+  // driver. Reading the tank seat after that return killed mouse aim entirely;
+  // the seat is now handled first. This pins that order through the real
+  // onMouseMove, with pointer lock unavailable (drag-look) as well.
+  const game = Object.create(Game.prototype);
+  const tank = {
+    id: 'tank_1', kind: 'tank', team: 'blue', position: { x: 0, y: 0, z: 0 },
+    yaw: 0, wreck: false, driverId: 'me', passengerId: null,
+  };
+  const moves = [];
+  const player = {
+    yaw: 0,
+    pitch: 0,
+    handleMouseMove(dx, dy) { this.yaw -= dx * 0.002; this.pitch -= dy * 0.002; moves.push([dx, dy]); },
+  };
+  Object.assign(game, {
+    helpOpen: false,
+    isSpectating: false,
+    isMouseDown: false,
+    gameMode: 'online',
+    drivingJeepId: 'tank_1',
+    ridingJeepId: null,
+    jeeps: new Map([['tank_1', { state: tank }]]),
+    player,
+  });
+
+  const previousDocument = globalThis.document;
+  try {
+    // Pointer lock held: the mouse turns the look, which the seat camera reads.
+    globalThis.document = { pointerLockElement: {} };
+    game.onMouseMove({ movementX: 10, movementY: -6 });
+    assert.deepEqual(moves.at(-1), [10, -6], 'a locked tank driver gets mouse look');
+    assert.ok(player.yaw < 0 && player.pitch > 0, 'and the look actually turned');
+
+    // No pointer lock: a held-button drag still aims (the iframe/preview path).
+    globalThis.document = { pointerLockElement: null };
+    game.isMouseDown = true;
+    game.onMouseMove({ movementX: 4, movementY: 3 });
+    assert.deepEqual(moves.at(-1), [6, 4.5], 'a drag is scaled, as it is on foot');
+
+    // No lock and no held button: the mouse must not aim (e.g. a menu click).
+    const before = moves.length;
+    game.isMouseDown = false;
+    game.onMouseMove({ movementX: 20, movementY: 20 });
+    assert.equal(moves.length, before, 'an unheld pointer does not aim');
+  } finally {
+    if (previousDocument === undefined) delete globalThis.document;
+    else globalThis.document = previousDocument;
+  }
+});
+
+test('a positive cannon pitch lifts the barrel instead of dipping it', () => {
+  // The barrel points down local -Z, so its X rotation must be the pitch itself.
+  // It used to be negated, which dipped the gun while the camera aimed up.
+  const src = readFileSync(new URL('../src/game/game.ts', import.meta.url), 'utf8');
+  assert.match(src, /turret\.rotation\.x = state\.turretPitch \?\? 0;/, 'the turret applies pitch directly');
+  assert.doesNotMatch(src, /turret\.rotation\.x = -\(state\.turretPitch/, 'the barrel is not inverted');
+  assert.match(src, /mgMount\.rotation\.x = state\.mgPitch \?\? 0;/, 'the cupola MG applies pitch directly');
+  assert.doesNotMatch(src, /mgMount\.rotation\.x = -\(state\.mgPitch/, 'and is not inverted either');
+});
+
 test('wrecked tanks keep the normal smoking-wreck lifetime', () => {
   const { game, tank } = tankFixture();
   game.damageJeep(tank, TANK_MAX_HP, undefined, 'cannon');

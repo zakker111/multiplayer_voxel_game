@@ -2318,30 +2318,39 @@ export class ServerGame {
     'Wraith', 'Zenith',
   ];
 
+  /** Lower-cased names already on the roster, so a new name stays unique. */
+  private namesInUse(): Set<string> {
+    return new Set([...this.players.values()].map((p) => (p.name ?? '').toLowerCase()));
+  }
+
   /** Name for a new bot: a callsign prefixed Bot, unique against the roster. */
   private nextBotName(): string {
-    const taken = new Set([...this.players.values()].map((p) => (p.name ?? '').toLowerCase()));
+    const taken = this.namesInUse();
     const pool = ServerGame.BOT_CALLSIGNS;
     for (let attempt = 0; attempt < 200; attempt++) {
-      const call = pool[Math.floor(Math.random() * pool.length)];
-      const name = `Bot ${call}`;
+      const name = `Bot ${pool[Math.floor(Math.random() * pool.length)]}`;
       if (!taken.has(name.toLowerCase())) return name;
     }
-    for (let n = 2; n < 10000; n++) {
-      const name = `Bot ${pool[n % pool.length]} ${Math.floor(n / pool.length) + 1}`;
+    // Every callsign is taken: only a roster larger than the pool gets here.
+    for (let n = 1; ; n++) {
+      const name = `Bot ${n}`;
       if (!taken.has(name.toLowerCase())) return name;
     }
-    return `Bot ${taken.size + 1}`;
   }
 
   /** A player who typed no name still joins as a soldier, never as "unnamed". */
   private defaultSoldierName(): string {
-    const taken = new Set([...this.players.values()].map((p) => (p.name ?? '').toLowerCase()));
+    const taken = this.namesInUse();
     for (let attempt = 0; attempt < 200; attempt++) {
       const name = `Soldier_${100 + Math.floor(Math.random() * 900)}`;
       if (!taken.has(name.toLowerCase())) return name;
     }
-    return `Soldier_${Date.now().toString(36).slice(-4)}`;
+    // The random range is full: take the first free number instead.
+    for (let n = 100; n < 10000; n++) {
+      const name = `Soldier_${n}`;
+      if (!taken.has(name.toLowerCase())) return name;
+    }
+    return 'Soldier_0';
   }
 
   /** Keep the last second of every body's positions, so a shot can be tested

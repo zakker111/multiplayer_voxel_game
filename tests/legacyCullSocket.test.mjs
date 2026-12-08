@@ -173,10 +173,17 @@ test('a legacy playerLeft cull at the interest edge keeps the scoreboard row', a
     send({ type: 'playerLeft', playerId: 'leaveBot' });
 
     await waitFor(() =>
-      !game.remotePlayers.has('cullBot')
+      game.remotePlayers.get('cullBot')?.hiddenByInterest === true
       && boardRow(game, 'CullBot') !== undefined
       && boardRow(game, 'LeaveBot') === undefined,
     'the cull hid its mesh and kept its row while the leave dropped its own');
+
+    // The frame pass must not resurrect a culled body at its last position.
+    game.updateRemoteBodyVisibility();
+    assert.equal(game.remotePlayers.get('cullBot').mesh.visible, false,
+      'a per-frame pass leaves the culled body hidden');
+    assert.equal(game.remotePlayers.get('cullBot').hiddenByInterest, true,
+      'and the hidden flag stays set until the server streams the body again');
 
     assert.equal(game.serverHidesWithPlayerHidden, false, 'the fake server predates the capability flag');
     assert.equal(boardRow(game, 'CullBot').kills, 3, 'the kept row keeps its server tally');
@@ -197,6 +204,8 @@ test('a real leave from a legacy server drops the row', async () => {
     send({ type: 'playerLeft', playerId: 'walker' });
 
     await waitFor(() => boardRow(game, 'Walker') === undefined, 'the nearby leave dropped the row');
+    assert.equal(game.remotePlayers.has('walker'), false,
+      'a real leave drops the entry, not just the mesh');
   });
 });
 
@@ -215,7 +224,9 @@ test('a new server culls with playerHidden and a playerLeft drops the row', asyn
 
     // The capability's cull half: the mesh goes, the row stays.
     send({ type: 'playerHidden', playerId: 'leaver' });
-    await waitFor(() => !game.remotePlayers.has('leaver'), 'playerHidden hid the mesh');
+    await waitFor(() => game.remotePlayers.get('leaver')?.hiddenByInterest === true,
+      'playerHidden hid the mesh');
+    assert.equal(game.remotePlayers.get('leaver').mesh.visible, false, 'the culled mesh is not drawn');
     assert.equal(boardRow(game, 'Leaver')?.kills, 5, 'a playerHidden cull keeps the row and its tally');
 
     // Coming back into view is a full state, as the server sends a body the
@@ -227,12 +238,40 @@ test('a new server culls with playerHidden and a playerLeft drops the row', asyn
       playerId: 'leaver',
       state: PLAYER_STATE({ name: 'Leaver', position: { x: INTEREST_RADIUS - 1, y: 8.5, z: 0 } }),
     });
-    await waitFor(() => game.remotePlayers.has('leaver'), 'the body streamed again');
+    await waitFor(() => game.remotePlayers.get('leaver')?.hiddenByInterest === false,
+      'the body streamed again');
+    assert.equal(game.remotePlayers.get('leaver').mesh.visible, true, 'the returned body is drawn again');
     send({ type: 'playerLeft', playerId: 'leaver' });
 
     await waitFor(() => boardRow(game, 'Leaver') === undefined, 'the new server leave dropped the row');
 
     assert.equal(game.serverHidesWithPlayerHidden, true, 'the handshake advertised the capability');
+  });
+});
+
+test('a delta does not un-hide an interest-culled body', async () => {
+  // Coming back needs a full state: a magazine or hp delta for a body that is
+  // not on screen must not put its last streamed position back on screen.
+  const init = SESSION_INIT({
+    playerHidden: true,
+    players: [{ id: 'culled', state: PLAYER_STATE({ name: 'Culled', position: { x: 20, y: 8.5, z: 0 } }) }],
+  });
+
+  await socketSession(init, async ({ game, send }) => {
+    send({ type: 'playerUpdated', playerId: 'culled', state: { position: { x: 20, y: 8.5, z: 0 } } });
+    await waitFor(() => game.remotePlayers.has('culled'), 'the body streamed before the cull');
+    send({ type: 'playerHidden', playerId: 'culled' });
+    await waitFor(() => game.remotePlayers.get('culled')?.hiddenByInterest === true, 'the cull hid it');
+
+    send({ type: 'playerUpdated', playerId: 'culled', state: { hp: 42 } });
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    assert.equal(game.remotePlayers.get('culled').hiddenByInterest, true,
+      'a partial update keeps the body hidden');
+    assert.equal(game.remotePlayers.get('culled').state.hp, 100,
+      'and is not merged into the culled body\'s state');
+    game.updateRemoteBodyVisibility();
+    assert.equal(game.remotePlayers.get('culled').mesh.visible, false,
+      'the frame pass draws nothing for it');
   });
 });
 
@@ -257,7 +296,11 @@ test('a legacy cull after the viewer moved out of range keeps the row', async ()
     game.player.position.set(500, 8.5, 0);
     send({ type: 'playerLeft', playerId: 'walker' });
 
-    await waitFor(() => !game.remotePlayers.has('walker'), 'the cull hid the mesh');
+    await waitFor(() => game.remotePlayers.get('walker')?.hiddenByInterest === true,
+      'the cull hid the mesh');
+    if (game.updateRemoteBodyVisibility) game.updateRemoteBodyVisibility();
+    assert.equal(game.remotePlayers.get('walker').mesh.visible, false,
+      'the frame pass does not resurrect the body');
     assert.equal(boardRow(game, 'Walker')?.kills, 4, 'the culled body keeps its row and tally');
   });
 });

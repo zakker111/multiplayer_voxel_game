@@ -429,8 +429,14 @@ test('the online scoreboard lists the whole roster, not just drawn bodies', () =
     'only a real leave removes the row');
   assert.match(game, /serverHidesWithPlayerHidden = msg\.playerHidden === true/,
     'the init advertises whether culls use playerHidden');
-  assert.match(methodBody(game, 'private hideRemotePlayer('), /this\.remotePlayers\.delete\(id\)/,
+  // Hiding keeps the entry (and its last state) so a per-frame visibility pass
+  // cannot redraw it; only a fresh full state clears the flag.
+  assert.match(methodBody(game, 'private hideRemotePlayer('), /hiddenByInterest = true/,
+    'hiding marks the body hidden instead of dropping it');
+  assert.doesNotMatch(methodBody(game, 'private hideRemotePlayer('), /onlineRoster\.delete/,
     'hiding keeps the roster entry');
+  assert.match(methodBody(game, 'private removeRemotePlayer('), /remotePlayers\.delete\(id\)/,
+    'only a real leave drops the body entry');
 });
 
 // A bot that is being shot at used to keep trading with whichever body was

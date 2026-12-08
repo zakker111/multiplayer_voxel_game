@@ -1212,6 +1212,10 @@ export class Game {
     /** Viewer distance when it last streamed; null until it joins the stream.
      *  An old server's cull check reads this. */
     lastViewerDistance: number | null;
+    /** Out of the interest radius: the body is out of the scene, but the entry
+     *  and its last state stay so a per-frame visibility pass cannot draw a
+     *  frozen ghost. Only a fresh stream (a full state) clears it. */
+    hiddenByInterest: boolean;
   }> = new Map();
   /** Every body in the server's match, by id, whether or not interest streaming
    *  currently draws it. The Tab scoreboard and the "Live" count read this:
@@ -1703,10 +1707,8 @@ export class Game {
     // A wreck has no seats: the hull is a smoking husk and the seat figures
     // are hidden on it, so a body held off the field for a stale occupant id
     // would have nothing drawing it — an invisible bot standing in a wreck.
-    const occupied = new Set(states.filter(state => !state.wreck)
-      .flatMap(state => [state.driverId, state.passengerId])
-      .filter((id): id is string => !!id));
-    for (const [id, remote] of this.remotePlayers) remote.mesh.visible = !remote.state.isDead && !occupied.has(id);
+    // Body visibility itself is one rule, applied every frame in
+    // updateRemoteBodyVisibility().
     const driving = states.find(state => state.driverId === localId && !state.wreck);
     if (driving && this.drivingJeepId !== driving.id) {
       this.drivingJeepId = driving.id;
@@ -6471,6 +6473,11 @@ export class Game {
         this.rememberRosterBody(msg.playerId, msg.state);
         this.addRemotePlayer(msg.playerId, msg.state);
         remote = this.remotePlayers.get(msg.playerId);
+      } else if (remote.hiddenByInterest) {
+        // An interest-culled body comes back only with a full state: a delta
+        // (say, a magazine update) must not place a stale position on screen.
+        if (!msg.state || !msg.state.position) return;
+        this.restoreRemoteBody(remote);
       }
       if (remote) {
         // The server streams only the fields that changed, so merge instead of
@@ -6487,9 +6494,8 @@ export class Game {
           remote.mesh = mesh;
         }
         remote.state = nextState;
-        remote.mesh.visible = !nextState.isDead && ![...this.jeeps.values()].some(jeep =>
-          !jeep.state.wreck &&
-          (jeep.state.driverId === msg.playerId || jeep.state.passengerId === msg.playerId));
+        remote.mesh.visible = !remote.hiddenByInterest && !nextState.isDead
+          && !this.remoteBodySeated(msg.playerId);
         remote.targetPosition.set(nextState.position.x, nextState.position.y, nextState.position.z);
         remote.targetRotation.set(0, nextState.rotation.yaw, 0, 'YXZ');
         // Interest streaming, not just a join: an old server's `playerLeft` can
@@ -6644,7 +6650,10 @@ export class Game {
         if (remote) {
           remote.state.isDead = false;
           remote.state.hp = 100;
-          remote.mesh.visible = true;
+          // A respawn is a fresh stream as well: clear a cull before the frame
+          // pass decides visibility again (a seated body must stay hidden).
+          this.restoreRemoteBody(remote);
+          remote.mesh.visible = !this.remoteBodySeated(msg.playerId);
           remote.mesh.position.set(msg.position.x, msg.position.y, msg.position.z);
           remote.targetPosition.set(msg.position.x, msg.position.y, msg.position.z);
         }
@@ -7283,16 +7292,54 @@ export class Game {
     return false;
   }
 
-  /** The interest radius stopped drawing a body: drop the mesh only. */
+  /** The interest radius stopped drawing a body: drop it from the scene and
+   *  remember why, but keep the entry. Deleting the entry worked until a
+   *  per-frame visibility pass was added; a kept entry needs the flag, or that
+   *  pass would re-show the body at its last streamed position (a ghost).
+   *  Only a fresh full state from the server clears the flag. */
   private hideRemotePlayer(id: string): void {
     const remote = this.remotePlayers.get(id);
     if (!remote) return;
+    remote.hiddenByInterest = true;
+    remote.mesh.visible = false;
     this.scene.remove(remote.mesh);
-    this.remotePlayers.delete(id);
+  }
+
+  /** Per-frame visibility for every streamed body: dead, seated and
+   *  interest-culled bodies are all off screen. One rule for the frame loop and
+   *  the stream handler, so a stale flag cannot show a body the cull removed. */
+  private updateRemoteBodyVisibility(): void {
+    // One pass over the vehicles, not one per body: the seated set is the same
+    // for every body in the frame.
+    const seated = new Set<string>();
+    for (const jeep of this.jeeps.values()) {
+      if (jeep.state.wreck) continue;
+      if (jeep.state.driverId) seated.add(jeep.state.driverId);
+      if (jeep.state.passengerId) seated.add(jeep.state.passengerId);
+    }
+    for (const [id, remote] of this.remotePlayers) {
+      remote.mesh.visible = !remote.hiddenByInterest
+        && !remote.state.isDead
+        && !seated.has(id);
+    }
+  }
+
+  /** A server stream brings a culled body back: clear the flag and re-add the
+   *  mesh the cull removed. A no-op for a body that was never culled. */
+  private restoreRemoteBody(remote: { hiddenByInterest: boolean; mesh: THREE.Group }): void {
+    if (!remote.hiddenByInterest) return;
+    remote.hiddenByInterest = false;
+    this.scene.add(remote.mesh);
   }
 
   private addRemotePlayer(id: string, state: PlayerState): void {
-    if (this.remotePlayers.has(id)) return;
+    const existing = this.remotePlayers.get(id);
+    if (existing) {
+      // A roster re-join for a body the interest stream had culled: bring the
+      // kept mesh back rather than building a second one.
+      this.restoreRemoteBody(existing);
+      return;
+    }
     const { group: mesh } = this.createBotMesh(state.team as Team);
     mesh.position.set(state.position.x, state.position.y, state.position.z);
 
@@ -7309,6 +7356,7 @@ export class Game {
       lastShootingTime: 0,
       damageFlashTimer: 0,
       lastViewerDistance: null,
+      hiddenByInterest: false,
     });
     this.showMessage(`🎮 ${this.remoteBodyName(state, id)} (${state.team.toUpperCase()}) joined!`);
   }
@@ -7324,7 +7372,9 @@ export class Game {
     const remote = this.remotePlayers.get(id);
     if (remote) {
       const name = this.remoteBodyName(remote.state, id);
-      this.hideRemotePlayer(id);
+      // A real leave drops the entry: there is no body left to stream back.
+      this.scene.remove(remote.mesh);
+      this.remotePlayers.delete(id);
       this.showMessage(`${name} left the game.`);
     }
   }
@@ -8143,7 +8193,7 @@ export class Game {
       obstacles.push({ kind: 'body', team: bot.team, position: bot.position });
     }
     for (const remote of this.remotePlayers.values()) {
-      if (remote.state.isDead) continue;
+      if (remote.hiddenByInterest || remote.state.isDead) continue;
       obstacles.push({ kind: 'body', team: remote.state.team, position: remote.mesh.position });
     }
     for (const emplacement of this.emplacedSnapshots.values()) {
@@ -9022,7 +9072,7 @@ export class Game {
     let actualImpactPoint = hit ? hit.position.clone() : cameraPos.clone().add(dir.clone().multiplyScalar(maxBulletDistance));
 
     for (const [id, remote] of this.remotePlayers) {
-      if (remote.state.isDead || remote.state.team === this.playerTeam) continue;
+      if (remote.hiddenByInterest || remote.state.isDead || remote.state.team === this.playerTeam) continue;
       const targetPos = remote.mesh.position;
       const dx = targetPos.x - cameraPos.x;
       const dz = targetPos.z - cameraPos.z;
@@ -10283,12 +10333,14 @@ export class Game {
       }
     }
 
+    // Visibility is recomputed every frame, not only when a jeep snapshot or a
+    // stream lands: a body that steps out of a seat must come back even if
+    // another jeep message never follows, and an interest cull must stay
+    // hidden until the server streams it again.
+    this.updateRemoteBodyVisibility();
+
     // Smoothly interpolate remote players
-    for (const [id, remote] of this.remotePlayers) {
-      // Recompute every frame, not only when the jeep snapshot lands: a body
-      // that steps out of a seat must come back even if another jeep message
-      // never follows, and a walking or gun-manned body is always drawn.
-      remote.mesh.visible = !remote.state.isDead && !this.remoteBodySeated(id);
+    for (const [, remote] of this.remotePlayers) {
       remote.mesh.position.lerp(remote.targetPosition, Math.min(dt * 15, 1));
       remote.mesh.rotation.y = remote.targetRotation.y;
 
@@ -10394,7 +10446,7 @@ export class Game {
       }
 
       for (const remote of this.remotePlayers.values()) {
-        if (remote.state.isDead || remote.state.team === this.playerTeam) continue;
+        if (remote.hiddenByInterest || remote.state.isDead || remote.state.team === this.playerTeam) continue;
         const targetPos = remote.mesh.position;
         const dx = targetPos.x - eyePos.x;
         const dz = targetPos.z - eyePos.z;
@@ -10463,7 +10515,7 @@ export class Game {
               let bestRemote: { state: PlayerState; targetPosition: THREE.Vector3 } | null = null;
               let bestScore = -Infinity;
               for (const remote of this.remotePlayers.values()) {
-                if (remote.state.isDead) continue;
+                if (remote.hiddenByInterest || remote.state.isDead) continue;
                 const score = (remote.state.isShooting ? 1e6 : 0) -
                   remote.targetPosition.distanceToSquared(this.spectatorTarget);
                 if (score > bestScore) {
@@ -12305,7 +12357,7 @@ export class Game {
       contacts.push({ id: bot.name, team: bot.team, position: { x: bot.position.x, y: bot.position.y, z: bot.position.z } });
     }
     for (const [id, remote] of this.remotePlayers) {
-      if (remote.state.isDead || remote.state.team === this.playerTeam) continue;
+      if (remote.hiddenByInterest || remote.state.isDead || remote.state.team === this.playerTeam) continue;
       const position = remote.mesh.position;
       if (!seen(position.x, position.z)) continue;
       contacts.push({ id, team: remote.state.team, position: { x: position.x, y: position.y, z: position.z } });
