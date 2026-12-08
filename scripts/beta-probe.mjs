@@ -647,6 +647,12 @@ try {
     const NEST_COST = 70;
     const CRATE_COST = 20;
     const NEEDED_STOCK = NEST_COST + 4 * CRATE_COST; // a nest, three crates and one refused fourth
+    // The bench, the ghost preview and the placement click all build their
+    // team-limit refusal from emplacementLimitNote() in src/shared/types.ts, so
+    // the probe asserts that exact sentence: it still proves the refusal names
+    // the limit (3/3) and the way out, while a bare "team limit" phrase — what
+    // the ghost used to answer — is no longer what a player reads anywhere.
+    const crateLimitNote = 'Team already has 3/3 Supply crate — dismantle one first';
     // Stock arrives through coalesced broadcasts, so keep one number and refresh
     // it only after the action being checked. Reading whatever broadcast happened
     // to arrive last reported a mining deposit as the craft charge.
@@ -690,6 +696,11 @@ try {
      *  accepted pads, or with `refuseReason`, the first pad refused for exactly
      *  that reason — its spot checks passed, so the named rule is what stopped it. */
     const findPads = async (kind, used, count = 1, refuseReason = null) => {
+      // `refuseReason` is a RegExp for a class of refusals (the enemy-base
+      // ghost) or the exact sentence a rule answers with (the team limit).
+      const refusedAs = refuseReason instanceof RegExp
+        ? (text) => refuseReason.test(text)
+        : (text) => refuseReason !== null && text === refuseReason;
       const found = [];
       let scans = 0;
       let reason = '';
@@ -705,7 +716,7 @@ try {
           const verdict = A.last('emplacementPreview');
           if (!verdict) continue;
           if (refuseReason) {
-            if (verdict.ok === false && refuseReason.test(verdict.reason ?? '')) found.push({ x, y: shop.y, z });
+            if (verdict.ok === false && refusedAs(verdict.reason ?? '')) found.push({ x, y: shop.y, z });
             else reason = verdict.reason ?? reason;
           } else if (verdict.ok) {
             found.push(verdict.position);
@@ -865,17 +876,17 @@ try {
       const fourth = await craft('supplyCrate');
       const benchRefusal = A.last('emplacementMessage');
       check('the bench refuses a fourth crate the team cannot field',
-        !fourth && /dismantle one first/i.test(benchRefusal?.message ?? ''),
+        !fourth && benchRefusal?.message === crateLimitNote,
         `crafted=${!!fourth} reason=${benchRefusal?.message}`);
       // The limit refuses the ghost too, so scan for a pad whose only complaint
       // is the limit (findPads throws if there is none).
-      const [pad] = await findPads('supplyCrate', pads, 1, /team limit/i);
+      const [pad] = await findPads('supplyCrate', pads, 1, crateLimitNote);
       const mark = A.messages.length;
       await A.send({ type: 'placeEmplacement', kind: 'supplyCrate', position: pad, yaw: 0, slot: 0 });
       await sleep(300);
       const refusal = since(mark, 'emplacementMessage').pop();
       check('the per-team limit refuses the fourth build',
-        !!refusal && /team limit/i.test(refusal.message), `reason=${refusal?.message}`);
+        refusal?.message === crateLimitNote, `reason=${refusal?.message}`);
     }
   }
 
