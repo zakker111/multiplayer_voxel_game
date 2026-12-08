@@ -62,42 +62,78 @@ export function pitEscape(
   from: TacticalPoint,
   groundAt: GroundProbe,
   reach = PIT_WALL_REACH,
-  only?: { x: number; z: number },
+  committed?: { x: number; z: number },
 ): PitEscape | null {
-  let best: { dirX: number; dirZ: number; x: number; z: number; rise: number; distance: number } | null = null;
-  // `only` is the side the escape is already committed to. Picking the lowest
-  // rim afresh every frame made a body on a one-block ledge flip between two
-  // rims as its own height bobbed, so it walked back and forth under the
-  // crater wall for minutes instead of reaching one and cutting it.
-  for (const side of only ? [only] : PIT_SIDES) {
-    let wall: { x: number; z: number; rise: number; distance: number } | null = null;
-    for (let d = 1; d <= reach; d++) {
-      const x = Math.round(from.x + side.x * d);
-      const z = Math.round(from.z + side.z * d);
-      const ground = groundAt(x, z);
-      // Air is not a wall: an open side is a fall the walker takes, and the
-      // void check already kills a body that goes off the map.
-      if (ground <= 0) { wall = null; break; }
-      const rise = ground - from.y;
-      if (rise > BOT_STEP_UP) { wall = { x, z, rise, distance: d }; break; }
-    }
-    // No wall along this whole side: the ground is walkable from here, so the
-    // body can leave on foot and this is not a pit. The side is scanned path by
-    // path rather than sampled at one far ring, because a ring alone looks
-    // straight through the wall between the body and the far floor and reads a
-    // deep crater as open ground.
-    if (!wall) return null;
-    if (!best || wall.rise < best.rise) best = { dirX: side.x, dirZ: side.z, ...wall };
+  // The side the body already picked is kept whenever it still has a rim, even
+  // when another one is lower: re-picking the cheapest rim every frame made a
+  // body on a one-block ledge pace back and forth between two of them instead
+  // of reaching one and cutting it. Only an opened side sends it looking again.
+  if (committed) {
+    const kept = scanSide(from, groundAt, reach, committed);
+    return kept ? rimEscape(from, groundAt, kept) : null;
   }
+  // Every cell of a side is scanned rather than one far ring: a ring alone
+  // looks straight through the wall between the body and the far floor and
+  // reads a deep crater as open ground. An open side is the way out on foot,
+  // so this is not a hole at all.
+  const [first, ...rest] = PIT_SIDES;
+  let best = scanSide(from, groundAt, reach, first);
   if (!best) return null;
+  for (const side of rest) {
+    const wall = scanSide(from, groundAt, reach, side);
+    if (!wall) return null;
+    if (wall.rise < best.rise) best = wall;
+  }
+  return rimEscape(from, groundAt, best);
+}
 
-  const nearX = Math.round(from.x + best.dirX);
-  const nearZ = Math.round(from.z + best.dirZ);
+/** The first cell along `side` standing more than a step above the body, or
+ *  null when the side is open ground (or air) all the way out. */
+function scanSide(
+  from: TacticalPoint,
+  groundAt: GroundProbe,
+  reach: number,
+  side: { x: number; z: number },
+): SideWall | null {
+  for (let d = 1; d <= reach; d++) {
+    const x = Math.round(from.x + side.x * d);
+    const z = Math.round(from.z + side.z * d);
+    const ground = groundAt(x, z);
+    // Air is not a wall: an open side is a fall the walker takes, and the void
+    // check already kills a body that goes off the map.
+    if (ground <= 0) return null;
+    if (ground - from.y > BOT_STEP_UP) {
+      return { dirX: side.x, dirZ: side.z, x, z, rise: ground - from.y, distance: d };
+    }
+  }
+  return null;
+}
+
+/** A walled side as an escape: the rim is the wall, and the column to cut is the
+ *  one step ahead when the floor does not come first. */
+function rimEscape(from: TacticalPoint, groundAt: GroundProbe, side: SideWall): PitEscape {
+  const nearX = Math.round(from.x + side.dirX);
+  const nearZ = Math.round(from.z + side.dirZ);
   const nearGround = groundAt(nearX, nearZ);
-  const wall = nearGround - from.y > BOT_STEP_UP
-    ? { x: nearX, y: Math.floor(nearGround), z: nearZ }
-    : null;
-  return { dirX: best.dirX, dirZ: best.dirZ, rise: best.rise, distance: best.distance, wall };
+  return {
+    dirX: side.dirX,
+    dirZ: side.dirZ,
+    rise: side.rise,
+    distance: side.distance,
+    wall: nearGround - from.y > BOT_STEP_UP
+      ? { x: nearX, y: Math.floor(nearGround), z: nearZ }
+      : null,
+  };
+}
+
+/** One side of a hole that a body cannot step up: the first wall along it. */
+interface SideWall {
+  dirX: number;
+  dirZ: number;
+  x: number;
+  z: number;
+  rise: number;
+  distance: number;
 }
 
 /**

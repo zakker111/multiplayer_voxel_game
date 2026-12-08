@@ -134,11 +134,13 @@ These are starting choices for playtesting, not final balance numbers.
 - [x] Build a chunky, slow tank with a rotating block turret, as a `VEHICLES` record plus its own mesh.
 - [x] Add a server-controlled cannon, limited fire rate and visible projectile or shot effect, reusing the projectile work from Phase 4.
 - [x] Make tanks cost more than jeeps and limit their numbers.
-- [x] Keep the tank in the dev bot battle while it is unproven: `vehicleBuildable` lets Dev Mode and the dev server (`SERVER_DEV_MODE=1`) build and board it, and every other mode refuses it. Dev Mode's bots send one tank detail a side — a driver builds and steers it and fires the cannon, a second bot walks to the cupola and fires the MG — while the squad keeps the shop funded to the tank's 200-block price.
+- [x] Keep the tank in the dev bot battle while it is unproven: `vehicleBuildable` lets Dev Mode and the dev server (`SERVER_DEV_MODE=1`) build and board it, and every other mode refuses it. Dev Mode's bots send one tank detail a side — a driver builds and steers it and fires the cannon,   a second bot walks to the cupola and fires the MG — while the squad keeps the shop funded to the tank's 200-block price.
+- [x] **Tank ready in the dev bot battle (2.4.2, Dec 2026).** 200 blocks, gated by `vehicleBuildable` to Dev Mode and `SERVER_DEV_MODE=1` and refused everywhere else, bot-crewed and bot-driven. Verified by `tests/tank.test.mjs` (22 tests: price, gate, both seats, fixed ammo, armour, the driver gunner errand and its release) and by a stepped Dev Mode match where a tank was crewed by a driver and an MG gunner, drove at its 7 m/s top speed and had spent eight of its ten cannon rounds. A gunner errand whose hull had been towed now crews the squad's replacement instead of waiting by the pad.
 
-**Status:** The tank is playable and bot-crewed in Dev Mode, and its numbers are data in `VEHICLES` (200 blocks, 900 HP, one per team, ten cannon rounds, three 30-round MG clips, small arms and frags do nothing). It still needs its infantry counter and spawn-camping protection before it can leave the dev battle.
 - [ ] Give infantry a practical anti-vehicle counter, such as a workshop-built weapon, before tanks can dominate matches.
 - [ ] Protect spawn areas and garage exits from long-range tank camping.
+
+**Status:** The dev-battle tank is ready: playable and bot-crewed in Dev Mode, and its numbers are data in `VEHICLES` (200 blocks, 900 HP, one per team, ten cannon rounds, three 30-round MG clips, small arms and frags do nothing). It still needs its infantry counter and spawn-camping protection before it can leave the dev battle.
 
 **Done when:** Tanks support attacks, infantry can counter them, and neither team can lock down the other's spawn.
 

@@ -329,11 +329,6 @@ const BOT_GUN_SUPPLY_SPEED = 6.2;
 /** How often a body that is not already escaping spends a probe on the ground
  *  around it: each sample walks a whole column, so this stays coarse. */
 const BOT_ESCAPE_PROBE_SECONDS = 0.4;
-/** How long the probe must keep reading "open" before the escape is over. A
- *  body perched on a rim it just cut reads clear for a frame and walled again
- *  the next; clearing there reset the fight grace and the patience, so a body
- *  cut one block per reset and could stay in the hole for minutes. */
-const BOT_ESCAPE_CLEAR_SECONDS = 0.8;
 // The jeep collides with infantry exactly as it does on the server, so a
 // crowded midfield costs a wait or a wide route. The window allows for that
 // without letting a genuinely stuck errand run forever.
@@ -683,18 +678,9 @@ interface Bot {
   /** Seconds spent at the bottom of a hole, and the clock of its next spade
    *  swing or block on the way out. */
   pitTimer: number;
-  /** Local clock of the first probe that read the hole as open; 0 while it
-   *  still reads walled. The escape only ends once this holds long enough. */
-  pitClearSince?: number;
-  /** The rim this escape committed to, held across frames so the body cannot
-   *  flip between two equal rims and pace instead of cutting one. */
-  escapeDirX?: number;
-  escapeDirZ?: number;
-  /** Where the climbing walk started and when it was last seen to make ground,
-   *  so a body that is "walking" into something it cannot cross cuts instead. */
-  escapeWalkSince?: number;
-  escapeWalkX?: number;
-  escapeWalkZ?: number;
+  /** The rim this escape committed to, as a unit direction, held across frames
+   *  so the body cannot pace between two rims instead of cutting one. */
+  escapeRim?: { x: number; z: number };
   escapeSwingAt: number;
   /** Local clock of the next ground probe for a hole, throttled. */
   pitProbeAt: number;
@@ -3225,12 +3211,7 @@ export class Game {
   private clearBotEscape(bot: Bot): void {
     if (bot.pitTimer >= 5) this.pitLog(bot, `cleared after ${bot.pitTimer.toFixed(1)}s`, true);
     bot.pitTimer = 0;
-    bot.pitClearSince = 0;
-    bot.escapeDirX = undefined;
-    bot.escapeDirZ = undefined;
-    bot.escapeWalkSince = undefined;
-    bot.escapeWalkX = undefined;
-    bot.escapeWalkZ = undefined;
+    bot.escapeRim = undefined;
     bot.isDigging = false;
     bot.digTarget = null;
     if (bot.bodyParts && !bot.isBuilding) {
@@ -3258,25 +3239,15 @@ export class Game {
       bot.pitProbeAt = this.localTime + BOT_ESCAPE_PROBE_SECONDS;
     }
     const groundAt = (x: number, z: number) => this.world.getGroundHeight(x, z);
-    // Stay with the rim this body already picked. Re-picking the lowest rim
-    // every frame made a body standing on a one-block ledge flip sides as its
-    // own height bobbed, and it paced under the crater wall instead of cutting.
-    let escape = bot.escapeDirX !== undefined && bot.escapeDirZ !== undefined
-      ? pitEscape(bot.position, groundAt, undefined, { x: bot.escapeDirX, z: bot.escapeDirZ })
-      : null;
-    if (!escape) escape = pitEscape(bot.position, groundAt);
+    const escape = pitEscape(bot.position, groundAt, undefined, bot.escapeRim);
     if (!escape) {
-      if (bot.pitTimer > 0) {
-        const clearSince = bot.pitClearSince ?? 0;
-        if (clearSince <= 0) bot.pitClearSince = this.localTime;
-        else if (this.localTime - clearSince >= BOT_ESCAPE_CLEAR_SECONDS) this.clearBotEscape(bot);
-        else this.pitLog(bot, 'rim open, checking before clearing');
-      }
+      // Open ground on every side is the way out: the probe walks the cells
+      // between the body and the rim, so it cannot read clear through a wall
+      // into the field beyond it, and a single clear read is the truth.
+      if (bot.pitTimer > 0) this.clearBotEscape(bot);
       return false;
     }
-    bot.pitClearSince = 0;
-    bot.escapeDirX = escape.dirX;
-    bot.escapeDirZ = escape.dirZ;
+    bot.escapeRim = { x: escape.dirX, z: escape.dirZ };
     bot.pitTimer += dt;
     if (bot.pitTimer <= dt * 1.5) {
       this.pitLog(bot, `engaged: rim +${escape.rise.toFixed(1)} m at ${escape.distance} cells, ${escape.wall ? 'cut it' : 'walk the floor first'}`);
@@ -3306,33 +3277,11 @@ export class Game {
       // four metres out overshot small floors entirely.
       const stride = Math.max(1, Math.min(escape.distance - 1, 3));
       this.pitLog(bot, `climbing: floor toward the rim (${stride} m, dir ${escape.dirX},${escape.dirZ}, rise ${escape.rise})`);
-      // A floor the walk cannot actually cover (a build or a body in the way, a
-      // drop that keeps resetting the step) used to leave the body "climbing"
-      // in place for the rest of the match. If a walk window covers no ground,
-      // put the spade to the cell ahead instead.
-      if (bot.escapeWalkSince === undefined) {
-        bot.escapeWalkSince = this.localTime;
-        bot.escapeWalkX = bot.position.x;
-        bot.escapeWalkZ = bot.position.z;
-      }
-      const walkAge = this.localTime - bot.escapeWalkSince;
-      const walkMoved = Math.hypot(bot.position.x - (bot.escapeWalkX ?? bot.position.x),
-        bot.position.z - (bot.escapeWalkZ ?? bot.position.z));
-      const walkStalled = walkAge > 1.2 && walkMoved < 0.5;
-      if (walkStalled) {
-        this.pitLog(bot, 'walk made no progress: cutting instead');
-        bot.escapeWalkSince = this.localTime;
-        bot.escapeWalkX = bot.position.x;
-        bot.escapeWalkZ = bot.position.z;
-      } else {
-        if (walkMoved >= 0.5) {
-          bot.escapeWalkSince = this.localTime;
-          bot.escapeWalkX = bot.position.x;
-          bot.escapeWalkZ = bot.position.z;
-        }
-        if (this.walkBotToward(bot, bot.position.x + escape.dirX * stride, bot.position.z + escape.dirZ * stride,
-          BOT_ESCAPE_STEP_SPEED, dt)) return true;
-      }
+      if (this.walkBotToward(bot, bot.position.x + escape.dirX * stride, bot.position.z + escape.dirZ * stride,
+        BOT_ESCAPE_STEP_SPEED, dt)) return true;
+      // A refused step falls straight through to the spade: the probe reports
+      // a wall in the way as a wall, so there is nothing to wait out here.
+      this.pitLog(bot, 'walk refused: cutting instead');
     }
 
     const cut = escape.wall ?? this.blockingStepCell(bot, escape);
@@ -3345,9 +3294,9 @@ export class Game {
     // for its own team's trench works for a parapet somebody is behind. Past
     // the patience window the spade comes out anyway, because a body boxed in
     // under a built rim would otherwise stand there for the whole match.
-    if (voxel && voxel.type !== 0
-      && (voxel.type !== VOXEL_BUILT || bot.pitTimer > BOT_ESCAPE_PATIENCE)
-      && !isWorkshopProtectedCell(cut.x, cut.z)) {
+    const cuttable = voxel && voxel.type !== VOXEL_AIR && !isWorkshopProtectedCell(cut.x, cut.z)
+      && (voxel.type !== VOXEL_BUILT || bot.pitTimer > BOT_ESCAPE_PATIENCE);
+    if (cuttable) {
       bot.mesh.rotation.y = Math.atan2(-escape.dirX, -escape.dirZ);
       bot.isDigging = true;
       bot.digTarget = cut;
@@ -3371,30 +3320,29 @@ export class Game {
 
     // The rim is something the spade may not take: stack a block on the pit
     // floor and climb it instead.
-    const ramp = pitRampCell(bot.position, escape, (x, z) => this.world.getGroundHeight(x, z));
-    if (!ramp) this.pitLog(bot, 'ramp refused: no level cell beside the body');
-    else if (bot.inventoryBlocks <= 0) this.pitLog(bot, 'ramp refused: no blocks left');
-    else if (this.localTime < bot.escapeSwingAt) this.pitLog(bot, 'ramp waiting: swing cooldown');
-    else if (!this.canPlaceBlock(ramp.x, ramp.y, ramp.z, bot)) this.pitLog(bot, `ramp refused: (${ramp.x},${ramp.y},${ramp.z}) occupied or unsupported`);
-    if (ramp && bot.inventoryBlocks > 0 && this.localTime >= bot.escapeSwingAt
-      && this.canPlaceBlock(ramp.x, ramp.y, ramp.z, bot)) {
-      bot.escapeSwingAt = this.localTime + 0.3;
-      this.pitLog(bot, `ramp: block at (${ramp.x},${ramp.y},${ramp.z})`);
-      this.world.setVoxel(ramp.x, ramp.y, ramp.z, VOXEL_BUILT);
-      this.sounds.buildPlace();
-      bot.inventoryBlocks--;
-      if (bot.bodyParts) {
-        bot.bodyParts.blockGroup.visible = true;
-        bot.bodyParts.weaponGroup.visible = false;
-        bot.bodyParts.spadeGroup.visible = false;
-      }
-      this.updateBotNameTag(bot, '🧱 BUILDING OUT', '#00e676');
-      // Climb onto the block just laid, and the next frame puts the next one
-      // in: a few of them are a staircase up the pit wall.
-      this.walkBotToward(bot, ramp.x + 0.5, ramp.z + 0.5, BOT_ESCAPE_STEP_SPEED, dt);
-      return true;
+    const ramp = pitRampCell(bot.position, escape, groundAt);
+    if (!ramp) { this.pitLog(bot, 'ramp refused: no level cell beside the body'); return false; }
+    if (bot.inventoryBlocks <= 0) { this.pitLog(bot, 'ramp refused: no blocks left'); return false; }
+    if (this.localTime < bot.escapeSwingAt) { this.pitLog(bot, 'ramp waiting: swing cooldown'); return false; }
+    if (!this.canPlaceBlock(ramp.x, ramp.y, ramp.z, bot)) {
+      this.pitLog(bot, `ramp refused: (${ramp.x},${ramp.y},${ramp.z}) occupied or unsupported`);
+      return false;
     }
-    return false;
+    bot.escapeSwingAt = this.localTime + 0.3;
+    this.pitLog(bot, `ramp: block at (${ramp.x},${ramp.y},${ramp.z})`);
+    this.world.setVoxel(ramp.x, ramp.y, ramp.z, VOXEL_BUILT);
+    this.sounds.buildPlace();
+    bot.inventoryBlocks--;
+    if (bot.bodyParts) {
+      bot.bodyParts.blockGroup.visible = true;
+      bot.bodyParts.weaponGroup.visible = false;
+      bot.bodyParts.spadeGroup.visible = false;
+    }
+    this.updateBotNameTag(bot, '🧱 BUILDING OUT', '#00e676');
+    // Climb onto the block just laid, and the next frame puts the next one
+    // in: a few of them are a staircase up the pit wall.
+    this.walkBotToward(bot, ramp.x + 0.5, ramp.z + 0.5, BOT_ESCAPE_STEP_SPEED, dt);
+    return true;
   }
 
   /**
@@ -4669,9 +4617,12 @@ export class Game {
       if (seat) this.releaseLocalBotPassenger(seat);
       return drop();
     }
-    const tank = errand.tankId
-      ? this.localJeeps.find(vehicle => vehicle.id === errand.tankId)
-      : this.localJeeps.find(vehicle => vehicle.kind === 'tank' && vehicle.team === bot.team && !vehicle.wreck);
+    // The tank this errand joined, or the team's current one when that hull is
+    // gone: a gunner whose tank was wrecked and towed used to keep waiting by
+    // the pad for a hull that no longer existed, instead of crewing the one the
+    // squad replaced it with.
+    const tank = this.localJeeps.find(vehicle => errand.tankId && vehicle.id === errand.tankId)
+      ?? this.localJeeps.find(vehicle => vehicle.kind === 'tank' && vehicle.team === bot.team && !vehicle.wreck);
     if (!tank) {
       // The driver is still walking to the workshop: wait near the pad, and
       // start the approach clock when the hull appears, not when the errand did.
@@ -10784,12 +10735,7 @@ export class Game {
           // A respawn starts a new run, so the leg it died on is dropped too.
           bot.flankPoint = null;
           bot.pitTimer = 0;
-          bot.pitClearSince = 0;
-          bot.escapeDirX = undefined;
-          bot.escapeDirZ = undefined;
-          bot.escapeWalkSince = undefined;
-          bot.escapeWalkX = undefined;
-          bot.escapeWalkZ = undefined;
+          bot.escapeRim = undefined;
           bot.escapeSwingAt = 0;
           bot.pitProbeAt = 0;
           bot.inventoryBlocks = this.devMode

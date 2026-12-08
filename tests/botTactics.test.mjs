@@ -262,13 +262,13 @@ test('the bridge cell is level with the feet, one step along', () => {
  * A blue body at the bottom of a three-wide, three-deep crater whose rim is
  * real terrain: a swing lowers the column it strikes.
  */
-function harness({ type = 1, rim = RIM } = {}) {
+function harness({ type = 1, rim = RIM, floorRadius = 1 } = {}) {
   const swings = [];
   const placed = [];
   const columns = new Map();
   const key = (x, z) => `${x},${z}`;
   const ground = (x, z) => columns.get(key(Math.round(x), Math.round(z)))
-    ?? (Math.abs(Math.round(x)) <= 1 && Math.abs(Math.round(z)) <= 1 ? FLAT : rim);
+    ?? (Math.abs(Math.round(x)) <= floorRadius && Math.abs(Math.round(z)) <= floorRadius ? FLAT : rim);
   const game = Object.create(Game.prototype);
   const bot = {
     name: 'bot7', team: 'blue', isDead: false, grounded: true, nestId: null, isBuilding: false,
@@ -320,6 +320,36 @@ test('the escape cuts the rim down until the body can walk out', () => {
   assert.ok(rimNow - FLAT <= 1.2, `a rim is a step now (${(rimNow - FLAT).toFixed(1)} m)`);
   assert.equal(game.updateBotEscape(bot, 0.2), false, 'and the body is handed back to the squad AI');
   assert.equal(bot.isDigging, false, 'with the spade put away');
+});
+
+test('a body forced into a wide crater is out in a few seconds, never forty', () => {
+  // A cannon crater's floor is about eleven metres across. Driven for a full
+  // minute of match time, the escape has to finish in seconds: a cut that keeps
+  // resetting the timer, a walk that never closes, or a probe that reads clear
+  // through the wall all show up here as an episode that outlasts the ceiling.
+  const { game, bot } = harness({ floorRadius: 5 });
+  const step = 0.05;
+  let engagedAt = 0;
+  let clearedAt = 0;
+  let worstEpisode = 0;
+  let episode = 0;
+  for (let tick = 0; tick < Math.round(60 / step); tick++) {
+    game.localTime += step;
+    game.updateBotEscape(bot, step);
+    if (bot.pitTimer > 0) {
+      episode = bot.pitTimer;
+      if (!engagedAt) engagedAt = game.localTime;
+    } else if (episode) {
+      worstEpisode = Math.max(worstEpisode, episode);
+      if (!clearedAt) clearedAt = game.localTime;
+      episode = 0;
+    }
+  }
+  if (episode) worstEpisode = Math.max(worstEpisode, episode);
+  assert.ok(engagedAt, 'the probe reads the wide floor as a hole');
+  const secondsOut = clearedAt ? clearedAt - engagedAt : Infinity;
+  assert.ok(secondsOut <= 8, `the body is out in a few seconds (${secondsOut.toFixed(1)} s)`);
+  assert.ok(worstEpisode < 40, `no episode runs away (worst ${worstEpisode.toFixed(1)} s)`);
 });
 
 test('a rim a spade may not take is climbed with a block instead', () => {

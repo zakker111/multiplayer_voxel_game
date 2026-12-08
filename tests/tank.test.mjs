@@ -388,6 +388,21 @@ test('a Dev Mode squad sends a driver and an MG gunner for its one tank', () => 
   assert.equal(gunner.mesh.visible, false, 'a seated gunner is drawn by the tank, not the field');
 });
 
+test('a gunner whose tank was towed crews the replacement', () => {
+  // The errand keeps the id of the hull it joined. When that hull was wrecked
+  // and towed away the lookup kept missing, so the bot waited by the pad for a
+  // tank that no longer existed while the squad's new one sat uncrewed.
+  const game = localTankHarness();
+  game.assignBotTankMissions();
+  const [driverName, driverMission] = [...game.botJeepMissions.entries()].find(([, m]) => m.kind === 'tank');
+  game.updateBotJeepMission(game.bots.find((bot) => bot.name === driverName), driverMission, 0.05);
+  game.botTankGunners.set('bot3', { tankId: 'local_tank_9', startedAt: game.localTime });
+
+  const gunner = game.bots.find((bot) => bot.name === 'bot3');
+  assert.equal(game.updateBotTankGunner(gunner, 0.05), true, 'the gunner keeps working the errand');
+  assert.equal(game.tank.passengerId, 'bot3', 'and takes the cupola of the tank that exists');
+});
+
 test('a tank errand walking to the pad keeps the shop from spending its price', () => {
   // The save's turn read as unusable once the errand existed (tankWanted is
   // false while one is on its way), so the rotation resumed and bought a cannon
