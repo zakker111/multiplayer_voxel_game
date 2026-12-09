@@ -31,7 +31,9 @@ const GRAVITY = -26;
 /** Seconds a landed block stays whole before it shrinks out. */
 const REST_SECONDS = 1.2;
 const FADE_SECONDS = 0.35;
-const VIEW_DISTANCE = 90;
+/** One instanced draw call at a fixed pool size: a distant collapse is more
+ *  instances in the same call, not another call. Fog starts at 120 m. */
+const VIEW_DISTANCE = 140;
 /** Half a voxel edge, for resting on the ground. */
 const HALF_EDGE = 0.49;
 /** Tumble slows in the air instead of spinning at full speed all the way down. */

@@ -71,7 +71,7 @@ import {
   GRENADE_BOT_MIN_RANGE, GRENADE_BOT_MAX_RANGE, GRENADE_BOT_CLUSTER_RADIUS,
   MAX_LIVE_GRENADES,
   jeepRoundDamage,
-  vehicleDamageTaken, vehicleBuildable,
+  vehicleDamageTaken, clampVehicleAim,
   type VehicleDamageSource,
   type VehicleKind,
   SUPPLY_CRATE_CAPACITY, SUPPLY_CRATE_DRAW, SPOTTING_POST_RADIUS,
@@ -150,12 +150,17 @@ const TRACER_DIR = new THREE.Vector3();
 const TRACER_TO_PLAYER = new THREE.Vector3();
 const TRACER_CLOSEST = new THREE.Vector3();
 const TRACER_HEAD = new THREE.Vector3();
+/** Where a vehicle mesh is lerped to each frame. Written before every lerp, so
+ *  a 24-vehicle match no longer allocates a Vector3 per vehicle per frame. */
+const VEHICLE_LERP_TARGET = new THREE.Vector3();
 /** Paint burned off a destroyed vehicle or build. Dark enough to read as
  *  charcoal, light enough that the facets still catch the light. */
 const WRECK_CHAR_COLOR = 0x57514a;
 /** Scratch for the per-instance flash colour: the flash loop runs per part per
  *  frame for the flash window, so it must not allocate a Color each time. */
 const FLASH_SCRATCH = new THREE.Color();
+/** A hit build's own paint, re-read per part per frame while the flash lasts. */
+const BASE_COLOR_SCRATCH = new THREE.Color();
 /** How long a damage-direction arc lingers after you are hit. */
 const DAMAGE_INDICATOR_SECONDS = 2;
 /** Seconds between latency probes. */
@@ -278,6 +283,11 @@ const JEEP_WHEEL_RADIUS = 0.45;
 /** Chunks farther than this from the camera are fully fogged, so they are not
  *  drawn at all. Matches `THREE.Fog(0x87CEEB, 120, 400)` in the constructor. */
 const WORLD_RENDER_RADIUS = 400;
+/** A blast throws its blocks into view up to this far from the camera — the
+ *  distance the fog starts at, so every explosion a player can see throws
+ *  chips. The debris pool is fixed, so a longer throw adds no draw calls: only
+ *  the existing single instanced mesh draws more of its 240 chips. */
+const MAX_DEBRIS_SPAWN_DISTANCE = 120;
 const BOT_JEEP_COOLDOWN_SECONDS = 30;
 /** Dev Mode's tank detail is rarer than a jeep errand: one per team, and the
  *  team has to have saved the whole 120-block price. */
@@ -1910,10 +1920,6 @@ export class Game {
 
   private buildLocalVehicle(kind: VehicleKind): void {
     if (!this.workshops || this.player.isDead || this.drivingJeepId) return;
-    if (!vehicleBuildable(kind, this.devMode)) {
-      this.showMessage('🛡️ The tank is only available in the dev bot battle');
-      return;
-    }
     const workshop = this.workshops[this.playerTeam];
     const spec = vehicleSpec(kind);
     if (workshop.stock < spec.cost) { this.showMessage('🛠️ Not enough workshop blocks'); return; }
@@ -1923,12 +1929,6 @@ export class Game {
     const jeep = this.spawnLocalVehicle(this.playerTeam, kind);
     if (!jeep) { this.showMessage('🛠️ Garage pad is blocked'); return; }
     this.showMessage(`${kind === 'tank' ? '🛡️ Tank' : '🚙 Jeep'} built · -${spec.cost} blocks · press F to board`);
-  }
-
-  /** Put a jeep on a team's garage pad, paying from that team's stock. Shared by
-   *  the player's G key and the bots' errands so both obey the same rules. */
-  private spawnLocalJeep(team: Team): JeepSnapshot | null {
-    return this.spawnLocalVehicle(team, 'jeep');
   }
 
   private spawnLocalVehicle(team: Team, kind: VehicleKind): JeepSnapshot | null {
@@ -2039,12 +2039,7 @@ export class Game {
     const spec = vehicleSpec('tank');
     const weapon = role === 'driver' ? spec.cannon : spec.mg;
     if (!weapon) return null;
-    const half = weapon.arc / 2;
-    const offset = Math.atan2(Math.sin(viewYaw - state.yaw), Math.cos(viewYaw - state.yaw));
-    return {
-      yaw: state.yaw + Math.max(-half, Math.min(half, offset)),
-      pitch: Math.max(weapon.minPitch, Math.min(weapon.maxPitch, viewPitch)),
-    };
+    return clampVehicleAim(weapon, state.yaw, viewYaw, viewPitch);
   }
 
   /** Where a tank crew's eye goes: the turret pivot on the hull, plus an offset
@@ -2188,10 +2183,9 @@ export class Game {
   private enterLocalJeep(jeep: JeepSnapshot): void {
     const spec = vehicleSpec(jeep.kind);
     if (jeep.wreck || jeep.team !== this.playerTeam) return;
-    if (!vehicleBuildable(jeep.kind, this.devMode)) return;
     if (jeep.driverId && jeep.passengerId) return;
     if (this.localSeat()) return;
-    if (this.player.carryingFlag) { this.showMessage('Drop the flag before boarding a jeep'); return; }
+    if (this.player.carryingFlag) { this.showMessage('Drop the flag before boarding a vehicle'); return; }
     if (Math.hypot(
       this.player.position.x - jeep.position.x,
       this.player.position.y - jeep.position.y,
@@ -3749,13 +3743,15 @@ export class Game {
 
   /** Pop visual debris for a removed block. Visual only: debris lives outside
    *  the voxel world, so bullets, players and bots pass straight through it.
-   *  Nearby blocks only, which keeps the pool and the loop cheap. Tools never
-   *  reach here — a dig leaves nothing behind — so every chip comes from a
-   *  blast, thrown out of `debrisOrigin` (a shell's crater, else the camera). */
+   *  Blocks within sight of the camera spawn chips, so a shell hit across the
+   *  field still throws blocks; the fixed pool and the render distance keep
+   *  the cost bounded. Tools never reach here — a dig leaves nothing behind —
+   *  so every chip comes from a blast, thrown out of `debrisOrigin` (a shell's
+   *  crater, else the camera). */
   private spawnVoxelDebris(x: number, y: number, z: number, type: number): void {
-    const dx = x + 0.5 - this.player.position.x;
-    const dz = z + 0.5 - this.player.position.z;
-    if (dx * dx + dz * dz > 45 * 45) return;
+    const dx = x + 0.5 - this.player.camera.position.x;
+    const dz = z + 0.5 - this.player.camera.position.z;
+    if (dx * dx + dz * dz > MAX_DEBRIS_SPAWN_DISTANCE * MAX_DEBRIS_SPAWN_DISTANCE) return;
     // A block that lost its support was not thrown anywhere: it comes down as a
     // whole block and only breaks into chips when it hits the ground. That is
     // what makes a falling tower read as blocks crashing.
@@ -4523,7 +4519,7 @@ export class Game {
     }
     jeep.driverId = null;
     jeep.passengerId = null;
-    this.showMessage(`💥 ${jeep.team === 'blue' ? 'Blue' : 'Red'} jeep destroyed!`);
+    this.showMessage(`💥 ${jeep.team === 'blue' ? 'Blue' : 'Red'} ${jeep.kind === 'tank' ? 'tank' : 'jeep'} destroyed!`);
     this.sounds.collapse();
     this.applyJeeps(this.localJeeps);
   }
@@ -5265,7 +5261,7 @@ export class Game {
       jeep.wreck = true;
       jeep.speed = 0;
       this.markLocalJeepWreck(jeep);
-      this.showMessage(`💥 ${bot.team === 'blue' ? 'Blue' : 'Red'} jeep destroyed by enemy fire!`);
+      this.showMessage(`💥 ${bot.team === 'blue' ? 'Blue' : 'Red'} ${jeep.kind === 'tank' ? 'tank' : 'jeep'} destroyed by enemy fire!`);
       this.releaseLocalJeepCrew(jeep);
     }
     this.applyJeeps(this.localJeeps);
@@ -8529,7 +8525,7 @@ export class Game {
       mesh.traverse((object) => {
         const part = object as THREE.Mesh;
         if (!part.isMesh) return;
-        const baseColor = new THREE.Color(typeof part.userData.baseColor === 'number' ? part.userData.baseColor : 0x9a9a9a);
+        const baseColor = BASE_COLOR_SCRATCH.setHex(typeof part.userData.baseColor === 'number' ? part.userData.baseColor : 0x9a9a9a);
         // A batched part keeps its paint and glows through the batch's
         // per-instance emissive, the same light the unbatched path sets on its
         // own material, so a hit looks the same batched or not.
@@ -10252,7 +10248,8 @@ export class Game {
     // passenger whose cockpit camera would be filled by the tub.
     const rideHull = seatedPassenger && seatedPassenger.state.kind !== 'tank' ? seatedPassenger.mesh : null;
     for (const { state, mesh, wheels, turret, gun, mgMount } of this.jeeps.values()) {
-      mesh.position.lerp(new THREE.Vector3(state.position.x, state.position.y, state.position.z), Math.min(dt * 14, 1));
+      VEHICLE_LERP_TARGET.set(state.position.x, state.position.y, state.position.z);
+      mesh.position.lerp(VEHICLE_LERP_TARGET, Math.min(dt * 14, 1));
       const delta = Math.atan2(Math.sin(state.yaw - mesh.rotation.y), Math.cos(state.yaw - mesh.rotation.y));
       mesh.rotation.y += delta * Math.min(dt * 14, 1);
       // Roll the wheels by the jeep's own forward speed: rolling distance per
@@ -10337,10 +10334,13 @@ export class Game {
     }
     // Tank weapons auto-repeat while the trigger is held; the weapon's own
     // cooldown (and fixed ammo) is what limits the rate.
-    if (this.isLeftDown && !this.player.isDead && this.tankSeatState()) {
+    // One seat lookup per frame: three separate calls used to scan the vehicle
+    // list three times for the same answer.
+    const tankSeat = this.tankSeatState();
+    if (this.isLeftDown && !this.player.isDead && tankSeat) {
       this.fireTankWeapon();
     }
-    if (this.isLeftDown && !this.player.isDead && !this.benchMenuOpen && !this.helpOpen && !this.mountedEmplacementId && !this.tankSeatState()) {
+    if (this.isLeftDown && !this.player.isDead && !this.benchMenuOpen && !this.helpOpen && !this.mountedEmplacementId && !tankSeat) {
       if (this.equipment === 'smg' || this.equipment === 'pickaxe' || this.equipment === 'spade') {
         this.performAction();
       }
@@ -10352,7 +10352,6 @@ export class Game {
     // ADS camera zoom. A manned cannon or mortar gets a tighter gunner zoom so
     // the fall of shot is readable at its 90-120m range.
     if (!this.mountedEmplacementId) this.manningZoom = false;
-    const tankSeat = this.tankSeatState();
     if (!tankSeat) this.tankZoom = false;
     let targetFov = 75;
     if (this.manningZoom || this.tankZoom) targetFov = 40;

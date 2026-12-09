@@ -9,6 +9,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
+const THREE = require('three');
 const { VoxelDebrisSystem } = require('../dist/tests/voxelDebris.cjs');
 
 /** The system only calls scene.add(); a stub keeps three out of the test. */
@@ -51,6 +52,28 @@ test('a destroyed block is thrown, lands, rests a couple of seconds, then disapp
   assert.equal(debris.active, false, 'it disappears after resting');
   const restWindow = restedFor + waited;
   assert.ok(restWindow > 2 && restWindow < 2.8, `rested about two seconds (${restWindow.toFixed(2)}s)`);
+});
+
+test('a blast is drawn from across the field, not only up close', () => {
+  // One instanced mesh at a fixed pool size, so a longer view distance adds
+  // instances to an existing draw call. 140 m must be inside it: a shell hit
+  // two hundred metres away is not worth drawing, one at 130 m is.
+  const matrix = new THREE.Matrix4();
+  const spawnMatrix = new THREE.Matrix4();
+
+  const near = new VoxelDebrisSystem(scene);
+  near.spawn(0, 8, 0, 1, 8, { x: 0, z: 0 });
+  near.mesh.getMatrixAt(0, spawnMatrix);
+  near.update(DT, { x: 130, y: 9, z: 0 }, groundAt);
+  near.mesh.getMatrixAt(0, matrix);
+  assert.ok(!matrix.equals(spawnMatrix), 'a chip 130 m away is still stepped and drawn');
+
+  const far = new VoxelDebrisSystem(scene);
+  far.spawn(0, 8, 0, 1, 8, { x: 0, z: 0 });
+  far.mesh.getMatrixAt(0, spawnMatrix);
+  far.update(DT, { x: 200, y: 9, z: 0 }, groundAt);
+  far.mesh.getMatrixAt(0, matrix);
+  assert.ok(matrix.equals(spawnMatrix), 'a chip 200 m away keeps its last matrix');
 });
 
 test('the debris pool is bounded and reuses its oldest slot', () => {

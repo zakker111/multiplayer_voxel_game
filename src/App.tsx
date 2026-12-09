@@ -17,6 +17,29 @@ const BLUEPRINT_HINTS: Record<EmplacementKind, string> = {
   ammoCache: 'Beta: refills every friendly gun in range',
 };
 
+/** The tank crew bar: hull health, the seat's weapon and its fixed ammunition. */
+function tankHudLine(state: GameState): string {
+  const driver = state.vehicleRole === 'driver';
+  const mgRounds = state.mgRounds ?? 0;
+  return `TANK ${Math.ceil(state.jeepHp)}/${TANK_MAX_HP} HP · ${driver ? 'CANNON' : 'MG'} · CANNON ${state.cannonRounds ?? 0}/${TANK_CANNON_ROUNDS} · MG ${state.mgClips ?? 0} clips (${mgRounds}/${TANK_MG_CLIPS * TANK_MG_CLIP_SIZE}) · ${driver ? 'WASD drive · LMB cannon' : 'LMB machine gun'} · F exit`;
+}
+
+/** A vehicle's hull health as a thin bar: the number alone is easy to miss
+ *  when a shell gets past the armour. */
+function VehicleHullBar({ hp, maxHp }: { hp: number; maxHp: number }) {
+  const ratio = Math.max(0, Math.min(1, hp / maxHp));
+  return (
+    <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-gray-700"
+      role="progressbar" aria-label="Vehicle hull" aria-valuemin={0} aria-valuemax={maxHp}
+      aria-valuenow={Math.ceil(hp)}>
+      <div
+        className={`h-full rounded-full transition-[width] duration-150 ${ratio > 0.5 ? 'bg-emerald-400' : ratio > 0.25 ? 'bg-amber-400' : 'bg-red-500'}`}
+        style={{ width: `${ratio * 100}%` }}
+      />
+    </div>
+  );
+}
+
 /** Round clock as m:ss (rounds are half an hour long, so no hour component). */
 function formatRoundClock(seconds: number): string {
   const total = Math.max(0, Math.floor(seconds));
@@ -98,7 +121,7 @@ const KEY_BINDINGS: { group: string; rows: Array<[string, string]> }[] = [
       ['B', 'Blueprint bench'],
       ['5 / 6 / 7', 'Place a crafted blueprint'],
       ['Q', 'Rotate blueprint'],
-      ['E / G / H', 'Bank blocks / build a jeep / build a tank (Dev Mode only)'],
+      ['E / G / H', 'Bank blocks / build a jeep / build a tank'],
       ['F', 'Man a gun / enter a vehicle'],
     ],
   },
@@ -172,7 +195,7 @@ function HelpPanel({ onClose }: { onClose: () => void }) {
             </p>
             <p className={`mt-1 ${body}`}>
               That shared team stock pays for <b className="text-gray-100">everything</b>: builds, jeeps, shells and
-              ammo — and the tank in the dev bot battle. A supply crate holds {SUPPLY_CRATE_CAPACITY} blocks and lets
+              ammo — and the tank. A supply crate holds {SUPPLY_CRATE_CAPACITY} blocks and lets
               the squad stock a forward position, so nobody has to run back to the garage.
             </p>
           </section>
@@ -222,9 +245,8 @@ function HelpPanel({ onClose }: { onClose: () => void }) {
             </p>
             <p className={`mt-1 ${body}`}>
               🛡️ <b className="text-gray-100">Tank</b> — <b className="text-gray-100">H</b> at your workshop,{' '}
-              {TANK_COST} blocks (three jeeps, over half the workshop cap), {TANK_MAX_HP} HP, {TANK_TEAM_LIMIT}
-              live per team, and{' '}
-              <b className="text-gray-100"> only in the dev bot battle</b>. It is slow (7 m/s) but rifle fire, MG fire
+              {TANK_COST} blocks (three jeeps, over half the workshop cap), {TANK_MAX_HP} HP, {TANK_TEAM_LIMIT}{' '}
+              live per team. It is slow (7 m/s) but rifle fire, MG fire
               and frags bounce off its armour; only shells hurt it. The driver aims the cannon ({TANK_CANNON_ROUNDS}{' '}
               rounds, and no reloading) and the gunner mans the MG ({TANK_MG_CLIPS} clips of {TANK_MG_CLIP_SIZE}).
             </p>
@@ -2177,7 +2199,7 @@ function App() {
                               : 'No mined blocks — mine natural terrain with the pickaxe (4), then press E here'}
                         </div>
                         <div className="text-xs text-gray-400 mt-1 border-t border-gray-700 pt-1">
-                          Press G to build a jeep · {JEEP_COST} blocks (max {JEEP_TEAM_LIMIT} per team) · H tank {TANK_COST} blocks (max {TANK_TEAM_LIMIT}, Dev Mode only)
+                          Press G to build a jeep · {JEEP_COST} blocks (max {JEEP_TEAM_LIMIT} per team) · H tank {TANK_COST} blocks (max {TANK_TEAM_LIMIT} per team)
                         </div>
                       </>
                     ) : (
@@ -2372,29 +2394,18 @@ function App() {
                   && (gameState.vehicleKind === 'tank' || gameState.jeepDriving || gameState.jeepRiding || gameState.jeepNearby) && (
                   <div className="max-w-full rounded-xl border border-amber-500/50 bg-gray-900/90 px-3 py-1.5 text-center text-xs text-white">
                     {gameState.vehicleKind === 'tank'
-                      ? `TANK ${Math.ceil(gameState.jeepHp)}/${TANK_MAX_HP} HP · ${gameState.vehicleRole === 'driver' ? 'CANNON' : 'MG'} · CANNON ${gameState.cannonRounds ?? 0}/${TANK_CANNON_ROUNDS} · MG ${gameState.mgClips ?? 0} clips (${gameState.mgRounds ?? 0}/${TANK_MG_CLIPS * TANK_MG_CLIP_SIZE}) · ${gameState.vehicleRole === 'driver' ? 'WASD drive · LMB cannon' : 'LMB machine gun'} · F exit`
+                      ? tankHudLine(gameState)
                       : gameState.jeepDriving
                       ? `JEEP ${Math.ceil(gameState.jeepHp)}/${JEEP_MAX_HP} HP · ${Math.round(Math.abs(gameState.jeepSpeed))} m/s · WASD drive · Space brake · F exit`
                       : gameState.jeepRiding
                       ? 'RIDING SHOTGUN · F exit'
-                      : 'Press F to board your team’s jeep (no flag carriers)'}
+                      : 'Press F to board your team’s vehicle (no flag carriers)'}
                     {/* A shell or frag that gets past the armour has to be
                         readable at a glance, not only as a change in the HP
                         number. The bar is the crew's hull health. */}
-                    {(gameState.vehicleKind === 'tank' || gameState.jeepDriving || gameState.jeepRiding) && (() => {
-                      const maxHp = gameState.vehicleKind === 'tank' ? TANK_MAX_HP : JEEP_MAX_HP;
-                      const ratio = Math.max(0, Math.min(1, gameState.jeepHp / maxHp));
-                      return (
-                        <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-gray-700"
-                          role="progressbar" aria-label="Vehicle hull" aria-valuemin={0} aria-valuemax={maxHp}
-                          aria-valuenow={Math.ceil(gameState.jeepHp)}>
-                          <div
-                            className={`h-full rounded-full transition-[width] duration-150 ${ratio > 0.5 ? 'bg-emerald-400' : ratio > 0.25 ? 'bg-amber-400' : 'bg-red-500'}`}
-                            style={{ width: `${ratio * 100}%` }}
-                          />
-                        </div>
-                      );
-                    })()}
+                    {(gameState.vehicleKind === 'tank' || gameState.jeepDriving || gameState.jeepRiding) && (
+                      <VehicleHullBar hp={gameState.jeepHp} maxHp={gameState.vehicleKind === 'tank' ? TANK_MAX_HP : JEEP_MAX_HP} />
+                    )}
                   </div>
                 )}
 
@@ -2421,6 +2432,19 @@ function App() {
                   </div>
                 )}
               </div>
+
+              {/* Below 640 px the centre prompt column is hidden, so a tank
+                  crew would otherwise lose its ammunition readout. This
+                  one-line strip keeps the seat's weapon and rounds. */}
+              {fieldSystems && gameState.vehicleKind === 'tank' && !gameState.manningEmplacement && (
+                <div className="pointer-events-none absolute bottom-24 left-1/2 z-20 w-[min(22rem,calc(100vw-2rem))] -translate-x-1/2 rounded-xl border border-amber-500/50 bg-gray-900/95 px-3 py-1.5 text-center text-xs text-white [@media(min-width:640px)]:hidden">
+                  TANK {Math.ceil(gameState.jeepHp)}/{TANK_MAX_HP} HP · {gameState.vehicleRole === 'driver'
+                    ? `CANNON ${gameState.cannonRounds ?? 0}/${TANK_CANNON_ROUNDS} · LMB fire`
+                    : `MG ${gameState.mgRounds ?? 0} rounds · ${gameState.mgClips ?? 0} clips · LMB fire`}
+                  {' · F exit'}
+                  <VehicleHullBar hp={gameState.jeepHp} maxHp={TANK_MAX_HP} />
+                </div>
+              )}
 
               {/* Bench menu: five builds, their prices, and a craft button per
                   slot. B at the bench opens it with the pointer released. */}

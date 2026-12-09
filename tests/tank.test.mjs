@@ -5,7 +5,7 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
 const {
-  VEHICLES, WEAPONS, jeepRoundDamage, vehicleDamageTaken, vehicleBuildable,
+  VEHICLES, WEAPONS, jeepRoundDamage, vehicleDamageTaken,
   TANK_COST, TANK_MAX_HP, TANK_ENTER_REACH, TANK_CANNON_ROUNDS,
   TANK_MG_CLIPS, TANK_MG_CLIP_SIZE, TANK_DIRECT_CANNON_DAMAGE, TANK_DIRECT_MORTAR_DAMAGE,
   GRENADE_BLAST_DAMAGE,
@@ -14,8 +14,9 @@ const {
 const { stepOfflineShells } = require('../dist/tests/localShells.cjs');
 const { Game } = require('../dist/tests/gameRound.cjs');
 process.env.SERVER_BOT_COUNT = '0';
-// Every server fixture in this file is the dev bot battle (`SERVER_DEV_MODE=1`),
-// which is the only place a tank may be built. The gate test unsets it.
+// The server fixtures mostly run as the dev bot battle (`SERVER_DEV_MODE=1`) so
+// the bot-side dev features stay on. The non-dev test unsets it to prove a
+// normal match builds and boards the tank too.
 process.env.SERVER_DEV_MODE = '1';
 
 const conn = frames => ({ send: data => frames.push(JSON.parse(data)), isOpen: () => true });
@@ -43,6 +44,12 @@ test('the tank spec has one fixed cannon load and three MG clips', () => {
   assert.equal(VEHICLES.tank.teamLimit, 1);
   assert.equal(VEHICLES.tank.armor, 'armored');
   assert.equal(VEHICLES.tank.cannon.rounds, 10);
+  assert.equal(VEHICLES.tank.cannon.arc, Math.PI / 2,
+    'the cannon is limited to a quarter turn in total, 45 degrees each side');
+  assert.equal(VEHICLES.tank.cannon.minPitch, -0.15, 'the barrel cannot dig into the ground');
+  assert.equal(VEHICLES.tank.cannon.maxPitch, 0.85, 'and stops below the vertical');
+  assert.ok(VEHICLES.tank.mg.arc > VEHICLES.tank.cannon.arc,
+    'the cupola MG keeps the wider arc');
   assert.equal(VEHICLES.tank.mg.clips, 3);
   assert.equal(VEHICLES.tank.mg.clipSize, 30);
   assert.equal(TANK_COST, VEHICLES.tank.cost);
@@ -389,12 +396,8 @@ test('the tank price is 120 blocks: 119 is refused, 120 buys it', () => {
   assert.equal(game.workshopStock.blue, 0, 'and charges the full price');
 });
 
-test('the tank is only buildable and boardable in the dev bot battle', () => {
-  assert.equal(vehicleBuildable('jeep', false), true, 'the jeep is part of every mode');
-  assert.equal(vehicleBuildable('jeep', true), true);
-  assert.equal(vehicleBuildable('tank', false), false, 'a normal match may not have one');
-  assert.equal(vehicleBuildable('tank', true), true, 'the dev bot battle may');
-
+test('a normal server builds and boards the tank at the workshop', () => {
+  // No dev-bot mode here: this is an ordinary match, and H must still work.
   delete process.env.SERVER_DEV_MODE;
   try {
     const game = new ServerGame();
@@ -406,15 +409,33 @@ test('the tank is only buildable and boardable in the dev bot battle', () => {
     game.workshopStock.blue = TANK_COST;
     player.position = { ...workshop(game) };
     game.handleMessage(id, { type: 'buildVehicle', kind: 'tank' });
-    assert.equal([...game.jeeps.values()].filter((vehicle) => vehicle.kind === 'tank').length, 0,
-      'a normal server refuses the tank');
-    assert.equal(game.workshopStock.blue, TANK_COST, 'and charges nothing for it');
-    assert.ok(frames.some((frame) => frame.type === 'jeepMessage' && /dev bot battle/i.test(frame.message)));
+    const tank = [...game.jeeps.values()].find((vehicle) => vehicle.kind === 'tank');
+    assert.ok(tank, 'a normal server issues the tank');
+    assert.equal(game.workshopStock.blue, 0, 'and charges the full 120 blocks');
+    assert.equal(tank.hp, TANK_MAX_HP);
+    assert.equal(tank.cannonRounds, 10);
 
-    game.workshopStock.blue = JEEP_COST;
+    // The one-per-team limit still applies in a normal match.
+    game.workshopStock.blue = TANK_COST;
+    player.position = { ...workshop(game) };
+    game.handleMessage(id, { type: 'buildVehicle', kind: 'tank' });
+    assert.equal([...game.jeeps.values()].filter((vehicle) => vehicle.kind === 'tank').length, 1);
+    assert.equal(game.workshopStock.blue, TANK_COST, 'a refused tank costs nothing');
+
+    // And a normal player can take the driver's seat.
+    player.position = { ...tank.position, x: tank.position.x - 4 };
+    game.handleMessage(id, { type: 'enterJeep', vehicleId: tank.id });
+    assert.equal(tank.driverId, id, 'a normal match boards the tank');
+
+    // The jeep path is untouched. Move the tank off the pad so it does not
+    // block the jeep's spawn, as the clearance rule intends.
+    game.handleMessage(id, { type: 'exitJeep' });
+    tank.position = { x: workshop(game).x - 20, y: workshop(game).y, z: workshop(game).z };
+    game.workshopStock.blue = 200;
+    player.position = { ...workshop(game) };
     game.handleMessage(id, { type: 'buildVehicle', kind: 'jeep' });
     assert.equal([...game.jeeps.values()].filter((vehicle) => vehicle.kind === 'jeep').length, 1,
-      'the jeep is untouched by the gate');
+      'the jeep still builds normally');
   } finally {
     process.env.SERVER_DEV_MODE = '1';
   }
@@ -440,7 +461,7 @@ function localTankHarness({ devMode = true, stock = TANK_COST } = {}) {
     turretYaw: 0, turretPitch: 0, mgYaw: 0, mgPitch: 0,
   };
   Object.assign(game, {
-    devMode, gameMode: devMode ? 'dev' : 'bot', roundPhase: 'live',
+    devMode, gameMode: devMode ? 'dev' : 'bot', roundPhase: 'live', playerTeam: 'blue',
     bots: [bot('bot2', 1, 1), bot('bot3', 3, 1)],
     localJeeps: [], localEmplacements: [], localShells: [], localShellSeq: 0,
     workshops: {
@@ -660,14 +681,23 @@ test('a jeep errand cannot spend the tank reserve', () => {
   assert.equal(game.botJeepMissions.has(bot.name), false, 'the stale errand stands down');
 });
 
-test('only Dev Mode fields a tank: other offline modes never send one', () => {
+test('a normal offline match builds a tank with H; only the bot errand stays in Dev Mode', () => {
   const game = localTankHarness({ devMode: false });
   game.assignBotTankMissions();
-  assert.equal(game.botJeepMissions.size, 0, 'no tank errand');
+  assert.equal(game.botJeepMissions.size, 0, 'no bot tank errand outside Dev Mode');
   assert.equal(game.botTankGunners.size, 0);
+
+  game.workshops.blue.stock = TANK_COST;
   game.buildLocalVehicle('tank');
-  assert.equal(game.localJeeps.length, 0, 'and the H key refuses');
-  assert.ok(game.messages.some((message) => /dev bot battle/i.test(message)));
+  assert.equal(game.localJeeps.length, 1, 'the H key builds a tank in a normal match');
+  assert.equal(game.workshops.blue.stock, 0, 'and charges 120 blocks');
+  assert.equal(game.messages.some((message) => /dev bot battle/i.test(message)), false,
+    'no dev-only refusal is shown');
+
+  game.workshops.blue.stock = TANK_COST;
+  game.buildLocalVehicle('tank');
+  assert.equal(game.localJeeps.length, 1, 'one live tank per team');
+  assert.match(game.messages.at(-1), /tank limit/i);
 });
 
 test('the tank driver fires the cannon and the gunner fires the MG at an enemy ahead', () => {
@@ -856,7 +886,8 @@ test('a hull hit past the armour shows sparks and a hull health bar', () => {
 
   const app = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
   assert.match(app, /aria-label="Vehicle hull"/, 'the crew HUD has a hull bar');
-  assert.match(app, /gameState\.jeepHp \/ maxHp/, 'filled from the vehicle HP');
+  assert.match(app, /function VehicleHullBar\(\{ hp, maxHp \}[\s\S]{0,200}hp \/ maxHp/, 'filled from the vehicle HP');
+  assert.match(app, /hp=\{gameState\.jeepHp\}/, 'the bar reads the vehicle snapshot');
   assert.match(app, /TANK_MAX_HP : JEEP_MAX_HP/, 'with the right maximum for the vehicle');
 });
 

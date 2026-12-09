@@ -29,7 +29,9 @@ const MAX_DEBRIS = 240;
 const GRAVITY = -22;
 const REST_SECONDS = 2;
 const FADE_SECONDS = 0.45;
-const VIEW_DISTANCE = 90;
+/** Debris is one instanced draw call at a fixed pool size, so showing a blast
+ *  from across the field costs instances, not calls. Fog starts at 120 m. */
+const VIEW_DISTANCE = 140;
 /** Three bounces before a chip settles, so the throw reads as energy. */
 const BOUNCES = 3;
 const BOUNCE_RESTITUTION = 0.5;

@@ -429,13 +429,12 @@ export type VehicleKind = 'jeep' | 'tank';
  *  mortar and cannon shells hurt it. */
 export type VehicleDamageSource = 'smallArms' | 'grenade' | 'mortar' | 'cannon';
 
-/** The tank's fixed cannon: a handful of direct-fire rounds, never resupplied. */
+/** The tank's fixed cannon: a handful of direct-fire rounds, never resupplied.
+ *  Its blast damage and radius are the shared cannon shell constants, so they
+ *  are not repeated here. */
 export interface VehicleCannonSpec {
   rounds: number;
   fireInterval: number;
-  /** Blast damage to infantry, builds and light vehicles. */
-  damage: number;
-  blastRadius: number;
   /** Total traverse arc centred on the hull, in radians. */
   arc: number;
   minPitch: number;
@@ -503,9 +502,8 @@ export const VEHICLES: Record<VehicleKind, VehicleSpec> = {
   },
   // A two-seat armoured vehicle. It is slower and much tougher than a jeep:
   // ten cannon rounds and three MG clips are its whole ammunition load, and
-  // only small arms cannot open the hull — frags, mortar and cannon can. It is
-  // a dev-battle experiment (see
-  // vehicleBuildable), so its 120-block price never touches a normal match.
+  // small arms cannot open the hull — frags, mortar and cannon can. It is
+  // bought from the same workshop pad as a jeep, for a much higher price.
   tank: {
     kind: 'tank', cost: 120, maxHp: 900, teamLimit: 1,
     halfWidth: 2, halfLength: 3, height: 2.2, enterReach: 5,
@@ -515,11 +513,12 @@ export const VEHICLES: Record<VehicleKind, VehicleSpec> = {
     maxClimb: 1,
     armor: 'armored',
     cannon: {
-      // Wider than the old forward arc and with a higher elevation ceiling: the
-      // cannon covers most of the circle and can still lob over a ridge, while
-      // the cupola MG keeps the wider arc it is supposed to have.
-      rounds: 10, fireInterval: 3, damage: 105, blastRadius: 5.5,
-      arc: Math.PI, minPitch: -0.15, maxPitch: 0.85,
+      // A forward-firing gun: it traverses a quarter turn either side of the
+      // hull, so it cannot shoot through its own hull or cover the rear. The
+      // cupola MG keeps the wider arc. Pitch limits are explicit so the barrel
+      // neither digs into the ground nor points at the sky.
+      rounds: 10, fireInterval: 3,
+      arc: Math.PI / 2, minPitch: -0.15, maxPitch: 0.85,
     },
     mg: {
       clips: 3, clipSize: 30, fireInterval: 0.1, damage: 30, maxRange: 110,
@@ -532,14 +531,6 @@ export function vehicleSpec(kind: VehicleKind): VehicleSpec {
   return VEHICLES[kind];
 }
 
-/** What a mode may build and board. The jeep is part of the game everywhere;
- *  the tank is an experiment that lives only in the dev bot battle — offline
- *  Dev Mode and the dev server (`SERVER_DEV_MODE=1`) — so a normal online or
- *  bot match never sees one. Both hosts and the client's H key ask here. */
-export function vehicleBuildable(kind: VehicleKind, devBattle: boolean): boolean {
-  return kind === 'jeep' || (kind === 'tank' && devBattle);
-}
-
 /** The one place armour decides what a hit is worth. Both hosts call this, so
  *  an online tank and an offline one cannot disagree about what hurts them. */
 export function vehicleDamageTaken(kind: VehicleKind, source: VehicleDamageSource, raw: number): number {
@@ -548,10 +539,32 @@ export function vehicleDamageTaken(kind: VehicleKind, source: VehicleDamageSourc
   return armoured && (source === 'smallArms' || source === 'grenade') ? 0 : raw;
 }
 
+/** Clamp a crew member's look to the seat's traverse arc and pitch stops. The
+ *  server, the offline round and the seated camera all call this, so the
+ *  crosshair is always the barrel. */
+export function clampVehicleAim(
+  weapon: { arc: number; minPitch: number; maxPitch: number },
+  hullYaw: number, viewYaw: number, viewPitch: number,
+): { yaw: number; pitch: number } {
+  const half = weapon.arc / 2;
+  const offset = Math.atan2(Math.sin(viewYaw - hullYaw), Math.cos(viewYaw - hullYaw));
+  return {
+    yaw: hullYaw + Math.max(-half, Math.min(half, offset)),
+    pitch: Math.max(weapon.minPitch, Math.min(weapon.maxPitch, viewPitch)),
+  };
+}
+
 /** Direct hits from the two artillery types. A light vehicle is still wrecked
  *  in one round; these numbers are what an armoured hull takes instead. */
 export const TANK_DIRECT_CANNON_DAMAGE = 300;
 export const TANK_DIRECT_MORTAR_DAMAGE = 90;
+
+/** What a shell that burst on the hull does: an armoured vehicle takes the
+ *  fixed direct number, a light one is wrecked. Null means "wreck it". */
+export function vehicleDirectHitDamage(kind: VehicleKind, mortar: boolean): number | null {
+  if (VEHICLES[kind].armor !== 'armored') return null;
+  return mortar ? TANK_DIRECT_MORTAR_DAMAGE : TANK_DIRECT_CANNON_DAMAGE;
+}
 
 export type EmplacementKind = 'mgNest' | 'cannon' | 'mortar' | 'supplyCrate' | 'spottingPost' | 'ammoCache';
 

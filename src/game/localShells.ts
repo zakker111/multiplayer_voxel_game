@@ -7,7 +7,7 @@
 import {
   CANNON_BLAST_DAMAGE, CANNON_BLAST_RADIUS, EMPLACEMENT_SHELL_GRAVITY,
   MORTAR_BLAST_DAMAGE, MORTAR_BLAST_RADIUS,
-  TANK_DIRECT_CANNON_DAMAGE, TANK_DIRECT_MORTAR_DAMAGE, vehicleSpec, type Position, type VehicleKind,
+  vehicleDirectHitDamage, vehicleSpec, type Position, type VehicleKind,
 } from '../shared/types';
 import { SHELL_IMPACT_SAMPLE, blastBuildHits, blastDistance, blastFalloff, shellHitsObstacle, shellStopsAt, type ShellObstacle } from '../shared/ballistics';
 
@@ -164,14 +164,7 @@ function applyOfflineBlast<T extends OfflineShell, B extends OfflineBotTarget, J
       kind: 'footprint', team: jeep.team, position: jeep.position, footprint: vehicleSpec(jeep.kind),
     });
     if (direct) {
-      const spec = vehicleSpec(jeep.kind);
-      handlers.damageJeep(
-        shell,
-        jeep,
-        spec.armor === 'armored'
-          ? (isMortar ? TANK_DIRECT_MORTAR_DAMAGE : TANK_DIRECT_CANNON_DAMAGE)
-          : jeep.hp,
-      );
+      handlers.damageJeep(shell, jeep, vehicleDirectHitDamage(jeep.kind, isMortar) ?? jeep.hp);
       continue;
     }
     const distance = blastDistance(impact, { x: jeep.position.x, y: jeep.position.y + 1, z: jeep.position.z }, shell.velocity);
