@@ -185,22 +185,22 @@ test('an unaffordable craft is refused and costs nothing', () => {
 
 test('the bench refuses a build the team is already at its limit for', () => {
   // The limit used to bite only at placement, so the bench happily charged for
-  // a cannon the team could never put down. Refuse before the charge instead.
+  // a build the team could never put down. Refuse before the charge instead.
   const { game, id, frames } = setup();
   const [spot] = findSpots(game, 1);
   assert.ok(spot, 'the generated terrain has a flat spot to build on');
   game.workshopStock.blue = 400;
 
-  craft(game, id, 'cannon', 0);
-  place(game, id, 'cannon', spot, 0, 0);
+  craft(game, id, 'spottingPost', 0);
+  place(game, id, 'spottingPost', spot, 0, 0);
   assert.equal(
-    [...game.emplacements.values()].filter((e) => e.kind === 'cannon' && e.team === 'blue' && !e.wreck).length,
+    [...game.emplacements.values()].filter((e) => e.kind === 'spottingPost' && e.team === 'blue' && !e.wreck).length,
     1,
-    'one cannon stands, which is the whole team limit',
+    'one spotting post stands, which is the whole team limit',
   );
   const stock = game.workshopStock.blue;
 
-  craft(game, id, 'cannon', 1);
+  craft(game, id, 'spottingPost', 1);
   assert.ok(
     frames.some((f) => f.type === 'emplacementMessage' && /Team already has 1\/1/.test(f.message)),
     `refused with: ${frames.filter((f) => f.type === 'emplacementMessage').map((f) => f.message).join(', ')}`,
@@ -299,21 +299,21 @@ test('blueprints in your slots count toward the per-team limit', () => {
   // One per team: the first blueprint fills the allowance on its own, so a
   // second one would sit in a slot forever. The bench must not sell it.
   const { game, id, frames } = setup();
-  const spec = emplacementSpec('cannon');
+  const spec = emplacementSpec('spottingPost');
   game.workshopStock.blue = 500;
 
-  craft(game, id, 'cannon', 0);
-  assert.deepEqual(game.craftedBlueprints.get(id), ['cannon', null, null], 'the first blueprint is bought');
+  craft(game, id, 'spottingPost', 0);
+  assert.deepEqual(game.craftedBlueprints.get(id), ['spottingPost', null, null], 'the first blueprint is bought');
   const stock = game.workshopStock.blue;
 
-  craft(game, id, 'cannon', 1);
+  craft(game, id, 'spottingPost', 1);
   assert.ok(
     frames.some((f) => f.type === 'emplacementMessage' && /already in slot 5/.test(f.message)),
     `expected a spare refusal, got: ${frames.filter((f) => f.type === 'emplacementMessage').map((f) => f.message).join(', ')}`,
   );
   assert.equal(game.workshopStock.blue, stock, 'the refused spare costs nothing');
-  assert.deepEqual(game.craftedBlueprints.get(id), ['cannon', null, null], 'and fills no slot');
-  assert.equal(spec.teamLimit, 1, 'this test relies on the cannon being one per team');
+  assert.deepEqual(game.craftedBlueprints.get(id), ['spottingPost', null, null], 'and fills no slot');
+  assert.equal(spec.teamLimit, 1, 'this test relies on the post being one per team');
 });
 
 test('the per-team limit stops the build after its allowance', () => {
@@ -399,21 +399,21 @@ test('a teammate holding a blueprint fills the team limit for everyone', () => {
   game.players.get(mateId).position = { x: workshop.x - 3, y: workshop.y, z: workshop.z + 5 };
   game.workshopStock.blue = 600;
 
-  craft(game, id, 'cannon', 0);   // the cannon is one per team
+  craft(game, id, 'spottingPost', 0);   // the post is one per team
   const stock = game.workshopStock.blue;
-  craft(game, mateId, 'cannon', 0);
+  craft(game, mateId, 'spottingPost', 0);
 
   assert.ok(
-    mateFrames.some((f) => f.type === 'emplacementMessage' && /teammate is holding 1 Cannon/.test(f.message)),
+    mateFrames.some((f) => f.type === 'emplacementMessage' && /teammate is holding 1 Spotting post/.test(f.message)),
     `expected a teammate refusal, got: ${mateFrames.filter((f) => f.type === 'emplacementMessage').map((f) => f.message).join(', ')}`,
   );
   assert.equal(game.workshopStock.blue, stock, 'the refusal costs the team nothing');
   const update = mateFrames.filter((f) => f.type === 'blueprintsUpdated').at(-1);
-  assert.equal(update?.teamBlueprints?.cannon, 1, 'the tally reaches teammates, who need it for their bench');
+  assert.equal(update?.teamBlueprints?.spottingPost, 1, 'the tally reaches teammates, who need it for their bench');
 
   // Once the spare goes down the refusal names the placed build instead.
-  place(game, id, 'cannon', findSpots(game, 1)[0], 0, 0);
-  craft(game, mateId, 'cannon', 0);
+  place(game, id, 'spottingPost', findSpots(game, 1)[0], 0, 0);
+  craft(game, mateId, 'spottingPost', 0);
   assert.ok(
     mateFrames.some((f) => f.type === 'emplacementMessage' && /Team already has 1\/1/.test(f.message)),
     'the placed build is named once nothing is in a slot',

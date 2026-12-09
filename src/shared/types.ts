@@ -227,7 +227,7 @@ export interface JeepSnapshot {
 export type BlueprintCounts = Partial<Record<EmplacementKind, number>>;
 
 export type ServerMessage =
-  | { type: 'init'; playerId: string; mapSize?: number; sessionToken?: string; state: PlayerState; players: Array<{ id: string; state: PlayerState }>; scores: { red: number; blue: number }; captures: { red: number; blue: number }; stats?: Record<string, PlayerStats>; inventory?: number; depositable?: number; workshops?: Workshops;   jeeps?: JeepSnapshot[]; emplacements?: EmplacementSnapshot[]; voxelChanges?: VoxelChange[]; flags?: { blue: FlagSnapshot; red: FlagSnapshot }; round?: RoundSnapshot; blueprints?: BlueprintSlots; teamBlueprints?: BlueprintCounts; workshopIncomePerSecond?: number; /** Seconds a dead player waits before respawning (the server's RESPAWN_SECONDS). */ respawnSeconds?: number; /** The server runs the beta ruleset (cap 4, ammo cache): the client mirrors it. */ betaRules?: boolean; /** False when this server keeps the spectator camera for admins only. */ canSpectate?: boolean; /** True when out-of-range culling uses `playerHidden`; older servers omit it and cull with `playerLeft`. */ playerHidden?: true }
+  | { type: 'init'; playerId: string; mapSize?: number; sessionToken?: string; state: PlayerState; players: Array<{ id: string; state: PlayerState }>; scores: { red: number; blue: number }; captures: { red: number; blue: number }; stats?: Record<string, PlayerStats>; inventory?: number; depositable?: number; workshops?: Workshops;   jeeps?: JeepSnapshot[]; emplacements?: EmplacementSnapshot[]; voxelChanges?: VoxelChange[]; flags?: { blue: FlagSnapshot; red: FlagSnapshot }; round?: RoundSnapshot; blueprints?: BlueprintSlots; teamBlueprints?: BlueprintCounts; workshopIncomePerSecond?: number; /** Seconds a dead player waits before respawning (the server's RESPAWN_SECONDS). */ respawnSeconds?: number; /** The server runs the beta ruleset (cap 4, cannon 3, ammo cache): the client mirrors it. */ betaRules?: boolean; /** False when this server keeps the spectator camera for admins only. */ canSpectate?: boolean; /** True when out-of-range culling uses `playerHidden`; older servers omit it and cull with `playerLeft`. */ playerHidden?: true }
   | { type: 'roundUpdate'; round: RoundSnapshot }
   | { type: 'roundEnded'; round: number; winner: RoundWinner; captures: { red: number; blue: number }; touches?: { red: number; blue: number }; returns?: { red: number; blue: number }; wins: { red: number; blue: number } }
   | { type: 'gameState'; state: GameState }
@@ -584,10 +584,11 @@ export const EMPLACEMENTS: Record<EmplacementKind, EmplacementSpec> = {
   // the same ground the cannon does without out-ranging the mortar; the wide
   // cone still makes it a sustained hose, not a sniper.
   mgNest: { kind: 'mgNest', cost: 70, maxHp: 300, teamLimit: 2, halfWidth: 1.1, halfLength: 1.1, height: 1.6, arc: Math.PI, fireInterval: 0.09, ammo: 200, minRange: 0, maxRange: 130 },
-  cannon: { kind: 'cannon', cost: 90, maxHp: 350, teamLimit: 1, halfWidth: 1.2, halfLength: 1.6, height: 1.5, arc: Math.PI / 3, fireInterval: 2.5, ammo: 10, minRange: 8, maxRange: 120 },
+  // The ramp: a team may field three cannons and four mortars (was one each).
+  cannon: { kind: 'cannon', cost: 90, maxHp: 350, teamLimit: 3, halfWidth: 1.2, halfLength: 1.6, height: 1.5, arc: Math.PI / 3, fireInterval: 2.5, ammo: 10, minRange: 8, maxRange: 120 },
   // The mortar out-ranges the cannon on purpose: it is the lobbed area-fire
   // piece, so its band reaches further while the cannon stays a direct shot.
-  mortar: { kind: 'mortar', cost: 80, maxHp: 250, teamLimit: 1, halfWidth: 0.9, halfLength: 0.9, height: 1.2, arc: Math.PI, fireInterval: 3, ammo: 6, minRange: 25, maxRange: 140 },
+  mortar: { kind: 'mortar', cost: 80, maxHp: 250, teamLimit: 4, halfWidth: 0.9, halfLength: 0.9, height: 1.2, arc: Math.PI, fireInterval: 3, ammo: 6, minRange: 25, maxRange: 140 },
   supplyCrate: { kind: 'supplyCrate', cost: 20, maxHp: 150, teamLimit: 3, halfWidth: 0.9, halfLength: 0.9, height: 1.1, arc: 0, fireInterval: 0, ammo: 0, minRange: 0, maxRange: 0 },
   spottingPost: { kind: 'spottingPost', cost: 40, maxHp: 200, teamLimit: 1, halfWidth: 0.9, halfLength: 0.9, height: 4, arc: 0, fireInterval: 0, ammo: 0, minRange: 0, maxRange: 0 },
   // Beta only, gated at the bench and in the server's spot rules: a crate that
@@ -638,14 +639,18 @@ export const EMPLACEMENT_ROUND_VALUE: Partial<Record<EmplacementKind, number>> =
 };
 
 /**
- * Beta rule: every structure caps at four per team instead of its own limit.
- * Client and server both read this through emplacementTeamLimit(), so a beta
- * match enforces one number on both sides.
+ * Beta rule: every structure caps at four per team instead of its own limit,
+ * except the cannon, which keeps its own three — the ramp gives the mortar the
+ * fourth slot, not the direct-fire gun. Client and server both read this
+ * through emplacementTeamLimit(), so a beta match enforces the same number on
+ * both sides.
  */
 export const BETA_STRUCTURE_LIMIT = 4;
 
 export function emplacementTeamLimit(kind: EmplacementKind, beta: boolean): number {
-  return beta ? BETA_STRUCTURE_LIMIT : EMPLACEMENTS[kind].teamLimit;
+  const own = EMPLACEMENTS[kind].teamLimit;
+  if (!beta || kind === 'cannon') return own;
+  return Math.max(BETA_STRUCTURE_LIMIT, own);
 }
 
 /**

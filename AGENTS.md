@@ -123,7 +123,7 @@ automated harnesses start them.
    - The beta feature set is the standard game now: bot matches and online play both run workshops, blueprints, emplacements, jeeps and shells. Beta remains an entry point for testing the next unreleased change; `Game.fieldSystems` (mode, not a beta flag) decides whether the workshop/vehicle systems run.
    - `Game.betaDev` (the start mode, kept beside the folded `gameMode`) marks unreleased behaviour. Today that is the jeep passenger (the second seat gets a cockpit camera with the ridden hull hidden from its own view, and the weapon keys stay live while riding) plus the beta rules below. A bot driver picking up a nearby teammate is server behaviour and applies in every mode.
    - **Beta rules** (`Game.betaDev` on the client, `SERVER_BETA=1` / `"beta": true` on the server; both default off):
-     - `emplacementTeamLimit(kind, beta)` in `src/shared/types.ts` caps **every** structure at `BETA_STRUCTURE_LIMIT` (4) per team; standard play keeps each spec's `teamLimit`.
+     - `emplacementTeamLimit(kind, beta)` in `src/shared/types.ts` lifts **every** structure to `BETA_STRUCTURE_LIMIT` (4) per team, except the cannon, which keeps its own 3; standard play keeps each spec's `teamLimit` (MG nest 2, cannon 3, mortar 4, supply crate 3, spotting post 1, ammo cache 2).
      - The bench offers an `ammoCache` build (100 blocks, beta-only at craft and in the server's spot rules). Placing it refills every friendly mgNest/cannon/mortar within `AMMO_CACHE_RADIUS` (12 m) to `emplacementAmmoCap`.
      - Bots field more structures (the cap of 4 lets the AI place up to four of each kind; offline bot nests space at 30 m instead of 60) and spawn with 50 blocks (`ServerBot.spawnBlocks()`, via `SERVER_BETA`).
 

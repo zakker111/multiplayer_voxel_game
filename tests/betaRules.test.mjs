@@ -1,6 +1,6 @@
 // Beta development rules (`SERVER_BETA=1`): every structure caps at four per
-// team, an ammo-cache blueprint refills the team's guns when placed, and the
-// cache does not exist outside beta. The client mirrors the same table through
+// team (the cannon at its own three), an ammo-cache blueprint refills the team's
+// guns when placed, and the cache does not exist outside beta. The client mirrors the same table through
 // emplacementTeamLimit(), so these assertions pin the shared numbers too.
 
 import { test } from 'node:test';
@@ -55,12 +55,14 @@ test('beta bots spawn with fifty blocks and a refill restores that budget', () =
   assert.equal(refilled.remainingBlocks, 50, 'the refill restores the beta budget');
 });
 
-test('beta caps every structure at four per team', () => {
+test('beta caps every structure at four per team but the cannon at three', () => {
   for (const kind of KINDS) {
-    assert.equal(emplacementTeamLimit(kind, true), BETA_STRUCTURE_LIMIT, `${kind} caps at ${BETA_STRUCTURE_LIMIT}`);
+    const cap = kind === 'cannon' ? EMPLACEMENTS.cannon.teamLimit : BETA_STRUCTURE_LIMIT;
+    assert.equal(emplacementTeamLimit(kind, true), cap, `${kind} caps at ${cap} in beta`);
     assert.equal(emplacementTeamLimit(kind, false), EMPLACEMENTS[kind].teamLimit, `${kind} keeps its own limit outside beta`);
   }
   assert.equal(BETA_STRUCTURE_LIMIT, 4);
+  assert.equal(emplacementTeamLimit('cannon', true), 3, 'the beta rule does not lift the cannon past three');
 });
 
 test('the ammo cache is beta-only at the bench', () => {
@@ -105,14 +107,14 @@ test('beta lets a team field more than the standard limit of a structure', () =>
   process.env.SERVER_BETA = '1';
   const { game } = setup();
   game.workshopStock.blue = 2000;
-  const cannonSpec = emplacementSpec('cannon');
+  const nestSpec = emplacementSpec('mgNest');
 
-  // Standard play allows one cannon per team; beta allows four.
+  // Standard play allows two nests per team; beta allows four.
   for (let i = 0; i < 3; i++) {
-    game.createEmplacement('blue', cannonSpec, { x: i * 6, y: 10, z: 20 }, 0);
+    game.createEmplacement('blue', nestSpec, { x: i * 6, y: 10, z: 20 }, 0);
   }
 
   const options = game.botEmplacementOptions('blue');
-  assert.ok(options.some((option) => option.kind === 'cannon'), 'bots may still build a cannon under the beta cap');
+  assert.ok(options.some((option) => option.kind === 'mgNest'), 'bots may still build a nest under the beta cap');
   assert.ok(!options.some((option) => option.kind === 'ammoCache'), 'bots leave the support cache to humans');
 });

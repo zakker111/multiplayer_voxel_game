@@ -96,8 +96,8 @@ These are starting choices for playtesting, not final balance numbers.
 **Emplacements**
 
 - [x] **MG nest / sentry** — sandbagged heavy MG. 70 blocks, 300 HP, 2 per team, 180° arc, 200 rounds, manned with `F`. Uses the existing hitscan; the server picks targets. Bots build, man and fire it in Beta rounds too.
-- [x] **Cannon** — direct-fire anti-vehicle gun. 90 blocks, 350 HP, 1 per team, narrow arc, 10 shells, slow reload, small splash. Needs the projectile work below.
-- [x] **Mortar** — indirect fire. 80 blocks, 250 HP, 1 per team, 25–120 m range, 6 shells, arcing shell with a visible impact warning and a reload the enemy can hear.
+- [x] **Cannon** — direct-fire anti-vehicle gun. 90 blocks, 350 HP, 3 per team, narrow arc, 10 shells, slow reload, small splash. Needs the projectile work below.
+- [x] **Mortar** — indirect fire. 80 blocks, 250 HP, 4 per team, 25–120 m range, 6 shells, arcing shell with a visible impact warning and a reload the enemy can hear.
 - [x] **Supply crate** — 20 blocks, 150 HP, 3 per team, forward stockpile teammates can deposit into and draw from, so a squad does not shuttle to base every trip. Offline Dev Mode engineers build it too, at the same cost and team cap.
 - [x] **Spotting post** — 40 blocks, 200 HP, 1 per team, a tower whose radius marks enemies on the owning team's HUD. Counts as a structure, not a seat.
 

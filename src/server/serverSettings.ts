@@ -296,7 +296,7 @@ export function describeSettings(settings: ServerSettings): string[] {
     `round         ${settings.roundMinutes} minutes`,
     `respawn       ${settings.respawnSeconds}s after death · ${settings.respawnBlocks === null ? 'same blocks as spawn' : `${settings.respawnBlocks} blocks`}`,
     `private       ${settings.private ? 'yes (password required)' : 'no'}`,
-    `beta rules    ${settings.beta ? 'on (cap 4, ammo cache, 50-block bots)' : 'off'}`,
+    `beta rules    ${settings.beta ? 'on (cap 4, cannon 3, ammo cache, 50-block bots)' : 'off'}`,
     `log file      ${settings.logFile ?? 'terminal only'}`,
   ];
 }
