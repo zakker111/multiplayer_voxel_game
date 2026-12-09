@@ -38,7 +38,7 @@ function tankFixture() {
 
 test('the tank spec has one fixed cannon load and three MG clips', () => {
   assert.equal(VEHICLES.tank.kind, 'tank');
-  assert.equal(VEHICLES.tank.cost, 200, 'the tank costs the whole 200-block shop cap');
+  assert.equal(VEHICLES.tank.cost, 120, 'the tank costs 120 blocks');
   assert.equal(VEHICLES.tank.maxHp, 900);
   assert.equal(VEHICLES.tank.teamLimit, 1);
   assert.equal(VEHICLES.tank.armor, 'armored');
@@ -363,9 +363,9 @@ test('the tank gunner looks where the seat aims: the crosshair is the barrel', (
   assert.match(src, /camera\.rotation\.set\(aim\.pitch, aim\.yaw/, 'the view uses the clamped seat aim');
 });
 
-test('the tank price is the whole 200-block cap: 199 is refused, 200 buys it', () => {
-  assert.equal(TANK_COST, 200, 'the price is 200 blocks');
-  assert.equal(WORKSHOP_CAPACITY, TANK_COST, 'and that is the entire workshop cap');
+test('the tank price is 120 blocks: 119 is refused, 120 buys it', () => {
+  assert.equal(TANK_COST, 120, 'the price is 120 blocks');
+  assert.ok(TANK_COST < WORKSHOP_CAPACITY, 'and it still leaves room in the workshop cap');
 
   const game = new ServerGame();
   const frames = [];
@@ -378,14 +378,14 @@ test('the tank price is the whole 200-block cap: 199 is refused, 200 buys it', (
 
   game.workshopStock.blue = TANK_COST - 1;
   game.handleMessage(id, { type: 'buildVehicle', kind: 'tank' });
-  assert.equal(tanks().length, 0, '199 blocks cannot buy the tank');
+  assert.equal(tanks().length, 0, '119 blocks cannot buy the tank');
   assert.equal(game.workshopStock.blue, TANK_COST - 1, 'a shop one block short is charged nothing');
   assert.ok(frames.some((frame) => frame.type === 'jeepMessage' && /Not enough workshop blocks/.test(frame.message)),
     'the refusal names the price');
 
   game.workshopStock.blue = TANK_COST;
   game.handleMessage(id, { type: 'buildVehicle', kind: 'tank' });
-  assert.equal(tanks().length, 1, '200 blocks buys it');
+  assert.equal(tanks().length, 1, '120 blocks buys it');
   assert.equal(game.workshopStock.blue, 0, 'and charges the full price');
 });
 
@@ -528,7 +528,7 @@ test('a gunner whose tank was towed crews the replacement', () => {
 test('a tank errand walking to the pad keeps the shop from spending its price', () => {
   // The save's turn read as unusable once the errand existed (tankWanted is
   // false while one is on its way), so the rotation resumed and bought a cannon
-  // and a mortar out of the 200 before the driver reached the pad.
+  // and a mortar out of the reserve before the driver reached the pad.
   const game = localTankHarness();
   game.localTime = 320;
   game.assignBotTankMissions();
@@ -586,7 +586,7 @@ test('a wrecked tank puts its crew out: no invisible bodies in the hull', () => 
 });
 
 test('a squad saving for its tank still gets its first jeep', () => {
-  // The reserve holds the shop's turn from 1:40 until 200 blocks, which used to
+  // The reserve holds the shop's turn from 1:40 until 120 blocks, which used to
   // starve the whole rotation: the jeep turn never came again, so a match could
   // run with no jeeps at all. A team with no jeep gets that turn through.
   const game = localTankHarness({ stock: 45 });
@@ -617,7 +617,7 @@ test('the tank errand waits for the opening minutes and the shop saving the pric
   assert.equal(early.botJeepMissions.size, 0, 'no tank at the whistle');
   assert.equal(early.localSpendTurn.blue, 'mgNest', 'the nest turn is untouched');
 
-  // In the window but short of 200: the shop's turn is held on the tank so the
+  // In the window but short of 120: the shop's turn is held on the tank so the
   // miners' blocks are not spent out from under it.
   // Below the jeep's own 40, so there is nothing to hand the jeep turn over for.
   const saving = localTankHarness({ stock: 30 });

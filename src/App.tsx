@@ -222,7 +222,8 @@ function HelpPanel({ onClose }: { onClose: () => void }) {
             </p>
             <p className={`mt-1 ${body}`}>
               🛡️ <b className="text-gray-100">Tank</b> — <b className="text-gray-100">H</b> at your workshop,{' '}
-              {TANK_COST} blocks (the whole workshop cap), {TANK_MAX_HP} HP, {TANK_TEAM_LIMIT} live per team, and{' '}
+              {TANK_COST} blocks (three jeeps, over half the workshop cap), {TANK_MAX_HP} HP, {TANK_TEAM_LIMIT}
+              live per team, and{' '}
               <b className="text-gray-100"> only in the dev bot battle</b>. It is slow (7 m/s) but rifle fire, MG fire
               and frags bounce off its armour; only shells hurt it. The driver aims the cannon ({TANK_CANNON_ROUNDS}{' '}
               rounds, and no reloading) and the gunner mans the MG ({TANK_MG_CLIPS} clips of {TANK_MG_CLIP_SIZE}).

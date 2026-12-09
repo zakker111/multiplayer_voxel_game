@@ -252,13 +252,13 @@ type LocalPurchase = EmplacementKind | 'jeep' | 'tank';
  *  a crate can spend it; the guns and the spotting post follow, so the squad
  *  fields the catalogue the way the server's bots do. */
 const LOCAL_SPEND_ORDER: LocalPurchase[] = ['mgNest', 'cannon', 'mortar', 'spottingPost', 'jeep', 'supplyCrate'];
-/** Dev Mode's order opens on the tank: it costs 200, the whole shop cap, so the
- *  turn has to hold the stock while the squad saves instead of letting a nest
- *  spend it first. The turn times out like any other, so a squad that cannot
- *  fund one falls back to the normal catalogue. */
+/** Dev Mode's order opens on the tank: it costs 120, over half the shop cap, so
+ *  the turn has to hold the stock while the squad saves instead of letting a
+ *  nest spend it first. The turn times out like any other, so a squad that
+ *  cannot fund one falls back to the normal catalogue. */
 /** Dev Mode's squads only start saving for a tank after the opening minutes.
  *  Early on the shop's 80 blocks belong to the nest and the first jeep, and a
- *  200-block tank at the whistle would starve the line and be waiting at the
+ *  120-block tank at the whistle would starve the line and be waiting at the
  *  pad before anyone has a position. Late enough to let the opening play out,
  *  early enough that a 30-minute round still fields one. */
 const BOT_TANK_EARLIEST_SECONDS = 100;
@@ -280,7 +280,7 @@ const JEEP_WHEEL_RADIUS = 0.45;
 const WORLD_RENDER_RADIUS = 400;
 const BOT_JEEP_COOLDOWN_SECONDS = 30;
 /** Dev Mode's tank detail is rarer than a jeep errand: one per team, and the
- *  team has to have saved its whole 200-block price. */
+ *  team has to have saved the whole 120-block price. */
 const BOT_TANK_COOLDOWN_SECONDS = 45;
 /** A tank is slower than a jeep, so its errand gets longer to reach the stand. */
 const BOT_TANK_DRIVE_SECONDS = 150;
@@ -2520,13 +2520,12 @@ export class Game {
   }
 
   /** How full the offline engineers keep the shop. Dev Mode raises it to the
-   *  tank's 200-block price while the shop's turn is actually saving for one:
-   *  the cap is 200 too, so a squad that stopped mining at the usual 110 could
-   *  never fund a tank, and mining to 200 on every other turn would make the
-   *  nest and the jeeps wait for nothing. */
+   *  tank's 120-block price while the shop's turn is actually saving for one:
+   *  the usual 110 would never fund a tank, and mining that high on every other
+   *  turn would make the nest and the jeeps wait for nothing. */
   private logisticsWatermark(team: Team): number {
     // While a Dev Mode squad is saving for its tank, mining keeps filling the
-    // shop to the 200-block price; otherwise it stops at the usual 110.
+    // shop to the 120-block price; otherwise it stops at the usual 110.
     const saving = Boolean(this.devMode && this.tankWanted?.(team));
     return saving ? Math.max(BOT_LOGISTICS_MIN_STOCK, vehicleSpec('tank').cost) : BOT_LOGISTICS_MIN_STOCK;
   }
@@ -4723,7 +4722,7 @@ export class Game {
   }
 
   /** Dev Mode only: a team sends a driver and an MG gunner to field one tank.
-   *  The tank is a 200-block purchase, so once the opening minutes are over the
+   *  The tank is a 120-block purchase, so once the opening minutes are over the
    *  shop's turn is held on the tank while the squad saves, other purchases
    *  wait, and the errand starts the moment the stock can pay for it. That is
    *  what keeps a tank from arriving at the whistle or never arriving at all.
@@ -4753,7 +4752,7 @@ export class Game {
       if (this.localTime < (this.botJeepTeamReadyAt.get(team) ?? 0)) continue;
       if (!waiting && this.workshops[team].stock < spec.cost) {
         // A squad with no jeep at all gets the jeep turn through while it
-        // saves. A 200-block reserve held for minutes otherwise starves the
+        // saves. A 120-block reserve held for minutes otherwise starves the
         // whole rotation, and the tank is the only thing that buys: the jeep
         // detail is 40 blocks and the reserve takes the shop straight back.
         const jeepMissing = !this.localJeeps.some(vehicle =>

@@ -505,9 +505,9 @@ export const VEHICLES: Record<VehicleKind, VehicleSpec> = {
   // ten cannon rounds and three MG clips are its whole ammunition load, and
   // only small arms cannot open the hull — frags, mortar and cannon can. It is
   // a dev-battle experiment (see
-  // vehicleBuildable), so its 200-block price never touches a normal match.
+  // vehicleBuildable), so its 120-block price never touches a normal match.
   tank: {
-    kind: 'tank', cost: 200, maxHp: 900, teamLimit: 1,
+    kind: 'tank', cost: 120, maxHp: 900, teamLimit: 1,
     halfWidth: 2, halfLength: 3, height: 2.2, enterReach: 5,
     topSpeed: 7, reverseSpeed: 3.5, acceleration: 4, turnRate: 0.75, fullTurnSpeed: 3,
     // Tracks do not buy a taller step: like the jeep it climbs one voxel, but a
