@@ -132,8 +132,6 @@ async function openSession(port, origin) {
 function openSocket(port, origin) {
   const socket = new WebSocket(`ws://127.0.0.1:${port}/ws`, origin ? { headers: { Origin: origin } } : undefined);
   return new Promise((resolve) => {
-    // `close()`/`terminate()` throw on a socket that never finished its
-    // handshake, so an unestablished one is torn down through its request.
     const done = (result, established = false) => {
       socket.removeAllListeners();
       if (established) {
@@ -144,7 +142,9 @@ function openSocket(port, origin) {
     socket.on('open', () => done({ opened: true, status: 101 }, true));
     socket.on('unexpected-response', (request, response) => {
       response.resume();
-      request.destroy();
+      // Node's `ws` gives a request to destroy; Bun's has none, and closes the
+      // refused handshake itself.
+      request.destroy?.();
       done({ opened: false, status: response.statusCode });
     });
     socket.on('error', (error) => done({ opened: false, status: error.message }));

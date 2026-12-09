@@ -5257,7 +5257,7 @@ export class Game {
     // errand crossing the whole enemy team died about 200m short every time,
     // so the vehicle roadmap never reached a flag; a jeep is still lost to
     // focused fire, it just has to be focused. The shared armour rule decides
-    // for a tank: rifle rounds stop dead at the hull, while frags, mortar and
+    // for a tank: rifle rounds and frags stop dead at the hull, while mortar and
     // cannon still hurt it.
     const taken = vehicleDamageTaken(jeep.kind, 'smallArms', damage);
     if (taken <= 0) return 0;
@@ -7420,17 +7420,16 @@ export class Game {
     return false;
   }
 
-  /** The interest radius stopped drawing a body: drop it from the scene and
-   *  remember why, but keep the entry. Deleting the entry worked until a
-   *  per-frame visibility pass was added; a kept entry needs the flag, or that
-   *  pass would re-show the body at its last streamed position (a ghost).
-   *  Only a fresh full state from the server clears the flag. */
+  /** The interest radius stopped drawing a body: hide it and remember why, but
+   *  keep the entry and its mesh in the scene. Only a fresh full state from the
+   *  server clears the flag. The mesh must stay parented: the instanced bake
+   *  prunes a source whose group has no parent, so removing it here lost the
+   *  body's parts for good and it never came back (an invisible bot). */
   private hideRemotePlayer(id: string): void {
     const remote = this.remotePlayers.get(id);
     if (!remote) return;
     remote.hiddenByInterest = true;
     remote.mesh.visible = false;
-    this.scene.remove(remote.mesh);
   }
 
   /** Per-frame visibility for every streamed body: dead, seated and
@@ -7452,12 +7451,11 @@ export class Game {
     }
   }
 
-  /** A server stream brings a culled body back: clear the flag and re-add the
-   *  mesh the cull removed. A no-op for a body that was never culled. */
-  private restoreRemoteBody(remote: { hiddenByInterest: boolean; mesh: THREE.Group }): void {
-    if (!remote.hiddenByInterest) return;
+  /** A server stream brings a culled body back: clear the flag. The mesh stayed
+   *  in the scene, so the next bake draws it again. A no-op for a body that was
+   *  never culled. */
+  private restoreRemoteBody(remote: { hiddenByInterest: boolean }): void {
     remote.hiddenByInterest = false;
-    this.scene.add(remote.mesh);
   }
 
   private addRemotePlayer(id: string, state: PlayerState): void {
@@ -10274,6 +10272,8 @@ export class Game {
         // cupola MG and the sights do not tip with the barrel. The barrel
         // points down local -Z, so a positive X rotation lifts it.
         gun.rotation.x = state.turretPitch ?? 0;
+        // The gunner aims the MG; the cannon barrel would cross that sight.
+        gun.visible = state.passengerId !== this.localPlayerKey;
       }
       if (mgMount && state.mgYaw !== undefined) {
         mgMount.rotation.y = Math.atan2(Math.sin(state.mgYaw - state.yaw), Math.cos(state.mgYaw - state.yaw));
@@ -10808,11 +10808,9 @@ export class Game {
       const mesh = seatedJeep.mesh;
       const aim = this.tankSeatAim(seatedJeep.state, 'driver', this.player.yaw, this.player.pitch);
       if (aim) {
-        // Sit above the turret roof and behind the barrel, riding the turret as
-        // it traverses. The old eye sat on the roof itself and stayed with the
-        // hull, so the turret filled the lower half of the view and the cannon
-        // could swing out from under the sight.
-        this.player.camera.position.copy(this.tankSeatEye(mesh, aim.yaw, 0, 1.55, 1.2));
+        // High over the turret pivot, riding the turret as it traverses, so the
+        // roof, barrel and cupola MG stay below the sight at every allowed pitch.
+        this.player.camera.position.copy(this.tankSeatEye(mesh, aim.yaw, 0, 2.2, 0));
         this.player.camera.rotation.set(aim.pitch, aim.yaw, 0, 'YXZ');
       }
     } else if (seatedJeep) {
@@ -10832,10 +10830,9 @@ export class Game {
       const mesh = seatedPassenger.mesh;
       const aim = this.tankSeatAim(seatedPassenger.state, 'passenger', this.player.yaw, this.player.pitch);
       if (aim) {
-        // The MG gunner's eye sits behind and above the cupola, on the right
-        // side of the turret, and orbits with the mount so the MG is always in
-        // front of it. The old eye was inside the turret and MG post.
-        this.player.camera.position.copy(this.tankSeatEye(mesh, aim.yaw, 0.72, 2.0, 1.7));
+        // Above the cupola and close to the pivot, so the turret cannot swing
+        // into the wide MG arc. The cannon barrel is hidden from this seat.
+        this.player.camera.position.copy(this.tankSeatEye(mesh, aim.yaw, 0.3, 2.0, 0.3));
         this.player.camera.rotation.set(aim.pitch, aim.yaw, 0, 'YXZ');
       }
     } else if (seatedPassenger && this.betaDev) {

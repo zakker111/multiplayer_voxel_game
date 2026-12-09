@@ -425,8 +425,8 @@ export function benchPosition(workshop: Position): Position {
  *  damage path is shared instead of copied for every new vehicle. */
 export type VehicleKind = 'jeep' | 'tank';
 
-/** What can damage a vehicle. Small arms bounce off tank armour; frags, mortar
- *  shells and cannon shells all hurt it. */
+/** What can damage a vehicle. Small arms and frags bounce off tank armour; only
+ *  mortar and cannon shells hurt it. */
 export type VehicleDamageSource = 'smallArms' | 'grenade' | 'mortar' | 'cannon';
 
 /** The tank's fixed cannon: a handful of direct-fire rounds, never resupplied. */
@@ -545,7 +545,7 @@ export function vehicleBuildable(kind: VehicleKind, devBattle: boolean): boolean
 export function vehicleDamageTaken(kind: VehicleKind, source: VehicleDamageSource, raw: number): number {
   if (!(raw > 0)) return 0;
   const spec = VEHICLES[kind];
-  if (spec?.armor === 'armored' && source === 'smallArms') return 0;
+  if (spec?.armor === 'armored' && (source === 'smallArms' || source === 'grenade')) return 0;
   return raw;
 }
 

@@ -98,7 +98,7 @@ const KEY_BINDINGS: { group: string; rows: Array<[string, string]> }[] = [
       ['B', 'Blueprint bench'],
       ['5 / 6 / 7', 'Place a crafted blueprint'],
       ['Q', 'Rotate blueprint'],
-      ['E / G / H', 'Bank blocks / build a jeep / build a tank'],
+      ['E / G / H', 'Bank blocks / build a jeep / build a tank (Dev Mode only)'],
       ['F', 'Man a gun / enter a vehicle'],
     ],
   },
@@ -171,9 +171,9 @@ function HelpPanel({ onClose }: { onClose: () => void }) {
               workshop also earns on its own — {WORKSHOP_TRICKLE_PER_SECOND} blocks a second — and fills to its cap.
             </p>
             <p className={`mt-1 ${body}`}>
-              That shared team stock pays for <b className="text-gray-100">everything</b>: builds, jeeps, the tank,
-              shells and ammo. A supply crate holds {SUPPLY_CRATE_CAPACITY} blocks and lets the squad stock a forward
-              position, so nobody has to run back to the garage.
+              That shared team stock pays for <b className="text-gray-100">everything</b>: builds, jeeps, shells and
+              ammo — and the tank in the dev bot battle. A supply crate holds {SUPPLY_CRATE_CAPACITY} blocks and lets
+              the squad stock a forward position, so nobody has to run back to the garage.
             </p>
           </section>
 
@@ -367,7 +367,7 @@ const MODE_LOADING: Record<StartMode, { name: string; blurb: string; tips: strin
     blurb: 'Development build for unreleased changes',
     tips: [
       'Everything in the standard game, with a Beta badge for test runs.',
-      'Press F to man a gun or board a vehicle; G builds a jeep and H a tank at the workshop.',
+      'Press F to man a gun or board a vehicle; G builds a jeep at the workshop.',
       'Mine blocks with the pickaxe and bank them at your workshop with E.',
     ],
   },
@@ -385,7 +385,7 @@ const MODE_LOADING: Record<StartMode, { name: string; blurb: string; tips: strin
     blurb: 'Offline CTF against tactical bots',
     tips: [
       'Mine blocks, bank them at your workshop (E), then craft at the bench (B).',
-      'Press G at your workshop to build a jeep, H for a tank; F mans guns and boards vehicles.',
+      'Press G at your workshop to build a jeep; F mans guns and boards vehicles.',
       'Grab the enemy flag and carry it back to your own stand.',
     ],
   },
@@ -2176,7 +2176,7 @@ function App() {
                               : 'No mined blocks — mine natural terrain with the pickaxe (4), then press E here'}
                         </div>
                         <div className="text-xs text-gray-400 mt-1 border-t border-gray-700 pt-1">
-                          Press G to build a jeep · {JEEP_COST} blocks (max {JEEP_TEAM_LIMIT} per team) · H tank {TANK_COST} blocks (max {TANK_TEAM_LIMIT})
+                          Press G to build a jeep · {JEEP_COST} blocks (max {JEEP_TEAM_LIMIT} per team) · H tank {TANK_COST} blocks (max {TANK_TEAM_LIMIT}, Dev Mode only)
                         </div>
                       </>
                     ) : (

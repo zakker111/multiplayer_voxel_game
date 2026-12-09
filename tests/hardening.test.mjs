@@ -124,7 +124,9 @@ function upgrade(origin, extraHeaders) {
     socket.on('open', () => done({ opened: true, status: 101 }, true));
     socket.on('unexpected-response', (request, response) => {
       response.resume();
-      request.destroy();
+      // Node's `ws` gives a request to destroy; Bun's has none, and closes the
+      // refused handshake itself.
+      request.destroy?.();
       done({ opened: false, status: response.statusCode });
     });
     socket.on('error', (error) => done({ opened: false, status: error.message }));

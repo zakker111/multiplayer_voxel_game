@@ -8,9 +8,10 @@ const {
   VEHICLES, WEAPONS, jeepRoundDamage, vehicleDamageTaken, vehicleBuildable,
   TANK_COST, TANK_MAX_HP, TANK_ENTER_REACH, TANK_CANNON_ROUNDS,
   TANK_MG_CLIPS, TANK_MG_CLIP_SIZE, TANK_DIRECT_CANNON_DAMAGE, TANK_DIRECT_MORTAR_DAMAGE,
-  GRENADE_BLAST_DAMAGE,
+  GRENADE_BLAST_DAMAGE, CANNON_BLAST_DAMAGE, CANNON_BLAST_RADIUS,
   JEEP_MAX_HP, JEEP_COST, WRECK_LIFETIME_SECONDS, WORKSHOP_CAPACITY,
 } = require('../dist/tests/sharedTypes.cjs');
+const { blastFalloff } = require('../dist/tests/ballistics.cjs');
 const { stepOfflineShells } = require('../dist/tests/localShells.cjs');
 const { Game } = require('../dist/tests/gameRound.cjs');
 process.env.SERVER_BOT_COUNT = '0';
@@ -52,8 +53,10 @@ test('the tank spec has one fixed cannon load and three MG clips', () => {
   assert.equal(TANK_MG_CLIPS, 3);
   assert.equal(TANK_MG_CLIP_SIZE, 30);
   assert.equal(vehicleDamageTaken('tank', 'smallArms', 999), 0);
-  assert.equal(vehicleDamageTaken('tank', 'grenade', 999), 999,
-    'a frag hurts the hull like the other explosives');
+  assert.equal(vehicleDamageTaken('tank', 'grenade', 999), 0,
+    'a frag is anti-personnel and stops at the armour');
+  assert.equal(vehicleDamageTaken('tank', 'smallArms', VEHICLES.tank.mg.damage), 0,
+    'not even the tank\'s own MG dents armoured armour');
   assert.equal(vehicleDamageTaken('tank', 'mortar', 90), 90);
   assert.equal(vehicleDamageTaken('tank', 'cannon', 300), 300);
   assert.equal(vehicleDamageTaken('jeep', 'smallArms', 62.5), 62.5,
@@ -166,18 +169,17 @@ test('the cannon and MG deplete exactly and refuse dry fire', () => {
   assert.equal(tank.mgRounds, 0, 'an empty MG cannot fire');
 });
 
-test('small arms bounce off the armour; frags, mortar and cannon hurt it', () => {
+test('small arms and frags bounce off the armour; mortar and cannon hurt it', () => {
   const { game, tank } = tankFixture();
   const hp = tank.hp;
   game.damageJeep(tank, jeepRoundDamage(WEAPONS.rifle), undefined, 'smallArms');
   assert.equal(tank.hp, hp, 'a rifle round does nothing');
   game.damageJeep(tank, GRENADE_BLAST_DAMAGE, undefined, 'grenade');
-  assert.equal(tank.hp, hp - GRENADE_BLAST_DAMAGE, 'a frag hurts the hull');
+  assert.equal(tank.hp, hp, 'a frag does nothing to the hull');
   game.damageJeep(tank, TANK_DIRECT_MORTAR_DAMAGE, undefined, 'mortar');
-  assert.equal(tank.hp, hp - GRENADE_BLAST_DAMAGE - TANK_DIRECT_MORTAR_DAMAGE,
-    'a mortar round hurts');
+  assert.equal(tank.hp, hp - TANK_DIRECT_MORTAR_DAMAGE, 'a mortar round hurts');
   game.damageJeep(tank, TANK_DIRECT_CANNON_DAMAGE, undefined, 'cannon');
-  assert.equal(tank.hp, hp - GRENADE_BLAST_DAMAGE - TANK_DIRECT_MORTAR_DAMAGE - TANK_DIRECT_CANNON_DAMAGE,
+  assert.equal(tank.hp, hp - TANK_DIRECT_MORTAR_DAMAGE - TANK_DIRECT_CANNON_DAMAGE,
     'a cannon round hurts');
 
   // Three direct cannon rounds wreck it; the jeep one-shot rule is unchanged.
@@ -188,6 +190,75 @@ test('small arms bounce off the armour; frags, mortar and cannon hurt it', () =>
   assert.equal(fresh.driverId, null);
   assert.equal(JEEP_MAX_HP, 250, 'the light jeep keeps its old hull value');
   assert.equal(vehicleDamageTaken('jeep', 'cannon', JEEP_MAX_HP), JEEP_MAX_HP);
+});
+
+test('a burst beside the hull splashes the tank less the further it lands', () => {
+  const { game, tank } = tankFixture();
+  const enemyId = game.addPlayer(conn([]));
+  game.handleMessage(enemyId, { type: 'join', team: 'red' });
+  const burstAt = (id, offset) => {
+    const position = { x: tank.position.x + offset, y: tank.position.y + 1, z: tank.position.z };
+    game.explodeShell(
+      { id, kind: 'cannon', team: 'red', ownerId: enemyId, position: { ...position }, velocity: { x: 0, y: 0, z: -1 }, firedAt: 0 },
+      position,
+    );
+  };
+
+  // Outside the 4x6 m footprint, inside the 5.5 m blast: splash, not a direct hit.
+  const start = tank.hp;
+  burstAt('near', 4.6);
+  const near = start - tank.hp;
+  tank.hp = start;
+  burstAt('far', 5.3);
+  const far = start - tank.hp;
+
+  assert.ok(near > 0 && far > 0, 'both bursts hurt the nearby hull');
+  assert.ok(near > far, 'the closer burst hurts more');
+  assert.ok(near < TANK_DIRECT_CANNON_DAMAGE, 'a splash is weaker than a direct hit');
+  assert.ok(far >= 1, 'the far burst still registers');
+});
+
+test('one cannon shell still wrecks a jeep in a single direct hit', () => {
+  const { game } = tankFixture();
+  const redId = game.addPlayer(conn([]));
+  game.handleMessage(redId, { type: 'join', team: 'red' });
+  const red = game.players.get(redId);
+  game.workshopStock.red = JEEP_COST;
+  red.position = { ...game.getWorkshops().red.position };
+  game.handleMessage(redId, { type: 'buildVehicle', kind: 'jeep' });
+  const jeep = [...game.jeeps.values()].find((vehicle) => vehicle.kind === 'jeep');
+  assert.ok(jeep, 'the red jeep is built');
+  assert.equal(jeep.hp, JEEP_MAX_HP);
+
+  game.explodeShell(
+    { id: 'jeep-hit', kind: 'cannon', team: 'blue', ownerId: null, position: { ...jeep.position }, velocity: { x: 0, y: 0, z: -1 }, firedAt: 0 },
+    { ...jeep.position },
+  );
+  assert.equal(jeep.wreck, true, 'a direct cannon round still wrecks a jeep in one hit');
+});
+
+test('tank ammo belongs to the hull and survives a crew change', () => {
+  const { game, id, player, tank } = tankFixture();
+  player.position = { ...tank.position, x: tank.position.x - 4 };
+  game.handleMessage(id, { type: 'enterJeep', vehicleId: tank.id });
+  for (let i = 0; i < 4; i++) {
+    tank.lastCannonAt = -Infinity;
+    game.handleMessage(id, { type: 'fireVehicle', weapon: 'cannon' });
+  }
+  assert.equal(tank.cannonRounds, 6);
+  game.handleMessage(id, { type: 'exitJeep' });
+  assert.equal(tank.cannonRounds, 6, 'the rounds stay with the tank, not the crew');
+
+  const nextId = game.addPlayer(conn([]));
+  game.handleMessage(nextId, { type: 'join', team: 'blue' });
+  const next = game.players.get(nextId);
+  next.position = { ...tank.position, x: tank.position.x - 4 };
+  game.handleMessage(nextId, { type: 'enterJeep', vehicleId: tank.id });
+  assert.equal(tank.driverId, nextId, 'the next boarder takes the cannon seat');
+  assert.equal(tank.cannonRounds, 6, 'and finds the same load');
+  assert.equal(tank.mgRounds, 90, 'the MG load is untouched');
+  const snap = game.jeepSnapshots().find((vehicle) => vehicle.id === tank.id);
+  assert.equal(snap.cannonRounds, 6, 'the HUD reads the hull load');
 });
 
 test('a shell on the hull never damages the crew through the armour', () => {
@@ -293,6 +364,32 @@ test('the tank gunner looks where the seat aims: the crosshair is the barrel', (
   assert.match(src, /seatedJeep\.state\.kind === 'tank'/, 'the tank driver gets a gunner camera');
   assert.match(src, /seatedPassenger\.state\.kind === 'tank'/, 'the MG seat gets a cupola camera');
   assert.match(src, /camera\.rotation\.set\(aim\.pitch, aim\.yaw/, 'the view uses the clamped seat aim');
+});
+
+test('the tank price is the whole 200-block cap: 199 is refused, 200 buys it', () => {
+  assert.equal(TANK_COST, 200, 'the price is 200 blocks');
+  assert.equal(WORKSHOP_CAPACITY, TANK_COST, 'and that is the entire workshop cap');
+
+  const game = new ServerGame();
+  const frames = [];
+  const id = game.addPlayer(conn(frames));
+  game.handleMessage(id, { type: 'join', team: 'blue' });
+  const player = game.players.get(id);
+  game.workshopIncomeRate = 0;
+  player.position = { ...workshop(game) };
+  const tanks = () => [...game.jeeps.values()].filter((vehicle) => vehicle.kind === 'tank');
+
+  game.workshopStock.blue = TANK_COST - 1;
+  game.handleMessage(id, { type: 'buildVehicle', kind: 'tank' });
+  assert.equal(tanks().length, 0, '199 blocks cannot buy the tank');
+  assert.equal(game.workshopStock.blue, TANK_COST - 1, 'a shop one block short is charged nothing');
+  assert.ok(frames.some((frame) => frame.type === 'jeepMessage' && /Not enough workshop blocks/.test(frame.message)),
+    'the refusal names the price');
+
+  game.workshopStock.blue = TANK_COST;
+  game.handleMessage(id, { type: 'buildVehicle', kind: 'tank' });
+  assert.equal(tanks().length, 1, '200 blocks buys it');
+  assert.equal(game.workshopStock.blue, 0, 'and charges the full price');
 });
 
 test('the tank is only buildable and boardable in the dev bot battle', () => {
@@ -767,20 +864,18 @@ test('a hull hit past the armour shows sparks and a hull health bar', () => {
 });
 
 test('a tank crew keeps the tank and its guns in view', () => {
-  // Both tank seats look over the turret, so neither may hide the hull: the
-  // driver aims the cannon and the gunner the cupola MG, and the gun on the
-  // crosshair is the gun on screen. Only a jeep passenger hides the tub it sits
-  // inside.
+  // Both tank seats look over the turret, so neither hides the hull it rides in;
+  // only a jeep passenger hides the tub it sits inside.
   const src = readFileSync(new URL('../src/game/game.ts', import.meta.url), 'utf8');
   assert.match(src, /const rideHull = seatedPassenger && seatedPassenger\.state\.kind !== 'tank' \? seatedPassenger\.mesh : null;/,
     'only a jeep passenger hides the hull it sits inside');
   assert.doesNotMatch(src, /seatedJeep\.state\.kind === 'tank' \? seatedJeep\.mesh/,
     'the tank driver keeps the vehicle in view');
-  // Both eyes ride the turret. The old cupola eye sat inside the MG post and
-  // the driver's sat on the turret roof, clipping the turret into the view.
-  assert.match(src, /tankSeatEye\(mesh, aim\.yaw, 0, 1\.55, 1\.2\)/, 'the cannon sight sits above the turret roof');
-  assert.match(src, /tankSeatEye\(mesh, aim\.yaw, 0\.72, 2\.0, 1\.7\)/, 'the MG sight sits behind and above the cupola');
-  assert.doesNotMatch(src, /0\.72, 2\.9, 0\.2/, 'no seat camera sits inside the MG post');
+  // Both eyes ride the turret and keep the tank's parts below the sight.
+  assert.match(src, /tankSeatEye\(mesh, aim\.yaw, 0, 2\.2, 0\)/, 'the cannon sight sits high over the turret pivot');
+  assert.match(src, /tankSeatEye\(mesh, aim\.yaw, 0\.3, 2\.0, 0\.3\)/, 'the MG sight sits over the cupola, near the pivot');
+  assert.match(src, /gun\.visible = state\.passengerId !== this\.localPlayerKey/,
+    'the cannon barrel is hidden from the cupola gunner');
 });
 
 test('tank crew stand in their hatches instead of inside the vehicle', () => {

@@ -130,6 +130,25 @@ test('a body that leaves the scene is pruned from the bake', () => {
   assert.equal(h.baked(), PARTS_PER_BODY);
 });
 
+// An interest cull hides a body without removing it. The bake must keep that
+// body's slot: pruning it would lose the parts, and the body would stay
+// invisible after the server streamed it back.
+test('a hidden body keeps its bake slot and comes back when shown', () => {
+  const h = harness();
+  const rigs = [h.addBody('blue'), h.addBody('red')];
+  h.bake();
+  assert.equal(h.baked(), 2 * PARTS_PER_BODY);
+
+  rigs[1].group.visible = false;
+  h.bake();
+  assert.equal(h.sources.length, 2, 'a hidden body is not pruned');
+  assert.equal(h.baked(), PARTS_PER_BODY, 'and draws nothing');
+
+  rigs[1].group.visible = true;
+  h.bake();
+  assert.equal(h.baked(), 2 * PARTS_PER_BODY, 'the body comes back');
+});
+
 test('the batch cap covers a full dev match plus every corpse allowed', () => {
   const h = harness();
   const rigs = [];
