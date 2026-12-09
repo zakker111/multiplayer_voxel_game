@@ -4499,7 +4499,7 @@ export class Game {
     // Vehicles keep whole HP, so a fractional hit is rounded once here.
     jeep.hp = Math.max(0, jeep.hp - Math.max(1, Math.round(taken)));
     // Every source that gets through the armour leaves a mark on the hull: a
-    // frag burst beside a tank still has to look like it did something.
+    // frag burst beside a jeep still has to look like it did something.
     this.burstHullSparks(jeep.id, jeep.position);
     if (source === 'smallArms') {
       const { distance, pan } = this.soundsAt(jeep.position);

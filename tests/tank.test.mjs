@@ -8,10 +8,9 @@ const {
   VEHICLES, WEAPONS, jeepRoundDamage, vehicleDamageTaken, vehicleBuildable,
   TANK_COST, TANK_MAX_HP, TANK_ENTER_REACH, TANK_CANNON_ROUNDS,
   TANK_MG_CLIPS, TANK_MG_CLIP_SIZE, TANK_DIRECT_CANNON_DAMAGE, TANK_DIRECT_MORTAR_DAMAGE,
-  GRENADE_BLAST_DAMAGE, CANNON_BLAST_DAMAGE, CANNON_BLAST_RADIUS,
+  GRENADE_BLAST_DAMAGE,
   JEEP_MAX_HP, JEEP_COST, WRECK_LIFETIME_SECONDS, WORKSHOP_CAPACITY,
 } = require('../dist/tests/sharedTypes.cjs');
-const { blastFalloff } = require('../dist/tests/ballistics.cjs');
 const { stepOfflineShells } = require('../dist/tests/localShells.cjs');
 const { Game } = require('../dist/tests/gameRound.cjs');
 process.env.SERVER_BOT_COUNT = '0';
@@ -55,8 +54,6 @@ test('the tank spec has one fixed cannon load and three MG clips', () => {
   assert.equal(vehicleDamageTaken('tank', 'smallArms', 999), 0);
   assert.equal(vehicleDamageTaken('tank', 'grenade', 999), 0,
     'a frag is anti-personnel and stops at the armour');
-  assert.equal(vehicleDamageTaken('tank', 'smallArms', VEHICLES.tank.mg.damage), 0,
-    'not even the tank\'s own MG dents armoured armour');
   assert.equal(vehicleDamageTaken('tank', 'mortar', 90), 90);
   assert.equal(vehicleDamageTaken('tank', 'cannon', 300), 300);
   assert.equal(vehicleDamageTaken('jeep', 'smallArms', 62.5), 62.5,

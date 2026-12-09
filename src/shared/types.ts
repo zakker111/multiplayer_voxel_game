@@ -544,9 +544,8 @@ export function vehicleBuildable(kind: VehicleKind, devBattle: boolean): boolean
  *  an online tank and an offline one cannot disagree about what hurts them. */
 export function vehicleDamageTaken(kind: VehicleKind, source: VehicleDamageSource, raw: number): number {
   if (!(raw > 0)) return 0;
-  const spec = VEHICLES[kind];
-  if (spec?.armor === 'armored' && (source === 'smallArms' || source === 'grenade')) return 0;
-  return raw;
+  const armoured = VEHICLES[kind].armor === 'armored';
+  return armoured && (source === 'smallArms' || source === 'grenade') ? 0 : raw;
 }
 
 /** Direct hits from the two artillery types. A light vehicle is still wrecked
