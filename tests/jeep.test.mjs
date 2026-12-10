@@ -28,6 +28,7 @@ test('the VEHICLES table is the single source of the jeep numbers', () => {
     acceleration: 10,
     turnRate: 1.4,
     fullTurnSpeed: 4,
+    armor: 'light',
   });
   // The public aliases stay in step with the table.
   assert.equal(JEEP_COST, VEHICLES.jeep.cost);

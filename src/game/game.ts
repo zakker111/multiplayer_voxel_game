@@ -1498,7 +1498,11 @@ export class Game {
   private installDevTestHook(): void {
     if (!this.devMode || typeof window === 'undefined') return;
     if (new URLSearchParams(window.location.search).get('devtest') !== '1') return;
-    const anyTank = () => this.localJeeps.find(j => j.kind === 'tank' && j.team === this.playerTeam) ?? null;
+    // A wrecked hull keeps its slot for the smoke, so prefer a live one: the
+    // check must aim the team's current tank, not the one it just destroyed.
+    const anyTank = () => this.localJeeps.find(j => j.kind === 'tank' && j.team === this.playerTeam && !j.wreck)
+      ?? this.localJeeps.find(j => j.kind === 'tank' && j.team === this.playerTeam)
+      ?? null;
     const tank = () => { const t = anyTank(); return t && !t.wreck ? t : null; };
     const snapshot = () => {
       const t = anyTank();
@@ -1539,8 +1543,140 @@ export class Game {
       this.applyJeeps(this.localJeeps);
       return snapshot();
     };
+    /** Every local vehicle, with its crew and ammunition, so the check can
+     *  watch a bot crew build, board, drive and fire without touching any
+     *  gameplay field. */
+    const fleet = () => this.localJeeps.map(v => ({
+      id: v.id, kind: v.kind, team: v.team, hp: v.hp, wreck: v.wreck,
+      driverId: v.driverId, passengerId: v.passengerId,
+      cannonRounds: v.cannonRounds, mgRounds: v.mgRounds, mgClips: v.mgClips,
+      turretYaw: v.turretYaw, turretPitch: v.turretPitch, mgYaw: v.mgYaw, mgPitch: v.mgPitch,
+      x: v.position.x, y: v.position.y, z: v.position.z, yaw: v.yaw, speed: v.speed,
+      charred: this.jeeps.get(v.id)?.charred ?? false,
+    }));
+    // Every tank trigger pull, with its seat and the aim it used, so the check
+    // can show which crew member fired and inside which arc.
+    const shots: Array<{ role: string; ownerId: string; ok: boolean; yaw: number; pitch: number; hullYaw: number; at: number }> = [];
+    const fireTankRound = this.fireTankRound.bind(this);
+    (this as unknown as {
+      fireTankRound: (state: JeepSnapshot, role: 'driver' | 'passenger', yaw: number, pitch: number, ownerId: string, player?: boolean) => boolean;
+    }).fireTankRound = (state, role, yaw, pitch, ownerId, player = false) => {
+      const ok = fireTankRound(state, role, yaw, pitch, ownerId, player);
+      shots.push({ role, ownerId, ok, yaw, pitch, hullYaw: state.yaw, at: this.localTime });
+      if (shots.length > 200) shots.shift();
+      return ok;
+    };
+    // Every vehicle the shop hands out, with the stock before and after, so a
+    // bot build shows its exact charge.
+    const builds: Array<{ kind: string; team: string; stockBefore: number; stockAfter: number; at: number }> = [];
+    const spawnLocalVehicle = this.spawnLocalVehicle.bind(this);
+    (this as unknown as {
+      spawnLocalVehicle: (team: 'red' | 'blue', kind: VehicleKind) => JeepSnapshot | null;
+    }).spawnLocalVehicle = (team, kind) => {
+      const before = this.workshops?.[team]?.stock ?? 0;
+      const built = spawnLocalVehicle(team, kind);
+      builds.push({ kind, team, stockBefore: before, stockAfter: this.workshops?.[team]?.stock ?? 0, at: this.localTime });
+      return built;
+    };
+    // Keep the last player-facing lines, so a wreck message can be read back.
+    const messages: string[] = [];
+    const showMessage = this.showMessage.bind(this);
+    (this as unknown as { showMessage: (message: string) => void }).showMessage = (message: string) => {
+      messages.push(message);
+      if (messages.length > 80) messages.shift();
+      showMessage(message);
+    };
     (window as unknown as { __voxelDev?: Record<string, unknown> }).__voxelDev = {
       workshop: () => this.workshops?.[this.playerTeam] ?? null,
+      fleet,
+      shots: () => shots.slice(),
+      builds: () => builds.slice(),
+      messages: () => messages.slice(),
+      stock: () => this.workshops?.[this.playerTeam]?.stock ?? null,
+      stocks: () => ({
+        red: this.workshops?.red.stock ?? null,
+        blue: this.workshops?.blue.stock ?? null,
+      }),
+      smoke: () => this.wreckSmoke.size,
+      /** Fill the player's team workshop, so a bot errand can afford the tank. */
+      fund: (blocks = 200) => {
+        const ws = this.workshops?.[this.playerTeam];
+        if (!ws) return null;
+        ws.stock = Math.min(ws.capacity, ws.stock + blocks);
+        return ws.stock;
+      },
+      /** Run the local vehicle and bot simulation without drawing frames, so a
+       *  100-second bot errand can finish inside one check. */
+      advance: (seconds: number) => {
+        const step = 1 / 60;
+        const until = this.localTime + Math.min(Math.max(0, seconds), 300);
+        let guard = 0;
+        while (this.localTime < until && guard++ < 18000) {
+          this.updateLocalVehicles(step);
+          this.updateBots(step);
+        }
+        return this.localTime;
+      },
+      missions: () => [...this.botJeepMissions.entries()].map(([name, mission]) => ({
+        name, kind: mission.kind, phase: mission.phase, jeepId: mission.jeepId,
+      })),
+      /** What each tank seat can bear on right now, for the check's log. */
+      tankTargets: (id?: string) => {
+        const t = id ? this.localJeeps.find(v => v.id === id) : tank();
+        if (!t) return null;
+        const spec = vehicleSpec('tank');
+        const out: Record<string, unknown> = { yaw: t.yaw, driverId: t.driverId, passengerId: t.passengerId };
+        for (const role of ['driver', 'passenger'] as const) {
+          const weapon = role === 'driver' ? spec.cannon : spec.mg;
+          if (!weapon) continue;
+          const range = role === 'driver' ? 85 : spec.mg?.maxRange ?? 0;
+          let best: { name: string; distance: number; offset: number } | null = null;
+          for (const other of this.bots) {
+            if (other.team === t.team || other.isDead) continue;
+            const dx = other.position.x - t.position.x;
+            const dz = other.position.z - t.position.z;
+            const distance = Math.hypot(dx, dz);
+            if (distance > range) continue;
+            const heading = Math.atan2(-dx, -dz);
+            const offset = Math.atan2(Math.sin(heading - t.yaw), Math.cos(heading - t.yaw));
+            if (Math.abs(offset) > weapon.arc / 2) continue;
+            if (!best || distance < best.distance) best = { name: other.name, distance, offset };
+          }
+          out[role] = best;
+        }
+        return out;
+      },
+      enemiesOf: (team: 'red' | 'blue') => this.bots
+        .filter(bot => bot.team !== team && !bot.isDead)
+        .map(bot => ({ name: bot.name, team: bot.team, x: bot.position.x, y: bot.position.y, z: bot.position.z })),
+      /** Place a bot-crewed hull in front of an enemy, so the check can watch
+       *  both bot seats fire without waiting for the errand to find one. */
+      park: (id: string, x: number, z: number, yaw: number) => {
+        const target = this.localJeeps.find(v => v.id === id);
+        if (!target) return null;
+        target.position = { x, y: target.position.y, z };
+        target.yaw = yaw;
+        target.speed = 0;
+        this.applyJeeps(this.localJeeps);
+        return fleet();
+      },
+      /** Stand the camera behind one vehicle, whoever crews it. */
+      lookAt: (id: string, distance = 12) => {
+        const target = this.localJeeps.find(v => v.id === id);
+        if (!target) return null;
+        this.player.position.set(target.position.x, target.position.y + 1.6, target.position.z + distance);
+        this.player.velocity.set(0, 0, 0);
+        this.player.yaw = 0;
+        this.player.pitch = -0.05;
+        return this.player.position;
+      },
+      buildJeep: () => { this.buildLocalVehicle('jeep'); return fleet(); },
+      damageVehicle: (id: string, source: VehicleDamageSource, raw: number) => {
+        const target = this.localJeeps.find(v => v.id === id);
+        if (!target) return null;
+        this.damageLocalJeep(target, raw, source);
+        return fleet();
+      },
       teleport: () => {
         const ws = this.workshops?.[this.playerTeam];
         if (!ws) return null;
@@ -2244,12 +2380,22 @@ export class Game {
     const weapon = role === 'driver' ? spec.cannon : spec.mg;
     if (!weapon) return;
     const range = role === 'driver' ? BOT_TANK_CANNON_RANGE : spec.mg?.maxRange ?? 0;
+    // Pick the nearest enemy that this seat can actually bear on. Choosing the
+    // nearest first and then rejecting it meant one enemy behind the hull hid
+    // every target ahead: the driver never fired even with the road full of
+    // them, while the wider MG kept shooting over the top.
+    const half = weapon.arc / 2;
     let target: Bot | null = null;
     let best = range;
     for (const other of this.bots) {
       if (other.team === bot.team || other.isDead) continue;
-      const distance = Math.hypot(other.position.x - tank.position.x, other.position.z - tank.position.z);
+      const dx = other.position.x - tank.position.x;
+      const dz = other.position.z - tank.position.z;
+      const distance = Math.hypot(dx, dz);
       if (distance > best) continue;
+      const heading = Math.atan2(-dx, -dz);
+      const offset = Math.atan2(Math.sin(heading - tank.yaw), Math.cos(heading - tank.yaw));
+      if (Math.abs(offset) > half) continue;
       best = distance;
       target = other;
     }
@@ -2257,8 +2403,6 @@ export class Game {
     const dx = target.position.x - tank.position.x;
     const dz = target.position.z - tank.position.z;
     const yaw = Math.atan2(-dx, -dz);
-    const offset = Math.atan2(Math.sin(yaw - tank.yaw), Math.cos(yaw - tank.yaw));
-    if (Math.abs(offset) > weapon.arc / 2) return;
     const flat = Math.hypot(dx, dz);
     const pitch = Math.max(weapon.minPitch, Math.min(weapon.maxPitch,
       Math.atan2(target.position.y + 0.8 - (tank.position.y + 1.9), flat)));
@@ -11203,8 +11347,10 @@ export class Game {
       // not wait for the digger or the gunner to finish.
       if (!bot.isDead) this.updateBotIncoming(bot, dt);
 
-      // Riding shotgun: the jeep owns the body, so the foot AI stays out.
-      const ride = this.localJeeps.find(vehicle => !vehicle.wreck && vehicle.passengerId === bot.name);
+      // Riding shotgun: the jeep owns the body, so the foot AI stays out. A
+      // tank's MG seat is not this branch: the gunner errand below has to keep
+      // the frame, or the cupola bot is pinned but never pulls the trigger.
+      const ride = this.localJeeps.find(vehicle => !vehicle.wreck && vehicle.kind !== 'tank' && vehicle.passengerId === bot.name);
       if (ride && !bot.isDead) {
         bot.position.set(ride.position.x, ride.position.y, ride.position.z);
         bot.mesh.position.copy(bot.position);

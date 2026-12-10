@@ -4,7 +4,7 @@
  * The build version shown in the HUD and `/api/status`. One home on purpose:
  * `package.json` mirrors it and `tests/integrity.test.mjs` fails when they drift.
  */
-export const GAME_VERSION = '2.6.0';
+export const GAME_VERSION = '2.7.0';
 
 export interface Position {
   x: number;
@@ -485,9 +485,10 @@ export interface VehicleSpec extends Footprint {
   /** Highest ground step the hull can take in one move, in voxels. Default 1.
    *  Both vehicles are capped at one voxel; a drop is unlimited. */
   maxClimb?: number;
-  /** Only an armoured hull ignores small arms. A vehicle that omits this is
-   *  light-skinned and takes every source as it did before tanks existed. */
-  armor?: 'armored';
+  /** Only an armoured hull ignores small arms and frags. A vehicle that omits
+   *  this is light-skinned ('light') and takes every source as jeeps always
+   *  did. */
+  armor?: 'light' | 'armored';
   /** Fixed cannon, if this vehicle has one. */
   cannon?: VehicleCannonSpec;
   /** Fixed machine gun, if this vehicle has one. */
@@ -499,6 +500,7 @@ export const VEHICLES: Record<VehicleKind, VehicleSpec> = {
     kind: 'jeep', cost: 40, maxHp: 250, teamLimit: 15,
     halfWidth: 1.3, halfLength: 2, height: 2, enterReach: 4,
     topSpeed: 12, reverseSpeed: 5, acceleration: 10, turnRate: 1.4, fullTurnSpeed: 4,
+    armor: 'light',
   },
   // A two-seat armoured vehicle. It is slower and much tougher than a jeep:
   // ten cannon rounds and three MG clips are its whole ammunition load, and
