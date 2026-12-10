@@ -726,6 +726,18 @@ test('the tank driver fires the cannon and the gunner fires the MG at an enemy a
   assert.equal(tank.cannonRounds, 10, 'the turret does not fire through the hull');
 });
 
+test('the jeep passenger shortcut never swallows a seated tank gunner', () => {
+  // The "riding shotgun" branch pins a bot and skips the rest of the AI. It
+  // caught tank passengers too, so the cupola bot was pinned in the seat but
+  // never ran its gunner errand and never fired the MG.
+  const src = readFileSync(new URL('../src/game/game.ts', import.meta.url), 'utf8');
+  const ride = src.slice(src.indexOf('Riding shotgun'), src.indexOf('Riding shotgun') + 700);
+  assert.match(ride, /vehicle\.kind !== 'tank' && vehicle\.passengerId === bot\.name/,
+    'the jeep passenger shortcut skips a tank seat');
+  assert.doesNotMatch(ride, /find\(vehicle => !vehicle\.wreck && vehicle\.passengerId === bot\.name\)/,
+    'a tank gunner reaches its cupola errand branch');
+});
+
 test('rifle fire stops at the tank hull and never reaches its bot crew', () => {
   const game = localTankHarness();
   game.localJeeps.push(game.tank);
@@ -889,6 +901,16 @@ test('a hull hit past the armour shows sparks and a hull health bar', () => {
   assert.match(app, /function VehicleHullBar\(\{ hp, maxHp \}[\s\S]{0,200}hp \/ maxHp/, 'filled from the vehicle HP');
   assert.match(app, /hp=\{gameState\.jeepHp\}/, 'the bar reads the vehicle snapshot');
   assert.match(app, /TANK_MAX_HP : JEEP_MAX_HP/, 'with the right maximum for the vehicle');
+
+  // Narrow screens hide the centre prompt column, so the tank bar has to ride
+  // the bottom-left stack that is always on screen. It used to float at
+  // bottom-24, where the workshop panel covered it.
+  const narrow = app.indexOf('w-64 max-w-[calc(100vw-4rem)]');
+  const leftStack = app.indexOf('absolute bottom-8 left-8 z-10 flex flex-col items-start gap-2');
+  const centreColumn = app.indexOf('pointer-events-none absolute bottom-24 left-1/2 z-20 flex');
+  assert.ok(narrow > leftStack && narrow < centreColumn, 'the narrow tank card rides the always-on bottom-left stack');
+  assert.match(app.slice(narrow - 500, narrow + 900), /\[@media\(min-width:640px\)\]:hidden/,
+    'and steps aside for the wide card at 640 px');
 });
 
 test('a tank crew keeps the tank and its guns in view', () => {
@@ -935,4 +957,58 @@ test('wrecked tanks keep the normal smoking-wreck lifetime', () => {
   assert.ok(tank.wreckUntil >= game.world.serverTime + WRECK_LIFETIME_SECONDS - 1);
   game.update(WRECK_LIFETIME_SECONDS + 1);
   assert.equal(game.jeeps.has(tank.id), false, 'the wreck is towed once its time is up');
+});
+
+/** An offline Game stub with only what the wreck messages touch. */
+function localWreckHarness(vehicles) {
+  const game = Object.create(Game.prototype);
+  const messages = [];
+  Object.assign(game, {
+    localJeeps: vehicles,
+    localWreckExpiry: new Map(),
+    drivingJeepId: null,
+    ridingJeepId: null,
+    isSpectating: false,
+    player: { clearKeys() {} },
+    weaponContainer: { visible: true },
+    messages,
+    sounds: { collapse() {}, jeepHullHit() {} },
+    showMessage(message) { messages.push(message); },
+    applyJeeps() {},
+    burstHullSparks() {},
+    soundsAt() { return { distance: 0, pan: 0 }; },
+    markLocalJeepWreck() {},
+    releaseLocalJeepCrew() {},
+  });
+  return game;
+}
+
+const wreckVehicle = (id, kind, team, hp) => ({
+  id, kind, team, position: { x: 0, y: 0, z: 0 }, yaw: 0, speed: 0,
+  hp, driverId: null, passengerId: null, wreck: false,
+});
+
+test('a wrecked jeep and a wrecked tank each name their kind in the message', () => {
+  const jeep = wreckVehicle('wreck_jeep', 'jeep', 'blue', JEEP_MAX_HP);
+  const tank = wreckVehicle('wreck_tank', 'tank', 'red', TANK_MAX_HP);
+  const game = localWreckHarness([jeep, tank]);
+
+  game.damageLocalJeep(jeep, JEEP_MAX_HP, 'cannon');
+  game.damageLocalJeep(tank, TANK_MAX_HP, 'cannon');
+
+  assert.deepEqual(game.messages, [
+    '💥 Blue jeep destroyed!',
+    '💥 Red tank destroyed!',
+  ], 'the two wrecks produce distinct messages with the right team and kind');
+});
+
+test('a bot crew losing its jeep to enemy fire says jeep', () => {
+  const jeep = wreckVehicle('crew_jeep', 'jeep', 'blue', 2);
+  jeep.driverId = 'bot2';
+  const game = localWreckHarness([jeep]);
+
+  assert.equal(game.absorbJeepDamage({ name: 'bot2', team: 'blue' }, 20), 0, 'the hull soaks the round');
+  assert.equal(jeep.wreck, true);
+  assert.deepEqual(game.messages, ['💥 Blue jeep destroyed by enemy fire!'],
+    'the crew-wreck message names the jeep, not the tank');
 });

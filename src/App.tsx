@@ -2097,6 +2097,18 @@ function App() {
                   claim bottom-8/left-8 independently, so the workshop panel
                   covered the health bar on narrow screens. */}
               <div className="absolute bottom-8 left-8 z-10 flex flex-col items-start gap-2">
+                {/* Below 640 px the centre prompt column is hidden. This card
+                    rides the always-on bottom-left stack, so the workshop panel
+                    cannot cover it. */}
+                {fieldSystems && gameState.vehicleKind === 'tank' && (
+                  <div className="w-64 max-w-[calc(100vw-4rem)] rounded-xl border border-amber-500/50 bg-gray-900/95 px-3 py-1.5 text-center text-xs text-white [@media(min-width:640px)]:hidden">
+                    TANK {Math.ceil(gameState.jeepHp)}/{TANK_MAX_HP} HP · {gameState.vehicleRole === 'driver'
+                      ? `CANNON ${gameState.cannonRounds ?? 0}/${TANK_CANNON_ROUNDS} · LMB fire`
+                      : `MG ${gameState.mgRounds ?? 0} rounds · ${gameState.mgClips ?? 0} clips · LMB fire`}
+                    {' · F exit'}
+                    <VehicleHullBar hp={gameState.jeepHp} maxHp={TANK_MAX_HP} />
+                  </div>
+                )}
               {/* The blueprint slots ride in the same column as health and
                   the workshop. As its own bottom-64 card it collided with this
                   stack as soon as the spawn-shield row made the stack taller. */}
@@ -2432,19 +2444,6 @@ function App() {
                   </div>
                 )}
               </div>
-
-              {/* Below 640 px the centre prompt column is hidden, so a tank
-                  crew would otherwise lose its ammunition readout. This
-                  one-line strip keeps the seat's weapon and rounds. */}
-              {fieldSystems && gameState.vehicleKind === 'tank' && !gameState.manningEmplacement && (
-                <div className="pointer-events-none absolute bottom-24 left-1/2 z-20 w-[min(22rem,calc(100vw-2rem))] -translate-x-1/2 rounded-xl border border-amber-500/50 bg-gray-900/95 px-3 py-1.5 text-center text-xs text-white [@media(min-width:640px)]:hidden">
-                  TANK {Math.ceil(gameState.jeepHp)}/{TANK_MAX_HP} HP · {gameState.vehicleRole === 'driver'
-                    ? `CANNON ${gameState.cannonRounds ?? 0}/${TANK_CANNON_ROUNDS} · LMB fire`
-                    : `MG ${gameState.mgRounds ?? 0} rounds · ${gameState.mgClips ?? 0} clips · LMB fire`}
-                  {' · F exit'}
-                  <VehicleHullBar hp={gameState.jeepHp} maxHp={TANK_MAX_HP} />
-                </div>
-              )}
 
               {/* Bench menu: five builds, their prices, and a craft button per
                   slot. B at the bench opens it with the pointer released. */}

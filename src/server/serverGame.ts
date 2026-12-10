@@ -1771,9 +1771,21 @@ export class ServerGame {
   private damageJeep(jeep: ServerJeep, damage: number, shooterId?: string, source: VehicleDamageSource = 'smallArms'): void {
     if (jeep.wreck || !(damage > 0)) return;
     const taken = vehicleDamageTaken(jeep.kind, source, damage);
-    if (!(taken > 0)) return;
+    // The wire carries the damage but not its source, so a host that wants the
+    // armour rule in numbers (a live test, a balance run) turns this on. Off by
+    // default: it is one line per hit, not a gameplay change.
+    const auditDamage = process.env.LOG_VEHICLE_DAMAGE === '1';
+    if (!(taken > 0)) {
+      if (auditDamage) {
+        log.info(`vehicle damage id=${jeep.id} kind=${jeep.kind} source=${source} raw=${Math.round(damage)} applied=0 hp=${jeep.hp}`);
+      }
+      return;
+    }
     const applied = Math.max(1, Math.round(taken));
     jeep.hp = Math.max(0, jeep.hp - applied);
+    if (auditDamage) {
+      log.info(`vehicle damage id=${jeep.id} kind=${jeep.kind} source=${source} raw=${Math.round(damage)} applied=${applied} hp=${jeep.hp}`);
+    }
     // Only attributed fire (a player's round or an MG nest they fired) gets a
     // damage event. Bots and blast splash stay silent, as they have no shooter
     // to credit and no hull-impact feedback to send.
