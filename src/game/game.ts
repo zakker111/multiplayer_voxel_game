@@ -1483,10 +1483,106 @@ export class Game {
     window.addEventListener('blur', this.boundBlur);
     document.addEventListener('mousemove', this.boundMouseMove);
     canvas.addEventListener('contextmenu', this.boundContextMenu);
+    this.installDevTestHook();
     } catch (error) {
       console.error('Error in game constructor:', error);
       throw error;
     }
+  }
+
+  /** Dev Mode only, and only with `?devtest=1`: a deterministic driver for the
+   *  tank playthrough. Every call still uses the normal game methods — the build
+   *  spends real stock, the seat is the normal seat, fire uses the clamped seat
+   *  aim, and damage uses the shared armour rule — so the test only replaces
+   *  the blind walk to the workshop, not any gameplay logic. */
+  private installDevTestHook(): void {
+    if (!this.devMode || typeof window === 'undefined') return;
+    if (new URLSearchParams(window.location.search).get('devtest') !== '1') return;
+    const anyTank = () => this.localJeeps.find(j => j.kind === 'tank' && j.team === this.playerTeam) ?? null;
+    const tank = () => { const t = anyTank(); return t && !t.wreck ? t : null; };
+    const snapshot = () => {
+      const t = anyTank();
+      return {
+        tank: t,
+        spec: vehicleSpec('tank'),
+        seat: this.localSeat()?.seat ?? null,
+        time: this.localTime,
+        player: { x: this.player.position.x, y: this.player.position.y, z: this.player.position.z, yaw: this.player.yaw, pitch: this.player.pitch },
+      };
+    };
+    const placePlayer = (t: JeepSnapshot) => {
+      this.player.position.set(t.position.x, t.position.y, t.position.z);
+      this.player.velocity.set(0, 0, 0);
+    };
+    const seatAs = (role: 'driver' | 'passenger') => {
+      const t = tank();
+      if (!t || this.player.isDead) return null;
+      const key = this.localPlayerKey;
+      if (role === 'driver') {
+        // The first boarder takes the wheel through the normal boarding path,
+        // so the test proves the real seat rule, not a forced field.
+        if (this.localSeat()?.seat === 'passenger') this.exitLocalJeep();
+        if (t.driverId === '__dev_driver__') t.driverId = null;
+        if (!this.localSeat()) {
+          placePlayer(t);
+          this.enterLocalJeep(t);
+        }
+        return this.localSeat()?.seat === 'driver' ? snapshot() : null;
+      }
+      {
+        const driverId = t.driverId;
+        if (driverId && driverId !== key && driverId !== '__dev_driver__') return null;
+        if (!driverId || driverId === key) t.driverId = '__dev_driver__';
+        t.passengerId = key;
+      }
+      placePlayer(t);
+      this.applyJeeps(this.localJeeps);
+      return snapshot();
+    };
+    (window as unknown as { __voxelDev?: Record<string, unknown> }).__voxelDev = {
+      workshop: () => this.workshops?.[this.playerTeam] ?? null,
+      teleport: () => {
+        const ws = this.workshops?.[this.playerTeam];
+        if (!ws) return null;
+        this.player.position.set(ws.position.x + 8, ws.position.y + 1, ws.position.z);
+        this.player.velocity.set(0, 0, 0);
+        return this.player.position;
+      },
+      build: () => {
+        this.inventory = Math.max(this.inventory, 200);
+        this.depositToLocalWorkshop();
+        this.buildLocalTank();
+        const t = tank();
+        if (t) placePlayer(t);
+        return snapshot();
+      },
+      seat: seatAs,
+      exit: () => { this.exitLocalJeep(); return snapshot(); },
+      aim: (yaw: number, pitch: number) => {
+        this.player.yaw = yaw;
+        this.player.pitch = pitch;
+        const seat = this.localSeat();
+        if (!seat) return null;
+        return this.tankSeatAim(seat.jeep, seat.seat, yaw, pitch);
+      },
+      fire: () => { this.fireTankWeapon(); return snapshot(); },
+      damage: (source: VehicleDamageSource, raw: number) => {
+        const t = tank();
+        if (!t) return null;
+        this.damageLocalJeep(t, raw, source);
+        return snapshot();
+      },
+      snapshot,
+      viewWreck: (distance = 26) => {
+        const t = anyTank();
+        if (!t) return null;
+        this.player.position.set(t.position.x, t.position.y + 1.6, t.position.z + distance);
+        this.player.velocity.set(0, 0, 0);
+        this.player.yaw = 0;
+        this.player.pitch = -0.05;
+        return this.player.position;
+      },
+    };
   }
 
   private addTeamZoneMarkers(): void {
