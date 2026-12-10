@@ -76,7 +76,31 @@ test('a blast is drawn from across the field, not only up close', () => {
   assert.ok(matrix.equals(spawnMatrix), 'a chip 200 m away keeps its last matrix');
 });
 
-test('the debris pool is bounded and reuses its oldest slot', () => {
+test('a full debris pool keeps the chips nearest the camera', () => {
+  const system = new VoxelDebrisSystem(scene);
+  const camera = { x: 0, y: 9, z: 0 };
+
+  // Fill the pool with chips at the camera, then park one 60 m away.
+  for (let i = 0; i < 239; i++) system.spawn(0, 8, 0, 2, 8, { x: 0, z: 0 });
+  system.spawn(60, 8, 0, 2, 8, { x: 60, z: 0 });
+  system.update(DT, camera, groundAt);
+  const farIndex = system.items.findIndex((item) => item.x > 30);
+  assert.ok(farIndex >= 0, 'the far chip is in the pool');
+
+  // A blast 120 m away must not take a slot from the chips at the camera.
+  const snapshot = () => system.items.map((item) => `${item.x.toFixed(3)},${item.z.toFixed(3)}`).join('|');
+  const before = snapshot();
+  system.spawn(120, 8, 0, 2, 8, { x: 120, z: 0 });
+  assert.equal(snapshot(), before, 'the far blast is dropped, not drawn over a nearer one');
+  assert.equal(system.items.filter((item) => item.active).length, 240, 'the pool stays full');
+
+  // A blast at the camera does take the farthest chip's slot.
+  system.spawn(0, 8, 0, 2, 8, { x: 0, z: 0 });
+  assert.ok(system.items[farIndex].x < 2, 'the new near chip took the farthest slot');
+  assert.equal(system.items.some((item) => item.x > 30), false, 'the far chip is gone');
+});
+
+test('the debris pool is bounded and reuses free slots', () => {
   const system = new VoxelDebrisSystem(scene);
   for (let i = 0; i < 400; i++) system.spawn(i % 20, 8, Math.floor(i / 20), 2, 8, { x: 0, z: 0 });
   const active = system.items.filter((item) => item.active).length;

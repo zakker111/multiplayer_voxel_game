@@ -68,6 +68,10 @@ export class VoxelDebrisSystem {
   private readonly items: Debris[] = [];
   private next = 0;
   private activeCount = 0;
+  /** Camera position from the last update. A full pool keeps the chips
+   *  nearest the viewer, so a far blast cannot recycle a closer one. */
+  private viewX = 0;
+  private viewZ = 0;
   private dirty = false;
   private readonly hidden = new THREE.Matrix4().makeScale(0, 0, 0);
   private readonly matrix = new THREE.Matrix4();
@@ -109,9 +113,11 @@ export class VoxelDebrisSystem {
     x: number, y: number, z: number, type: number, groundTop: number,
     from: { x: number; z: number }, blast = false,
   ): void {
-    const index = this.next;
+    const index = this.takeSlot(x, z);
+    // A full pool at a distance keeps every chip it has: this one would only
+    // replace a nearer explosion that the viewer can still see.
+    if (index < 0) return;
     const item = this.items[index];
-    this.next = (this.next + 1) % this.items.length;
     if (!item.active) this.activeCount++;
     item.active = true;
     item.x = x + 0.5;
@@ -152,6 +158,39 @@ export class VoxelDebrisSystem {
     this.writeMatrix(index, item);
   }
 
+  /** Find a free slot, or the farthest live one when the pool is full.
+   *  Returns -1 when the new chip is farther than every chip in the pool.
+   *  Distance is horizontal, like the view check, because chips rest on the
+   *  ground and the camera height barely changes what is worth keeping. */
+  private takeSlot(x: number, z: number): number {
+    const count = this.items.length;
+    for (let step = 0; step < count; step++) {
+      const index = (this.next + step) % count;
+      if (!this.items[index].active) {
+        this.next = (index + 1) % count;
+        return index;
+      }
+    }
+    const dx = x + 0.5 - this.viewX;
+    const dz = z + 0.5 - this.viewZ;
+    const newDist2 = dx * dx + dz * dz;
+    let farIndex = -1;
+    let farDist2 = -1;
+    for (let i = 0; i < count; i++) {
+      const item = this.items[i];
+      const ix = item.x - this.viewX;
+      const iz = item.z - this.viewZ;
+      const dist2 = ix * ix + iz * iz;
+      if (dist2 > farDist2) {
+        farDist2 = dist2;
+        farIndex = i;
+      }
+    }
+    if (farIndex < 0 || newDist2 >= farDist2) return -1;
+    this.next = (farIndex + 1) % count;
+    return farIndex;
+  }
+
   /** Drop every chip at once: the terrain it was broken out of no longer exists
    *  (a round ended and the map was regenerated). */
   clear(): void {
@@ -167,6 +206,8 @@ export class VoxelDebrisSystem {
   /** Step the debris. Purely cosmetic: nothing here feeds back into gameplay.
    *  Idle (the common case) costs one compare per frame. */
   update(dt: number, view: THREE.Vector3, groundAt: (x: number, z: number) => number): void {
+    this.viewX = view.x;
+    this.viewZ = view.z;
     if (this.activeCount === 0) return;
     const step = Math.min(dt, 0.05);
     for (let i = 0; i < this.items.length; i++) {
