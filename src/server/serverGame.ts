@@ -182,6 +182,46 @@ const BOT_JEEP_LANE_WIDTH = 85;
 const BOT_JEEP_STAGE_DISTANCE = 115;
 const BOT_JEEP_STAGE_REACH = 24;
 const BOT_JEEP_FINAL_LANE = 20;
+/** A bot tank detail. The offline Dev Mode match runs the same errand with the
+ *  same numbers, so the dev server and the offline battle field one tank a side
+ *  the same way. */
+type BotTankTask = {
+  phase: 'approach' | 'drive' | 'reverse' | 'detour';
+  tankId: string | null;
+  startedAt: number;
+  /** When the driver took the wheel: the hull waits here for its gunner. */
+  boardWaitAt: number;
+  lastProgressAt: number;
+  lastPosition: Position;
+  recoveries: number;
+  recoveryUntil: number;
+  detour: Position | null;
+  nextSteeringAt: number;
+  plannedSteering: number;
+  plannedThrottle: number;
+  lane: number;
+  staged: boolean;
+};
+
+/** The gunner's half of the detail: walk to the hull, take the cupola, fire. */
+type BotTankGunnerTask = { tankId: string; startedAt: number };
+
+// The tank errand's numbers, shared with the offline Dev Mode match
+// (`BOT_TANK_*` in src/game/game.ts): a save starts after the opening minutes,
+// the hull waits briefly for its gunner, and the errand gives up in bounded
+// time. tests/tank.test.mjs pins the two files together.
+const BOT_TANK_EARLIEST_SECONDS = 100;
+const BOT_TANK_DRIVE_SECONDS = 150;
+const BOT_TANK_ARRIVE_RADIUS = 60;
+const BOT_TANK_WAIT_FOR_GUNNER_SECONDS = 12;
+const BOT_TANK_GUNNER_APPROACH_SECONDS = 40;
+const BOT_TANK_CANNON_RANGE = 85;
+const BOT_TANK_COOLDOWN_SECONDS = 45;
+const BOT_TANK_CREW_RADIUS = 140;
+
+/** Route state a jeep and a tank errand share (lane and staging point). */
+type BotRouteTask = { lane: number; staged: boolean };
+
 const BOT_LOGISTICS_PER_TEAM = 2;
 const BOT_LOGISTICS_CAPACITY = 12;
 // Watermark the logistics bots keep the workshop stocked to. It has to cover
@@ -385,6 +425,10 @@ export class ServerGame {
   private botRideTasks = new Map<string, { jeepId: string; since: number }>();
   private botJeepCooldown = new Map<string, number>();
   private botJeepVehicleCooldown = new Map<string, number>();
+  /** One tank detail a side: a driver and an MG gunner, as in Dev Mode. */
+  private botTankTasks = new Map<string, BotTankTask>();
+  private botTankGunners = new Map<string, BotTankGunnerTask>();
+  private botTankCooldown = new Map<string, number>();
   private botLogisticsTasks = new Map<string, { target: Position | null; phase: 'gather' | 'return'; nextMineAt: number }>();
   /** Columns a miner has already skimmed this round. Re-mining one digs a
    *  shaft one block at a time, and a shaft is where a body falls in and stays,
@@ -392,6 +436,7 @@ export class ServerGame {
   private botSkimmedColumns = new Set<string>();
   /** Cumulative diagnostics used by the headless match measurement. */
   readonly botJeepStats = { built: 0, entered: 0, arrived: 0, damagedExits: 0, recoveries: 0, abandoned: 0, humanYields: 0, passengerRides: 0 };
+  readonly botTankStats = { built: 0, crewed: 0, arrived: 0, abandoned: 0, cannonShots: 0, mgShots: 0 };
 
   private jeepSnapshots(): JeepSnapshot[] {
     return [...this.jeeps.values()].map((jeep) => {
@@ -776,6 +821,9 @@ export class ServerGame {
     const verdict = this.emplacementSpotVerdict(bot.id, kind, position, yaw);
     if (!verdict.ok) return false;
     if (this.workshopStock[bot.team] < spec.cost) return false;
+    // A squad saving for its tank holds that price back, as Dev Mode's shop
+    // turn does, so an emplacement cannot spend the reserve.
+    if (this.botTankWanted(bot.team) && this.workshopStock[bot.team] - spec.cost < vehicleSpec('tank').cost) return false;
     this.workshopStock[bot.team] -= spec.cost;
     this.createEmplacement(bot.team, verdict.spec, verdict.spot, verdict.rotation);
     this.broadcastWorkshops();
@@ -3119,6 +3167,9 @@ export class ServerGame {
     this.botJeepTasks.clear();
     this.botJeepCooldown.clear();
     this.botJeepVehicleCooldown.clear();
+    this.botTankTasks.clear();
+    this.botTankGunners.clear();
+    this.botTankCooldown.clear();
     for (const jeep of this.jeeps.values()) if (jeep.driverId) this.exitJeep(jeep.driverId, true);
     // Emplacements are spent supply, like a wrecked vehicle: nothing refunded.
     if (this.emplacements.size > 0) {
@@ -3290,6 +3341,9 @@ export class ServerGame {
   private assignBotJeepTasks(): void {
     if (this.roundPhase !== 'live') return;
     for (const team of ['blue', 'red'] as const) {
+      // A squad with a jeep already and a tank save under way holds the shop for
+      // the tank; a squad with no jeep at all still gets its first one.
+      if (this.botTankWanted(team) && [...this.jeeps.values()].some(j => j.team === team && j.kind === 'jeep' && !j.wreck)) continue;
       if ([...this.botJeepTasks.keys()].filter(id => this.players.get(id)?.team === team).length >= BOT_JEEP_MAX_DRIVERS_PER_TEAM) continue;
       const workshop = this.getWorkshops()[team].position;
       if (this.humanNearJeep(team, workshop)) continue;
@@ -3301,7 +3355,8 @@ export class ServerGame {
       const target = available?.position ?? workshop;
       const candidates = [...this.players.values()].filter((p): p is ServerBot =>
         p instanceof ServerBot && p.team === team && p.roleName === 'assault' && !p.isEngineer && !p.isLogistics && !p.isDead && !p.isSpectating &&
-        !p.carryingFlag && !this.botJeepTasks.has(p.id) && !this.jeepOf(p.id) && this.world.serverTime >= (this.botJeepCooldown.get(p.id) ?? 0) &&
+        !p.carryingFlag && !this.botJeepTasks.has(p.id) && !this.botTankTasks.has(p.id) && !this.botTankGunners.has(p.id) &&
+        !this.jeepOf(p.id) && this.world.serverTime >= (this.botJeepCooldown.get(p.id) ?? 0) &&
         p.hp > p.maxHp * 0.5 && p.stateName !== 'TRENCH' && p.stateName !== 'BUILD' && p.stateName !== 'ESCORT' &&
         Math.hypot(p.position.x - target.x, p.position.z - target.z) < 90);
       candidates.sort((a, b) => Math.hypot(a.position.x - target.x, a.position.z - target.z) - Math.hypot(b.position.x - target.x, b.position.z - target.z));
@@ -3353,6 +3408,7 @@ export class ServerGame {
     if (this.roundPhase !== 'live' || bot.isDead || bot.isSpectating || bot.carryingFlag) return false;
     if (bot.isEngineer || bot.isLogistics) return false;
     if (this.botJeepTasks.has(bot.id) || this.botLogisticsTasks.has(bot.id) || this.botRideTasks.has(bot.id)) return false;
+    if (this.botTankTasks.has(bot.id) || this.botTankGunners.has(bot.id)) return false;
     if (bot.hp <= bot.maxHp * 0.5 || bot.stateName.match(/^(TRENCH|BUILD|RETREAT|RETURN)$/)) return false;
     const jeep = [...this.jeeps.values()].find(j => j.kind === 'jeep' && j.team === bot.team && !j.wreck && j.driverId && j.driverId !== bot.id &&
       !j.passengerId && j.hp > vehicleSpec(j.kind).maxHp * 0.3 &&
@@ -3457,7 +3513,7 @@ export class ServerGame {
    * of the stand, then the final leg in. `task.detour` (stuck recovery) still
    * overrides this for a moment.
    */
-  private botJeepRouteTarget(bot: ServerBot, jeep: ServerJeep, task: BotJeepTask): Position {
+  private botJeepRouteTarget(bot: ServerBot, jeep: ServerJeep, task: BotRouteTask): Position {
     const enemyFlag = bot.team === 'blue' ? RED_FLAG_POS : BLUE_FLAG_POS;
     // Along z, home is behind our own base: blue runs south to north.
     const homeward = bot.team === 'blue' ? -1 : 1;
@@ -3476,11 +3532,274 @@ export class ServerGame {
     return { x: enemyFlag.x + task.lane * BOT_JEEP_FINAL_LANE, y: jeep.position.y, z: enemyFlag.z };
   }
 
+  /** A bot tank detail: one driver and one MG gunner a side, the same errand
+   *  the offline Dev Mode match runs. It arrives after the opening minutes and
+   *  only when the shop can pay the 120 blocks (or a hull is standing empty for
+   *  a re-man). The two seats are the same seats a human uses, so the aim, fire,
+   *  armour and wreck rules need no second path. */
+  private assignBotTankTasks(): void {
+    if (this.roundPhase !== 'live' || this.roundElapsed() < BOT_TANK_EARLIEST_SECONDS) return;
+    const spec = vehicleSpec('tank');
+    for (const team of ['blue', 'red'] as const) {
+      if ([...this.botTankTasks.keys()].some(id => this.players.get(id)?.team === team)) continue;
+      const workshop = this.getWorkshops()[team].position;
+      if (this.humanNearJeep(team, workshop)) continue;
+      const live = [...this.jeeps.values()].find(j => j.team === team && j.kind === 'tank' && !j.wreck);
+      // A hull without a driver is re-manned where it stands, but only near the
+      // pad: a tank the last crew left at the front is not driven back home by
+      // a fresh errand (the offline rule). A crewed one only needs its gunner.
+      const waiting = live && !live.driverId &&
+        Math.hypot(live.position.x - workshop.x, live.position.z - workshop.z) <= 120 ? live : null;
+      if (live && !waiting) {
+        if (!live.driverId) continue;
+        if (live.passengerId || [...this.botTankGunners.keys()].some(id => this.players.get(id)?.team === team)) continue;
+        const gunner = this.findTankCrew(team, live.position, live.driverId);
+        if (gunner) this.botTankGunners.set(gunner.id, { tankId: live.id, startedAt: this.world.serverTime });
+        continue;
+      }
+      if (!waiting && this.workshopStock[team] < spec.cost) continue;
+      const target = waiting?.position ?? workshop;
+      const driver = this.findTankCrew(team, target, null);
+      if (!driver) continue;
+      let laneHash = 0;
+      for (const ch of driver.id) laneHash = (laneHash * 31 + ch.charCodeAt(0)) >>> 0;
+      this.botTankTasks.set(driver.id, {
+        phase: 'approach', tankId: waiting?.id ?? null, startedAt: this.world.serverTime, boardWaitAt: 0,
+        lastProgressAt: this.world.serverTime, lastPosition: { ...driver.position }, recoveries: 0,
+        recoveryUntil: 0, detour: null, nextSteeringAt: 0, plannedSteering: 0, plannedThrottle: 1,
+        lane: (laneHash % 101) / 50 - 1, staged: false,
+      });
+      const gunner = this.findTankCrew(team, target, driver.id);
+      if (gunner) {
+        this.botTankGunners.set(gunner.id, { tankId: waiting?.id ?? '', startedAt: this.world.serverTime });
+      }
+    }
+  }
+
+  /** A bot free to walk to the tank, near its pad or the hull, and not already
+   *  on another job. */
+  private findTankCrew(team: 'red' | 'blue', target: Position, skipId: string | null): ServerBot | undefined {
+    const crew = [...this.players.values()].filter((p): p is ServerBot =>
+      p instanceof ServerBot && p.team === team && p.roleName === 'assault' && !p.isEngineer && !p.isLogistics &&
+      !p.isDead && !p.isSpectating && !p.carryingFlag && p.id !== skipId &&
+      !this.jeepOf(p.id) && !this.botJeepTasks.has(p.id) && !this.botLogisticsTasks.has(p.id) &&
+      !this.botRideTasks.has(p.id) && !this.botTankTasks.has(p.id) && !this.botTankGunners.has(p.id) &&
+      !this.gunnerEmplacement(p.id) && p.hp > p.maxHp * 0.5 && !p.stateName.match(/^(TRENCH|BUILD|ESCORT)$/) &&
+      this.world.serverTime >= (this.botTankCooldown.get(p.id) ?? 0) &&
+      Math.hypot(p.position.x - target.x, p.position.z - target.z) < BOT_TANK_CREW_RADIUS);
+    crew.sort((a, b) => Math.hypot(a.position.x - target.x, a.position.z - target.z) -
+      Math.hypot(b.position.x - target.x, b.position.z - target.z));
+    return crew[0];
+  }
+
+  /** The tank errand owns the driver's frame: walk to the pad, build, board,
+   *  steer and fire the cannon, then step out near the stand. */
+  private updateBotTankTask(bot: ServerBot, ctx: BotContext): boolean {
+    const task = this.botTankTasks.get(bot.id);
+    if (!task) return false;
+    const now = this.world.serverTime;
+    const workshop = this.getWorkshops()[bot.team].position;
+    const spec = vehicleSpec('tank');
+    if (this.roundPhase !== 'live' || bot.carryingFlag || bot.hp <= bot.maxHp * 0.5) {
+      this.finishBotTankTask(bot, 'unavailable'); return false;
+    }
+    if (task.phase === 'approach') {
+      if (now - task.startedAt > BOT_TANK_DRIVE_SECONDS) { this.finishBotTankTask(bot, 'stuck'); return false; }
+      let tank = task.tankId ? this.jeeps.get(task.tankId) : undefined;
+      if (!tank) {
+        if (Math.hypot(bot.position.x - workshop.x, bot.position.z - workshop.z) > WORKSHOP_REACH - 1) {
+          bot.approachJeep(workshop, ctx, this.tickDt); return true;
+        }
+        const before = new Set(this.jeeps.keys());
+        this.buildVehicle(bot.id, 'tank');
+        tank = [...this.jeeps.values()].find(j => !before.has(j.id));
+        if (!tank) {
+          // A hull already on the pad (a jeep errand) blocks the buy for a
+          // moment. Wait for it to clear, unless the team can no longer pay or
+          // already has its one tank.
+          const live = [...this.jeeps.values()].filter(j => j.team === bot.team && j.kind === 'tank' && !j.wreck).length;
+          if (live >= spec.teamLimit || this.workshopStock[bot.team] < spec.cost) {
+            this.finishBotTankTask(bot, 'unavailable'); return false;
+          }
+          return true;
+        }
+        this.botTankStats.built++;
+        task.tankId = tank.id;
+      }
+      if (tank.wreck || tank.driverId || tank.team !== bot.team) { this.finishBotTankTask(bot, 'unavailable'); return false; }
+      const distance = Math.hypot(bot.position.x - tank.position.x, bot.position.z - tank.position.z);
+      if (distance <= spec.enterReach - 0.4) {
+        this.enterJeep(bot.id, tank.id);
+        if (tank.driverId === bot.id) {
+          task.phase = 'drive';
+          task.boardWaitAt = now;
+          task.lastPosition = { ...tank.position };
+          task.lastProgressAt = now;
+        }
+      } else bot.approachJeep(tank.position, ctx, this.tickDt);
+      return true;
+    }
+
+    const tank = task.tankId ? this.jeeps.get(task.tankId) : undefined;
+    if (!tank || tank.wreck || tank.driverId !== bot.id) { this.finishBotTankTask(bot, 'unavailable'); return false; }
+    const enemyFlag = bot.team === 'blue' ? RED_FLAG_POS : BLUE_FLAG_POS;
+    const distance = Math.hypot(tank.position.x - enemyFlag.x, tank.position.z - enemyFlag.z);
+    if (distance <= BOT_TANK_ARRIVE_RADIUS || now - task.startedAt > BOT_TANK_DRIVE_SECONDS) {
+      this.finishBotTankTask(bot, 'arrived'); return false;
+    }
+    this.botTankCrewFire(bot, tank, 'driver');
+    // Hold at the pad until the gunner has climbed in, so the MG seat is not
+    // left at the start line.
+    if (!tank.passengerId && now - task.boardWaitAt < BOT_TANK_WAIT_FOR_GUNNER_SECONDS) {
+      tank.throttle = 0; tank.steering = 0; tank.brake = true; tank.lastInput = now;
+      return true;
+    }
+    if (now - task.lastProgressAt >= 2) {
+      const moved = Math.hypot(tank.position.x - task.lastPosition.x, tank.position.z - task.lastPosition.z);
+      task.lastPosition = { ...tank.position }; task.lastProgressAt = now;
+      if (moved < 1 && task.phase !== 'reverse') {
+        task.recoveries++;
+        if (task.recoveries > 3) { this.finishBotTankTask(bot, 'stuck'); return false; }
+        task.phase = 'reverse'; task.recoveryUntil = now + 2; task.detour = null;
+      }
+    }
+    if (task.phase === 'reverse') {
+      tank.throttle = -1; tank.steering = task.recoveries % 2 ? 1 : -1; tank.brake = false; tank.lastInput = now;
+      if (now >= task.recoveryUntil) {
+        const side = task.recoveries % 2 ? 1 : -1;
+        task.detour = { x: tank.position.x + Math.cos(tank.yaw) * side * 14, y: tank.position.y, z: tank.position.z - Math.sin(tank.yaw) * side * 14 };
+        task.phase = 'detour'; task.recoveryUntil = now + 6;
+      }
+      return true;
+    }
+    if (task.phase === 'detour' && (now >= task.recoveryUntil || (task.detour && Math.hypot(task.detour.x - tank.position.x, task.detour.z - tank.position.z) < 4))) {
+      task.phase = 'drive'; task.detour = null;
+    }
+    const target = task.detour ?? this.botJeepRouteTarget(bot, tank, task);
+    if (now >= task.nextSteeringAt) {
+      const plan = this.planBotJeepSteering(tank, target);
+      task.plannedSteering = plan.steering; task.plannedThrottle = plan.throttle;
+      task.nextSteeringAt = now + 0.25;
+    }
+    tank.steering = task.plannedSteering;
+    tank.throttle = task.plannedThrottle;
+    tank.brake = false; tank.lastInput = now;
+    return true;
+  }
+
+  /** The gunner's half: walk to the hull, take the cupola, fire the MG. */
+  private updateBotTankGunner(bot: ServerBot, ctx: BotContext): boolean {
+    const errand = this.botTankGunners.get(bot.id);
+    if (!errand) return false;
+    const drop = (): boolean => { this.botTankGunners.delete(bot.id); return false; };
+    if (bot.isDead || bot.carryingFlag) {
+      if (this.jeepOf(bot.id)) this.exitJeep(bot.id, true);
+      return drop();
+    }
+    const tank = (errand.tankId ? this.jeeps.get(errand.tankId) : undefined)
+      ?? [...this.jeeps.values()].find(j => j.team === bot.team && j.kind === 'tank' && !j.wreck);
+    if (!tank) {
+      // The driver is still walking to the pad: wait there, and start the clock
+      // when a hull exists.
+      bot.approachJeep(this.getWorkshops()[bot.team].position, ctx, this.tickDt);
+      errand.startedAt = this.world.serverTime;
+      return true;
+    }
+    if (tank.wreck) return drop();
+    errand.tankId = tank.id;
+    if (tank.passengerId === bot.id) {
+      this.botTankCrewFire(bot, tank, 'passenger');
+      return true;
+    }
+    if (tank.passengerId && tank.passengerId !== bot.id) return drop();
+    if (!tank.driverId) {
+      bot.approachJeep(tank.position, ctx, this.tickDt);
+      return true;
+    }
+    if (this.world.serverTime - errand.startedAt > BOT_TANK_GUNNER_APPROACH_SECONDS) return drop();
+    const distance = Math.hypot(bot.position.x - tank.position.x, bot.position.y - tank.position.y, bot.position.z - tank.position.z);
+    if (distance > vehicleSpec('tank').enterReach - 0.4) {
+      bot.approachJeep(tank.position, ctx, this.tickDt);
+      return true;
+    }
+    this.enterJeep(bot.id, tank.id);
+    if (tank.passengerId === bot.id) this.botTankStats.crewed++;
+    return true;
+  }
+
+  /** A bot crew aims and fires its own seat. Enemies must be inside the seat's
+   *  arc and range, so the turret swings to a target instead of firing through
+   *  the hull. The seat picks the nearest enemy it can bear on, not the nearest
+   *  enemy overall (the lesson from the offline crew). */
+  private botTankCrewFire(bot: ServerBot, tank: ServerJeep, role: 'driver' | 'passenger'): void {
+    const spec = vehicleSpec('tank');
+    const weapon = role === 'driver' ? spec.cannon : spec.mg;
+    if (!weapon) return;
+    const range = role === 'driver' ? BOT_TANK_CANNON_RANGE : spec.mg?.maxRange ?? 0;
+    const half = weapon.arc / 2;
+    let target: Position | null = null;
+    let best = range;
+    for (const other of this.players.values()) {
+      if (other.team === bot.team || other.isDead || other.isSpectating) continue;
+      const dx = other.position.x - tank.position.x;
+      const dz = other.position.z - tank.position.z;
+      const distance = Math.hypot(dx, dz);
+      if (distance > best) continue;
+      const heading = Math.atan2(-dx, -dz);
+      const offset = Math.atan2(Math.sin(heading - tank.yaw), Math.cos(heading - tank.yaw));
+      if (Math.abs(offset) > half) continue;
+      best = distance;
+      target = other.position;
+    }
+    if (!target) return;
+    const dx = target.x - tank.position.x;
+    const dz = target.z - tank.position.z;
+    const yaw = Math.atan2(-dx, -dz);
+    const flat = Math.hypot(dx, dz);
+    const pitch = Math.max(weapon.minPitch, Math.min(weapon.maxPitch,
+      Math.atan2(target.y + 0.8 - (tank.position.y + 1.9), flat)));
+    const rounds = role === 'driver' ? tank.cannonRounds : tank.mgRounds;
+    this.aimTank(bot.id, yaw, pitch);
+    this.fireVehicle(bot.id, role === 'driver' ? 'cannon' : 'mg');
+    if (role === 'driver' && tank.cannonRounds < rounds) this.botTankStats.cannonShots++;
+    if (role === 'passenger' && tank.mgRounds < rounds) this.botTankStats.mgShots++;
+  }
+
+  /** End the detail: put both crew out on their feet and start the cooldown. */
+  private finishBotTankTask(bot: ServerBot, reason: 'arrived' | 'unavailable' | 'stuck'): void {
+    const task = this.botTankTasks.get(bot.id);
+    if (!task) return;
+    if (this.jeepOf(bot.id) && !this.exitJeep(bot.id)) this.exitJeep(bot.id, true);
+    for (const [id, errand] of [...this.botTankGunners]) {
+      if (errand.tankId && task.tankId && errand.tankId !== task.tankId) continue;
+      if (this.jeepOf(id)) this.exitJeep(id, true);
+      this.botTankGunners.delete(id);
+      this.botTankCooldown.set(id, this.world.serverTime + BOT_TANK_COOLDOWN_SECONDS);
+    }
+    this.botTankTasks.delete(bot.id);
+    this.botTankCooldown.set(bot.id, this.world.serverTime + BOT_TANK_COOLDOWN_SECONDS);
+    if (reason === 'arrived') this.botTankStats.arrived++;
+    else if (reason === 'stuck') this.botTankStats.abandoned++;
+    bot.resumeAfterJeep(this.world.serverTime);
+  }
+
+  /** True while the squad is saving for its tank: the miners fill to its price
+   *  and the other builds wait, the way Dev Mode holds the shop's turn. */
+  private botTankWanted(team: 'red' | 'blue'): boolean {
+    if (this.roundPhase !== 'live' || this.roundElapsed() < BOT_TANK_EARLIEST_SECONDS) return false;
+    return ![...this.jeeps.values()].some(j => j.team === team && j.kind === 'tank' && !j.wreck);
+  }
+
+  /** Stock the miners fill to: the tank price while a tank is wanted. */
+  private botLogisticsWatermark(team: 'red' | 'blue'): number {
+    return this.botTankWanted(team) ? Math.max(BOT_LOGISTICS_MIN_STOCK, vehicleSpec('tank').cost) : BOT_LOGISTICS_MIN_STOCK;
+  }
+
   private assignBotLogisticsTasks(): void {
     if (this.roundPhase !== 'live') return;
     for (const team of ['blue', 'red'] as const) {
       const active = [...this.botLogisticsTasks.keys()].filter(id => this.players.get(id)?.team === team).length;
-      if (active >= BOT_LOGISTICS_PER_TEAM || this.workshopStock[team] >= BOT_LOGISTICS_MIN_STOCK) continue;
+      if (active >= BOT_LOGISTICS_PER_TEAM || this.workshopStock[team] >= this.botLogisticsWatermark(team)) continue;
       // A dig with blocks left to place must not be pulled off, but a bot
       // standing in TRENCH/BUILD with no plan left is free: the base engineer
       // used to idle there until the state timer ran out instead of starting
@@ -3612,14 +3931,23 @@ export class ServerGame {
   private updateBots(ctx: BotContext): void {
     this.assignBotLogisticsTasks();
     this.assignBotJeepTasks();
+    this.assignBotTankTasks();
     for (const [id, player] of this.players) {
       if (!(player instanceof ServerBot)) continue;
-      if (player.isDead) { this.botJeepTasks.delete(id); this.botLogisticsTasks.delete(id); this.botRideTasks.delete(id); continue; }
+      if (player.isDead) {
+        this.botJeepTasks.delete(id); this.botLogisticsTasks.delete(id); this.botRideTasks.delete(id);
+        this.botTankTasks.delete(id); this.botTankGunners.delete(id);
+        continue;
+      }
       // A bot in a gun is run by the seat, not by the jeep/logistics tasks.
       if (this.gunnerEmplacement(id)) {
         this.botJeepTasks.delete(id);
         this.botLogisticsTasks.delete(id);
+        this.botTankTasks.delete(id);
+        this.botTankGunners.delete(id);
       } else {
+        if (this.updateBotTankGunner(player, ctx)) continue;
+        if (this.updateBotTankTask(player, ctx)) continue;
         if (this.updateBotJeepTask(player, ctx)) continue;
         if (this.updateBotLogisticsTask(player, ctx)) continue;
         // A passenger's body belongs to the jeep: updateJeeps positions it.

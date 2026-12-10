@@ -1,6 +1,6 @@
 {
   "name": "voxel-fps",
-  "version": "2.7.0",
+  "version": "2.8.0",
   "description": "Fast-paced 3D Voxel FPS Capture The Flag multiplayer game with destructible terrain, WW2 weapons, and tactical AI bots built with Three.js, React, and TypeScript.",
   "license": "MIT",
   "engines": {

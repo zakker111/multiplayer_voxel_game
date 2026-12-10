@@ -1012,3 +1012,78 @@ test('a bot crew losing its jeep to enemy fire says jeep', () => {
   assert.deepEqual(game.messages, ['💥 Blue jeep destroyed by enemy fire!'],
     'the crew-wreck message names the jeep, not the tank');
 });
+
+// The dev server and the offline Dev Mode battle are documented as one battle.
+// The tank detail was the last difference: only the offline bots fielded and
+// crewed one, so a fix checked in Dev Mode could not be trusted on the server.
+test('the server sends a bot tank detail with the same numbers as Dev Mode', () => {
+  const source = readFileSync(new URL('../src/server/serverGame.ts', import.meta.url), 'utf8');
+  const offline = readFileSync(new URL('../src/game/game.ts', import.meta.url), 'utf8');
+
+  // One set of numbers, read by both hosts.
+  for (const name of [
+    'BOT_TANK_EARLIEST_SECONDS', 'BOT_TANK_DRIVE_SECONDS', 'BOT_TANK_ARRIVE_RADIUS',
+    'BOT_TANK_WAIT_FOR_GUNNER_SECONDS', 'BOT_TANK_GUNNER_APPROACH_SECONDS', 'BOT_TANK_CANNON_RANGE',
+  ]) {
+    const value = (text) => text.match(new RegExp(`const ${name} = ([0-9.]+);`))?.[1];
+    assert.equal(value(source), value(offline), `${name} is the same number on both hosts`);
+    assert.ok(value(source), `${name} exists`);
+  }
+
+  // The errand lives in the server's bot tick, next to the jeep and logistics jobs.
+  assert.match(source, /this\.assignBotTankTasks\(\);/);
+  assert.match(source, /if \(this\.updateBotTankGunner\(player, ctx\)\) continue;/);
+  assert.match(source, /if \(this\.updateBotTankTask\(player, ctx\)\) continue;/);
+  // It builds through the same purchase path a human uses, and fires each seat
+  // through the same aim and trigger path.
+  assert.match(source, /this\.buildVehicle\(bot\.id, 'tank'\);/);
+  assert.match(source, /this\.aimTank\(bot\.id, yaw, pitch\);/);
+  assert.match(source, /this\.fireVehicle\(bot\.id, role === 'driver' \? 'cannon' : 'mg'\);/);
+  // The saving squad stocks to the tank price and holds it from other builds.
+  assert.match(source, /return this\.botTankWanted\(team\) \? Math\.max\(BOT_LOGISTICS_MIN_STOCK, vehicleSpec\('tank'\)\.cost\)/);
+  assert.match(source, /if \(this\.botTankWanted\(bot\.team\) && this\.workshopStock\[bot\.team\] - spec\.cost < vehicleSpec\('tank'\)\.cost\) return false;/);
+});
+
+test('a server bot crew builds, boards and drives the tank', () => {
+  const game = new ServerGame();
+  game.workshopIncomeRate = 0;
+  const pad = game.getWorkshops().blue.position;
+  const bots = ['Tank driver', 'Tank gunner', 'Spare bot'].map((name) => {
+    const id = game.addBot('blue', name);
+    const bot = game.players.get(id);
+    bot.role = 'assault'; bot.engineer = false;
+    bot.position = { ...pad };
+    return bot;
+  });
+  const run = (seconds) => { for (let i = 0; i < seconds * 20; i++) game.update(0.05); };
+
+  game.workshopStock.blue = 0;
+  run(101); // past the opening window, with nothing to spend
+  for (const bot of bots) if (!bot.isDead) bot.position = { ...pad };
+  // Enough for the tank and the one jeep a saving squad may still field.
+  game.workshopStock.blue = TANK_COST + JEEP_COST + 40;
+  run(10);
+
+  const tank = [...game.jeeps.values()].find((vehicle) => vehicle.kind === 'tank');
+  assert.ok(tank, 'a bot builds the team tank at the pad');
+  assert.equal(game.botTankStats.built, 1);
+  assert.ok(game.workshopStock.blue < TANK_COST, 'and charges the tank price');
+  assert.ok(tank.driverId, 'one bot takes the wheel');
+  assert.ok(tank.passengerId, 'a second bot takes the cupola');
+  assert.equal(game.botTankStats.crewed, 1);
+  const start = { ...tank.position };
+  run(3);
+  assert.ok(Math.hypot(tank.position.x - start.x, tank.position.z - start.z) > 1, 'the crew drives the real hull');
+
+  // Both seats fire on an enemy inside their arcs.
+  const enemyId = game.addBot('red', 'Tank target');
+  const enemy = game.players.get(enemyId);
+  enemy.position = { x: tank.position.x, y: tank.position.y, z: tank.position.z - 40 };
+  tank.yaw = 0; tank.turretYaw = 0; tank.mgYaw = 0;
+  tank.lastCannonAt = -Infinity; tank.lastMgAt = -Infinity;
+  game.update(0.05);
+  assert.ok(game.botTankStats.cannonShots >= 1, 'the driver fires the cannon');
+  assert.ok(game.botTankStats.mgShots >= 1, 'the gunner fires the MG');
+  assert.ok(tank.cannonRounds < TANK_CANNON_ROUNDS);
+  assert.ok(tank.mgRounds < TANK_MG_CLIPS * TANK_MG_CLIP_SIZE);
+});

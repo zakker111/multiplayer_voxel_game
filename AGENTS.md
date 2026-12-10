@@ -409,12 +409,23 @@ The `armor` tag is `'armored'` for the tank and `'light'` for the jeep: small
 arms and frags do nothing to an armoured hull, and a round that resolves on a
 crew body belongs to the hull. The server, the dev server and Dev Mode all use
 the same build, seat, aim, fire and armour code; only the owner of the input
-differs. Dev Mode's offline bots send one tank detail a side: a driver builds
-and steers it and fires the cannon, and a second bot walks to the cupola and
-fires the MG. Both errands run in the vehicle branch of `updateBots`, so the
-passenger branch must not return early — it used to swallow the gunner errand.
-A bot crew aims at the nearest enemy its own seat can bear on, not the nearest
-enemy overall, so a target behind the hull does not hide the targets ahead.
+differs.
+
+A bot crew fields the tank in every mode. The server's `assignBotTankTasks()`
+sends one driver and one MG gunner a side after 1:40, builds through
+`buildVehicle(bot.id, 'tank')` and fires each seat through `aimTank()` and
+`fireVehicle()`, so a bot uses exactly the path a human does. The errand lives
+next to the jeep and logistics jobs in `updateBots`; the offline twin is
+`assignBotTankMissions()` / `updateBotTankGunner()` in `src/game/game.ts`. The
+`BOT_TANK_*` numbers are the same on both hosts, and `tests/tank.test.mjs` fails
+if they drift. A squad saving for the tank stocks its shop to the tank price
+(`botLogisticsWatermark`) and holds that stock from other bot builds, as Dev
+Mode's shop turn does. A driver builds and steers the hull and fires the
+cannon, and a second bot walks to the cupola and fires the MG. Both errands run
+in the vehicle branch of `updateBots`, so the passenger branch must not return
+early — it used to swallow the gunner errand. A bot crew aims at the nearest
+enemy its own seat can bear on, not the nearest enemy overall, so a target
+behind the hull does not hide the targets ahead.
 
 ### States
 - **`ENGAGE`** — strafe & shoot visible enemies (LOS raycast checks, aim error, combat reaction throttle). Kites while reloading (`breakContact()`) and drops panic cover below 60% HP under fire.

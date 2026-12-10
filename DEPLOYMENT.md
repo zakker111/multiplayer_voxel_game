@@ -246,8 +246,12 @@ prints the shutdown summary.
     the same 20-block forward supply crate under the 3-per-team cap. Offline bots also mine: two logistics bots a side dig natural ground and bank
     12-block carries up to the same 110-block watermark the server's miners keep,
     so Dev Mode's shop has real income above the HQ trickle. Both spend that
-    stock in the same rotation — MG nest, then a jeep, then a crate — so the
-    opening nest is funded first and the jeeps and crates each get a share. Set those
+    stock in the same rotation — MG nest, cannon, mortar, spotting post, jeep,
+    then a crate — so the opening nest is funded first and the rest of the
+    catalogue gets a share. Both also send one bot tank detail a side: a driver
+    builds and steers the hull and fires the cannon, and a second bot walks to
+    the cupola and fires the MG. Both bot hosts read the same `BOT_TANK_*`
+    numbers, and a test fails if they drift. Set those
     back to the defaults (or drop the lines) for a byte-for-byte dev-mode match.
 
 #### TLS in front of both servers (Cloudflare tunnels)
