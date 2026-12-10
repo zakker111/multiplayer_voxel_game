@@ -962,7 +962,6 @@ test('wrecked tanks keep the normal smoking-wreck lifetime', () => {
 /** An offline Game stub with only what the wreck messages touch. */
 function localWreckHarness(vehicles) {
   const game = Object.create(Game.prototype);
-  const messages = [];
   Object.assign(game, {
     localJeeps: vehicles,
     localWreckExpiry: new Map(),
@@ -971,9 +970,9 @@ function localWreckHarness(vehicles) {
     isSpectating: false,
     player: { clearKeys() {} },
     weaponContainer: { visible: true },
-    messages,
+    messages: [],
     sounds: { collapse() {}, jeepHullHit() {} },
-    showMessage(message) { messages.push(message); },
+    showMessage(message) { this.messages.push(message); },
     applyJeeps() {},
     burstHullSparks() {},
     soundsAt() { return { distance: 0, pan: 0 }; },
@@ -988,29 +987,24 @@ const wreckVehicle = (id, kind, team, hp) => ({
   hp, driverId: null, passengerId: null, wreck: false,
 });
 
-test('a wrecked jeep and a wrecked tank each name their kind in the message', () => {
+test('every wreck message names the team and the kind, on both damage paths', () => {
   const jeep = wreckVehicle('wreck_jeep', 'jeep', 'blue', JEEP_MAX_HP);
   const tank = wreckVehicle('wreck_tank', 'tank', 'red', TANK_MAX_HP);
-  const game = localWreckHarness([jeep, tank]);
+  const crewJeep = wreckVehicle('crew_jeep', 'jeep', 'blue', 2);
+  crewJeep.driverId = 'bot2';
+  const game = localWreckHarness([jeep, tank, crewJeep]);
 
   game.damageLocalJeep(jeep, JEEP_MAX_HP, 'cannon');
   game.damageLocalJeep(tank, TANK_MAX_HP, 'cannon');
+  assert.equal(game.absorbJeepDamage({ name: 'bot2', team: 'blue' }, 20), 0, 'the hull soaks the round');
+  assert.equal(crewJeep.wreck, true);
 
+  // One helper names both, so a tank can never report itself as a jeep.
   assert.deepEqual(game.messages, [
     '💥 Blue jeep destroyed!',
     '💥 Red tank destroyed!',
-  ], 'the two wrecks produce distinct messages with the right team and kind');
-});
-
-test('a bot crew losing its jeep to enemy fire says jeep', () => {
-  const jeep = wreckVehicle('crew_jeep', 'jeep', 'blue', 2);
-  jeep.driverId = 'bot2';
-  const game = localWreckHarness([jeep]);
-
-  assert.equal(game.absorbJeepDamage({ name: 'bot2', team: 'blue' }, 20), 0, 'the hull soaks the round');
-  assert.equal(jeep.wreck, true);
-  assert.deepEqual(game.messages, ['💥 Blue jeep destroyed by enemy fire!'],
-    'the crew-wreck message names the jeep, not the tank');
+    '💥 Blue jeep destroyed by enemy fire!',
+  ]);
 });
 
 // The dev server and the offline Dev Mode battle are documented as one battle.

@@ -107,4 +107,11 @@ test('the debris pool is bounded and reuses free slots', () => {
   assert.equal(active, system.items.length, 'every slot is live');
   assert.equal(system.items.length, 240, 'a fixed pool, not one mesh per block');
   assert.equal(system.mesh.isInstancedMesh, true, 'one instanced draw call for all debris');
+
+  // A slot a faded chip leaves free is taken again, before the pool spills.
+  system.items[0].active = false;
+  system.activeCount -= 1;
+  system.spawn(0, 8, 0, 2, 8, { x: 0, z: 0 });
+  assert.equal(system.items[0].active, true, 'the freed slot is reused');
+  assert.equal(system.items.filter((item) => item.active).length, 240, 'and the pool is full again');
 });

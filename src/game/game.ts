@@ -1500,10 +1500,8 @@ export class Game {
     if (new URLSearchParams(window.location.search).get('devtest') !== '1') return;
     // A wrecked hull keeps its slot for the smoke, so prefer a live one: the
     // check must aim the team's current tank, not the one it just destroyed.
-    const anyTank = () => this.localJeeps.find(j => j.kind === 'tank' && j.team === this.playerTeam && !j.wreck)
-      ?? this.localJeeps.find(j => j.kind === 'tank' && j.team === this.playerTeam)
-      ?? null;
-    const tank = () => { const t = anyTank(); return t && !t.wreck ? t : null; };
+    const tank = () => this.localJeeps.find(j => j.kind === 'tank' && j.team === this.playerTeam && !j.wreck) ?? null;
+    const anyTank = () => tank() ?? this.localJeeps.find(j => j.kind === 'tank' && j.team === this.playerTeam) ?? null;
     const snapshot = () => {
       const t = anyTank();
       return {
@@ -4726,6 +4724,11 @@ export class Game {
     this.releaseLocalBotPassenger(jeep);
   }
 
+  /** The team and kind a wreck message names: "Blue tank". */
+  private wreckName(vehicle: JeepSnapshot): string {
+    return `${vehicle.team === 'blue' ? 'Blue' : 'Red'} ${vehicle.kind === 'tank' ? 'tank' : 'jeep'}`;
+  }
+
   /** Damage a client-owned jeep. At zero HP it wrecks and puts its crew out. */
   private damageLocalJeep(jeep: JeepSnapshot, damage: number, source: VehicleDamageSource = 'smallArms'): void {
     if (jeep.wreck || !(damage > 0)) return;
@@ -4759,7 +4762,7 @@ export class Game {
     }
     jeep.driverId = null;
     jeep.passengerId = null;
-    this.showMessage(`💥 ${jeep.team === 'blue' ? 'Blue' : 'Red'} ${jeep.kind === 'tank' ? 'tank' : 'jeep'} destroyed!`);
+    this.showMessage(`💥 ${this.wreckName(jeep)} destroyed!`);
     this.sounds.collapse();
     this.applyJeeps(this.localJeeps);
   }
@@ -5501,7 +5504,7 @@ export class Game {
       jeep.wreck = true;
       jeep.speed = 0;
       this.markLocalJeepWreck(jeep);
-      this.showMessage(`💥 ${bot.team === 'blue' ? 'Blue' : 'Red'} ${jeep.kind === 'tank' ? 'tank' : 'jeep'} destroyed by enemy fire!`);
+      this.showMessage(`💥 ${this.wreckName(jeep)} destroyed by enemy fire!`);
       this.releaseLocalJeepCrew(jeep);
     }
     this.applyJeeps(this.localJeeps);

@@ -171,24 +171,25 @@ export class VoxelDebrisSystem {
         return index;
       }
     }
-    const dx = x + 0.5 - this.viewX;
-    const dz = z + 0.5 - this.viewZ;
-    const newDist2 = dx * dx + dz * dz;
-    let farIndex = -1;
-    let farDist2 = -1;
-    for (let i = 0; i < count; i++) {
-      const item = this.items[i];
-      const ix = item.x - this.viewX;
-      const iz = item.z - this.viewZ;
-      const dist2 = ix * ix + iz * iz;
+    const newDist2 = (x + 0.5 - this.viewX) ** 2 + (z + 0.5 - this.viewZ) ** 2;
+    let farIndex = 0;
+    let farDist2 = this.distance2(0);
+    for (let i = 1; i < count; i++) {
+      const dist2 = this.distance2(i);
       if (dist2 > farDist2) {
         farDist2 = dist2;
         farIndex = i;
       }
     }
-    if (farIndex < 0 || newDist2 >= farDist2) return -1;
+    if (newDist2 >= farDist2) return -1;
     this.next = (farIndex + 1) % count;
     return farIndex;
+  }
+
+  /** Horizontal distance from the camera to one stored chip. */
+  private distance2(index: number): number {
+    const item = this.items[index];
+    return (item.x - this.viewX) ** 2 + (item.z - this.viewZ) ** 2;
   }
 
   /** Drop every chip at once: the terrain it was broken out of no longer exists
