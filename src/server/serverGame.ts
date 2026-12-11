@@ -142,7 +142,7 @@ import {
 import { rayVehicleDistance, surfaceGround, vehicleBlocksStep, vehicleClear, vehicleExitSpot, vehicleGround, vehicleRectsOverlap } from '../shared/vehiclePhysics';
 import { shellThreat } from '../shared/incoming';
 import { CANNON_SHELL_SPEED, MORTAR_SHELL_SPEED, SHELL_IMPACT_SAMPLE, ballisticVelocity, blastBuildHits, blastDistance, blastFalloff, blastVoxelHits, droppedShotImpact, mortarImpactPoint, shellHitsObstacle, shellStopsAt, type ShellObstacle } from '../shared/ballistics';
-import { gunTakesAutoPack, gunWantsShellPack } from '../shared/gunSupply';
+import { autoShellPack, gunWantsShellPack } from '../shared/gunSupply';
 
 export interface GameConnection {
   send(data: string): void;
@@ -1536,8 +1536,10 @@ export class ServerGame {
       jeep.lastCannonAt = now;
       this.broadcast({ type: 'vehicleShot', vehicleId: jeep.id, seat, weapon, origin: position, direction: velocity });
       this.broadcast({ type: 'shellFired', id, kind: 'cannon', position: { ...position }, velocity: { ...velocity } });
-      this.broadcastJeeps();
+      // Refill before the broadcast, so one jeepsUpdated carries the shot and
+      // the pack the crew spent on it.
       this.autoLoadDryTank(jeep, player);
+      this.broadcastJeeps();
       return;
     }
 
@@ -2214,40 +2216,32 @@ export class ServerGame {
 
   /** A dry cannon or mortar reloads itself from the gunner's pouch: the shot
    *  after the last round spends a carried pack, so the seat never sits on dead
-   *  hardware and nobody has to walk up with the load key. Bots carry no pouch
-   *  and keep buying packs out of team stock on their supply errand. */
+   *  hardware and nobody has to press the load key. Bots carry no pouch and
+   *  keep buying packs out of team stock on their supply errand. */
   private autoLoadDryGun(emplacement: EmplacementSnapshot, gunner: ServerPlayer): void {
-    if (!gunTakesAutoPack(emplacement.kind, emplacement.ammo)) return;
-    if (gunner.shellPacks <= 0) return;
-    const rounds = SHELL_PACK_ROUNDS[emplacement.kind] ?? 0;
-    if (!rounds) return;
-    gunner.shellPacks -= 1;
-    emplacement.ammo += rounds;
+    const load = autoShellPack(
+      emplacement.kind, emplacement.ammo, emplacementAmmoCap(emplacement.kind), gunner.shellPacks,
+    );
+    if (!load) return;
+    emplacement.ammo = load.ammo;
+    gunner.shellPacks = load.packs;
     this.broadcastEmplacements();
     this.sendToPlayer(gunner.id, { type: 'playerUpdated', playerId: gunner.id, state: gunner.getState() });
-    this.emplacementMessage(
-      gunner.id,
-      `🐚 Pack auto-loaded · ${emplacement.ammo}/${emplacementAmmoCap(emplacement.kind)} rounds · ${gunner.shellPacks} left`,
-    );
+    this.emplacementMessage(gunner.id, load.message);
   }
 
-  /** A tank cannon that fires its last round reloads itself from the crew's
-   *  pouch. One pack is five cannon rounds and the fixed load stays the cap, so
-   *  the driver pays with a pack instead of parking a gun with no shells. */
+  /** A tank cannon reloads from the crew's pouch by the same rule: one pack is
+   *  five cannon rounds and the fixed load is the cap, so the driver pays with a
+   *  pack instead of parking a gun with no shells. */
   private autoLoadDryTank(tank: ServerJeep, crew: ServerPlayer): void {
-    const rounds = SHELL_PACK_ROUNDS.cannon ?? 0;
     const spec = vehicleSpec('tank').cannon;
-    if (!rounds || !spec) return;
-    if (tank.cannonRounds > 0 || tank.cannonRounds + rounds > spec.rounds) return;
-    if (crew.shellPacks <= 0) return;
-    crew.shellPacks -= 1;
-    tank.cannonRounds += rounds;
-    this.broadcastJeeps();
+    if (!spec) return;
+    const load = autoShellPack('cannon', tank.cannonRounds, spec.rounds, crew.shellPacks);
+    if (!load) return;
+    tank.cannonRounds = load.ammo;
+    crew.shellPacks = load.packs;
     this.sendToPlayer(crew.id, { type: 'playerUpdated', playerId: crew.id, state: crew.getState() });
-    this.jeepMessage(
-      crew.id,
-      `🐚 Pack auto-loaded · ${tank.cannonRounds}/${spec.rounds} cannon rounds · ${crew.shellPacks} left`,
-    );
+    this.jeepMessage(crew.id, load.message);
   }
 
   private depositWorkshop(playerId: string, team: unknown): void {

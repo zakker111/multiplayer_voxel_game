@@ -20,7 +20,7 @@ import {
 } from '../shared/botTactics';
 import {
   GUN_SUPPLY_COOLDOWN_SECONDS, GUN_SUPPLY_ERRAND_SECONDS, GUN_SUPPLY_FIGHT_RANGE,
-  GUN_SUPPLY_RADIUS, gunTakesAutoPack, gunWantsShellPack,
+  GUN_SUPPLY_RADIUS, autoShellPack, gunWantsShellPack,
 } from '../shared/gunSupply';
 import { liftCameraOverSightLine } from '../shared/spectatorCamera';
 import { PlayerState, Position, PlayerStats, Workshops, JeepSnapshot, WorkshopSnapshot, isLegacyInterestCull } from '../shared/types';
@@ -8215,33 +8215,25 @@ export class Game {
     );
   }
 
-  /** Dev Mode's dry gun reloads from the pouch under the server rule: the pack
-   *  loads itself, never a partial one, and the HUD count drops by one. */
+  /** Dev Mode's dry gun reloads from the pouch under the shared rule, so the
+   *  inline match and the server reload on the same shot. */
   private autoLoadLocalDryGun(gun: EmplacementSnapshot): void {
-    if (!gunTakesAutoPack(gun.kind, gun.ammo) || this.shellPacks <= 0) return;
-    const rounds = SHELL_PACK_ROUNDS[gun.kind] ?? 0;
-    if (!rounds) return;
-    this.shellPacks -= 1;
-    gun.ammo += rounds;
-    this.showMessage(
-      `🐚 Pack auto-loaded · ${gun.ammo}/${emplacementAmmoCap(gun.kind)} rounds · ${this.shellPacks} left`,
-    );
+    const load = autoShellPack(gun.kind, gun.ammo, emplacementAmmoCap(gun.kind), this.shellPacks);
+    if (!load) return;
+    gun.ammo = load.ammo;
+    this.shellPacks = load.packs;
+    this.showMessage(load.message);
   }
 
-  /** Dev Mode's dry tank cannon reloads from the crew's pouch, one pack (five
-   *  cannon rounds) at a time, and the fixed load stays the cap. */
+  /** The tank cannon takes the same pack; its fixed load is the cap. */
   private autoLoadLocalDryTank(tank: JeepSnapshot): void {
-    const rounds = SHELL_PACK_ROUNDS.cannon ?? 0;
     const spec = vehicleSpec('tank').cannon;
-    if (!rounds || !spec) return;
-    const loaded = tank.cannonRounds ?? 0;
-    if (loaded > 0 || loaded + rounds > spec.rounds) return;
-    if (this.shellPacks <= 0) return;
-    this.shellPacks -= 1;
-    tank.cannonRounds = loaded + rounds;
-    this.showMessage(
-      `🐚 Pack auto-loaded · ${tank.cannonRounds}/${spec.rounds} cannon rounds · ${this.shellPacks} left`,
-    );
+    if (!spec) return;
+    const load = autoShellPack('cannon', tank.cannonRounds ?? 0, spec.rounds, this.shellPacks);
+    if (!load) return;
+    tank.cannonRounds = load.ammo;
+    this.shellPacks = load.packs;
+    this.showMessage(load.message);
   }
 
   /** One-click bench path: craft into the first free slot. */

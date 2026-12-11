@@ -13,7 +13,7 @@ process.env.SERVER_BOT_COUNT = '0';
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
 const { Game } = require('../dist/tests/gameRound.cjs');
 const {
-  GUN_SUPPLY_RADIUS, gunWantsShellPack,
+  GUN_SUPPLY_RADIUS, autoShellPack, gunWantsShellPack,
 } = require('../dist/tests/gunSupply.cjs');
 const {
   SHELL_PACK_COST, SHELL_PACK_ROUNDS, emplacementAmmoCap, emplacementSpec, EMPLACEMENT_USE_REACH,
@@ -36,6 +36,20 @@ test('a gun is a resupply target only when a whole pack fits and the belt is low
   assert.equal(gunWantsShellPack('mgNest', 0), false, 'a nest takes belts, not packs');
   assert.equal(gunWantsShellPack('supplyCrate', 0), false);
   assert.ok(GUN_SUPPLY_RADIUS > EMPLACEMENT_USE_REACH, 'the errand starts further out than loading reach');
+});
+
+test('a dry gun takes one whole pack, and only a whole one', () => {
+  const cannon = autoShellPack('cannon', 0, emplacementAmmoCap('cannon'), 2);
+  assert.deepEqual({ ammo: cannon.ammo, packs: cannon.packs }, { ammo: 5, packs: 1 }, 'an empty cannon takes a whole pack');
+  assert.equal(cannon.message, '\ud83d\udc1a Pack auto-loaded \u00b7 5/30 rounds \u00b7 1 left', 'one shared line for both hosts');
+
+  assert.equal(autoShellPack('cannon', 1, 30, 2), null, 'a gun with a round left keeps the pack');
+  assert.equal(autoShellPack('cannon', 0, 30, 0), null, 'an empty pouch loads nothing');
+  assert.equal(autoShellPack('mgNest', 0, 200, 2), null, 'a nest takes belts, not packs');
+  assert.equal(autoShellPack('cannon', 0, 3, 2), null, 'a cap below a pack would spill, so nothing loads');
+
+  const tank = autoShellPack('cannon', 0, 10, 1);
+  assert.deepEqual({ ammo: tank.ammo, packs: tank.packs }, { ammo: 5, packs: 0 }, 'a dry tank cannon takes five rounds from the pack');
 });
 
 // The reported bug: Dev Mode has no network client, and R was gated on one, so

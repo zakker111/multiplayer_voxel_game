@@ -1,17 +1,14 @@
 /**
- * Shell-gun resupply, shared by both bot hosts.
+ * Shell-gun resupply, shared by every host.
  *
  * A cannon holds ten rounds and a mortar six, and a gun that runs dry is dead
  * hardware until somebody loads a pack. A human buys one at the bench or beside
  * the gun; a bot has neither a pouch nor a bench trip, so it walks to the dry
- * gun, pays the same 30 blocks out of team stock and carries on. This module is
- * only the decision — which guns are worth a detour — so the client AI and the
- * server AI cannot drift apart on what "low" means.
+ * gun, pays the same 30 blocks out of team stock and carries on. The decisions
+ * live here — which guns are worth a detour, and what one carried pack does to
+ * a dry gun — so the server, the client AI and the offline round cannot drift.
  */
 import { SHELL_PACK_ROUNDS, emplacementAmmoCap, type EmplacementKind } from './types';
-
-/** The two kinds a shell pack fits. A nest takes belts, not packs. */
-const SHELL_GUN_KINDS: ReadonlySet<string> = new Set<string>(['cannon', 'mortar']);
 
 /** How far a bot will detour from its run to top up a dry gun, in metres: a
  *  gun a runner passes on its way out, not a cross-map errand. */
@@ -28,6 +25,12 @@ export const GUN_SUPPLY_FIGHT_RANGE = 30;
  *  hold a bot for the rest of the round. */
 export const GUN_SUPPLY_ERRAND_SECONDS = 30;
 
+/** Rounds one pack puts into this kind, or 0 for a build that takes no pack:
+ *  the rounds table is the whitelist, so only a cannon and a mortar have one. */
+function packRounds(kind: string): number {
+  return SHELL_PACK_ROUNDS[kind as EmplacementKind] ?? 0;
+}
+
 /**
  * Whether a gun's belt is low enough to be worth a pack and has room for one
  * whole pack. The whole-pack rule is the same one the bench enforces: a pack
@@ -35,24 +38,36 @@ export const GUN_SUPPLY_ERRAND_SECONDS = 30;
  * a gun down to a pack's worth or less is a resupply target.
  */
 export function gunWantsShellPack(kind: string, ammo: number): boolean {
-  if (!SHELL_GUN_KINDS.has(kind)) return false;
-  const shellKind = kind as EmplacementKind;
-  const rounds = SHELL_PACK_ROUNDS[shellKind];
+  const rounds = packRounds(kind);
   if (!rounds) return false;
-  return ammo <= rounds && ammo + rounds <= emplacementAmmoCap(shellKind);
+  return ammo <= rounds && ammo + rounds <= emplacementAmmoCap(kind as EmplacementKind);
+}
+
+/** What one carried pack does to a dry gun, and the line the crew reads. */
+export interface AutoShellPack {
+  /** The gun's rounds after the load. */
+  ammo: number;
+  /** Packs the crew has left. */
+  packs: number;
+  message: string;
 }
 
 /**
- * Whether a pack loads itself into a gun the moment the last round leaves it.
- * The crew never has to press the load key: a pack in the pouch goes straight
- * into the dry gun, and an empty belt always fits a whole pack, so no round is
- * paid for and thrown away. Both hosts ask this, so a server gun and a Dev Mode
- * gun reload on the same shot.
+ * A pack loading itself into a gun that just fired its last round. Null when
+ * the gun still has a round, the pouch is empty, or the gun takes no pack, so
+ * the caller changes nothing and says nothing. Both hosts apply this same
+ * result, so an online gun and an offline gun reload on the same shot with the
+ * same message, and a dry tank cannon takes its five rounds from the driver.
  */
-export function gunTakesAutoPack(kind: string, ammo: number): boolean {
-  if (!SHELL_GUN_KINDS.has(kind)) return false;
-  const shellKind = kind as EmplacementKind;
-  const rounds = SHELL_PACK_ROUNDS[shellKind];
-  if (!rounds) return false;
-  return ammo <= 0 && ammo + rounds <= emplacementAmmoCap(shellKind);
+export function autoShellPack(
+  kind: string, ammo: number, cap: number, packs: number,
+): AutoShellPack | null {
+  const rounds = packRounds(kind);
+  // A cap below one pack's worth would spill, so the pack stays in the pouch.
+  if (!rounds || ammo > 0 || packs <= 0 || rounds > cap) return null;
+  return {
+    ammo: rounds,
+    packs: packs - 1,
+    message: `🐚 Pack auto-loaded · ${rounds}/${cap} rounds · ${packs - 1} left`,
+  };
 }
