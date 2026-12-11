@@ -75,9 +75,6 @@ const WARMUP_MS = Number(process.env.WARMUP_MS) || 120000; // free tier can take
 // render.yaml sets SERVER_BOT_COUNT=12, and a human replaces a bot on their own
 // team, so a healthy roster stays 12v12 = 24 whatever the human count is.
 const BOTS_PER_TEAM = Number(process.env.EXPECTED_BOTS_PER_TEAM) || 12;
-/** ServerGame.INTEREST_RADIUS: how far a client is told about a body. A join
- *  ships only that slice, so the init roster is smaller than the match. */
-const INTEREST_RADIUS = Number(process.env.EXPECTED_INTEREST_RADIUS) || 190;
 const EXPECTED_ROSTER = BOTS_PER_TEAM * 2;
 // Team this checker joins as; must match the team `init` reports so the roster
 // assertion below is unambiguous.
@@ -504,24 +501,22 @@ async function checkBackend(target) {
       if (joined && joined.state) pass('join acknowledged', `joined team ${joined.state.team}`);
       else fail('join acknowledged', JSON.stringify(joined).slice(0, 120));
 
-      // A join ships only the bodies inside this client's interest radius; the
-      // tick stream introduces the rest as they come into range. The full
-      // 12v12 roster is checked against /api/status above, so what matters here
-      // is that the slice is non-empty and that every body in it really is near.
+      // A join ships the whole roster: a client has to know which bodies exist
+      // to attribute scoreboard entries and bot-driven builds. Positions still
+      // stream by interest radius, and the match size is checked against
+      // /api/status above, so what matters here is that every other body is
+      // listed once and that the joining client is not one of those rows.
       const shipped = Array.isArray(init.players) ? init.players : [];
-      const me = state.position;
-      const outOfRange = me ? shipped.filter((body) => {
-        const at = body && body.state && body.state.position;
-        return !at || Math.hypot(at.x - me.x, at.z - me.z) > INTEREST_RADIUS + 0.5;
-      }) : [];
-      const shippedBots = shipped.filter((body) => body && typeof body.id === 'string' && body.id.startsWith('bot_')).length;
-      if (!me) fail('nearby bodies shipped at join', 'init.state.position missing');
-      else if (shipped.length > 0 && shippedBots > 0 && outOfRange.length === 0) {
-        pass('nearby bodies shipped at join',
-          `${shippedBots} bots + ${shipped.length - shippedBots} humans inside ${INTEREST_RADIUS} m`);
+      const shippedIds = shipped.map((body) => body && body.id);
+      const shippedBots = shippedIds.filter((id) => typeof id === 'string' && id.startsWith('bot_')).length;
+      const duplicates = shippedIds.length - new Set(shippedIds).size;
+      if (shipped.length === 0) fail('roster shipped at join', 'init.players is empty');
+      else if (duplicates === 0 && !shippedIds.includes(init.playerId)) {
+        pass('roster shipped at join',
+          `${shippedBots} bots + ${shipped.length - shippedBots} humans, each listed once`);
       } else {
-        fail('nearby bodies shipped at join',
-          `${shipped.length} shipped (${shippedBots} bots), ${outOfRange.length} outside ${INTEREST_RADIUS} m`);
+        fail('roster shipped at join',
+          `${shipped.length} shipped (${shippedBots} bots), ${duplicates} duplicate ids, client ${shippedIds.includes(init.playerId) ? 'listed' : 'absent'}`);
       }
 
       if (init.round && isPair(init.round.touches) && isPair(init.round.returns)) {

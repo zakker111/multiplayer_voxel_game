@@ -1236,7 +1236,7 @@ export class Game {
   }> = new Map();
   /** Every body in the server's match, by id, whether or not interest streaming
    *  currently draws it. The Tab scoreboard and the "Live" count read this:
-   *  a body outside the 190 m radius is off screen, not out of the match. */
+   *  a body outside the interest radius is off screen, not out of the match. */
   private onlineRoster = new Map<string, { name: string; team: 'blue' | 'red'; isBot: boolean }>();
   /** Whether this server culls with `playerHidden` (new) or `playerLeft` (old).
    *  An old server's one message has to be read for both a cull and a leave. */

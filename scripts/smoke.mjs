@@ -12,8 +12,9 @@ import http from 'node:http';
 const PORT = Number(process.env.SMOKE_PORT || 3110);
 const BASE = `http://127.0.0.1:${PORT}`;
 const WS_URL = `ws://127.0.0.1:${PORT}`;
-/** ServerGame.INTEREST_RADIUS: how far a client is told about bodies. */
-const INTEREST_RADIUS = 190;
+/** ServerGame.INTEREST_RADIUS (src/shared/types.ts): how far the tick stream
+ *  carries a body. A join still ships the whole roster; only positions stream. */
+const INTEREST_RADIUS = 400;
 
 let failures = 0;
 const check = (name, ok, detail = '') => {
@@ -63,18 +64,17 @@ async function main() {
   check('init has sessionToken', typeof init?.sessionToken === 'string' && init.sessionToken.length > 10);
   check('init has round snapshot', !!init?.round && typeof init.round.timeLeft === 'number');
 
-  // Init ships the bodies this client could see, not the whole roster: every
-  // body listed must be inside the interest radius of the spawn it was built
-  // for. A far body is introduced later by the tick stream.
-  const initPos = init?.state?.position;
+  // Init ships the whole roster on purpose: a client has to know which bodies
+  // exist to attribute scoreboard entries and bot-driven builds. Their positions
+  // still stream by interest radius, which is where the bandwidth is. The client
+  // itself is never one of those rows.
   const initBodies = init?.players ?? [];
-  const farthest = initPos
-    ? Math.max(0, ...initBodies.map((p) => Math.hypot(p.state.position.x - initPos.x, p.state.position.z - initPos.z)))
-    : Infinity;
+  const initIds = initBodies.map((p) => p?.id);
+  const duplicateIds = initIds.length - new Set(initIds).size;
   check(
-    'init ships only bodies inside the interest radius',
-    farthest <= INTEREST_RADIUS + 1 && initBodies.length > 0,
-    `${initBodies.length} bodies, farthest ${farthest.toFixed(0)}u of ${INTEREST_RADIUS}`,
+    'init ships the whole roster, without the client itself',
+    initBodies.length > 0 && duplicateIds === 0 && !initIds.includes(init?.playerId),
+    `${initBodies.length} bodies, ${duplicateIds} duplicate ids, client ${initIds.includes(init?.playerId) ? 'listed' : 'absent'}`,
   );
 
   a.ws.send(JSON.stringify({ type: 'join', team: 'blue', name: 'SmokeWS' }));

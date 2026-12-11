@@ -936,8 +936,8 @@ export const INTERMISSION_SECONDS = 20;
 /** How far a server tells a client about other bodies, in metres. Shared so a
  *  client can recognise an older server's distance cull, which predates the
  *  `playerHidden` message and arrives as `playerLeft`. It covers the whole
- *  fog-limited sight line: at 190 m a walking bot or a manned gun simply
- *  vanished while still being a visible target on screen. */
+ *  fog-limited sight line: at the old 190 m a walking bot or a manned gun
+ *  simply vanished while still being a visible target on screen. */
 export const INTEREST_RADIUS = 400;
 
 /** How close to the interest edge a body's last stream must sit to read an old
