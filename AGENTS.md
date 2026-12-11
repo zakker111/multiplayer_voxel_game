@@ -2,6 +2,10 @@
 
 Welcome to the **Voxel FPS** codebase. This guide provides artificial intelligence agents, automated evaluation harnesses, and human developers with a complete technical architectural blueprint, directory map, collision systems reference, network protocol specification, and preview guidelines.
 
+## 0. Scope — this repository only
+
+Every change belongs to **this** repository, `github.com/zakker111/multiplayer_voxel_game`. A chat workspace may hold this folder inside another project's checkout (for example `pick_one_projekti`, which ignores `voxel-game/`). Treat that outer project as read-only: never edit, add, remove, commit, reset or clean a single file above this folder. Run every command with this folder as the working directory, and write scratch files here or under `/tmp`, never beside the game.
+
 ---
 
 ## 1. Project Overview
