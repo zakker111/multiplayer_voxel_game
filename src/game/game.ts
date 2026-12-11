@@ -20,7 +20,7 @@ import {
 } from '../shared/botTactics';
 import {
   GUN_SUPPLY_COOLDOWN_SECONDS, GUN_SUPPLY_ERRAND_SECONDS, GUN_SUPPLY_FIGHT_RANGE,
-  GUN_SUPPLY_RADIUS, gunWantsShellPack,
+  GUN_SUPPLY_RADIUS, gunTakesAutoPack, gunWantsShellPack,
 } from '../shared/gunSupply';
 import { liftCameraOverSightLine } from '../shared/spectatorCamera';
 import { PlayerState, Position, PlayerStats, Workshops, JeepSnapshot, WorkshopSnapshot, isLegacyInterestCull } from '../shared/types';
@@ -2343,6 +2343,9 @@ export class Game {
       });
       this.sounds.collapse();
       this.createMuzzleFlash(position, velocity.clone().normalize());
+      // Dev Mode's twin of the server rule: the crew's pouch tops up a dry
+      // cannon on the spot. A bot crew carries no pouch, so it keeps its load.
+      if (player) this.autoLoadLocalDryTank(state);
       this.applyJeeps(this.localJeeps);
       return true;
     }
@@ -4031,6 +4034,7 @@ export class Game {
       this.localEmplacementFireAt.set(emplacement.id, this.localTime);
       emplacement.ammo -= 1;
       this.fireLocalShell(emplacement, pitch, impact);
+      this.autoLoadLocalDryGun(emplacement);
       this.applyEmplacements(this.localEmplacements);
       return;
     }
@@ -8208,6 +8212,35 @@ export class Game {
     this.showMessage(
       `Loaded ${rounds} ${target.kind} shell${rounds === 1 ? '' : 's'} · ${target.ammo}/${cap} rounds`
         + (bought ? ` · -${SHELL_PACK_COST} blocks` : ''),
+    );
+  }
+
+  /** Dev Mode's dry gun reloads from the pouch under the server rule: the pack
+   *  loads itself, never a partial one, and the HUD count drops by one. */
+  private autoLoadLocalDryGun(gun: EmplacementSnapshot): void {
+    if (!gunTakesAutoPack(gun.kind, gun.ammo) || this.shellPacks <= 0) return;
+    const rounds = SHELL_PACK_ROUNDS[gun.kind] ?? 0;
+    if (!rounds) return;
+    this.shellPacks -= 1;
+    gun.ammo += rounds;
+    this.showMessage(
+      `🐚 Pack auto-loaded · ${gun.ammo}/${emplacementAmmoCap(gun.kind)} rounds · ${this.shellPacks} left`,
+    );
+  }
+
+  /** Dev Mode's dry tank cannon reloads from the crew's pouch, one pack (five
+   *  cannon rounds) at a time, and the fixed load stays the cap. */
+  private autoLoadLocalDryTank(tank: JeepSnapshot): void {
+    const rounds = SHELL_PACK_ROUNDS.cannon ?? 0;
+    const spec = vehicleSpec('tank').cannon;
+    if (!rounds || !spec) return;
+    const loaded = tank.cannonRounds ?? 0;
+    if (loaded > 0 || loaded + rounds > spec.rounds) return;
+    if (this.shellPacks <= 0) return;
+    this.shellPacks -= 1;
+    tank.cannonRounds = loaded + rounds;
+    this.showMessage(
+      `🐚 Pack auto-loaded · ${tank.cannonRounds}/${spec.rounds} cannon rounds · ${this.shellPacks} left`,
     );
   }
 

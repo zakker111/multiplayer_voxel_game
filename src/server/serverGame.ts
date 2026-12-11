@@ -142,7 +142,7 @@ import {
 import { rayVehicleDistance, surfaceGround, vehicleBlocksStep, vehicleClear, vehicleExitSpot, vehicleGround, vehicleRectsOverlap } from '../shared/vehiclePhysics';
 import { shellThreat } from '../shared/incoming';
 import { CANNON_SHELL_SPEED, MORTAR_SHELL_SPEED, SHELL_IMPACT_SAMPLE, ballisticVelocity, blastBuildHits, blastDistance, blastFalloff, blastVoxelHits, droppedShotImpact, mortarImpactPoint, shellHitsObstacle, shellStopsAt, type ShellObstacle } from '../shared/ballistics';
-import { gunWantsShellPack } from '../shared/gunSupply';
+import { gunTakesAutoPack, gunWantsShellPack } from '../shared/gunSupply';
 
 export interface GameConnection {
   send(data: string): void;
@@ -1130,6 +1130,7 @@ export class ServerGame {
       this.emplacementFireAt.set(emplacement.id, now);
       emplacement.ammo -= 1;
       this.fireShell(emplacement, player, emplacement.yaw, pitch, aim);
+      this.autoLoadDryGun(emplacement, player);
       return;
     }
 
@@ -1536,6 +1537,7 @@ export class ServerGame {
       this.broadcast({ type: 'vehicleShot', vehicleId: jeep.id, seat, weapon, origin: position, direction: velocity });
       this.broadcast({ type: 'shellFired', id, kind: 'cannon', position: { ...position }, velocity: { ...velocity } });
       this.broadcastJeeps();
+      this.autoLoadDryTank(jeep, player);
       return;
     }
 
@@ -2207,6 +2209,44 @@ export class ServerGame {
       playerId,
       `Loaded ${loaded} ${emplacement.kind} shell${loaded === 1 ? '' : 's'} · ${emplacement.ammo}/${cap} rounds`
         + (bought ? ` · -${SHELL_PACK_COST} blocks` : ''),
+    );
+  }
+
+  /** A dry cannon or mortar reloads itself from the gunner's pouch: the shot
+   *  after the last round spends a carried pack, so the seat never sits on dead
+   *  hardware and nobody has to walk up with the load key. Bots carry no pouch
+   *  and keep buying packs out of team stock on their supply errand. */
+  private autoLoadDryGun(emplacement: EmplacementSnapshot, gunner: ServerPlayer): void {
+    if (!gunTakesAutoPack(emplacement.kind, emplacement.ammo)) return;
+    if (gunner.shellPacks <= 0) return;
+    const rounds = SHELL_PACK_ROUNDS[emplacement.kind] ?? 0;
+    if (!rounds) return;
+    gunner.shellPacks -= 1;
+    emplacement.ammo += rounds;
+    this.broadcastEmplacements();
+    this.sendToPlayer(gunner.id, { type: 'playerUpdated', playerId: gunner.id, state: gunner.getState() });
+    this.emplacementMessage(
+      gunner.id,
+      `🐚 Pack auto-loaded · ${emplacement.ammo}/${emplacementAmmoCap(emplacement.kind)} rounds · ${gunner.shellPacks} left`,
+    );
+  }
+
+  /** A tank cannon that fires its last round reloads itself from the crew's
+   *  pouch. One pack is five cannon rounds and the fixed load stays the cap, so
+   *  the driver pays with a pack instead of parking a gun with no shells. */
+  private autoLoadDryTank(tank: ServerJeep, crew: ServerPlayer): void {
+    const rounds = SHELL_PACK_ROUNDS.cannon ?? 0;
+    const spec = vehicleSpec('tank').cannon;
+    if (!rounds || !spec) return;
+    if (tank.cannonRounds > 0 || tank.cannonRounds + rounds > spec.rounds) return;
+    if (crew.shellPacks <= 0) return;
+    crew.shellPacks -= 1;
+    tank.cannonRounds += rounds;
+    this.broadcastJeeps();
+    this.sendToPlayer(crew.id, { type: 'playerUpdated', playerId: crew.id, state: crew.getState() });
+    this.jeepMessage(
+      crew.id,
+      `🐚 Pack auto-loaded · ${tank.cannonRounds}/${spec.rounds} cannon rounds · ${crew.shellPacks} left`,
     );
   }
 

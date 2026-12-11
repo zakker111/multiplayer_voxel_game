@@ -311,3 +311,54 @@ test('a Bot Match keeps unlimited practice ammo and no bench ammo rows', () => {
   assert.equal(game.ammoReserve, 5, 'no magazine is credited to the reserve');
   assert.equal(game.shellPacks, 0);
 });
+
+test('Dev Mode loads a dry gun from the pouch without the load key', () => {
+  const game = localMatch();
+  const [cannon] = place(game, shellGun('gun1', 'cannon', { ammo: 0 }));
+  game.shellPacks = 2;
+
+  game.autoLoadLocalDryGun(cannon);
+  assert.equal(cannon.ammo, 5, 'an empty belt takes a whole pack');
+  assert.equal(game.shellPacks, 1, 'and the pack is spent');
+  assert.match(game.message, /Pack auto-loaded/);
+
+  game.autoLoadLocalDryGun(cannon);
+  assert.equal(cannon.ammo, 5, 'a gun with rounds in it is left alone');
+  assert.equal(game.shellPacks, 1, 'so no second pack is spent');
+
+  cannon.ammo = 0;
+  game.shellPacks = 0;
+  game.autoLoadLocalDryGun(cannon);
+  assert.equal(cannon.ammo, 0, 'no pack in the pouch, no reload');
+
+  const [mortar, nest] = place(
+    game,
+    shellGun('mortar1', 'mortar', { ammo: 0 }),
+    shellGun('nest1', 'mgNest', { ammo: 0 }),
+  );
+  game.shellPacks = 1;
+  game.autoLoadLocalDryGun(mortar);
+  assert.equal(mortar.ammo, 3, 'a mortar takes three bombs');
+  assert.equal(game.shellPacks, 0);
+
+  const stock = game.shellPacks;
+  game.autoLoadLocalDryGun(nest);
+  assert.equal(nest.ammo, 0, 'an MG nest takes belts, not packs');
+  assert.equal(game.shellPacks, stock, 'and nothing is spent');
+});
+
+test('Dev Mode loads a dry tank cannon from the crew pouch', () => {
+  const game = localMatch();
+  const tank = { id: 'tank1', kind: 'tank', cannonRounds: 0 };
+  game.shellPacks = 1;
+
+  game.autoLoadLocalDryTank(tank);
+  assert.equal(tank.cannonRounds, 5, 'five cannon rounds come out of one pack');
+  assert.equal(game.shellPacks, 0, 'the pack is spent');
+
+  tank.cannonRounds = 4;
+  game.shellPacks = 1;
+  game.autoLoadLocalDryTank(tank);
+  assert.equal(tank.cannonRounds, 4, 'a cannon with rounds left is not topped up');
+  assert.equal(game.shellPacks, 1, 'so the pack stays in the pouch');
+});

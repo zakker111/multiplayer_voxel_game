@@ -429,9 +429,10 @@ export type VehicleKind = 'jeep' | 'tank';
  *  mortar and cannon shells hurt it. */
 export type VehicleDamageSource = 'smallArms' | 'grenade' | 'mortar' | 'cannon';
 
-/** The tank's fixed cannon: a handful of direct-fire rounds, never resupplied.
- *  Its blast damage and radius are the shared cannon shell constants, so they
- *  are not repeated here. */
+/** The tank's fixed cannon: a handful of direct-fire rounds, topped up only by
+ *  a shell pack a crew member carries (five cannon rounds a pack, the fixed
+ *  load is the cap). Its blast damage and radius are the shared cannon shell
+ *  constants, so they are not repeated here. */
 export interface VehicleCannonSpec {
   rounds: number;
   fireInterval: number;
@@ -632,8 +633,9 @@ export const EMPLACEMENT_LABELS: Record<EmplacementKind, string> = {
 /** Blocks a shell pack costs, whether bought at the bench or beside the gun.
  *  A pack carries five cannon shells or three mortar bombs. */
 export const SHELL_PACK_COST = 30;
-/** Packs one player may carry, so fire support cannot be stockpiled. */
-export const SHELL_PACK_LIMIT = 3;
+/** Packs one player may carry: two, so fire support cannot be stockpiled and a
+ *  dry gun is topped up twice at most before the crew walks back for more. */
+export const SHELL_PACK_LIMIT = 2;
 /** Rounds one shell pack adds, by gun. Support builds have no entry. */
 export const SHELL_PACK_ROUNDS: Partial<Record<EmplacementKind, number>> = {
   cannon: 5,

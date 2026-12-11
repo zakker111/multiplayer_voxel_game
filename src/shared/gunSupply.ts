@@ -41,3 +41,18 @@ export function gunWantsShellPack(kind: string, ammo: number): boolean {
   if (!rounds) return false;
   return ammo <= rounds && ammo + rounds <= emplacementAmmoCap(shellKind);
 }
+
+/**
+ * Whether a pack loads itself into a gun the moment the last round leaves it.
+ * The crew never has to press the load key: a pack in the pouch goes straight
+ * into the dry gun, and an empty belt always fits a whole pack, so no round is
+ * paid for and thrown away. Both hosts ask this, so a server gun and a Dev Mode
+ * gun reload on the same shot.
+ */
+export function gunTakesAutoPack(kind: string, ammo: number): boolean {
+  if (!SHELL_GUN_KINDS.has(kind)) return false;
+  const shellKind = kind as EmplacementKind;
+  const rounds = SHELL_PACK_ROUNDS[shellKind];
+  if (!rounds) return false;
+  return ammo <= 0 && ammo + rounds <= emplacementAmmoCap(shellKind);
+}

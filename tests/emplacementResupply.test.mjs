@@ -341,3 +341,47 @@ test('the bench can be used from anywhere on the workshop pad', () => {
   }
   assert.equal(game.workshopStock.blue, 200 - 20 * 3, 'three corners crafted, the fourth hit the team limit');
 });
+
+test('the last round of a cannon loads a carried pack by itself', () => {
+  const { game, id, player, frames } = benchSetup(200);
+  for (let i = 0; i < SHELL_PACK_LIMIT; i++) game.handleMessage(id, { type: 'craftShellPack' });
+  assert.equal(player.shellPacks, SHELL_PACK_LIMIT, 'the pouch holds its two packs');
+  const gun = gunAt(game, 'cannon');
+  player.position = { ...gun.position };
+  gun.gunnerId = id;
+  gun.ammo = 1;
+
+  game.handleMessage(id, { type: 'fireEmplacement' });
+
+  assert.equal(gun.ammo, SHELL_PACK_ROUNDS.cannon, 'the pack goes in with the last shot');
+  assert.equal(player.shellPacks, 1, 'the carried pack is spent');
+  assert.equal(game.workshopStock.blue, 200 - SHELL_PACK_COST * 2, 'only the bench packs were paid for');
+  assert.equal(player.getState().shellPacks, 1, 'the HUD count follows the spent pack');
+  assert.ok(message(frames, /Pack auto-loaded/), 'the gunner is told the pack loaded');
+
+  // Two packs, two refills, then the gun stays dry: the pouch is the whole
+  // reserve, so a crew that carries two packs never stops at an empty belt.
+  gun.ammo = 1;
+  game.world.serverTime += 5; // outlast the cannon's reload
+  game.handleMessage(id, { type: 'fireEmplacement' });
+  assert.equal(gun.ammo, SHELL_PACK_ROUNDS.cannon, 'the second pack loads itself too');
+  assert.equal(player.shellPacks, 0);
+
+  gun.ammo = 1;
+  game.world.serverTime += 5;
+  game.handleMessage(id, { type: 'fireEmplacement' });
+  assert.equal(gun.ammo, 0, 'with no pack left the belt stays dry');
+});
+
+test('a gun with rounds or a full belt takes no pack of its own', () => {
+  const { game, id, player } = benchSetup(200);
+  const gun = gunAt(game, 'cannon', 20, 20);
+  player.position = { ...gun.position };
+  gun.gunnerId = id;
+  player.shellPacks = 2;
+
+  gun.ammo = 4; // low, but not dry
+  game.handleMessage(id, { type: 'fireEmplacement' });
+  assert.equal(gun.ammo, 3, 'only the shot is spent');
+  assert.equal(player.shellPacks, 2, 'a gun with rounds still in it loads nothing');
+});

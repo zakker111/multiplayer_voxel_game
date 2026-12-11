@@ -140,6 +140,37 @@ test('the first boarder drives and fires the cannon, the second mans the MG, a t
   assert.equal(enemy.hp, hp, 'tank crew cannot use the infantry rifle from the seat');
 });
 
+test('a dry tank cannon loads the driver\u2019s carried pack by itself', () => {
+  const { game, id, player, tank, frames } = tankFixture();
+  player.position = { ...tank.position, x: tank.position.x - 4 };
+  game.handleMessage(id, { type: 'enterJeep', vehicleId: tank.id });
+  game.handleMessage(id, { type: 'playerInput', input: { moveX: 0, moveZ: 0, yaw: tank.yaw, pitch: 0 } });
+  player.shellPacks = 1;
+  tank.cannonRounds = 1;
+
+  tank.lastCannonAt = -Infinity;
+  game.handleMessage(id, { type: 'fireVehicle', weapon: 'cannon' });
+
+  assert.equal(tank.cannonRounds, 5, 'the last shot takes five rounds out of the pack');
+  assert.equal(player.shellPacks, 0, 'the carried pack is spent');
+  assert.equal(player.getState().shellPacks, 0, 'the HUD count follows the spent pack');
+  assert.ok(
+    frames.some((frame) => frame.type === 'jeepMessage' && /Pack auto-loaded/.test(frame.message)),
+    'the crew is told the pack loaded',
+  );
+
+  tank.lastCannonAt = -Infinity;
+  game.handleMessage(id, { type: 'fireVehicle', weapon: 'cannon' });
+  assert.equal(tank.cannonRounds, 4, 'the rounds from the pack fire normally');
+
+  // No pack left: the cannon empties and stays dry, like the fixed load.
+  for (let i = 0; i < 6; i++) {
+    tank.lastCannonAt = -Infinity;
+    game.handleMessage(id, { type: 'fireVehicle', weapon: 'cannon' });
+  }
+  assert.equal(tank.cannonRounds, 0, 'four rounds fired, then the empty cannon refuses');
+});
+
 test('the cannon and MG deplete exactly and refuse dry fire', () => {
   const { game, id, player, tank } = tankFixture();
   player.position = { ...tank.position, x: tank.position.x - 4 };
