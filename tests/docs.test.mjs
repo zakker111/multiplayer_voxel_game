@@ -272,7 +272,7 @@ test('a muzzle flash reuses one shared light instead of adding one per shot', ()
 // is the Pages site, which reads the advertised server list, and this script is
 // what keeps that list pointing at the live host.
 test('refresh-links advertises the configured tunnel in the served server list', async () => {
-  const { latestTunnelUrl, serverUrlOf, serverListJson, playLink } = await import('../scripts/refresh-links.mjs');
+  const { latestTunnelUrl, serverUrlOf, serverListJson, playtestUrlOf, playLink } = await import('../scripts/refresh-links.mjs');
   const { tunnelHosts, publicTunnelUrl } = await import('../scripts/tunnel-config.mjs');
   assert.deepEqual(tunnelHosts('example.com'), {
     publicHost: 'voxel.example.com',
@@ -294,8 +294,23 @@ test('refresh-links advertises the configured tunnel in the served server list',
   assert.equal(serverUrlOf('https://newest-words.trycloudflare.com'), 'wss://newest-words.trycloudflare.com',
     'the lobby needs a websocket URL, not the tunnel page URL');
   assert.deepEqual(JSON.parse(serverListJson('wss://newest-words.trycloudflare.com')), [
-    { name: 'Playtest server', url: 'wss://newest-words.trycloudflare.com' },
+    { name: 'Public server', url: 'wss://newest-words.trycloudflare.com' },
   ]);
+  assert.deepEqual(
+    JSON.parse(serverListJson('wss://newest-words.trycloudflare.com', 'wss://play.example.lhr.life')),
+    [
+      { name: 'Public server', url: 'wss://newest-words.trycloudflare.com' },
+      { name: 'Playtest server', url: 'wss://play.example.lhr.life' },
+    ],
+    'the lobby lists both servers',
+  );
+  assert.equal(
+    playtestUrlOf(serverListJson('wss://newest-words.trycloudflare.com', 'wss://play.example.lhr.life')),
+    'wss://play.example.lhr.life',
+    'a timer rewrite keeps the playtest entry',
+  );
+  assert.equal(playtestUrlOf('not json'), '');
+  assert.equal(playtestUrlOf(serverListJson('wss://newest-words.trycloudflare.com')), '');
   assert.equal(
     playLink('https://owner.github.io/game/', 'wss://newest-words.trycloudflare.com'),
     'https://owner.github.io/game/?mode=online&server=wss%3A%2F%2Fnewest-words.trycloudflare.com',

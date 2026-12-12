@@ -63,9 +63,24 @@ export function serverUrlOf(tunnelUrl) {
   return tunnelUrl.replace(/^https:/, 'wss:');
 }
 
+/** The `Playtest server` entry already in the list, so a rewrite keeps it. */
+export function playtestUrlOf(text) {
+  try {
+    const list = JSON.parse(text);
+    const hit = Array.isArray(list)
+      ? list.find((item) => item && item.name === 'Playtest server')
+      : null;
+    return hit && typeof hit.url === 'string' ? hit.url : '';
+  } catch {
+    return '';
+  }
+}
+
 /** The exact bytes of public/servers.json, which is what the lobby reads. */
-export function serverListJson(publicUrl) {
-  return `${JSON.stringify([{ name: 'Playtest server', url: publicUrl }], null, 2)}\n`;
+export function serverListJson(publicUrl, playtestUrl = '') {
+  const list = [{ name: 'Public server', url: publicUrl }];
+  if (playtestUrl) list.push({ name: 'Playtest server', url: playtestUrl });
+  return `${JSON.stringify(list, null, 2)}\n`;
 }
 
 /** A join link on the Pages build for one server. */
@@ -212,13 +227,13 @@ async function main() {
     return;
   }
 
-  const fileText = serverListJson(publicUrl);
   let current = '';
   try {
     current = fs.readFileSync(SERVER_LIST, 'utf8');
   } catch {
     // First run: the file is created below.
   }
+  const fileText = serverListJson(publicUrl, playtestUrlOf(current));
   if (current === fileText) return;
 
   if (args.has('--dry-run')) {
