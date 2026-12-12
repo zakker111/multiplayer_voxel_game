@@ -257,11 +257,7 @@ type LocalPurchase = EmplacementKind | 'jeep' | 'tank';
  *  a crate can spend it; the guns and the spotting post follow, so the squad
  *  fields the catalogue the way the server's bots do. */
 const LOCAL_SPEND_ORDER: LocalPurchase[] = ['mgNest', 'cannon', 'mortar', 'spottingPost', 'jeep', 'supplyCrate'];
-/** Dev Mode's order opens on the tank: it costs 120, over half the shop cap, so
- *  the turn has to hold the stock while the squad saves instead of letting a
- *  nest spend it first. The turn times out like any other, so a squad that
- *  cannot fund one falls back to the normal catalogue. */
-/** Dev Mode's squads only start saving for a tank after the opening minutes.
+/** The offline squads only start saving for a tank after the opening minutes.
  *  Early on the shop's 80 blocks belong to the nest and the first jeep, and a
  *  120-block tank at the whistle would starve the line and be waiting at the
  *  pad before anyone has a position. Late enough to let the opening play out,
@@ -289,7 +285,7 @@ const WORLD_RENDER_RADIUS = 400;
  *  the existing single instanced mesh draws more of its 240 chips. */
 const MAX_DEBRIS_SPAWN_DISTANCE = 120;
 const BOT_JEEP_COOLDOWN_SECONDS = 30;
-/** Dev Mode's tank detail is rarer than a jeep errand: one per team, and the
+/** The tank detail is rarer than a jeep errand: one per team, and the
  *  team has to have saved the whole 120-block price. */
 const BOT_TANK_COOLDOWN_SECONDS = 45;
 /** A tank is slower than a jeep, so its errand gets longer to reach the stand. */
@@ -810,7 +806,7 @@ function gaitFor(travelX: number, travelZ: number, yaw: number): Gait {
 /** One offline bot's vehicle errand: walk to the workshop, build or collect a
  *  jeep, drive it at the enemy base, then hand the field back to the AI. */
 interface BotJeepMission {
-  /** A jeep errand in every mode; Dev Mode also sends one tank detail a side. */
+  /** A jeep errand in every mode; the tank detail is one per side. */
   kind: VehicleKind;
   phase: 'workshop' | 'board' | 'drive';
   jeepId: string | null;
@@ -2754,14 +2750,12 @@ export class Game {
     }
   }
 
-  /** How full the offline engineers keep the shop. Dev Mode raises it to the
-   *  tank's 120-block price while the shop's turn is actually saving for one:
-   *  the usual 110 would never fund a tank, and mining that high on every other
-   *  turn would make the nest and the jeeps wait for nothing. */
+  /** How full the offline engineers keep the shop. The tank's 120-block price
+   *  while the shop's turn is actually saving for one: the usual 110 would
+   *  never fund a tank, and mining that high on every other turn would make the
+   *  nest and the jeeps wait for nothing. */
   private logisticsWatermark(team: Team): number {
-    // While a Dev Mode squad is saving for its tank, mining keeps filling the
-    // shop to the 120-block price; otherwise it stops at the usual 110.
-    const saving = Boolean(this.devMode && this.tankWanted?.(team));
+    const saving = Boolean(this.tankWanted?.(team));
     return saving ? Math.max(BOT_LOGISTICS_MIN_STOCK, vehicleSpec('tank').cost) : BOT_LOGISTICS_MIN_STOCK;
   }
 
@@ -3890,23 +3884,24 @@ export class Game {
     return this.localSpendTurn[team] === buyer;
   }
 
-  /** Skip a turn the team cannot use: the kind is at its team cap, or the turn
-   *  has not bought within the timeout. Keeping one stuck kind from stopping
-   *  the shop is what lets a dead engineer's nest turn give way to a jeep. */
-  /** Whether this team still owes the dev battle its one tank: past the opening
-   *  minutes, nothing armoured standing, and no errand already on its way. */
+  /** Whether this team still owes the offline battle its one tank: past the
+   *  opening minutes, nothing armoured standing, and no errand already on its
+   *  way. Bot Match and Dev Mode share it; the server has its own. */
   private tankWanted(team: Team): boolean {
-    if (!this.devMode || this.roundPhase !== 'live' || !(this.localTime >= BOT_TANK_EARLIEST_SECONDS)) return false;
+    if (this.roundPhase !== 'live' || !(this.localTime >= BOT_TANK_EARLIEST_SECONDS)) return false;
     if ((this.localJeeps ?? []).some(vehicle => vehicle.kind === 'tank' && vehicle.team === team && !vehicle.wreck)) return false;
     return ![...(this.botJeepMissions ?? []).entries()].some(([name, mission]) =>
       mission.kind === 'tank' && (this.bots ?? []).find(bot => bot.name === name)?.team === team);
   }
 
+  /** Skip a turn the team cannot use: the kind is at its team cap, or the turn
+   *  has not bought within the timeout. Keeping one stuck kind from stopping
+   *  the shop is what lets a dead engineer's nest turn give way to a jeep. */
   private skipUnusableLocalSpendTurns(team: Team): void {
     for (let step = 0; step < LOCAL_SPEND_ORDER.length; step++) {
       const turn = this.localSpendTurn[team];
       // A tank errand already on its way owns the turn until it pays: the
-      // 200 is still in the shop, and the rotation must not raid it while the
+      // 120 is still in the shop, and the rotation must not raid it while the
       // driver walks to the pad.
       if (turn === 'tank' && [...this.botJeepMissions.entries()].some(([name, mission]) =>
         mission.kind === 'tank' && this.bots.find(bot => bot.name === name)?.team === team)) return;
@@ -4964,7 +4959,8 @@ export class Game {
     }
   }
 
-  /** Dev Mode only: a team sends a driver and an MG gunner to field one tank.
+  /** A team sends a driver and an MG gunner to field one tank. Bot Match and
+   *  Dev Mode both run it.
    *  The tank is a 120-block purchase, so once the opening minutes are over the
    *  shop's turn is held on the tank while the squad saves, other purchases
    *  wait, and the errand starts the moment the stock can pay for it. That is
@@ -4972,7 +4968,7 @@ export class Game {
    *  The driver builds and steers, the gunner mans the cupola, and both fire
    *  the seat they hold. */
   private assignBotTankMissions(): void {
-    if (!this.devMode || !this.workshops || this.roundPhase !== 'live') return;
+    if (!this.workshops || this.roundPhase !== 'live') return;
     const spec = vehicleSpec('tank');
     for (const team of ['blue', 'red'] as const) {
       const workshopHere = this.workshops[team].position;

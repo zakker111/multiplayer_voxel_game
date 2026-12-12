@@ -712,18 +712,33 @@ test('a jeep errand cannot spend the tank reserve', () => {
   assert.equal(game.botJeepMissions.has(bot.name), false, 'the stale errand stands down');
 });
 
-test('a normal offline match builds a tank with H; only the bot errand stays in Dev Mode', () => {
+test('a bot squad fields a tank in both offline modes', () => {
   const game = localTankHarness({ devMode: false });
+  assert.equal(game.logisticsWatermark('blue'), TANK_COST, 'the miners fill to the tank price');
   game.assignBotTankMissions();
-  assert.equal(game.botJeepMissions.size, 0, 'no bot tank errand outside Dev Mode');
-  assert.equal(game.botTankGunners.size, 0);
+  assert.equal(game.botJeepMissions.size, 1, 'the offline Bot Match sends its tank errand');
+  assert.equal([...game.botJeepMissions.values()][0].kind, 'tank');
+  assert.equal(game.botTankGunners.size, 1, 'and a gunner for the cupola');
 
+  // The same squad in Dev Mode is unchanged: still one errand, still crewed.
+  const dev = localTankHarness();
+  dev.assignBotTankMissions();
+  assert.equal(dev.botJeepMissions.size, 1);
+  assert.equal(dev.botTankGunners.size, 1);
+
+  // Before the opening window ends, neither mode sends one.
+  const early = localTankHarness({ devMode: false });
+  early.localTime = 30;
+  early.assignBotTankMissions();
+  assert.equal(early.botJeepMissions.size, 0, 'no tank at the whistle');
+});
+
+test('a normal offline match builds a tank with H', () => {
+  const game = localTankHarness({ devMode: false });
   game.workshops.blue.stock = TANK_COST;
   game.buildLocalVehicle('tank');
   assert.equal(game.localJeeps.length, 1, 'the H key builds a tank in a normal match');
   assert.equal(game.workshops.blue.stock, 0, 'and charges 120 blocks');
-  assert.equal(game.messages.some((message) => /dev bot battle/i.test(message)), false,
-    'no dev-only refusal is shown');
 
   game.workshops.blue.stock = TANK_COST;
   game.buildLocalVehicle('tank');
