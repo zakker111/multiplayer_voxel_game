@@ -55,7 +55,8 @@ import {
   WORKSHOP_REACH, JEEP_ENTER_REACH, BENCH_REACH, BENCH_OFFSET, benchPosition, TOOLS,
   WORKSHOP_CENTERS, WORKSHOP_START_STOCK, WORKSHOP_CAPACITY, WORKSHOP_TRICKLE_PER_SECOND, CAPTURE_BLOCK_REWARD,
   SHELL_PACK_COST, SHELL_PACK_LIMIT, SHELL_PACK_ROUNDS, MAX_RESERVE_MAGAZINES,
-  CAPTURE_ESCAPE_SECONDS,
+  CAPTURE_ESCAPE_SECONDS, FLAG_PICKUP_RADIUS, INTEREST_RADIUS, SPAWN_PROTECTION_SECONDS,
+  healedHp,
   WORLD_HALF, applyWorldSize, DEFAULT_WORLD_SIZE, vehicleSpec, WRECK_LIFETIME_SECONDS, JEEP_IDLE_LIFETIME_SECONDS, JEEP_SCUTTLE_WARNING_SECONDS, isOutOfWorld,
   VOXEL_AIR, VOXEL_DIRT, VOXEL_GRASS, GROUND_LEVEL, WORLD_FLOOR_Y,
   VOXEL_MAX_DURABILITY, VOXEL_SHOT_DAMAGE,
@@ -94,7 +95,7 @@ import {
 import { SHELL_STEP, stepOfflineShells } from './localShells';
 import { botGrenadeThrow, botMayThrowGrenade, grenadeThrowClears, stepOfflineGrenades, type OfflineGrenade } from './localGrenades';
 import {
-  BOT_BUILD_SIGHT_RANGE, BOT_EYE_HEIGHT, GUN_RECRUIT_RANGE,
+  BOT_BUILD_SIGHT_RANGE, BOT_DEFAULT_MAX_HP, BOT_EYE_HEIGHT, GUN_RECRUIT_RANGE,
   botCanSee, botShouldAbandonIdleGun, botShouldLeaveGun,
 } from '../shared/botBrain';
 import {
@@ -310,6 +311,12 @@ const BOT_JEEP_ARRIVE_RADIUS = 45;
  *  wing both keep their offsets down here, so a runner that reached the stand
  *  could keep circling it while a fight was on. */
 const BOT_FLAG_GRAB_RANGE = 14;
+/** A bot is "wounded" below this share of its health: the name tag and the
+ *  radio call say so. A share, not a hit-point count, so a 130 HP bot calls it
+ *  at the same point of its life as the server's bot does. */
+const BOT_WOUNDED_HP_FRACTION = 0.3;
+/** Cover goes up for a defender under fire, or for any bot this badly hurt. */
+const BOT_COVER_HP_FRACTION = 0.55;
 /** Give up walking to the workshop / driving if the errand stalls this long. */
 const BOT_JEEP_APPROACH_SECONDS = 35;
 /** Walking pace of Dev Mode's digger between pickaxe swings: a body carrying a
@@ -631,6 +638,10 @@ interface Bot {
   skill: number;
   aggression: number;
   lastDamageTime: number;
+  /** Wall-clock ms until which this fresh spawn cannot be hurt: the offline
+   *  twin of the server's `spawnProtectedUntil` map. The body's own shot ends
+   *  it early, so it can never be used as an attack shield. */
+  spawnProtectedUntil: number;
   /** Who last hurt this bot and when: a bot that is being shot at turns on the
    *  shooter instead of trading with whichever body happens to be nearest. */
   lastAttackerName: string | null;
@@ -730,6 +741,10 @@ interface Bot {
   /** Atlas cell the batch draws for this bot. */
   nameTagTag?: NameTagHandle;
   lastDrawnState?: string;
+  /** The label the tag was last painted with, so a healing body can repaint its
+   *  health bar without changing the callout. */
+  lastTagAction?: string;
+  lastTagColor?: string;
   // Bot archetype, voice radio & breaching capabilities
   archetype: 'assault' | 'marksman' | 'breacher' | 'engineer';
   /** Separate workshop-logistics assignment: the offline stand-in for the
@@ -1218,6 +1233,13 @@ export class Game {
   /** Seconds the server waits before respawning a dead player, from its `init`
    *  frame (RESPAWN_SECONDS). Offline play keeps the shared 4 s default. */
   private respawnSeconds = DEFAULT_RESPAWN_SECONDS;
+  /** Wall-clock time of the last hit the local player took, for the healing
+   *  delay. Bots keep the same stamp in `lastDamageTime`. */
+  private playerLastHitAt = -Infinity;
+  /** Wall-clock ms until which the local player's fresh spawn is shielded:
+   *  the offline twin of the server's spawn-shield map. The shared rule gives
+   *  `SPAWN_PROTECTION_SECONDS`, and the player's own shot gives it up. */
+  private localSpawnShieldUntil = 0;
   remotePlayers: Map<string, {
     mesh: THREE.Group; /** The body's atlas label; its cell is released when the body is deleted. */
     nameTag: NameTagHandle; state: PlayerState; targetPosition: THREE.Vector3; targetRotation: THREE.Euler;
@@ -1442,6 +1464,8 @@ export class Game {
     this.createCaptureZones();
 
     if (this.gameMode === 'multiplayer' || this.gameMode === 'dev') this.startLocalMatch();
+    // A local match opens with the same spawn shield the server grants.
+    this.grantLocalSpawnShield();
 
     if (this.gameMode === 'online') {
       // Server spawns authoritative AI bots in online mode; spawning client-side
@@ -4674,6 +4698,8 @@ export class Game {
    *  a bot's rifle uses, credited to the thrower when it was a bot. */
   private damageLocalPlayerFromGrenade(grenade: OfflineGrenade, damage: number): void {
     if (this.player.isDead) return;
+    if (this.localSpawnShielded()) return;
+    this.playerLastHitAt = Date.now();
     this.player.takeDamage(damage);
     this.player.addCameraShake(0.28);
     this.sounds.hurt();
@@ -4815,6 +4841,8 @@ export class Game {
     // kill is the player's to be told about: no separate flag can disagree.
     const byPlayer = credit.killer === 'you';
     if (bot.isDead) return;
+    // A shielded fresh spawn takes nothing for 2.5 s, like the server's.
+    if (bot.spawnProtectedUntil > Date.now()) return;
     bot.hp -= damage;
     bot.lastDamageTime = Date.now();
     // Remember the shooter: findNearestEnemy turns on them before it looks for
@@ -4830,7 +4858,7 @@ export class Game {
       if (headshot) this.sounds.headshot();
     }
     if (bot.hp > 0) {
-      this.updateBotNameTag(bot, bot.hp < 30 ? '🏃 TACTICAL RETREAT' : '⚡ UNDER HOSTILE ATTACK!', '#ff4444');
+      this.updateBotNameTag(bot, bot.hp < bot.maxHp * BOT_WOUNDED_HP_FRACTION ? '🏃 TACTICAL RETREAT' : '⚡ UNDER HOSTILE ATTACK!', '#ff4444');
       return;
     }
     bot.isDead = true;
@@ -4864,6 +4892,8 @@ export class Game {
   /** A nest round that found the local player. Same damage, shake and death
    *  bookkeeping a bot's rifle uses, credited to the nest's team. */
   private damageLocalPlayerFromNest(nest: EmplacementSnapshot, damage: number, headshot: boolean): void {
+    if (this.localSpawnShielded()) return;
+    this.playerLastHitAt = Date.now();
     this.player.takeDamage(damage);
     this.player.addCameraShake(headshot ? 0.32 : 0.18);
     this.sounds.hurt();
@@ -6076,7 +6106,7 @@ export class Game {
         // Check if local player picks it up
         if (!this.player.isDead) {
           const distToPlayer = Math.hypot(this.player.position.x - flag.currentPos.x, this.player.position.z - flag.currentPos.z);
-          if (distToPlayer < 5.2 && Math.abs(this.player.position.y - flag.currentPos.y) < 5.5) {
+          if (distToPlayer < FLAG_PICKUP_RADIUS && Math.abs(this.player.position.y - flag.currentPos.y) < 5.5) {
             if (this.playerTeam !== flag.team) {
               // Enemy flag - pick it up! Flag disappears until returned
               flag.carrier = { isPlayer: true, name: 'You' };
@@ -6102,7 +6132,7 @@ export class Game {
             if (bot.isDead || bot.carryingFlag) continue;
             const distToBot = Math.hypot(bot.position.x - flag.currentPos.x, bot.position.z - flag.currentPos.z);
             const vertDist = Math.abs(bot.position.y - flag.currentPos.y);
-            if (distToBot < 5.2 && vertDist < 5.5) {
+            if (distToBot < FLAG_PICKUP_RADIUS && vertDist < 5.5) {
               if (bot.team !== flag.team) {
                 // Enemy bot picks up flag! Flag disappears until returned
                 flag.carrier = { isPlayer: false, bot, name: bot.name };
@@ -6220,7 +6250,7 @@ export class Game {
         mesh: botMesh,
         position: pos.clone(),
         velocity: new THREE.Vector3(),
-        hp: 100, maxHp: 100,
+        hp: BOT_DEFAULT_MAX_HP, maxHp: BOT_DEFAULT_MAX_HP,
         isDead: false, respawnTimer: 0,
         targetPos: pos.clone(),
         moveTimer: 1 + Math.random() * 2,
@@ -6241,6 +6271,7 @@ export class Game {
         skill: devGuest ? 0.95 : (archetype === 'marksman' ? 0.9 : (0.65 + Math.random() * 0.3)),
         aggression: devGuest ? 0.95 : (archetype === 'assault' ? 0.95 : (0.6 + Math.random() * 0.4)),
         lastDamageTime: 0, lastAttackerName: null, lastAttackedAt: 0,
+        spawnProtectedUntil: Date.now() + SPAWN_PROTECTION_SECONDS * 1000,
         dodgeTimer: 1.5 + Math.random(), coverTimer: 0,
         weapon,
         weaponMesh: parts.weaponGroup,
@@ -6470,6 +6501,8 @@ export class Game {
     const stateKey = `${actionText}_${Math.round(bot.hp)}_${bot.speechText || ''}`;
     if (bot.lastDrawnState === stateKey) return;
     bot.lastDrawnState = stateKey;
+    bot.lastTagAction = actionText;
+    bot.lastTagColor = actionColor;
 
     this.nameTags.paint(bot.nameTagTag, (ctx) => {
 
@@ -6854,6 +6887,8 @@ export class Game {
           const nameTag = this.createNameTag(nextState.team as Team, this.remoteBodyName(nextState, msg.playerId));
           nameTag.anchor.position.y = 2.6;
           mesh.add(nameTag.anchor);
+          // Keep the body where it was: a new mesh starts at the origin.
+          mesh.position.copy(remote.mesh.position);
           this.scene.add(mesh);
           remote.mesh = mesh;
           remote.nameTag = nameTag;
@@ -7014,13 +7049,14 @@ export class Game {
         const remote = this.remotePlayers.get(msg.playerId);
         if (remote) {
           remote.state.isDead = false;
-          remote.state.hp = 100;
-          // A respawn is a fresh stream as well: clear a cull before the frame
-          // pass decides visibility again (a seated body must stay hidden).
-          this.restoreRemoteBody(remote);
-          remote.mesh.visible = !this.remoteBodySeated(msg.playerId);
+          // The hp comes with the next state message: a bot's maximum is 130, so
+          // writing the player's 100 here was a wrong number on every bot.
+          // A body outside the interest radius stays hidden until its next full
+          // state arrives; a respawn is not a stream of its own.
+          remote.mesh.visible = !remote.hiddenByInterest && !this.remoteBodySeated(msg.playerId);
           remote.mesh.position.set(msg.position.x, msg.position.y, msg.position.z);
           remote.targetPosition.set(msg.position.x, msg.position.y, msg.position.z);
+          this.clearStaleSeat(msg.playerId);
         }
       }
     });
@@ -7696,12 +7732,39 @@ export class Game {
     remote.hiddenByInterest = false;
   }
 
+  /** True when a body is outside the radius the server streams at. A body that
+   *  is that far is on the client's roster but must not be drawn: the server
+   *  sends no position for it, so a visible mesh would stand frozen. */
+  private remoteBodyOutOfRange(position: { x: number; z: number }): boolean {
+    // A harness with no local body has no distance to compare, so it treats
+    // every body as in range.
+    const self = this.player?.position;
+    if (!self) return false;
+    return Math.hypot(position.x - self.x, position.z - self.z) > INTEREST_RADIUS;
+  }
+
+  /** A body that died in a seat can be left sitting in a jeep snapshot the
+   *  client never got the clearing update for. On respawn the body is walking,
+   *  so drop it from any seat it still fills, or the visibility pass hides it
+   *  for the rest of the match. */
+  private clearStaleSeat(playerId: string): void {
+    for (const jeep of this.jeeps.values()) {
+      if (jeep.state.driverId === playerId) jeep.state.driverId = null;
+      if (jeep.state.passengerId === playerId) jeep.state.passengerId = null;
+    }
+  }
+
   private addRemotePlayer(id: string, state: PlayerState): void {
     const existing = this.remotePlayers.get(id);
     if (existing) {
-      // A roster re-join for a body the interest stream had culled: bring the
-      // kept mesh back rather than building a second one.
-      this.restoreRemoteBody(existing);
+      // A roster re-join for a body that is already known: keep the one mesh,
+      // but take the state that came with it. It stays hidden when the join
+      // arrives from outside the interest radius, so a far body is never drawn
+      // at a stale position.
+      existing.state = { ...existing.state, ...state };
+      existing.targetPosition.set(state.position.x, state.position.y, state.position.z);
+      existing.targetRotation.set(0, state.rotation.yaw, 0, 'YXZ');
+      existing.hiddenByInterest = this.remoteBodyOutOfRange(state.position);
       return;
     }
     const { group: mesh } = this.createBotMesh(state.team as Team);
@@ -7721,7 +7784,7 @@ export class Game {
       lastShootingTime: 0,
       damageFlashTimer: 0,
       lastViewerDistance: null,
-      hiddenByInterest: false,
+      hiddenByInterest: this.remoteBodyOutOfRange(state.position),
     });
     this.showMessage(`🎮 ${this.remoteBodyName(state, id)} (${state.team.toUpperCase()}) joined!`);
   }
@@ -9442,6 +9505,8 @@ export class Game {
     }
     weapon.lastFired = now;
     weapon.currentAmmo--;
+    // Shooting gives up the spawn shield, so it is never an attack shield.
+    this.clearLocalSpawnShield();
 
     // High accuracy aiming direction (pinpoint when ADS, virtually zero rifle hip spread)
     let dir = this.player.getAimDirection();
@@ -9617,9 +9682,10 @@ export class Game {
       this.createImpactSparks(actualImpactPoint);
 
       if (hitBot.hp > 0) {
-        const hitCallout = hitBot.hp < 30 ? '🔥 HEAVY DAMAGE! FALLING BACK!' : '⚡ UNDER HOSTILE ATTACK!';
+        const wounded = hitBot.hp < hitBot.maxHp * BOT_WOUNDED_HP_FRACTION;
+        const hitCallout = wounded ? '🔥 HEAVY DAMAGE! FALLING BACK!' : '⚡ UNDER HOSTILE ATTACK!';
         this.addRadioMessage(hitBot.name, hitCallout, hitBot.team, hitBot);
-        this.updateBotNameTag(hitBot, hitBot.hp < 30 ? '🏃 TACTICAL RETREAT' : '🎯 ENGAGING PLAYER', '#ff4444');
+        this.updateBotNameTag(hitBot, wounded ? '🏃 TACTICAL RETREAT' : '🎯 ENGAGING PLAYER', '#ff4444');
       }
 
       if (hitBot.hp <= 0) {
@@ -10368,6 +10434,8 @@ export class Game {
         isAiming: false,
       });
     }
+    // Every respawn gets the same short shield the server hands out.
+    this.grantLocalSpawnShield();
   }
 
   start(): void {
@@ -10761,6 +10829,8 @@ export class Game {
     this.updateFlags(dt);
     this.updateBots(dt);
     this.updateLocalGrenades(dt);
+    if (this.gameMode !== 'online') this.updateLocalHealing(dt);
+    if (this.gameMode !== 'online') this.updateLocalSpawnShield();
 
     // Wait for the server to confirm our requested team before sending positions.
     const tankDriver = !!this.drivingJeepId && this.jeeps.get(this.drivingJeepId)?.state.kind === 'tank';
@@ -11345,6 +11415,61 @@ export class Game {
     this.updateBotNameTag(bot, '💥 TAKING COVER', '#f97316');
   }
 
+  /** Offline twin of the server's spawn shield: a fresh body cannot be hurt
+   *  for `SPAWN_PROTECTION_SECONDS`, and its own shot ends the shield early so
+   *  it can never be used as an attack shield. Online the server owns it. */
+  private grantLocalSpawnShield(): void {
+    if (this.gameMode === 'online' || this.gameMode === 'singleplayer') return;
+    this.localSpawnShieldUntil = Date.now() + SPAWN_PROTECTION_SECONDS * 1000;
+    this.spawnProtected = true;
+    this.emitState();
+  }
+
+  /** Drop the local shield early (the player's own shot). Online the server
+   *  owns the flag, so this never writes it there. */
+  private clearLocalSpawnShield(): void {
+    if (this.gameMode === 'online' || !this.spawnProtected) return;
+    this.localSpawnShieldUntil = 0;
+    this.spawnProtected = false;
+    this.emitState();
+  }
+
+  private localSpawnShielded(): boolean {
+    return this.gameMode !== 'online' && this.localSpawnShieldUntil > Date.now();
+  }
+
+  /** Close the local shield when its window ends, so the HUD badge and the
+   *  damage guard read one timestamp. */
+  private updateLocalSpawnShield(): void {
+    if (this.gameMode === 'online' || !this.spawnProtected) return;
+    if (this.localSpawnShieldUntil > Date.now()) return;
+    this.localSpawnShieldUntil = 0;
+    this.spawnProtected = false;
+    this.emitState();
+  }
+
+  /** Out-of-combat healing for the player and every bot. The server's health
+   *  pass runs the same shared rule, so a Dev Mode body heals at the delay and
+   *  rate an online one does. Online, the server owns every hp value. */
+  private updateLocalHealing(dt: number): void {
+    const now = Date.now();
+    // A spectator's body is out of the round: it stays where it stood and does
+    // not heal while the camera flies.
+    if (!this.player.isDead && !this.isSpectating) {
+      this.player.hp = healedHp(this.player.hp, this.player.maxHp, (now - this.playerLastHitAt) / 1000, dt);
+    }
+    for (const bot of this.bots) {
+      if (bot.isDead) continue;
+      const showed = Math.round(bot.hp);
+      bot.hp = healedHp(bot.hp, bot.maxHp, (now - bot.lastDamageTime) / 1000, dt);
+      // The overhead bar is painted, not drawn per frame: repaint on a whole
+      // hit point, with the callout it already carries.
+      if (Math.round(bot.hp) !== showed && bot.lastTagAction) {
+        this.updateBotNameTag(bot, bot.lastTagAction, bot.lastTagColor ?? '#60a5fa');
+      }
+    }
+  }
+
   private updateBots(dt: number): void {
     const friendlyFlag = (team: Team) => team === 'blue' ? this.blueFlag : this.redFlag;
     const enemyFlag = (team: Team) => team === 'blue' ? this.redFlag : this.blueFlag;
@@ -11393,6 +11518,8 @@ export class Game {
         if (bot.respawnTimer <= 0) {
           bot.isDead = false;
           bot.hp = bot.maxHp;
+          // A fresh spawn gets the server's short shield; firing drops it.
+          bot.spawnProtectedUntil = Date.now() + SPAWN_PROTECTION_SECONDS * 1000;
           bot.mesh.visible = true;
           const spawnPos = this.getSafeSpawnPos(bot.team);
           bot.position.copy(spawnPos);
@@ -11713,10 +11840,12 @@ export class Game {
             bot.targetPos.set(enemyTarget.pos.x, 0, enemyTarget.pos.z);
             bot.tacticalState = 'shooting';
           }
-          // Attackers and flag carriers only build cover if critically wounded (< 30 HP)
+          // Attackers and flag carriers only build cover if critically wounded.
           const isFlagPusher = !engagingGun
             && (bot.role === 'attacker' || bot.carryingFlag || bot.tacticalState === 'capturing');
-          const needsCover = (isFlagPusher ? (bot.hp < 30 && wasRecentlyHit) : (wasRecentlyHit || bot.isReloading || bot.hp < 55));
+          const needsCover = isFlagPusher
+            ? (bot.hp < bot.maxHp * BOT_WOUNDED_HP_FRACTION && wasRecentlyHit)
+            : (wasRecentlyHit || bot.isReloading || bot.hp < bot.maxHp * BOT_COVER_HP_FRACTION);
 
           if (needsCover && bot.inventoryBlocks > 0 && bot.buildCooldown <= 0 && !bot.isBuilding && !bot.isDigging && !bot.carryingFlag) {
             // SWITCH TO BUILDING TACTICAL COVER!
@@ -12478,6 +12607,8 @@ export class Game {
   }
 
   private executeBotShot(bot: Bot, target: BotTarget): void {
+    // Firing gives up the shield, exactly as the server's botShoot() does.
+    bot.spawnProtectedUntil = 0;
     // Update bot mesh world matrix to ensure pinpoint gun barrel & receiver locators
     bot.mesh.updateMatrixWorld(true);
     let muzzlePos = new THREE.Vector3();
@@ -12631,6 +12762,9 @@ export class Game {
       } else if (recipient === 'jeep' && seat) {
         this.damageLocalJeep(seat.jeep, jeepRoundDamage(weaponStats));
       } else if (target.isPlayer) {
+        // A shielded spawn soaks the round, exactly as the server's botShoot does.
+        if (this.localSpawnShielded()) return;
+        this.playerLastHitAt = Date.now();
         this.player.takeDamage(shotDamage);
         this.player.addCameraShake(isHeadshot ? 0.32 : 0.18);
         this.sounds.hurt();

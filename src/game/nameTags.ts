@@ -103,7 +103,10 @@ export class NameTagBatch {
   add(anchor: THREE.Object3D, width: number, height: number, texHeight = TAG_CELL_HEIGHT): NameTagHandle {
     const cell = this.freeCells.pop() ?? this.handles.length;
     if (cell >= MAX_NAME_TAGS) {
-      throw new Error(`name tag atlas is full (${MAX_NAME_TAGS} labels)`);
+      // Full atlas: hand back a label with no cell. It draws nothing and costs
+      // nothing, where throwing here left the body that asked for it half-built
+      // and invisible for the rest of the match.
+      return { anchor, width, height, texHeight, cell: -1 };
     }
     const handle: NameTagHandle = { anchor, width, height, texHeight, cell };
     this.handles.push(handle);

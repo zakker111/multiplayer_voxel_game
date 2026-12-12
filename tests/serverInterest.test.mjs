@@ -115,6 +115,49 @@ test('interest filtering keeps a client from receiving the whole roster', () => 
     body.x = index % 2 === 0 ? 0 : INTEREST_RADIUS + 60;
     body.z = 0;
   });
-  const perClient = ids.map((id) => game.tickMessagesFor(id).length);
-  assert.ok(perClient.every((count) => count < ids.length - 1), `a client received every body: ${perClient}`);
+  const perClient = ids.map((id) => game.tickMessagesFor(id).map((m) => JSON.parse(m)));
+  // Only the group a client stands in streams. The far group is not silent,
+  // though: each far body gets one `playerHidden`, because `init` told the
+  // client that body exists and a client must not draw it frozen at its spawn.
+  const streamed = perClient.map((list) => list.filter((m) => m.type === 'playerUpdated').length);
+  assert.ok(streamed.every((count) => count < ids.length - 1), `a client streamed every body: ${streamed}`);
+  const hidden = perClient.map((list) => list.filter((m) => m.type === 'playerHidden').length);
+  assert.ok(hidden.every((count) => count === ids.length / 2), `every far body is hidden once: ${hidden}`);
+});
+
+test('a body that never streamed is hidden on the first tick', () => {
+  // `init` and `playerJoined` tell a client about every roster body, however
+  // far away, so a body outside the radius has a mesh on that client before
+  // any state arrives. Without a `playerHidden` it stood frozen at its spawn
+  // for the whole match (the invisible-bot report); the hide must come once,
+  // not on every tick.
+  const { game, ids } = match();
+  const [viewer, far] = ids;
+  const viewerBody = game.players.get(viewer).position;
+  viewerBody.x = 0;
+  viewerBody.z = 0;
+  const farBody = game.players.get(far).position;
+  farBody.x = INTEREST_RADIUS + 120;
+  farBody.z = 0;
+
+  const first = parse(game.tickMessagesFor(viewer));
+  assert.equal(first.filter((m) => m.type === 'playerUpdated' && m.playerId === far).length, 0,
+    'no state is streamed for a body out of range');
+  assert.equal(first.filter((m) => m.type === 'playerHidden' && m.playerId === far).length, 1,
+    'the far body is hidden once, so it cannot stand frozen');
+
+  const second = parse(game.tickMessagesFor(viewer));
+  assert.equal(second.filter((m) => m.type === 'playerHidden' && m.playerId === far).length, 0,
+    'the hide is not repeated every tick');
+
+  // Back inside the radius: a full state returns, and the hide comes again
+  // only after it leaves.
+  farBody.x = 10;
+  const back = parse(game.tickMessagesFor(viewer));
+  assert.equal(back.filter((m) => m.type === 'playerUpdated' && m.playerId === far).length, 1,
+    'a returning body streams a full state');
+  farBody.x = INTEREST_RADIUS + 120;
+  const left = parse(game.tickMessagesFor(viewer));
+  assert.equal(left.filter((m) => m.type === 'playerHidden' && m.playerId === far).length, 1,
+    'and is hidden again when it goes back out');
 });

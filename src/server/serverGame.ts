@@ -94,9 +94,9 @@ import {
   DEFAULT_RESPAWN_SECONDS,
   INTERMISSION_SECONDS,
   SPAWN_PROTECTION_SECONDS,
+  FLAG_PICKUP_RADIUS,
   CAPTURE_ESCAPE_SECONDS,
-  REGEN_DELAY_SECONDS,
-  REGEN_RATE,
+  healedHp,
   VOXEL_AIR,
   BLUE_SPAWN_Z_MIN,
   BLUE_SPAWN_Z_MAX,
@@ -2317,7 +2317,7 @@ export class ServerGame {
   // the 640 m stand coordinates on a resized arena.
   private get BLUE_FLAG_POS() { return BLUE_FLAG_POS; }
   private get RED_FLAG_POS() { return RED_FLAG_POS; }
-  private readonly CAPTURE_DISTANCE = 7.0; // Pickup radius (matches client)
+  private readonly CAPTURE_DISTANCE = FLAG_PICKUP_RADIUS; // Pickup radius, shared with the offline match
   /** Distance from home base that scores. One rule for the automatic and the
    *  client-driven path; they used to disagree (6.5 vs 7.0). */
   private readonly CAPTURE_SCORE_RADIUS = 7.0;
@@ -3047,12 +3047,11 @@ export class ServerGame {
       }
 
       if (player.isDead || player.isSpectating || player.spawnProtected) continue;
-      if (player.hp >= player.maxHp) continue;
 
       const lastHit = this.lastDamagedAt.get(player.id) ?? -Infinity;
-      if (now - lastHit < REGEN_DELAY_SECONDS) continue;
-
-      player.hp = Math.min(player.maxHp, player.hp + REGEN_RATE * dt);
+      const healed = healedHp(player.hp, player.maxHp, now - lastHit, dt);
+      if (healed === player.hp) continue;
+      player.hp = healed;
       // Sync only when the visible integer changes (and on the final full heal).
       const shown = Math.floor(player.hp);
       if (this.lastHpBroadcast.get(player.id) !== shown) {
@@ -4138,6 +4137,8 @@ export class ServerGame {
     this.visibleBodies.delete(playerId);
     for (const sent of this.lastSentState.values()) sent.delete(playerId);
     for (const visible of this.visibleBodies.values()) visible.delete(playerId);
+    this.hiddenBodies.delete(playerId);
+    for (const hidden of this.hiddenBodies.values()) hidden.delete(playerId);
 
     // Drop any carried flag BEFORE the player is deleted. handlePlayerDeath()
     // bails out when the player is already gone, which used to strand the flag
@@ -4457,13 +4458,16 @@ export class ServerGame {
           this.killBodyIntoSpectator(player);
         }
         this.sendToPlayer(playerId, { type: 'joined', state: player.getState() });
-        this.broadcast({
-          type: 'playerUpdated',
+        // Announce the body before any state for it. The other order sent an
+        // update for a body nobody had been told about, so a strict client had
+        // to drop it and could not draw the player until the next message.
+        this.broadcastExcept(playerId, {
+          type: 'playerJoined',
           playerId,
           state: player.getState(),
         });
-        this.broadcastExcept(playerId, {
-          type: 'playerJoined',
+        this.broadcast({
+          type: 'playerUpdated',
           playerId,
           state: player.getState(),
         });
@@ -5812,6 +5816,10 @@ export class ServerGame {
   private lastSentState = new Map<string, Map<string, PlayerState>>();
   /** Bodies currently inside each client's interest radius. */
   private visibleBodies = new Map<string, Set<string>>();
+  /** Bodies already told to this client as out of range. A body that was never
+   *  streamed (it came in `init` or `playerJoined` beyond the radius) still has
+   *  a mesh on that client, so it needs one `playerHidden` too. */
+  private hiddenBodies = new Map<string, Set<string>>();
   private stateTick = 0;
 
   private withinInterest(viewer: ServerPlayer, other: ServerPlayer): boolean {
@@ -5866,6 +5874,8 @@ export class ServerGame {
     if (!sent) { sent = new Map(); this.lastSentState.set(recipientId, sent); }
     let visible = this.visibleBodies.get(recipientId);
     if (!visible) { visible = new Set(); this.visibleBodies.set(recipientId, visible); }
+    let hidden = this.hiddenBodies.get(recipientId);
+    if (!hidden) { hidden = new Set(); this.hiddenBodies.set(recipientId, hidden); }
 
     for (const [playerId, player] of this.players) {
       if (playerId === recipientId) continue;
@@ -5875,12 +5885,20 @@ export class ServerGame {
         // full state is sent when it comes back rather than as a delta. This is
         // `playerHidden`, not `playerLeft`: the body is still in the match, and
         // the client's roster (the Tab scoreboard) must keep its row.
-        if (visible.delete(playerId)) {
-          sent.delete(playerId);
+        //
+        // `init` and `playerJoined` carry every roster body, however far away,
+        // so a body that never streamed still has a mesh on this client. Hide it
+        // once here too, or it stands frozen at its spawn until it first walks
+        // inside the radius.
+        sent.delete(playerId);
+        if (!hidden.has(playerId)) {
+          hidden.add(playerId);
           messages.push(JSON.stringify({ type: 'playerHidden', playerId }));
         }
+        visible.delete(playerId);
         continue;
       }
+      hidden.delete(playerId);
       visible.add(playerId);
       // One state snapshot per body per tick, shared by every recipient: with
       // ten clients, rebuilding it per recipient was most of the serialising.
@@ -5893,6 +5911,9 @@ export class ServerGame {
 
     for (const playerId of [...visible]) {
       if (!this.players.has(playerId)) { visible.delete(playerId); sent.delete(playerId); }
+    }
+    for (const playerId of [...hidden]) {
+      if (!this.players.has(playerId)) hidden.delete(playerId);
     }
     return messages;
   }
