@@ -269,8 +269,12 @@ Then run the playtest runtime from a built checkout with the checked-in preset:
 
 ```bash
 npm ci && npm run build
-SERVER_SETTINGS=server-settings.playtest.json node dist/server.cjs
+NODE_ENV=production SERVER_SETTINGS=server-settings.playtest.json node dist/server.cjs
 ```
+
+`NODE_ENV=production` is required: without it the server runs its Vite dev
+middleware and serves the unbuilt sources, which is slow over a tunnel and
+fails on a cold page. With it, `dist/` is served and the page loads as built.
 
 `server-settings.playtest.json` binds port **3360**, allows **16** humans, keeps
 **12** bots a side and runs 30-minute rounds. It is not private, so anyone with
