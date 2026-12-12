@@ -317,7 +317,7 @@ recruit radius / idle limit / low-HP exit — live in `src/shared/botBrain.ts`,
 and both hosts import them; do not re-declare one here or in `game.ts`. The
 decision models stay separate on purpose: this FSM with personality weights
 online, attacker/defender/flanker tactics offline. Body sight range is still
-per host (75 m here, 140 m offline) and belongs with that model split. Defaults: **12 per team** (`SERVER_BOT_COUNT`), **130 HP** (`SERVER_BOT_HP`), **36-block** build budget (`SERVER_BOT_BLOCKS`), 4s respawn (same as humans).
+per host (75 m here, 140 m offline) and belongs with that model split. Defaults: **12 per team** (`SERVER_BOT_COUNT`), **130 HP** (`SERVER_BOT_HP`; the shared `BOT_DEFAULT_MAX_HP`, which the offline match also uses), **36-block** build budget (`SERVER_BOT_BLOCKS`), 4s respawn (same as humans). Healing is one rule for every host: `healedHp` in `src/shared/types.ts` runs in the server's health pass and in the offline match, so a body heals after `REGEN_DELAY_SECONDS` at `REGEN_RATE` wherever the match runs.
 
 ### Roles
 Every bot gets a role for life, derived deterministically from its id (no RNG draw):
@@ -437,7 +437,7 @@ behind the hull does not hide the targets ahead.
 - **`CAMP`** — hold a spot, crouch, pre-aim common lanes, snipe on sight.
 - **`ADVANCE`** — push toward the enemy half along lane offsets; a base engineer
   with `baseStage < 3` walks its own stand instead of the enemy flag.
-- **`GRABFLAG`** — navigate to the enemy flag and take it (server validates pickup at radius 7.0).
+- **`GRABFLAG`** — navigate to the enemy flag and take it (both hosts validate pickup inside the shared `FLAG_PICKUP_RADIUS`, 7 m).
 - **`RETURN`** — carry the flag home: jinks every `CARRIER_JINK_SECONDS` toward a
   waypoint scored by terrain cover from the nearest threat, and walls off
   pursuers up to 80m away.

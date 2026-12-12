@@ -254,6 +254,44 @@ prints the shutdown summary.
     numbers, and a test fails if they drift. Set those
     back to the defaults (or drop the lines) for a byte-for-byte dev-mode match.
 
+#### Playtest server (one server, one tunnel)
+
+A playtest is one server, not three. Stop the public and dev runtimes, their
+tunnels and both deploy timers on the host first, so nothing brings them back:
+
+```bash
+systemctl --user disable --now voxel-fps.service voxel-fps-dev.service \
+  voxel-tunnel.service voxel-tunnel-dev.service \
+  voxel-deploy.timer voxel-fps-dev-deploy.service
+```
+
+Then run the playtest runtime from a built checkout with the checked-in preset:
+
+```bash
+npm ci && npm run build
+SERVER_SETTINGS=server-settings.playtest.json node dist/server.cjs
+```
+
+`server-settings.playtest.json` binds port **3360**, allows **16** humans, keeps
+**12** bots a side and runs 30-minute rounds. It is not private, so anyone with
+the tunnel link can join; set `"private": true` and a password there to close it.
+
+Put one tunnel in front of it, and keep the URL it prints:
+
+```bash
+cloudflared tunnel --url http://127.0.0.1:3360
+```
+
+Check the link answers before sharing it:
+
+```bash
+curl -fsS https://<words>.trycloudflare.com/api/health
+```
+
+A quick tunnel's name changes on every restart. For a fixed name, route
+`play.voxel.<domain>` to `http://127.0.0.1:3360` in the named tunnel from the
+section below and drop the public and dev hostnames from its ingress.
+
 #### TLS in front of both servers (Cloudflare tunnels)
 
 The GitHub Pages build is served over `https:`, so it cannot open a plain
