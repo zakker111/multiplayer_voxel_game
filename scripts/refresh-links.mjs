@@ -65,7 +65,7 @@ export function serverUrlOf(tunnelUrl) {
 
 /** The exact bytes of public/servers.json, which is what the lobby reads. */
 export function serverListJson(publicUrl) {
-  return `${JSON.stringify([{ name: 'Public server', url: publicUrl }], null, 2)}\n`;
+  return `${JSON.stringify([{ name: 'Playtest server', url: publicUrl }], null, 2)}\n`;
 }
 
 /** A join link on the Pages build for one server. */
