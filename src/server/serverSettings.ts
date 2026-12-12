@@ -13,6 +13,7 @@
 import fs from 'fs';
 import path from 'path';
 import { DEFAULT_RESPAWN_SECONDS, DEFAULT_WORLD_SIZE, MAX_WORLD_SIZE, MIN_WORLD_SIZE, WORLD_SIZE_STEP } from '../shared/types';
+import { BOT_DEFAULT_MAX_HP } from '../shared/botBrain';
 
 export interface BotSettings {
   /** `false` keeps the servers human-only (no AI roster at all). */
@@ -52,7 +53,7 @@ export const DEFAULT_SETTINGS: ServerSettings = {
   port: 3000,
   mapSize: DEFAULT_WORLD_SIZE,
   maxPlayers: 12,
-      bots: { enabled: true, perTeam: 12, hp: 130 },
+  bots: { enabled: true, perTeam: 12, hp: BOT_DEFAULT_MAX_HP },
   roundMinutes: 30,
   respawnSeconds: DEFAULT_RESPAWN_SECONDS,
   respawnBlocks: null,

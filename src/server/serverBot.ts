@@ -22,7 +22,7 @@
 import { ServerPlayer } from './serverPlayer';
 import type { ServerWorld } from './serverWorld';
 import {
-  BOT_BUILD_SIGHT_RANGE, BOT_EYE_HEIGHT, GUN_RECRUIT_RANGE,
+  BOT_BUILD_SIGHT_RANGE, BOT_DEFAULT_MAX_HP, BOT_EYE_HEIGHT, GUN_RECRUIT_RANGE,
   botShouldAbandonIdleGun, botShouldLeaveGun,
 } from '../shared/botBrain';
 import {
@@ -249,7 +249,7 @@ const EMPLACEMENT_STANDOFF_RANGE = 12;
 const EMPLACEMENT_SUPPRESS_SECONDS = 6;
 
 // Difficulty knobs (env-overridable so Render can tune without code changes)
-const BOT_MAX_HP = Number(process.env.SERVER_BOT_HP ?? 130); // beefier than players (100)
+const BOT_MAX_HP = Number(process.env.SERVER_BOT_HP ?? BOT_DEFAULT_MAX_HP); // beefier than players (100)
 const BOT_BLOCKS = Number(process.env.SERVER_BOT_BLOCKS ?? 36); // building budget per life
 /** Beta development: bots spawn with 50 blocks, not the standard budget. */
 const BOT_BLOCKS_BETA = 50;
@@ -1792,10 +1792,11 @@ export class ServerBot extends ServerPlayer {
     const step = dtOf(ctx);
     const wp: Position = { x: homeBase.x, y: GROUND_LEVEL, z: homeBase.z + (this.team === 'blue' ? -18 : 18) };
     this.moveTo(wp, step, ctx, true);
-    // The withdrawal is time-boxed. Bots never regenerate HP, so the old
-    // "leave once hp > 45" gate could never be met and low-HP bots sat at the
-    // rear for the rest of the round. Rejoin when the retreat window expires,
-    // then only fall back again after a cooldown so they don't ping-pong.
+    // The withdrawal is time-boxed rather than waiting for health: a bot under
+    // fire does not heal, so a "leave once hp > 45" gate never came true and
+    // low-HP bots sat at the rear for the rest of the round. Rejoin when the
+    // retreat window expires, then only fall back again after a cooldown so
+    // they don't ping-pong.
     if (t >= this.stateUntil) {
       this.retreatCooldownUntil = t + RETREAT_COOLDOWN_SECONDS;
       this.transition('ADVANCE', t, 6);

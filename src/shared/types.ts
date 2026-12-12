@@ -978,6 +978,11 @@ export const SPAWN_PROTECTION_SECONDS = 2.5;
  *  size. Three seconds is enough to clear the stand's killing zone. */
 export const CAPTURE_ESCAPE_SECONDS = 3;
 
+/** How close a body must be, on the ground plane, to take a flag. Both hosts
+ *  read this one number; they used to disagree (7 m on the server, 5.2 m
+ *  offline, so a Dev Mode grab tested a smaller stand). */
+export const FLAG_PICKUP_RADIUS = 7.0;
+
 /** Health regenerates only after this long without taking damage (long enough
  *  that a firefight is still decided by aim, short enough that a survivor can
  *  push again instead of limping around at 12 HP forever). */
@@ -985,6 +990,16 @@ export const REGEN_DELAY_SECONDS = 6;
 
 /** Health per second once regeneration starts. */
 export const REGEN_RATE = 6;
+
+/** One tick of out-of-combat healing, the one rule every host runs: nothing
+ *  until `REGEN_DELAY_SECONDS` have passed since the last hit, then
+ *  `REGEN_RATE` per second, never past the body's own maximum. Both hosts skip
+ *  dead, spectating and spawn-shielded bodies before they call this, and a body
+ *  at its maximum is capped by the `Math.min`, so nothing else is checked. */
+export function healedHp(hp: number, maxHp: number, secondsSinceHit: number, dt: number): number {
+  if (secondsSinceHit < REGEN_DELAY_SECONDS) return hp;
+  return Math.min(maxHp, hp + REGEN_RATE * dt);
+}
 
 /** Screen-space bearing of a target from an observer, in degrees: 0 is dead
  *  ahead, +90 is to the right, +/-180 is directly behind. Used by the HUD's

@@ -489,3 +489,44 @@ test('offline bots hold SMG fire until they are inside the weapon band', () => {
   assert.match(methodBody(game, 'private damageLocalBot('), /bot\.lastAttackerName = credit\.killer/,
     'damage records who fired, which is what the return-fire pick reads');
 });
+
+test('a bot is as tough, and grabs a flag from as close, as on the server', () => {
+  // Two rules of the fight that had drifted: the offline match spawned 100 HP
+  // bots for a server that gives them 130, and took a flag at 5.2 m against the
+  // server's 7 m. One constant each, read by both hosts.
+  const brain = read('src/shared/botBrain.ts');
+  assert.match(brain, /export const BOT_DEFAULT_MAX_HP = 130;/, 'one bot HP for both hosts');
+  const game = read('src/game/game.ts');
+  assert.match(game, /hp: BOT_DEFAULT_MAX_HP, maxHp: BOT_DEFAULT_MAX_HP,/, 'the offline bot spawns with it');
+  assert.equal([...game.matchAll(/distTo(?:Player|Bot) < FLAG_PICKUP_RADIUS/g)].length, 2,
+    'the player and the bots grab at the shared radius');
+  assert.match(
+    read('src/server/serverGame.ts'),
+    /CAPTURE_DISTANCE = FLAG_PICKUP_RADIUS/,
+    'the server reads the same constant',
+  );
+  assert.match(read('src/shared/types.ts'), /export const FLAG_PICKUP_RADIUS = 7\.0;/, 'the radius is 7 m');
+});
+
+test('the offline match heals the player and the bots on the server rule', () => {
+  const { Game } = require('../dist/tests/gameRound.cjs');
+  const { healedHp, REGEN_DELAY_SECONDS, REGEN_RATE } = require('../dist/tests/sharedTypes.cjs');
+  assert.equal(healedHp(50, 100, REGEN_DELAY_SECONDS - 0.1, 1), 50, 'nothing before the delay');
+  assert.equal(healedHp(50, 100, REGEN_DELAY_SECONDS, 1), 50 + REGEN_RATE, 'then the shared rate');
+  assert.equal(healedHp(98, 100, 60, 1), 100, 'never past max HP');
+
+  const game = Object.create(Game.prototype);
+  game.player = { hp: 40, maxHp: 100, isDead: false };
+  game.isSpectating = false;
+  game.playerLastHitAt = Date.now() - 30_000;
+  game.bots = [{ hp: 40, maxHp: 130, isDead: false, lastDamageTime: Date.now() - 30_000 }];
+  game.updateLocalHealing(1);
+  assert.equal(game.player.hp, 46, 'the player heals');
+  assert.equal(game.bots[0].hp, 46, 'and a bot heals');
+
+  game.playerLastHitAt = Date.now();
+  game.bots[0].lastDamageTime = Date.now();
+  game.updateLocalHealing(1);
+  assert.equal(game.player.hp, 46, 'a fresh hit stops the healing');
+  assert.equal(game.bots[0].hp, 46);
+});

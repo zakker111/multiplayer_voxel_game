@@ -40,6 +40,12 @@ export const BOT_EYE_HEIGHT = 1.6;
 export const BOT_LOS_TOLERANCE = 0.1;
 
 /**
+ * A bot's max HP on every host. A server can still tune its own with
+ * `SERVER_BOT_HP`; the offline match always takes this default.
+ */
+export const BOT_DEFAULT_MAX_HP = 130;
+
+/**
  * How far a bot engages an enemy build. Well past the range it duels a body at:
  * a manned nest outguns a rifle inside 90 m, so the build has to be visible
  * from outside its kill zone, where the rifle (140 m) can answer it.
