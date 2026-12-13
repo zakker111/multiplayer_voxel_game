@@ -18,9 +18,10 @@ import { pathToFileURL } from 'node:url';
 export const TUNNEL_NAME = 'playtest_0';
 export const SERVER_LIST = 'public/servers.json';
 export const DIST_LIST = 'dist/servers.json';
-const HOST_PATTERN = /https:\/\/[a-z0-9.-]*[a-z0-9]\.(?:app\.lhr\.life|trycloudflare\.com|pinggy-free\.link|pinggy\.net)/g;
+const HOST_PATTERN = /https:\/\/[a-z0-9.-]*[a-z0-9]\.(?:app\.lhr\.life|trycloudflare\.com|serveousercontent\.com|pinggy-free\.link|pinggy\.net)/g;
 const DEFAULT_LOGS = [
   'logs/tunnel-auto.log',
+  'logs/serveo.log',
   'logs/pinggy.log',
   'logs/tunnel3.log',
   'logs/tunnel2.log',
@@ -93,7 +94,7 @@ async function healthy(url) {
 export function isTunnelCommand(args) {
   return /^(?:\S*\/)?ssh(\.exe)?\s/.test(String(args).trim())
     && /:localhost:3002\b/.test(args)
-    && /pinggy|localhost\.run/.test(args);
+    && /serveo|pinggy|localhost\.run/.test(args);
 }
 
 /**
@@ -124,10 +125,11 @@ export function tunnelProcessRunning() {
 }
 
 /**
- * Start a tunnel and return the hostname it printed, or ''. Pinggy is used
- * because its free link carries the game's WebSocket frames. The free
- * localhost.run link slowed down after a little traffic and then dropped them,
- * and Cloudflare's edge port is blocked from this machine.
+ * Start a tunnel and return the hostname it printed, or ''. Serveo is used
+ * because its free link carries both the game's WebSocket frames and a plain
+ * JSON answer a browser may read. localhost.run slowed down and dropped the
+ * frames, Pinggy puts a warning page in front of every request, and
+ * Cloudflare's edge port is blocked from this machine.
  */
 async function restartTunnel(quiet) {
   // A dead game server makes every tunnel answer 502, and the caller clears
@@ -138,8 +140,8 @@ async function restartTunnel(quiet) {
   const port = process.env.PLAYTEST_PORT ?? '3002';
   const child = spawn(
     'ssh',
-    ['-p', '443', '-o', 'StrictHostKeyChecking=no', '-o', 'ServerAliveInterval=30',
-      '-o', 'ExitOnForwardFailure=yes', '-R0:localhost:' + port, 'a.pinggy.io'],
+    ['-o', 'StrictHostKeyChecking=no', '-o', 'ServerAliveInterval=30',
+      '-o', 'ExitOnForwardFailure=yes', '-R', '80:localhost:' + port, 'serveo.net'],
     { detached: true, stdio: ['ignore', out, out] },
   );
   child.unref();
