@@ -24,9 +24,19 @@
     .tagline { margin: 0 0 1.25rem; color: #9fb0cc; }
     #status { min-height: 1.5rem; margin: 0 0 1rem; color: #9fb0cc; }
     #status.live { color: #7ee2a8; }
-    ul#servers { list-style: none; margin: 0 0 1.5rem; padding: 0; display: grid; gap: .6rem; }
+    ul#servers {
+      list-style: none;
+      margin: 0 0 1.5rem;
+      padding: 0;
+      display: grid;
+      /* Same trap one level down: the track would size to the longest address. */
+      grid-template-columns: minmax(0, 1fr);
+      gap: .6rem;
+    }
     ul#servers li {
       display: flex;
+      min-width: 0;
+      overflow: hidden;
       align-items: center;
       gap: .75rem;
       padding: .75rem .9rem;
