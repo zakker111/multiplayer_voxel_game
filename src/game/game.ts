@@ -1479,15 +1479,30 @@ export class Game {
     this.boundWheel = this.onWheel.bind(this);
     this.boundKeyDown = this.onKeyDown.bind(this);
     this.boundKeyUp = this.onKeyUp.bind(this);
-    // If the window loses focus while Tab is held, keyup never arrives —
-    // clear the flag so the scoreboard can't get stuck open.
+    // If the window loses focus while a key or a mouse button is held, keyup or
+    // mouseup never arrives. Clear every held input here, or a blurred window
+    // leaves the body walking, firing or the drone flying with nobody at the
+    // controls. This also closes the scoreboard and releases the teardown key.
     this.boundBlur = () => {
       this.tabHeld = false;
-      // A blurred window never delivers the keyup, so release X here too or a
-      // teardown would keep counting (and finish) with nobody holding the key.
       this.dismantleKeyHeld = false;
       this.cancelDismantle();
-      if (this.drivingJeepId) { this.player.clearKeys(); this.jeepBrake = false; }
+      this.player.clearKeys();
+      this.jeepBrake = false;
+      this.isMouseDown = false;
+      this.isLeftDown = false;
+      this.isRightDown = false;
+      this.spectatorFlyUp = false;
+      this.spectatorFlyDown = false;
+      this.spectatorMoveForward = false;
+      this.spectatorMoveBackward = false;
+      this.spectatorMoveLeft = false;
+      this.spectatorMoveRight = false;
+      this.spectatorTurnLeft = false;
+      this.spectatorTurnRight = false;
+      this.spectatorPitchUp = false;
+      this.spectatorPitchDown = false;
+      this.spectatorSprint = false;
     };
     this.boundMouseMove = this.onMouseMove.bind(this);
     // Stored (not an inline arrow) so destroy() can remove it; the inline version
@@ -9081,7 +9096,9 @@ export class Game {
       return;
     }
     if (e.code === 'KeyP') {
-      this.toggleSpectator();
+      // The bench panel owns the screen and the cursor; spectating under it
+      // would leave a live camera behind an open menu.
+      if (!this.benchMenuOpen) this.toggleSpectator();
       return;
     }
     // M mutes/unmutes all game audio; works in spectator mode too.
@@ -9375,7 +9392,10 @@ export class Game {
       this.isLeftDown = false;
       this.isRightDown = false;
       this.spectatorMode = 'action';
+      // Both flags together: `player.isAiming` scales the look sensitivity, so
+      // leaving it set made the view feel slow after spectating while aiming.
       this.isAiming = false;
+      this.player.isAiming = false;
 
       // Clear player keys so character doesn't keep running in spectator
       this.player.clearKeys();
@@ -10389,6 +10409,13 @@ export class Game {
 
   private handlePlayerRespawn(customPos?: THREE.Vector3): void {
     const spawnPos = customPos || this.getSafeSpawnPos(this.playerTeam);
+    // Aim down sights ends with the life: FOV and look sensitivity are driven
+    // by these flags, so a respawn kept the zoom of the last death.
+    this.isAiming = false;
+    this.player.isAiming = false;
+    // Crouch is a toggle, so a body that died low would respawn low: a lower
+    // camera and a third of the walking speed for the whole next life.
+    this.player.isCrouching = false;
     this.player.respawn(this.playerTeam, spawnPos);
     this.player.yaw = this.playerTeam === 'blue' ? Math.PI : 0;
     this.player.pitch = 0;

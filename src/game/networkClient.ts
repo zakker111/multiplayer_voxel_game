@@ -357,8 +357,14 @@ export class NetworkClient {
       try {
         // A retry must not leave the previous socket dangling.
         if (this.ws) {
-          // Detach the handler: closing it on purpose is not a lost session.
+          // Detach every handler: a retry must not have the old socket report a
+          // connect, a message or a failure for the session this call opens.
+          // Only `onclose` was detached, so a late `init` from the old socket
+          // could mark this client connected on a socket it was closing.
+          this.ws.onopen = null;
+          this.ws.onmessage = null;
           this.ws.onclose = null;
+          this.ws.onerror = null;
           try { this.ws.close(); } catch { /* already closed */ }
           this.ws = null;
         }
@@ -687,7 +693,10 @@ export class NetworkClient {
     this.closedByUser = true;
     this.clearConnectTimers();
     if (this.reconnectTimer !== null) {
-      window.clearTimeout(this.reconnectTimer);
+      // No window in a headless run (tests, server-side imports); the timer id
+      // still belongs to a real timer there, so clear it the plain way.
+      if (typeof window !== 'undefined') window.clearTimeout(this.reconnectTimer);
+      else clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
     if (this.channel) {

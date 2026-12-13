@@ -232,3 +232,59 @@ test('an idle lobby connection does not stop the backfill', () => {
   assert.equal(counts.blue, 15, body);
   assert.equal(counts.red, 15, body);
 });
+
+test('spectating beside a dead teammate does not add a sixteenth body', () => {
+  const { game, id } = joinMatch('blue');
+  // Kill one blue bot as a match death does: it is dead but still on the roster
+  // until its respawn timer fires.
+  const teammate = [...game.players.values()].find(
+    (p) => p.team === 'blue' && p.id.startsWith('bot_') && p.id !== id,
+  );
+  teammate.hp = 0;
+  teammate.isDead = true;
+
+  game.handleMessage(id, { type: 'toggleSpectator' });
+
+  const counts = game.getRosterCounts();
+  const body = `roster was ${JSON.stringify(counts)}`;
+  assert.equal(counts.total, 30, body);
+  assert.equal(counts.blue, 15, body);
+  assert.equal(counts.red, 15, body);
+});
+
+test('a spectator that leaves the game does not leave the team one body over', () => {
+  const game = new ServerGame();
+  const conn = () => ({ send: () => {}, isOpen: () => true, close: () => {} });
+  const id = game.addPlayer(conn(), '127.0.0.1');
+  game.handleMessage(id, { type: 'join', team: 'blue', name: 'Probe' });
+  game.handleMessage(id, { type: 'toggleSpectator' });
+
+  // The tab closes while the stand-in bot holds the slot.
+  game.removePlayer(id);
+
+  const counts = game.getRosterCounts();
+  const body = `roster was ${JSON.stringify(counts)}`;
+  assert.equal(counts.total, 30, body);
+  assert.equal(counts.red, 15, body);
+  assert.equal(counts.blue, 15, body);
+});
+
+test('a leave that arrives twice is announced once', () => {
+  const sent = [];
+  const watcher = { send: (d) => sent.push(JSON.parse(d)), isOpen: () => true, close: () => {} };
+  const game = new ServerGame();
+  const other = game.addPlayer(watcher, '127.0.0.2');
+  game.handleMessage(other, { type: 'join', team: 'red', name: 'Other' });
+  const id = game.addPlayer(
+    { send: () => {}, isOpen: () => true, close: () => {} }, '127.0.0.1',
+  );
+  game.handleMessage(id, { type: 'join', team: 'blue', name: 'Probe' });
+  sent.length = 0;
+
+  game.removePlayer(id);
+  game.removePlayer(id); // the socket close that follows the message
+
+  const lefts = sent.filter((m) => m.type === 'playerLeft' && m.playerId === id);
+  assert.equal(lefts.length, 1, 'one body must not be reported leaving twice');
+  assert.equal(game.getRosterCounts().total, 30, 'and the roster stays full');
+});

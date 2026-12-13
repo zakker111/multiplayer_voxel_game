@@ -2556,13 +2556,19 @@ export class ServerGame {
       this.broadcast({ type: 'playerDied', playerId });
       this.broadcast({ type: 'playerUpdated', playerId, state: player.getState() });
     }
-    // Count combatants only: the dead spectator still sits in `players`, and
-    // counting it would put the team one body over.
+    // Count every body on the team, the way the roster does, and leave out the
+    // spectator itself. Counting only living bodies read a dead teammate who is
+    // waiting to respawn as a free slot, so entering spectator mode beside one
+    // added a stand-in bot on top of a full team: the HUD showed 16v15 and the
+    // extra bot stayed for good when the spectator left.
     const target = botCountFromEnv();
-    const combatants = [...this.players.values()].filter((p) =>
-      p !== player && p.team === player.team && !p.isDead && !p.isSpectating,
+    const bodies = [...this.players.entries()].filter(([id, p]) =>
+      id !== playerId
+      && p.team === player.team
+      && this.isRosterBody(id, p)
+      && !(p.isSpectating && this.spectatorReplacements.has(id)),
     ).length;
-    if (combatants >= target) return;
+    if (bodies >= target) return;
     const botId = this.addBot(player.team, this.nextBotName());
     this.spectatorReplacements.set(playerId, botId);
     log.info(`bot ${botId} took the slot freed by spectating id=${playerId} team=${player.team}`);
@@ -2573,7 +2579,10 @@ export class ServerGame {
   private returnFromSpectator(player: ServerPlayer): void {
     const standIn = this.spectatorReplacements.get(player.id);
     this.spectatorReplacements.delete(player.id);
-    if (standIn) this.removeBot(standIn);
+    // The stand-in leaves the roster so the human can have the slot back. That
+    // is an administrative retirement, not a kill: counting it added a death
+    // to the scoreboard with no `playerDied` to match it.
+    if (standIn) this.removeBot(standIn, false);
     this.respawnTimers.delete(player.id);
     const spawnPos = this.getSpawnPosition(player.team);
     player.respawn(spawnPos);
@@ -2628,11 +2637,13 @@ export class ServerGame {
     return botId;
   }
 
-  removeBot(botId: string): void {
+  removeBot(botId: string, countDeath = true): void {
     if (!this.players.has(botId)) return;
     this.botJeepTasks.delete(botId);
     this.botJeepCooldown.delete(botId);
-    this.handlePlayerDeath(botId); // drops any carried flag properly
+    // Always closes an open carry; `countDeath` is false when the roster, not
+    // a weapon, takes the bot out.
+    this.handlePlayerDeath(botId, countDeath);
     this.players.delete(botId);
     this.respawnTimers.delete(botId);
     this.lastShootTime.delete(botId);
@@ -4165,6 +4176,11 @@ export class ServerGame {
 
   removePlayer(playerId: string): void {
     const player = this.players.get(playerId);
+    // Two teardowns can name one player: an explicit `disconnect` message and
+    // the socket close that follows it. The second one used to broadcast a
+    // second `playerLeft` and write a second audit line for a body that was
+    // already gone, which made the log and the clients see one leave twice.
+    if (!player) return;
     // Forget this client's interest state and everyone's copy of its body, so a
     // rejoin starts from a full state instead of a delta against a stale one.
     this.lastSentState.delete(playerId);
@@ -4192,7 +4208,13 @@ export class ServerGame {
     this.inventories.delete(playerId);
     this.depositableBlocks.delete(playerId);
     this.joinedPlayers.delete(playerId);
+    // A spectator left the game while its stand-in bot held the slot. Retiring
+    // the stand-in keeps the roster at the host's count instead of leaving the
+    // team one body over; the backfill below then adds a bot only if the team
+    // is short. It is not a death (nothing killed it).
+    const standIn = this.spectatorReplacements.get(playerId);
     this.spectatorReplacements.delete(playerId);
+    if (standIn) this.removeBot(standIn, false);
     this.positionHistory.delete(playerId);
     this.reportedLatency.delete(playerId);
     this.latencyByPlayer.delete(playerId);
