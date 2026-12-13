@@ -6,6 +6,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   TUNNEL_NAME,
+  isTunnelCommand,
   tunnelProcessFromPs,
   websocketUrlOf,
   withTunnelUrl,
@@ -69,4 +70,19 @@ test('the tunnel check skips the given pids', () => {
 test('an ssh process for another port is not our tunnel', () => {
   const ps = '  400 ssh -R 80:localhost:3003 nokey@localhost.run';
   assert.equal(tunnelProcessFromPs(ps), false);
+});
+
+test('a pinggy tunnel counts as a running tunnel', () => {
+  const ps = '  500 ssh -p 443 -o StrictHostKeyChecking=no -R0:localhost:3002 a.pinggy.io';
+  assert.equal(tunnelProcessFromPs(ps), true);
+  assert.equal(isTunnelCommand('ssh -p 443 -R0:localhost:3002 a.pinggy.io'), true);
+});
+
+test('a shell that mentions a tunnel is not a tunnel', () => {
+  const ps = '  600 /bin/bash -c nohup ssh -p 443 -R0:localhost:3002 a.pinggy.io > log 2>&1 &';
+  assert.equal(tunnelProcessFromPs(ps), false);
+});
+
+test('an ssh session for another service is not our tunnel', () => {
+  assert.equal(isTunnelCommand('ssh -p 443 -R0:localhost:3002 git@example.com'), false);
 });

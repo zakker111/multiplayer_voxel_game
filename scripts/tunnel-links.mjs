@@ -18,8 +18,14 @@ import { pathToFileURL } from 'node:url';
 export const TUNNEL_NAME = 'Tunnel test server';
 export const SERVER_LIST = 'public/servers.json';
 export const DIST_LIST = 'dist/servers.json';
-const HOST_PATTERN = /https:\/\/[a-z0-9-]+\.app\.lhr\.life/g;
-const DEFAULT_LOGS = ['logs/tunnel3.log', 'logs/tunnel2.log', 'logs/tunnel-lhr.log', 'logs/tunnel-auto.log'];
+const HOST_PATTERN = /https:\/\/[a-z0-9.-]*[a-z0-9]\.(?:app\.lhr\.life|trycloudflare\.com|pinggy-free\.link|pinggy\.net)/g;
+const DEFAULT_LOGS = [
+  'logs/tunnel-auto.log',
+  'logs/pinggy.log',
+  'logs/tunnel3.log',
+  'logs/tunnel2.log',
+  'logs/tunnel-lhr.log',
+];
 const HEALTH_TIMEOUT_MS = 8000;
 
 /** Every hostname in a log, newest last. */
@@ -81,6 +87,16 @@ async function healthy(url) {
 }
 
 /**
+ * True when one `ps` command line is a tunnel. It must be the program itself,
+ * not a shell that mentions it, or a dead tunnel never comes back.
+ */
+export function isTunnelCommand(args) {
+  return /^(?:\S*\/)?ssh(\.exe)?\s/.test(String(args).trim())
+    && /:localhost:3002\b/.test(args)
+    && /pinggy|localhost\.run/.test(args);
+}
+
+/**
  * True when the `ps` listing holds an ssh process that forwards port 3002.
  * Only an ssh process counts: a shell, a log reader or this script's own
  * command line can mention the forward rule without being a tunnel, and
@@ -92,9 +108,7 @@ export function tunnelProcessFromPs(text, ignore = []) {
     const match = line.trim().match(/^(\d+)\s+(.*)$/);
     if (!match || skip.has(match[1])) continue;
     const args = match[2];
-    if (!/(^|\/)ssh(\.exe)?\s/.test(`${args} `)) continue;
-    if (!/\s-R\s+80:localhost:3002\b/.test(args)) continue;
-    return true;
+    if (isTunnelCommand(args)) return true;
   }
   return false;
 }
@@ -109,26 +123,27 @@ export function tunnelProcessRunning() {
   }
 }
 
-/** Start a tunnel and return the hostname it printed, or ''. */
+/**
+ * Start a tunnel and return the hostname it printed, or ''. Pinggy is used
+ * because its free link carries the game's WebSocket frames. The free
+ * localhost.run link slowed down after a little traffic and then dropped them,
+ * and Cloudflare's edge port is blocked from this machine.
+ */
 async function restartTunnel(quiet) {
-  // A dead game server makes every tunnel answer 502. Without this guard a
-  // one-minute loop would add another ssh process each minute, all of them
-  // forwarding to a port nobody listens on.
-  if (tunnelProcessRunning()) {
-    if (!quiet) console.error('tunnel-links: a tunnel process already runs, not starting another');
-    return '';
-  }
+  // A dead game server makes every tunnel answer 502, and the caller clears
+  // stale tunnel processes first, so this starts exactly one new tunnel.
   const log = 'logs/tunnel-auto.log';
   fs.mkdirSync('logs', { recursive: true });
   const out = fs.openSync(log, 'a');
+  const port = process.env.PLAYTEST_PORT ?? '3002';
   const child = spawn(
     'ssh',
-    ['-o', 'StrictHostKeyChecking=accept-new', '-o', 'ServerAliveInterval=30',
-      '-o', 'ExitOnForwardFailure=yes', '-R', '80:localhost:3002', 'nokey@localhost.run'],
+    ['-p', '443', '-o', 'StrictHostKeyChecking=no', '-o', 'ServerAliveInterval=30',
+      '-o', 'ExitOnForwardFailure=yes', '-R0:localhost:' + port, 'a.pinggy.io'],
     { detached: true, stdio: ['ignore', out, out] },
   );
   child.unref();
-  for (let i = 0; i < 20; i += 1) {
+  for (let i = 0; i < 30; i += 1) {
     await new Promise((resolve) => setTimeout(resolve, 1500));
     const urls = hostnamesOf(fs.readFileSync(log, 'utf8'));
     const last = urls[urls.length - 1];
@@ -158,7 +173,11 @@ async function main() {
   for (const url of candidatesFromLogs(DEFAULT_LOGS)) {
     if (await healthy(url)) { live = url; break; }
   }
-  if (!live && args.has('--restart')) live = await restartTunnel(quiet);
+  if (!live && args.has('--restart')) {
+    const stopped = killTunnelProcesses();
+    if (stopped && !quiet) console.error(`tunnel-links: stopped ${stopped} dead tunnel process(es)`);
+    live = await restartTunnel(quiet);
+  }
   if (!live) {
     console.error('tunnel-links: no tunnel answers; run with --restart to start one');
     process.exitCode = 1;
