@@ -270,7 +270,7 @@ async function checkHealth({ quiet, dryRun, list, alertSeconds }) {
   for (const event of events) console.error(describeEvent(event));
 
   const body = JSON.stringify(
-    { checkedAt: new Date().toISOString(), alertSeconds, servers },
+    { changedAt: new Date().toISOString(), alertSeconds, servers },
     null,
     2,
   ) + '\n';
