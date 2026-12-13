@@ -114,6 +114,11 @@ export class RagdollSystem {
     group.position.copy(position);
     group.rotation.set(0, yaw, 0);
     group.scale.setScalar(1);
+    // A clone copies the source's `visible` flag, and online the body is hidden
+    // by the state message that can land before `playerDied`: the corpse was
+    // then born invisible and never drawn. A corpse is always drawn; the living
+    // body is hidden right after the throw by its caller.
+    group.visible = true;
 
     this.scene.add(group);
     this.onSpawnSource?.(group);
