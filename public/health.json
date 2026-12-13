@@ -1,6 +1,6 @@
 {
-  "checkedAt": "2026-12-13T02:30:57.742Z",
-  "alertSeconds": 180,
+  "checkedAt": "2026-12-13T02:31:00.124Z",
+  "alertSeconds": 0,
   "servers": [
     {
       "name": "playtest1",
