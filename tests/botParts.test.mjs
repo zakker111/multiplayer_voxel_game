@@ -149,10 +149,13 @@ test('a hidden body keeps its bake slot and comes back when shown', () => {
   assert.equal(h.baked(), 2 * PARTS_PER_BODY, 'the body comes back');
 });
 
-test('the batch cap covers a full dev match plus every corpse allowed', () => {
+test('the batch cap covers the largest server match plus every corpse allowed', () => {
   const h = harness();
   const rigs = [];
-  for (let i = 0; i < 30; i++) rigs.push(h.addBody(i % 2 ? 'red' : 'blue'));
+  // 20 bots a side is the biggest roster the server settings allow, and it is
+  // what playtest_1 runs: 40 living bodies, each arms-and-legs kind taking two
+  // instances per body.
+  for (let i = 0; i < 40; i++) rigs.push(h.addBody(i % 2 ? 'red' : 'blue'));
   h.bake();
 
   // The worst case at once: a full match alive plus every corpse the pool can
@@ -166,7 +169,7 @@ test('the batch cap covers a full dev match plus every corpse allowed', () => {
   });
   h.bake();
 
-  const bodies = 30 + corpses.length;
+  const bodies = 40 + corpses.length;
   assert.equal(h.baked(), bodies * PARTS_PER_BODY, `${bodies} bodies all baked`);
   assert.equal(h.kindCount('head'), bodies);
   assert.equal(h.kindCount('eye'), bodies * 2);
@@ -174,6 +177,12 @@ test('the batch cap covers a full dev match plus every corpse allowed', () => {
   for (const [kind, batch] of h.batches) {
     assert.ok(batch.mesh.count < MAX_BOT_PART_INSTANCES, `${kind} still under the cap`);
   }
+  // The two-instance kinds are the ones that ran out at 40 bodies: keep the
+  // cap above what the biggest match plus the whole corpse pool needs.
+  assert.ok(
+    MAX_BOT_PART_INSTANCES > (40 + MAX_CORPSES) * 2,
+    `the cap must clear ${(40 + MAX_CORPSES) * 2} instances of a two-per-body kind`,
+  );
 });
 
 // Prop batches are built for 256 instances while bodies get 96. The bake used to

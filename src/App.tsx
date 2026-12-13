@@ -816,6 +816,19 @@ function App() {
     }
   }, []);
 
+  // The lobby is a dialog, so Escape closes it like the settings panel does.
+  useEffect(() => {
+    if (!showMultiplayerModal) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setShowMultiplayerModal(false);
+        setLobbyError('');
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [showMultiplayerModal]);
+
   useEffect(() => {
     const handleLockChange = () => {
       setIsPointerLocked(!!document.pointerLockElement);
@@ -954,6 +967,7 @@ function App() {
         // the address still in the field rather than bouncing to the menu.
         const blockedAddress = httpAddressBlockReason(serverUrl, window.location.protocol);
         if (blockedAddress && (gameMode === 'online' || gameMode === 'beta')) {
+          pendingSpectatorRef.current = false;
           setLobbyError(blockedAddress);
           if (serverUrl) setCustomServerUrl(serverUrl);
           setShowMultiplayerModal(true);
@@ -1040,6 +1054,9 @@ function App() {
         setStarted(true);
       } catch (error) {
         console.error('Failed to start the match', error);
+        // The flag outlives a failed boot otherwise, and the next match opens
+        // on the spectator camera instead of the spawn.
+        pendingSpectatorRef.current = false;
         setLoadError('The match could not start. Try again or return to the menu.');
       }
     };
@@ -1105,8 +1122,11 @@ function App() {
       const pathname = window.location.pathname.replace(/\/$/, '');
       const team = targetTeam || (modalTeam === 'blue' ? 'red' : 'blue');
       let url = `${origin}${pathname}/?mode=online&team=${team}`;
-      if (customServerUrl.trim()) {
-        url += `&server=${encodeURIComponent(customServerUrl.trim())}`;
+      // `?mode=online&server=` links and saved addresses fill `serverUrl` but
+      // leave the custom field empty; the friend needs that address too.
+      const address = customServerUrl.trim() || serverUrl || '';
+      if (address) {
+        url += `&server=${encodeURIComponent(address)}`;
       }
       navigator.clipboard.writeText(url);
       setCopiedInvite(true);
@@ -1376,7 +1396,12 @@ function App() {
       {/* Multiplayer lobby: server, callsign and team in one clean card. */}
       {showMultiplayerModal && (
         <div className="absolute inset-0 z-50 flex items-center justify-center bg-black/85 p-4">
-          <div className="w-full max-w-md rounded-2xl border border-gray-800 bg-gray-900 p-5 text-left text-white shadow-2xl">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Play Online"
+            className="w-full max-w-md rounded-2xl border border-gray-800 bg-gray-900 p-5 text-left text-white shadow-2xl"
+          >
             <div className="mb-4 flex items-start justify-between">
               <div>
                 <h2 className="text-xl font-bold">Play Online</h2>
@@ -1598,7 +1623,7 @@ function App() {
             <div className="flex items-center justify-between border-t border-gray-800 pt-4">
               <button
                 type="button"
-                onClick={() => setShowMultiplayerModal(false)}
+                onClick={() => { setShowMultiplayerModal(false); setLobbyError(''); }}
                 className="flex items-center gap-1.5 rounded-lg px-2 py-2 text-xs font-medium text-gray-400 transition-colors hover:text-white cursor-pointer"
               >
                 <ArrowLeft className="h-3.5 w-3.5" /> Back
@@ -1680,7 +1705,7 @@ function App() {
                 corner: at top-14 it sat on top of the buttons in an online
                 match. Flowing it under them keeps the corner collision-free at
                 any size. */}
-            {gameMode === 'online' && (
+            {serverBacked && (
               <div className="flex items-center gap-2.5 rounded-xl border border-purple-500/50 bg-gray-900/90 px-3 py-1.5 text-xs text-white shadow-xl backdrop-blur-md [@media(max-width:639px)]:hidden">
                 <span className={`h-2 w-2 rounded-full ${gameState.isNetworkConnected ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'}`}></span>
                 <span className="font-semibold">
@@ -1804,7 +1829,7 @@ function App() {
               className="hidden md:flex bg-gray-900/90 backdrop-blur-md pl-2 pr-3 py-1.5 rounded-xl border border-gray-700 shadow-lg"
             />
 
-            {gameMode === 'online' && (
+            {serverBacked && (
               <div className="bg-gray-900/90 backdrop-blur-md px-3 py-2 rounded-xl border border-emerald-500/40 text-xs text-gray-300 flex items-center gap-2 shadow-lg">
                 <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
                 <span className="text-emerald-400 font-bold">ONLINE</span>

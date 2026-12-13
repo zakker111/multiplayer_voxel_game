@@ -11,7 +11,12 @@ import * as THREE from 'three';
  * the scene.
  */
 
-export const MAX_BOT_PART_INSTANCES = 96;
+/** Slots for one part kind of the shared body batches. A body spends two
+ *  instances on `arm-<team>` and two on `leg-<team>` (see botRig), so the old
+ *  96 ran out at 40 living bodies plus the first corpses of a 20v20 server: the
+ *  bake skipped the overflow and the last bodies lost limbs. 160 covers 46
+ *  bodies plus 34 corpses. */
+export const MAX_BOT_PART_INSTANCES = 160;
 
 /** Props (jeeps, emplacements, zone markers) share the same batches but are
  *  spawned far more often per kind: seven jeeps put 28 wheels in one batch. */

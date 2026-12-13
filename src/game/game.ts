@@ -7014,7 +7014,8 @@ export class Game {
         }
       } else {
         const remote = this.remotePlayers.get(msg.playerId);
-        if (remote) {
+        // A resent or replayed death event must not throw a second corpse.
+        if (remote && !remote.state.isDead) {
           this.ragdolls.spawn(remote.mesh, remote.mesh.position, remote.mesh.rotation.y);
           remote.mesh.visible = false;
           remote.state.isDead = true;
@@ -8018,6 +8019,9 @@ export class Game {
   private onResize(): void {
     this.player.camera.aspect = window.innerWidth / window.innerHeight;
     this.player.camera.updateProjectionMatrix();
+    // Zooming the page, or dragging the window to a sharper display, changes
+    // the device pixel ratio; without this the world stays soft at the old one.
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     this.renderer.setSize(window.innerWidth, window.innerHeight);
   }
 
@@ -9692,7 +9696,11 @@ export class Game {
     if (hitBot) {
       // Shared damage model + range falloff, so the offline bot match hits for
       // exactly what the server would deal for the same shot.
-      const damage = this.absorbJeepDamage(hitBot, weaponDamage(weapon, hitBotHeadshot, closestTargetDist));
+      // A fresh spawn is shielded, as on the server and on the grenade path:
+      // the round still stops and sparks, but the body takes nothing.
+      const damage = hitBot.spawnProtectedUntil > Date.now()
+        ? 0
+        : this.absorbJeepDamage(hitBot, weaponDamage(weapon, hitBotHeadshot, closestTargetDist));
       hitBot.hp -= damage;
       hitBot.lastDamageTime = Date.now();
       hitBot.flinchTimer = 0.22;
@@ -9710,6 +9718,9 @@ export class Game {
 
       if (hitBot.hp <= 0) {
         hitBot.isDead = true;
+        // A gunner killed in its nest gives the seat up, or the gun stays crewed
+        // by a dead body and the respawned bot snaps back into it from base.
+        if (hitBot.nestId) this.releaseBotNest(hitBot, false);
         this.ragdolls.spawn(hitBot.mesh, hitBot.position, hitBot.mesh.rotation.y);
         hitBot.mesh.visible = false;
         hitBot.respawnTimer = DEFAULT_RESPAWN_SECONDS;
@@ -11617,6 +11628,10 @@ export class Game {
       if (bot.position.y < WORLD_FLOOR_Y - 4 || bot.position.y > 60 || Math.abs(bot.position.x) > VOID_BOUND || Math.abs(bot.position.z) > VOID_BOUND) {
         bot.hp = 0;
         bot.isDead = true;
+        // Falling out of the world is a death like any other: give the nest
+        // seat up and leave a body, so the gun is not crewed by a ghost.
+        if (bot.nestId) this.releaseBotNest(bot, false);
+        this.ragdolls.spawn(bot.mesh, bot.position, bot.mesh.rotation.y);
         bot.mesh.visible = false;
         bot.respawnTimer = 2; // Rapid recovery if fell into void
         this.bumpLocalStat(bot.name, 'deaths');
@@ -12823,12 +12838,15 @@ export class Game {
       } else if (target.bot) {
         // absorbJeepDamage keeps its half-rate bodywork rule for bot errands, but
         // the number it soaks is now the shared weapon damage above.
-        const dmg = this.absorbJeepDamage(target.bot, shotDamage);
+        const dmg = target.bot.spawnProtectedUntil > Date.now()
+          ? 0
+          : this.absorbJeepDamage(target.bot, shotDamage);
         target.bot.hp -= dmg;
         target.bot.lastDamageTime = Date.now();
 
         if (target.bot.hp <= 0) {
           target.bot.isDead = true;
+          if (target.bot.nestId) this.releaseBotNest(target.bot, false);
           this.ragdolls.spawn(target.bot.mesh, target.bot.position, target.bot.mesh.rotation.y);
           target.bot.mesh.visible = false;
           target.bot.respawnTimer = 4;
@@ -13263,6 +13281,32 @@ export class Game {
     return this.cachedScoreboard;
   }
 
+  /** Free the GPU memory of the finished match. The canvas and the renderer
+   *  are reused by the next deploy, so only the scene's own buffers go: every
+   *  match used to leave its world, props and rigs resident until the tab ran
+   *  out of memory and the canvas went black. */
+  private disposeScene(): void {
+    const geometries = new Set<THREE.BufferGeometry>();
+    const materials = new Set<THREE.Material>();
+    const textures = new Set<THREE.Texture>();
+    this.scene.traverse((object) => {
+      const mesh = object as THREE.Mesh & { material?: THREE.Material | THREE.Material[] };
+      if (mesh.geometry) geometries.add(mesh.geometry);
+      const material = mesh.material;
+      if (Array.isArray(material)) material.forEach((entry) => materials.add(entry));
+      else if (material) materials.add(material);
+    });
+    for (const material of materials) {
+      for (const value of Object.values(material as unknown as Record<string, unknown>)) {
+        if (value && (value as THREE.Texture).isTexture) textures.add(value as THREE.Texture);
+      }
+      material.dispose();
+    }
+    for (const texture of textures) texture.dispose();
+    for (const geometry of geometries) geometry.dispose();
+    this.scene.clear();
+  }
+
   destroy(): void {
     this.running = false;
     this.stopLatencyProbe();
@@ -13286,6 +13330,8 @@ export class Game {
     document.removeEventListener('mousemove', this.boundMouseMove);
     window.removeEventListener('blur', this.boundBlur);
     this.canvas.removeEventListener('contextmenu', this.boundContextMenu);
+    this.nameTags.dispose();
+    this.disposeScene();
     this.sounds.dispose();
     this.renderer.dispose();
   }
