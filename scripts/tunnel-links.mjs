@@ -15,7 +15,7 @@ import { spawn, execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 
 /** The lobby name of the tunnel server entry. */
-export const TUNNEL_NAME = 'Tunnel test server';
+export const TUNNEL_NAME = 'playtest_0';
 export const SERVER_LIST = 'public/servers.json';
 export const DIST_LIST = 'dist/servers.json';
 const HOST_PATTERN = /https:\/\/[a-z0-9.-]*[a-z0-9]\.(?:app\.lhr\.life|trycloudflare\.com|pinggy-free\.link|pinggy\.net)/g;

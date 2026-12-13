@@ -64,9 +64,9 @@ export function serverUrlOf(tunnelUrl) {
 }
 
 /** The name of the tunnel server entry in the lobby list. */
-export const TUNNEL_SERVER_NAME = 'Tunnel test server';
+export const TUNNEL_SERVER_NAME = 'playtest_0';
 /** The name of the public server entry in the lobby list. */
-export const PUBLIC_SERVER_NAME = 'Playtest server';
+export const PUBLIC_SERVER_NAME = 'playtest1';
 
 /** The tunnel server entry already in the list, so a rewrite keeps it. */
 export function playtestUrlOf(text) {

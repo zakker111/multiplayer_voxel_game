@@ -879,6 +879,14 @@ function App() {
     return () => { cancelled = true; };
   }, [showMultiplayerModal, probeRound]);
 
+  // A player count is only useful while it is fresh, so ask every listed
+  // server again on a timer while the lobby stays open.
+  useEffect(() => {
+    if (!showMultiplayerModal) return;
+    const timer = setInterval(() => setProbeRound((round) => round + 1), 20000);
+    return () => clearInterval(timer);
+  }, [showMultiplayerModal]);
+
   // An address that is not one of the listed rows is asked directly, with a
   // short debounce so a half-typed host does not fire a fetch per keypress. The
   // answer supplies the same build badge a listed row gets from its probe.
@@ -1390,7 +1398,16 @@ function App() {
 
             <div className="mb-1 flex items-center justify-between">
               <span className="text-[11px] font-semibold uppercase tracking-wider text-gray-500">
-                Servers <span className="ml-1 font-normal normal-case tracking-normal text-gray-600">— your client is v{GAME_VERSION}</span>
+                Servers{' '}
+                <span
+                  title="Players now in the servers that answer"
+                  className="ml-1 font-mono font-normal normal-case tracking-normal text-emerald-400"
+                >
+                  {serverProbes
+                    .filter((probe) => probe.state === 'online' && probe.players !== undefined)
+                    .reduce((sum, probe) => sum + (probe.players ?? 0), 0)} players
+                </span>
+                <span className="ml-1 font-normal normal-case tracking-normal text-gray-600">— your client is v{GAME_VERSION}</span>
               </span>
               <button
                 type="button"
@@ -1432,7 +1449,9 @@ function App() {
                           : blocked ? 'text-amber-500/80' : 'text-gray-500'
                       }`}>
                         {probe.state === 'online'
-                          ? probe.players !== undefined ? `${probe.players} on` : 'online'
+                          ? probe.players !== undefined
+                            ? `${probe.players}${probe.maxPlayers !== undefined ? `/${probe.maxPlayers}` : ''} players`
+                            : 'online'
                           : probe.state === 'checking' ? '…' : blocked ? 'needs https' : 'offline'}
                       </span>
                       {probe.state === 'online' && (
