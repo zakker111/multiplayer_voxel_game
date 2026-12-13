@@ -2,7 +2,7 @@
 
 A high-performance, full-stack 3D voxel first-person shooter with Red vs Blue Capture the Flag gameplay, a fully destructible/buildable voxel world, vicious tactical AI bots (server-side), and real-time authoritative multiplayer. Built with React 18, Three.js, TypeScript, Vite, Express, and `ws`.
 
-![Version](https://img.shields.io/badge/version-2.8.0-blue.svg)
+![Version](https://img.shields.io/badge/version-2.9.0-blue.svg)
 ![License](https://img.shields.io/badge/license-MIT-green.svg)
 ![TypeScript](https://img.shields.io/badge/typescript-5.7+-blue.svg)
 ![Tests](https://img.shields.io/badge/tests-819%20tests-brightgreen.svg)
@@ -246,7 +246,7 @@ is up, with its live socket count:
 - **Saved servers** — every server this browser has joined before.
 
 Every online row carries the build the server reports on `/api/status`: a small
-`v2.8.0` badge that is green when it matches this client, amber when the server
+`v2.9.0` badge that is green when it matches this client, amber when the server
 runs another version (hover it for both numbers), and `v?` for a server too old
 to report one. An address typed into the field is probed the same way, so its
 player count and version appear just underneath it, and selecting a server on a
