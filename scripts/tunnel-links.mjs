@@ -13,6 +13,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
+import { deliver, messageFor, notifyConfig } from './notify.mjs';
 
 /** The lobby name of the tunnel server entry. */
 export const TUNNEL_NAME = 'playtest_0';
@@ -268,6 +269,18 @@ async function checkHealth({ quiet, dryRun, list, alertSeconds }) {
   const previous = readHealthState();
   const { state, servers, events } = updateHealth(previous, checks, Date.now(), alertSeconds);
   for (const event of events) console.error(describeEvent(event));
+
+  // The same lines go to the owner's phone. This also runs with no event, so a
+  // message held for quiet hours leaves at the first check after they end.
+  try {
+    const messages = events.map((event) => messageFor(event, describeEvent(event)));
+    const result = await deliver(messages, { config: notifyConfig(), dryRun });
+    if (result.quiet) console.error(`tunnel-links: quiet hours; ${result.held} message(s) held`);
+    else if (result.skipped) console.error(`tunnel-links: phone message skipped (${result.skipped})`);
+    else if (result.sent) console.error(`tunnel-links: sent ${result.sent} phone message(s)`);
+  } catch (error) {
+    console.error(`tunnel-links: phone message failed: ${error.message}`);
+  }
 
   const body = JSON.stringify(
     { changedAt: new Date().toISOString(), alertSeconds, servers },

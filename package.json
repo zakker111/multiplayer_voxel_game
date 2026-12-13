@@ -41,7 +41,8 @@
     "links:refresh": "node scripts/refresh-links.mjs",
     "ddns": "node scripts/ddns.mjs",
     "dashboard": "node scripts/dashboard.mjs",
-    "deploy": "node scripts/deploy.mjs"
+    "deploy": "node scripts/deploy.mjs",
+    "notify:test": "node scripts/notify.mjs --test"
   },
   "dependencies": {
     "express": "^5.2.1",

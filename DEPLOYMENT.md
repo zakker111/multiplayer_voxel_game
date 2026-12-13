@@ -402,6 +402,20 @@ publishes `public/health.json` and commits it, so the links page can say
 "offline for 5 minutes" in red. A server that answers again prints
 `RECOVERED: ...`. Set `ALERT_AFTER_MINUTES` to change the 3-minute delay.
 
+### The alert on your phone
+
+Set `NTFY_TOPIC` in Settings → Project settings → Secrets. The watcher posts
+each `ALERT` and `RECOVERED` line to `https://ntfy.sh/<topic>`; install the
+ntfy app and subscribe to the same topic. Use a long, hard-to-guess topic:
+anyone who knows it can read your messages. `NTFY_URL` points at another ntfy
+server and `NTFY_TOKEN` protects a private one.
+
+Quiet hours are `QUIET_FROM` (22:00) to `QUIET_TO` (09:00) on the
+`QUIET_TZ` clock (Europe/Helsinki). Messages raised in that window are held in
+`logs/notify-queue.json` and sent at the first check after it ends, marked
+`(held from HH:MM UTC)`. Nothing is dropped and nothing arrives at night.
+`npm run notify:test` sends one test message.
+
 `scripts/refresh-links.mjs` keeps that list current. When `tunnel.config.json`
 has a domain, it derives `wss://voxel.<domain>`, requires it to answer
 `/api/health`, and writes it to `public/servers.json`. A fixed name does not
