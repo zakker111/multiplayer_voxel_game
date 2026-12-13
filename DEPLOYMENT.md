@@ -391,8 +391,9 @@ stale as soon as a quick tunnel restarts. The lobby already reads
 build publishes that file, so the stable address is the Pages site itself:
 
 - `https://<owner>.github.io/<repo>/` — the lobby lists the live public server,
-- `https://<owner>.github.io/<repo>/links.html` — one **Play now** button that
-  prints the current hostname.
+- `https://<owner>.github.io/<repo>/links.html` — one row per advertised
+  server, each with its current hostname, its live player count
+  (`3/16 players`, refreshed every 15 s) and its own **Play** button.
 
 `scripts/refresh-links.mjs` keeps that list current. When `tunnel.config.json`
 has a domain, it derives `wss://voxel.<domain>`, requires it to answer

@@ -15,26 +15,57 @@
       color: #e8edf7;
       font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
     }
-    main { width: min(34rem, calc(100% - 3rem)); padding: 2rem; text-align: center; }
+    main { width: min(38rem, calc(100% - 2rem)); padding: 2rem 0; text-align: center; }
     h1 { margin: 0 0 .25rem; font-size: 2rem; letter-spacing: .04em; }
-    .tagline { margin: 0 0 1.75rem; color: #9fb0cc; }
+    .tagline { margin: 0 0 1.25rem; color: #9fb0cc; }
     #status { min-height: 1.5rem; margin: 0 0 1rem; color: #9fb0cc; }
     #status.live { color: #7ee2a8; }
+    ul#servers { list-style: none; margin: 0 0 1.5rem; padding: 0; display: grid; gap: .6rem; }
+    ul#servers li {
+      display: flex;
+      align-items: center;
+      gap: .75rem;
+      padding: .75rem .9rem;
+      border: 1px solid #24304a;
+      border-radius: .7rem;
+      background: #121a2b;
+      text-align: left;
+    }
+    .meta { min-width: 0; flex: 1; }
+    .meta strong { display: block; font-size: .95rem; }
+    .host {
+      display: block;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: .72rem;
+      color: #8296b5;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .count {
+      flex: none;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: .8rem;
+      color: #7ee2a8;
+      white-space: nowrap;
+    }
+    .count.off { color: #7386a4; }
+    .dot { display: inline-block; width: .45rem; height: .45rem; border-radius: 50%; margin-right: .35rem; background: #7ee2a8; vertical-align: middle; }
+    .dot.off { background: #55627c; }
     .play {
-      display: inline-block;
-      padding: .9rem 2.6rem;
-      border-radius: .6rem;
+      flex: none;
+      padding: .45rem 1rem;
+      border-radius: .5rem;
       background: #3b82f6;
       color: #fff;
       font-weight: 700;
+      font-size: .85rem;
       letter-spacing: .03em;
       text-decoration: none;
-      box-shadow: 0 10px 30px -12px #3b82f6;
     }
     .play:hover { background: #2f6fe0; }
     .play[hidden] { display: none; }
-    #host { margin: 1.1rem 0 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .85rem; color: #8296b5; word-break: break-all; }
-    .hint { margin: 2rem 0 0; font-size: .85rem; color: #7386a4; }
+    .hint { margin: 1.5rem 0 0; font-size: .85rem; color: #7386a4; }
     a.plain { color: #9fb0cc; }
   </style>
 </head>
@@ -42,45 +73,102 @@
   <main>
     <h1>VOXEL FPS</h1>
     <p class="tagline">Team deathmatch, flags and voxels — in the browser.</p>
-    <p id="status">Looking up the live server…</p>
-    <a id="play" class="play" href="./" hidden>Play now</a>
-    <p id="host" hidden></p>
+    <p id="status">Looking up the live servers…</p>
+    <ul id="servers"></ul>
     <p class="hint">
-      This page always reads the address the host publishes; with the fixed
-      named tunnel it stays the same across restarts. Prefer the in-game menu?
-      <a class="plain" href="./">Open the lobby</a>.
+      The player count updates every 15 seconds. The list comes from
+      <code>servers.json</code>, so it follows the host's current address.
+      Prefer the in-game menu? <a class="plain" href="./">Open the lobby</a>.
     </p>
   </main>
   <script>
-    const status = document.getElementById('status');
-    const play = document.getElementById('play');
-    const host = document.getElementById('host');
+    const statusLine = document.getElementById('status');
+    const listEl = document.getElementById('servers');
+    const REFRESH_MS = 15000;
+
+    /** A server answers /api/status with its live head count. */
+    async function readServer(entry) {
+      const ws = String(entry.url).replace(/^http/i, 'ws');
+      const origin = ws.replace(/^ws/i, 'http');
+      const row = { name: String(entry.name || origin), host: origin.replace(/^https?:\/\//, ''), ws, origin };
+      try {
+        const response = await fetch(`${origin}/api/status`, {
+          cache: 'no-store',
+          signal: AbortSignal.timeout(4000),
+        });
+        if (!response.ok) return { ...row, online: false };
+        const data = await response.json();
+        const players = typeof data?.connectedPlayers === 'number' ? data.connectedPlayers : null;
+        const maxPlayers = typeof data?.maxPlayers === 'number' ? data.maxPlayers : null;
+        return { ...row, online: true, players, maxPlayers };
+      } catch {
+        return { ...row, online: false };
+      }
+    }
+
+    function rowFor(server) {
+      const li = document.createElement('li');
+
+      const meta = document.createElement('div');
+      meta.className = 'meta';
+      const name = document.createElement('strong');
+      name.textContent = server.name;
+      const host = document.createElement('span');
+      host.className = 'host';
+      host.textContent = server.host;
+      meta.append(name, host);
+
+      const count = document.createElement('span');
+      count.className = server.online ? 'count' : 'count off';
+      const dot = document.createElement('span');
+      dot.className = server.online ? 'dot' : 'dot off';
+      const label = document.createElement('span');
+      if (!server.online) {
+        label.textContent = 'offline';
+      } else if (server.players === null) {
+        label.textContent = 'online';
+      } else {
+        label.textContent = server.maxPlayers === null
+          ? `${server.players} players`
+          : `${server.players}/${server.maxPlayers} players`;
+      }
+      count.append(dot, label);
+
+      const play = document.createElement('a');
+      play.className = 'play';
+      play.href = `./?mode=online&server=${encodeURIComponent(server.ws)}`;
+      play.textContent = 'Play';
+
+      li.append(meta, count, play);
+      return li;
+    }
 
     async function refresh() {
       try {
         const response = await fetch(new URL('servers.json', document.baseURI), { cache: 'no-store' });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const list = await response.json();
-        const entry = Array.isArray(list) ? list.find((item) => item && typeof item.url === 'string') : null;
-        if (!entry) throw new Error('no server is advertised yet');
+        const entries = await response.json();
+        const list = Array.isArray(entries) ? entries.filter((item) => item && typeof item.url === 'string') : [];
+        if (list.length === 0) throw new Error('no server is advertised yet');
 
-        const server = entry.url.replace(/^http/i, 'ws');
-        play.href = `./?mode=online&server=${encodeURIComponent(server)}`;
-        play.hidden = false;
-        host.textContent = new URL(server.replace(/^ws/i, 'http')).host;
-        host.hidden = false;
-        status.textContent = `Live server: ${entry.name || 'Public server'}`;
-        status.className = 'live';
+        const servers = await Promise.all(list.map(readServer));
+        listEl.replaceChildren(...servers.map(rowFor));
+
+        const online = servers.filter((server) => server.online);
+        const total = online.reduce((sum, server) => sum + (server.players ?? 0), 0);
+        statusLine.className = online.length ? 'live' : '';
+        statusLine.textContent = online.length
+          ? `${total} ${total === 1 ? 'player' : 'players'} in ${online.length} of ${servers.length} ${servers.length === 1 ? 'server' : 'servers'}`
+          : 'No server answers right now. Retrying…';
       } catch (error) {
-        play.hidden = true;
-        host.hidden = true;
-        status.className = '';
-        status.textContent = `The live server is not listed right now (${error.message}). Retrying…`;
+        listEl.replaceChildren();
+        statusLine.className = '';
+        statusLine.textContent = `No server is listed right now (${error.message}). Retrying…`;
       }
     }
 
     refresh();
-    setInterval(refresh, 60000);
+    setInterval(refresh, REFRESH_MS);
   </script>
 </body>
 </html>
