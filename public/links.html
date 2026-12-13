@@ -24,6 +24,7 @@
     .tagline { margin: 0 0 1.25rem; color: #9fb0cc; }
     #status { min-height: 1.5rem; margin: 0 0 1rem; color: #9fb0cc; }
     #status.live { color: #7ee2a8; }
+    #status.down { color: #ff9b9b; }
     ul#servers {
       list-style: none;
       margin: 0 0 1.5rem;
@@ -64,6 +65,8 @@
       white-space: nowrap;
     }
     .count.off { color: #7386a4; }
+    .count.down { color: #ff9b9b; }
+    .dot.down { background: #ff6b6b; }
     .dot { display: inline-block; width: .45rem; height: .45rem; border-radius: 50%; margin-right: .35rem; background: #7ee2a8; vertical-align: middle; }
     .dot.off { background: #55627c; }
     .play {
@@ -120,6 +123,24 @@
       }
     }
 
+    /** The watcher publishes how long each server has been silent. */
+    async function readHealth() {
+      try {
+        const response = await fetch(new URL('health.json', document.baseURI), { cache: 'no-store' });
+        if (!response.ok) return new Map();
+        const health = await response.json();
+        const rows = Array.isArray(health?.servers) ? health.servers : [];
+        return new Map(rows.filter((row) => row && typeof row.name === 'string').map((row) => [row.name, row]));
+      } catch {
+        return new Map();
+      }
+    }
+
+    function minutes(seconds) {
+      const value = Math.max(1, Math.round((seconds || 0) / 60));
+      return `${value} ${value === 1 ? 'minute' : 'minutes'}`;
+    }
+
     function rowFor(server) {
       const li = document.createElement('li');
 
@@ -132,13 +153,16 @@
       host.textContent = server.host;
       meta.append(name, host);
 
+      const tone = server.alert ? 'count down' : server.online ? 'count' : 'count off';
       const count = document.createElement('span');
-      count.className = server.online ? 'count' : 'count off';
+      count.className = tone;
       const dot = document.createElement('span');
-      dot.className = server.online ? 'dot' : 'dot off';
+      dot.className = server.alert ? 'dot down' : server.online ? 'dot' : 'dot off';
       const label = document.createElement('span');
       if (!server.online) {
-        label.textContent = 'offline';
+        label.textContent = (server.downSeconds || 0) >= 60
+          ? `offline for ${minutes(server.downSeconds)}`
+          : 'offline';
       } else if (server.players === null) {
         label.textContent = 'online';
       } else {
@@ -165,15 +189,30 @@
         const list = Array.isArray(entries) ? entries.filter((item) => item && typeof item.url === 'string') : [];
         if (list.length === 0) throw new Error('no server is advertised yet');
 
-        const servers = await Promise.all(list.map(readServer));
+        const [servers, health] = await Promise.all([Promise.all(list.map(readServer)), readHealth()]);
+        for (const server of servers) {
+          const known = health.get(server.name);
+          if (known && !server.online) {
+            server.downSeconds = typeof known.downSeconds === 'number' ? known.downSeconds : 0;
+            server.alert = known.alert === true;
+          }
+        }
         listEl.replaceChildren(...servers.map(rowFor));
 
         const online = servers.filter((server) => server.online);
         const total = online.reduce((sum, server) => sum + (server.players ?? 0), 0);
-        statusLine.className = online.length ? 'live' : '';
-        statusLine.textContent = online.length
-          ? `${total} ${total === 1 ? 'player' : 'players'} in ${online.length} of ${servers.length} ${servers.length === 1 ? 'server' : 'servers'}`
-          : 'No server answers right now. Retrying…';
+        const alerts = servers.filter((server) => server.alert);
+        if (alerts.length > 0) {
+          const worst = alerts.reduce((a, b) => ((b.downSeconds || 0) > (a.downSeconds || 0) ? b : a));
+          statusLine.className = 'down';
+          statusLine.textContent = `${alerts.map((server) => server.name).join(' and ')} `
+            + `${alerts.length === 1 ? 'has' : 'have'} not answered for ${minutes(worst.downSeconds)}`;
+        } else {
+          statusLine.className = online.length ? 'live' : '';
+          statusLine.textContent = online.length
+            ? `${total} ${total === 1 ? 'player' : 'players'} in ${online.length} of ${servers.length} ${servers.length === 1 ? 'server' : 'servers'}`
+            : 'No server answers right now. Retrying…';
+        }
       } catch (error) {
         listEl.replaceChildren();
         statusLine.className = '';

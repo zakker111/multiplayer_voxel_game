@@ -321,10 +321,12 @@ test('the Pages build ships the stable link page and the advertised server list'
   const workflow = read('.github/workflows/deploy-pages.yml');
   assert.match(workflow, /pages-dist\/servers\.json/, 'Pages must publish the advertised server list');
   assert.match(workflow, /pages-dist\/links\.html/, 'Pages must publish the stable link page');
+  assert.match(workflow, /pages-dist\/health\.json/, 'Pages must publish the server health file');
 
   const page = read('public/links.html');
   assert.match(page, /new URL\('servers\.json', document\.baseURI\)/, 'the page must read the list relative to itself');
   assert.match(page, /\?mode=online&server=/, 'the page must build a join link for the current server');
+  assert.match(page, /new URL\('health\.json', document\.baseURI\)/, 'the page must read how long a server has been down');
 
   // The Pages site is https:, so a plain http:// entry is blocked as mixed
   // content before CORS or an origin check can run. Advertise wss:// only.

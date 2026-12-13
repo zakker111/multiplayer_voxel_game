@@ -50,9 +50,12 @@ jobs:
           # The lobby fetches this relative to the page; without it the published
           # list is always empty and its "servers found" hint names a 404.
           cp dist/servers.json pages-dist/servers.json
-          # The stable play link: it reads servers.json and shows the configured
-          # tunnel hostname with one Play button.
+          # The stable play link: one row per server with its address and its
+          # live player count.
           cp dist/links.html pages-dist/links.html
+          # How long each server has been silent, written by the tunnel watcher.
+          # Without it the page cannot say "offline for 5 minutes".
+          if [ -f dist/health.json ]; then cp dist/health.json pages-dist/health.json; fi
           touch pages-dist/.nojekyll
 
       - name: Upload artifact

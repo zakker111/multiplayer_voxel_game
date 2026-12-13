@@ -6,8 +6,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   TUNNEL_NAME,
+  describeEvent,
   isTunnelCommand,
   tunnelProcessFromPs,
+  updateHealth,
   websocketUrlOf,
   withTunnelUrl,
 } from '../scripts/tunnel-links.mjs';
@@ -85,4 +87,45 @@ test('a shell that mentions a tunnel is not a tunnel', () => {
 
 test('an ssh session for another service is not our tunnel', () => {
   assert.equal(isTunnelCommand('ssh -p 443 -R0:localhost:3002 git@example.com'), false);
+});
+
+// A server that stops answering must be called out, but only once, and only
+// after it has been silent long enough that a restart cannot explain it.
+test('a silent server is called out after the alert delay, once', () => {
+  const start = 1_000_000;
+  const down = [{ name: 'playtest1', url: 'https://public.example', online: false }];
+  const early = updateHealth({}, down, start, 180);
+  assert.equal(early.servers[0].alert, false, 'a fresh failure is not an alert yet');
+  assert.deepEqual(early.events, []);
+
+  const late = updateHealth(early.state, down, start + 181_000, 180);
+  assert.equal(late.servers[0].alert, true);
+  assert.equal(late.servers[0].downSeconds, 181);
+  assert.deepEqual(late.events.map((event) => event.kind), ['down'], 'one alert when the delay passes');
+
+  const still = updateHealth(late.state, down, start + 400_000, 180);
+  assert.deepEqual(still.events, [], 'the alert is not repeated every run');
+  assert.equal(still.servers[0].alert, true, 'the server stays flagged while it is down');
+});
+
+test('a recovered server clears its timer and says so', () => {
+  const start = 1_000_000;
+  const down = [{ name: 'playtest_0', url: 'https://tunnel.example', online: false }];
+  const was = updateHealth({}, down, start, 60);
+  const up = updateHealth(was.state, [{ ...down[0], online: true }], start + 300_000, 60);
+  assert.deepEqual(up.events.map((event) => event.kind), ['recovered']);
+  assert.equal(up.servers[0].downSeconds, 0);
+  assert.equal(up.servers[0].alert, false);
+  assert.equal(up.state.playtest_0.downSince, null, 'the next outage starts a new timer');
+});
+
+test('the alert line names the server and the minutes', () => {
+  assert.equal(
+    describeEvent({ kind: 'down', name: 'playtest1', downSeconds: 240 }),
+    'ALERT: playtest1 has not answered for 4 minutes',
+  );
+  assert.equal(
+    describeEvent({ kind: 'recovered', name: 'playtest_0', downSeconds: 60 }),
+    'RECOVERED: playtest_0 answers again after 1 minute',
+  );
 });

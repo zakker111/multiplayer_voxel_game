@@ -395,6 +395,13 @@ build publishes that file, so the stable address is the Pages site itself:
   server, each with its current hostname, its live player count
   (`3/16 players`, refreshed every 15 s) and its own **Play** button.
 
+`scripts/tunnel-links.mjs` also watches every server in the list. It asks
+each one for `/api/status` once a minute. When a server has not answered for
+3 minutes it prints `ALERT: <name> has not answered for N minutes` to the log,
+publishes `public/health.json` and commits it, so the links page can say
+"offline for 5 minutes" in red. A server that answers again prints
+`RECOVERED: ...`. Set `ALERT_AFTER_MINUTES` to change the 3-minute delay.
+
 `scripts/refresh-links.mjs` keeps that list current. When `tunnel.config.json`
 has a domain, it derives `wss://voxel.<domain>`, requires it to answer
 `/api/health`, and writes it to `public/servers.json`. A fixed name does not

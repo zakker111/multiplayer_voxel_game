@@ -28,6 +28,13 @@ const DEFAULT_LOGS = [
   'logs/tunnel-lhr.log',
 ];
 const HEALTH_TIMEOUT_MS = 8000;
+/** Where the per-server down timers live between one-minute runs. */
+export const HEALTH_STATE = 'logs/server-health.json';
+/** The published health file the links page reads. */
+export const HEALTH_FILE = 'public/health.json';
+const DIST_HEALTH_FILE = 'dist/health.json';
+/** A server must be down this long before it is called out. */
+export const DEFAULT_ALERT_SECONDS = Number(process.env.ALERT_AFTER_MINUTES ?? 3) * 60;
 
 /** Every hostname in a log, newest last. */
 export function hostnamesOf(text) {
@@ -151,6 +158,53 @@ export function killTunnelProcesses() {
 }
 
 /**
+ * Compare this run's checks with the last one and describe what changed.
+ * `checks` is one `{ name, url, online }` per advertised server. A server that
+ * has been down for `alertSeconds` raises one `down` event and stays flagged
+ * until it answers again, which raises one `recovered` event. The returned
+ * `state` is what the next run compares against.
+ */
+export function updateHealth(previous, checks, nowMs, alertSeconds) {
+  const state = {};
+  const servers = [];
+  const events = [];
+  for (const check of checks) {
+    const prior = previous && previous[check.name] ? previous[check.name] : null;
+    const downSince = check.online ? null : (prior?.downSince ?? nowMs);
+    const downSeconds = downSince === null ? 0 : Math.max(0, Math.round((nowMs - downSince) / 1000));
+    const alert = !check.online && downSeconds >= alertSeconds;
+    const alerted = alert ? Boolean(prior?.alerted) : false;
+    state[check.name] = {
+      online: check.online,
+      downSince,
+      alerted,
+    };
+    servers.push({ name: check.name, url: check.url, online: check.online, downSeconds, alert });
+    if (alert && !alerted) {
+      state[check.name].alerted = true;
+      events.push({ kind: 'down', name: check.name, downSeconds });
+    }
+    if (check.online && prior && prior.downSince !== null && prior.downSince !== undefined) {
+      events.push({
+        kind: 'recovered',
+        name: check.name,
+        downSeconds: Math.max(0, Math.round((nowMs - prior.downSince) / 1000)),
+      });
+    }
+  }
+  return { state, servers, events };
+}
+
+/** One line per event, in the words the log and the health file use. */
+export function describeEvent(event) {
+  const minutes = Math.max(1, Math.round(event.downSeconds / 60));
+  const plural = minutes === 1 ? 'minute' : 'minutes';
+  return event.kind === 'down'
+    ? `ALERT: ${event.name} has not answered for ${minutes} ${plural}`
+    : `RECOVERED: ${event.name} answers again after ${minutes} ${plural}`;
+}
+
+/**
  * Start a tunnel and return the hostname it printed, or ''. Serveo is used
  * because its free link carries both the game's WebSocket frames and a plain
  * JSON answer a browser may read. localhost.run slowed down and dropped the
@@ -184,6 +238,74 @@ async function restartTunnel(quiet) {
   return '';
 }
 
+/** Ask every advertised server for /api/status; ws:// entries are asked over http. */
+async function probeServers(list) {
+  const checks = [];
+  for (const entry of list) {
+    if (!entry || typeof entry.url !== 'string') continue;
+    const url = entry.url.replace(/^wss:/i, 'https:').replace(/^ws:/i, 'http:');
+    checks.push({ name: String(entry.name ?? url), url, online: await healthy(url) });
+  }
+  return checks;
+}
+
+function readHealthState() {
+  try {
+    return JSON.parse(fs.readFileSync(HEALTH_STATE, 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Watch every advertised server and publish what it found. The timer state is
+ * local (logs/), the result is public (public/health.json), so the links page
+ * can name a server that has been down for minutes without opening the log.
+ */
+async function checkHealth({ quiet, dryRun, list, alertSeconds }) {
+  const checks = await probeServers(list);
+  if (checks.length === 0) return;
+  const previous = readHealthState();
+  const { state, servers, events } = updateHealth(previous, checks, Date.now(), alertSeconds);
+  for (const event of events) console.error(describeEvent(event));
+
+  const body = JSON.stringify(
+    { checkedAt: new Date().toISOString(), alertSeconds, servers },
+    null,
+    2,
+  ) + '\n';
+  const changed = (() => {
+    try {
+      const before = JSON.parse(fs.readFileSync(HEALTH_FILE, 'utf8'));
+      return JSON.stringify(before.servers) !== JSON.stringify(servers)
+        || before.alertSeconds !== alertSeconds;
+    } catch {
+      return true;
+    }
+  })();
+  if (!dryRun) {
+    fs.mkdirSync('logs', { recursive: true });
+    fs.writeFileSync(HEALTH_STATE, JSON.stringify(state, null, 2) + '\n');
+    if (changed) {
+      fs.writeFileSync(HEALTH_FILE, body);
+      try {
+        fs.writeFileSync(DIST_HEALTH_FILE, body);
+      } catch {
+        // dist/ is optional
+      }
+      if (!quiet) console.log('tunnel-links: server health changed, publishing it');
+      git(['add', HEALTH_FILE]);
+      git(['commit', '-m', `Publish server health ${new Date().toISOString()}`]);
+      try {
+        git(['push', 'origin', 'main']);
+      } catch {
+        git(['pull', '--rebase', '--autostash', 'origin', 'main']);
+        git(['push', 'origin', 'main']);
+      }
+    }
+  }
+}
+
 function git(args) {
   const key = path.join(process.env.HOME ?? '', '.ssh', 'voxel_push');
   const env = { ...process.env };
@@ -196,6 +318,8 @@ async function main() {
   const quiet = args.has('--quiet');
   const dryRun = args.has('--dry-run');
   const say = (line) => { if (!quiet) console.log(`tunnel-links: ${line}`); };
+  const alertMinutes = Number(process.env.ALERT_AFTER_MINUTES ?? 3);
+  const alertSeconds = (Number.isFinite(alertMinutes) && alertMinutes >= 0 ? alertMinutes : 3) * 60;
 
   let live = '';
   for (const url of candidatesFromLogs(DEFAULT_LOGS)) {
@@ -205,11 +329,6 @@ async function main() {
     const stopped = killTunnelProcesses();
     if (stopped && !quiet) console.error(`tunnel-links: stopped ${stopped} dead tunnel process(es)`);
     live = await restartTunnel(quiet);
-  }
-  if (!live) {
-    console.error('tunnel-links: no tunnel answers; run with --restart to start one');
-    process.exitCode = 1;
-    return;
   }
 
   const text = fs.readFileSync(SERVER_LIST, 'utf8');
@@ -226,27 +345,46 @@ async function main() {
     process.exitCode = 1;
     return;
   }
-  const next = withTunnelUrl(text, live);
-  if (!next) { say(`${live} is already in ${SERVER_LIST}`); return; }
-  if (dryRun) { say(`would publish ${live}`); return; }
 
-  fs.writeFileSync(SERVER_LIST, next);
-  try {
-    fs.writeFileSync(DIST_LIST, next);
-  } catch {
-    // dist/ is optional: a machine that only serves the static build has it.
+  if (!live) {
+    // The health check below still runs: an entry nobody answers is what the
+    // owner must hear about.
+    console.error('tunnel-links: no tunnel answers; run with --restart to start one');
+    process.exitCode = 1;
+  } else {
+    const next = withTunnelUrl(text, live);
+    if (!next) {
+      say(`${live} is already in ${SERVER_LIST}`);
+    } else if (dryRun) {
+      say(`would publish ${live}`);
+    } else {
+      fs.writeFileSync(SERVER_LIST, next);
+      try {
+        fs.writeFileSync(DIST_LIST, next);
+      } catch {
+        // dist/ is optional: a machine that only serves the static build has it.
+      }
+      say(`published ${live}`);
+      git(['add', SERVER_LIST]);
+      git(['commit', '-m', `Point the tunnel test server at ${live}\n\n🤖 Generated with Codebuff\nCo-Authored-By: Codebuff <noreply@codebuff.com>`]);
+      try {
+        git(['push', 'origin', 'main']);
+      } catch {
+        // Someone else pushed first: replay our one commit on top, then push again.
+        git(['pull', '--rebase', '--autostash', 'origin', 'main']);
+        git(['push', 'origin', 'main']);
+      }
+      say('pushed');
+    }
   }
-  say(`published ${live}`);
-  git(['add', SERVER_LIST]);
-  git(['commit', '-m', `Point the tunnel test server at ${live}\n\n🤖 Generated with Codebuff\nCo-Authored-By: Codebuff <noreply@codebuff.com>`]);
+
+  let list = parsed;
   try {
-    git(['push', 'origin', 'main']);
+    list = JSON.parse(fs.readFileSync(SERVER_LIST, 'utf8'));
   } catch {
-    // Someone else pushed first: replay our one commit on top, then push again.
-    git(['pull', '--rebase', '--autostash', 'origin', 'main']);
-    git(['push', 'origin', 'main']);
+    // Keep the list read above.
   }
-  say('pushed');
+  await checkHealth({ quiet, dryRun, list, alertSeconds });
 }
 
 const runDirectly = process.argv[1]
