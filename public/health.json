@@ -1,5 +1,5 @@
 {
-  "changedAt": "2026-12-13T11:56:14.607Z",
+  "changedAt": "2026-12-13T11:56:26.287Z",
   "alertSeconds": 180,
   "servers": [
     {
@@ -11,7 +11,7 @@
     },
     {
       "name": "playtest_0",
-      "url": "https://4678494e8c1da42e-147-135-105-190.serveousercontent.com",
+      "url": "https://2800b023e5e5efdf-147-135-105-190.serveousercontent.com",
       "online": true,
       "downSeconds": 0,
       "alert": false
