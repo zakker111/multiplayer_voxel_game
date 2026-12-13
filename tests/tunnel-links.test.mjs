@@ -1,0 +1,44 @@
+// The tunnel entry in public/servers.json follows the live localhost.run
+// address, which changes on every reconnect. These checks hold the two ways
+// the script can go wrong: it must add the entry when a rewrite dropped it,
+// and it must leave a list alone when the address already matches.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { TUNNEL_NAME, websocketUrlOf, withTunnelUrl } from '../scripts/tunnel-links.mjs';
+
+const publicOnly = `${JSON.stringify([{ name: 'Playtest server', url: 'wss://public.example' }], null, 2)}\n`;
+
+test('the tunnel entry is added when the list lost it', () => {
+  const next = withTunnelUrl(publicOnly, 'https://new.app.lhr.life');
+  assert.deepEqual(JSON.parse(next), [
+    { name: 'Playtest server', url: 'wss://public.example' },
+    { name: TUNNEL_NAME, url: 'wss://new.app.lhr.life' },
+  ]);
+});
+
+test('a matching address changes nothing', () => {
+  const list = `${JSON.stringify([
+    { name: 'Playtest server', url: 'wss://public.example' },
+    { name: TUNNEL_NAME, url: 'wss://old.app.lhr.life' },
+  ], null, 2)}\n`;
+  assert.equal(withTunnelUrl(list, 'https://old.app.lhr.life'), null);
+});
+
+test('the tunnel address replaces a stale one', () => {
+  const list = `${JSON.stringify([
+    { name: 'Playtest server', url: 'wss://public.example' },
+    { name: TUNNEL_NAME, url: 'wss://old.app.lhr.life' },
+  ], null, 2)}\n`;
+  assert.deepEqual(JSON.parse(withTunnelUrl(list, 'https://new.app.lhr.life'))[1], {
+    name: TUNNEL_NAME, url: 'wss://new.app.lhr.life',
+  });
+});
+
+test('broken JSON is left alone', () => {
+  assert.equal(withTunnelUrl('not json', 'https://new.app.lhr.life'), null);
+  assert.equal(withTunnelUrl('{"a":1}', 'https://new.app.lhr.life'), null);
+});
+
+test('the lobby gets a websocket address', () => {
+  assert.equal(websocketUrlOf('https://abc.app.lhr.life'), 'wss://abc.app.lhr.life');
+});

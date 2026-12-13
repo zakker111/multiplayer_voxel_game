@@ -12,6 +12,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
 
 /** The lobby name of the tunnel server entry. */
 export const TUNNEL_NAME = 'Tunnel test server';
@@ -41,7 +42,16 @@ export function candidatesFromLogs(files) {
   return [...new Set(found)];
 }
 
-/** servers.json text with the tunnel entry set to `url`; null when it already matches. */
+/** The websocket form the lobby needs: https://host -> wss://host. */
+export function websocketUrlOf(url) {
+  return `wss:${String(url).replace(/^https:/, '')}`;
+}
+
+/**
+ * servers.json text with the tunnel entry set to `url`; null when it already
+ * matches. A list without the entry gets one added, so a rewrite that dropped
+ * it does not leave players without the tunnel server.
+ */
 export function withTunnelUrl(text, url) {
   let list;
   try {
@@ -50,9 +60,14 @@ export function withTunnelUrl(text, url) {
     return null;
   }
   if (!Array.isArray(list)) return null;
+  const wanted = websocketUrlOf(url);
   const entry = list.find((item) => item && item.name === TUNNEL_NAME);
-  if (!entry || entry.url === `wss:${url.slice('https:'.length)}`) return null;
-  entry.url = `wss:${url.slice('https:'.length)}`;
+  if (!entry) {
+    list.push({ name: TUNNEL_NAME, url: wanted });
+    return `${JSON.stringify(list, null, 2)}\n`;
+  }
+  if (entry.url === wanted) return null;
+  entry.url = wanted;
   return `${JSON.stringify(list, null, 2)}\n`;
 }
 
@@ -115,6 +130,19 @@ async function main() {
   }
 
   const text = fs.readFileSync(SERVER_LIST, 'utf8');
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    console.error(`tunnel-links: ${SERVER_LIST} is not valid JSON, not touching it`);
+    process.exitCode = 1;
+    return;
+  }
+  if (!Array.isArray(parsed)) {
+    console.error(`tunnel-links: ${SERVER_LIST} is not a list, not touching it`);
+    process.exitCode = 1;
+    return;
+  }
   const next = withTunnelUrl(text, live);
   if (!next) { say(`${live} is already in ${SERVER_LIST}`); return; }
   if (dryRun) { say(`would publish ${live}`); return; }
@@ -128,11 +156,21 @@ async function main() {
   say(`published ${live}`);
   git(['add', SERVER_LIST]);
   git(['commit', '-m', `Point the tunnel test server at ${live}\n\n🤖 Generated with Codebuff\nCo-Authored-By: Codebuff <noreply@codebuff.com>`]);
-  git(['push', 'origin', 'main']);
+  try {
+    git(['push', 'origin', 'main']);
+  } catch {
+    // Someone else pushed first: replay our one commit on top, then push again.
+    git(['pull', '--rebase', '--autostash', 'origin', 'main']);
+    git(['push', 'origin', 'main']);
+  }
   say('pushed');
 }
 
-main().catch((error) => {
-  console.error(`tunnel-links: ${error.message}`);
-  process.exitCode = 1;
-});
+const runDirectly = process.argv[1]
+  && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+if (runDirectly) {
+  main().catch((error) => {
+    console.error(`tunnel-links: ${error.message}`);
+    process.exitCode = 1;
+  });
+}
