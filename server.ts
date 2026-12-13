@@ -320,6 +320,18 @@ async function startServer() {
     res.json({ players: game.listPlayers() });
   });
 
+  // A restart is announced before it happens: the restart script posts the
+  // notice here, waits, and only then stops the process. Without this the
+  // players would just lose the socket with no word.
+  app.post('/api/admin/announce', adminAuth, (req, res) => {
+    const message = String((req.body && req.body.message) || '').trim().slice(0, 200);
+    if (!message) return res.status(400).json({ error: 'Missing "message"' });
+    const players = game.listPlayers().length;
+    game.announce(message);
+    log.info(`ADMIN announce: "${message}" (${players} player(s))`);
+    res.json({ ok: true, players, message });
+  });
+
   app.get('/api/admin/bans', adminAuth, (_req, res) => {
     res.json({ bans: game.bans.list() });
   });

@@ -1,6 +1,6 @@
 {
   "name": "voxel-fps",
-  "version": "2.9.4",
+  "version": "2.9.5",
   "description": "Fast-paced 3D Voxel FPS Capture The Flag multiplayer game with destructible terrain, WW2 weapons, and tactical AI bots built with Three.js, React, and TypeScript.",
   "license": "MIT",
   "engines": {
@@ -42,7 +42,8 @@
     "ddns": "node scripts/ddns.mjs",
     "dashboard": "node scripts/dashboard.mjs",
     "deploy": "node scripts/deploy.mjs",
-    "notify:test": "node scripts/notify.mjs --test"
+    "notify:test": "node scripts/notify.mjs --test",
+    "restart:playtest": "node scripts/restart-server.mjs"
   },
   "dependencies": {
     "express": "^5.2.1",
