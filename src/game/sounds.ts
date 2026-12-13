@@ -60,6 +60,8 @@ export class SoundManager {
   private muted: boolean = false;
   private volume: number = 1;
   private listeners = new Set<(settings: AudioSettings) => void>();
+  /** The first-gesture unlock handlers, kept so dispose() can remove them. */
+  private unlockListeners: { click: () => void; keydown: () => void } | null = null;
 
   constructor() {
     const stored = loadAudioSettings();
@@ -77,9 +79,35 @@ export class SoundManager {
       }
       document.removeEventListener('click', initAudio);
       document.removeEventListener('keydown', initAudio);
+      this.unlockListeners = null;
     };
+    this.unlockListeners = { click: initAudio, keydown: initAudio };
     document.addEventListener('click', initAudio);
     document.addEventListener('keydown', initAudio);
+  }
+
+  /**
+   * Release the audio hardware. Every Game builds its own manager, and a
+   * browser allows only a handful of live AudioContexts: without this, sound
+   * stopped working after a few leave/rejoin rounds.
+   */
+  dispose(): void {
+    if (this.unlockListeners) {
+      document.removeEventListener('click', this.unlockListeners.click);
+      document.removeEventListener('keydown', this.unlockListeners.keydown);
+      this.unlockListeners = null;
+    }
+    const gain = this.masterGain;
+    const context = this.audioContext;
+    this.masterGain = null;
+    this.audioContext = null;
+    this.listeners.clear();
+    try {
+      gain?.disconnect();
+      void context?.close();
+    } catch {
+      // Already closed: nothing to release.
+    }
   }
 
   /**

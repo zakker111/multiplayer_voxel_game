@@ -454,12 +454,19 @@ const ONLINE_GIVE_UP_MS = 60000;
  * screen can say it is still trying instead of looking stuck. */
 function waitForServerConnection(
   game: Game,
-  { noticeMs, giveUpMs, onNotice }: { noticeMs: number; giveUpMs: number; onNotice: () => void },
+  { noticeMs, giveUpMs, onNotice, isCancelled }: {
+    noticeMs: number;
+    giveUpMs: number;
+    onNotice: () => void;
+    /** The screen that started the wait is gone: stop polling for it. */
+    isCancelled?: () => boolean;
+  },
 ): Promise<boolean> {
   return new Promise((resolve) => {
     const startedAt = performance.now();
     let noticed = false;
     const poll = () => {
+      if (isCancelled?.()) { resolve(false); return; }
       if (game.networkClient?.isConnected()) { resolve(true); return; }
       const elapsed = performance.now() - startedAt;
       if (!noticed && elapsed >= noticeMs) {
@@ -1000,6 +1007,7 @@ function App() {
           const connected = await waitForServerConnection(game, {
             noticeMs: ONLINE_NOTICE_MS,
             giveUpMs: ONLINE_GIVE_UP_MS,
+            isCancelled: () => cancelled,
             onNotice: () => {
               if (cancelled) return;
               setLoadNotice(

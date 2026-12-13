@@ -137,6 +137,14 @@ export async function deliver(messages, options = {}) {
     return { skipped: 'dry run', sent: 0, held: 0 };
   }
 
+  const quietFrom = minutesOfDay(config.quietFrom);
+  const quietTo = minutesOfDay(config.quietTo);
+  if ((quietFrom === null || quietTo === null) && messages.length > 0) {
+    console.warn(
+      `notify: QUIET_FROM/QUIET_TO must be HH:MM (${config.quietFrom}/${config.quietTo}); quiet hours are off`,
+    );
+  }
+
   const pending = readQueue(queueFile);
   const quiet = inQuietHours(now, {
     from: config.quietFrom,
@@ -149,18 +157,30 @@ export async function deliver(messages, options = {}) {
     return { quiet: true, sent: 0, held: messages.length + pending.length };
   }
 
-  // Held messages go first, marked with the time they were raised.
+  // Held messages go first, marked with the time they were raised. A bad
+  // stamp must not throw here: that wedged the queue and stopped every alert.
+  const stamp = (item) => {
+    const time = new Date(item.createdAt).getTime();
+    return Number.isNaN(time) ? 'unknown time' : `${new Date(time).toISOString().slice(11, 16)} UTC`;
+  };
   const all = pending.map((item) => ({
     ...item,
-    line: `(held from ${new Date(item.createdAt).toISOString().slice(11, 16)} UTC) ${item.line}`,
+    line: `(held from ${stamp(item)}) ${item.line}`,
   })).concat(messages);
 
-  let sent = 0;
-  for (const message of all) {
-    await send(message, config);
-    sent += 1;
-  }
+  // Empty the queue before sending: a send that fails must not cause the
+  // messages that already went to go again.
   writeQueue(queueFile, []);
+  let sent = 0;
+  try {
+    for (const message of all) {
+      await send(message, config);
+      sent += 1;
+    }
+  } catch (error) {
+    writeQueue(queueFile, all.slice(sent));
+    throw error;
+  }
   return { sent, held: pending.length };
 }
 

@@ -198,3 +198,37 @@ test('a bot joins back when a player leaves, so the roster stays 15v15', () => {
   assert.equal(bots.length, 30, 'every seat is a bot again');
   assert.ok(bots.every((bot) => !bot.isDead), 'a backfilled bot starts alive');
 });
+
+// The roster a host sees must stay 15v15 whatever a human does with their seat.
+test('spectating does not inflate the team it left', () => {
+  const { game, id } = joinMatch('red');
+  assert.deepEqual(
+    (({ red, blue, total }) => ({ red, blue, total }))(game.getRosterCounts()),
+    { red: 15, blue: 15, total: 30 },
+    'a joined human takes a bot seat, it does not add a body',
+  );
+
+  game.handleMessage(id, { type: 'toggleSpectator' });
+  const counts = game.getRosterCounts();
+  const body = `roster was ${JSON.stringify(counts)}`;
+  assert.equal(counts.total, 30, body);
+  assert.equal(counts.red, 15, body);
+  assert.equal(counts.blue, 15, body);
+  assert.equal(counts.bots, 30, 'the stand-in bot holds the spare seat');
+});
+
+test('an idle lobby connection does not stop the backfill', () => {
+  const game = new ServerGame();
+  const conn = () => ({ send: () => {}, isOpen: () => true, close: () => {} });
+  // A tab that opened a stream but never pressed Deploy sits on blue.
+  game.addPlayer(conn(), '127.0.0.2');
+  const id = game.addPlayer(conn(), '127.0.0.1');
+  game.handleMessage(id, { type: 'join', team: 'blue', name: 'Probe' });
+  game.removePlayer(id);
+
+  const counts = game.getRosterCounts();
+  const body = `roster was ${JSON.stringify(counts)}`;
+  assert.equal(counts.total, 30, body);
+  assert.equal(counts.blue, 15, body);
+  assert.equal(counts.red, 15, body);
+});

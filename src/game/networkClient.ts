@@ -717,6 +717,12 @@ export class NetworkClient {
     }
     this.wsConnected = false;
     this.sseConnected = false;
+    // A closed client must not keep a session token or a half-sent queue: a
+    // later reconnect that reused them would post with a dead session.
+    this.sessionToken = null;
+    this.queuedMessages = [];
+    this.assignedPlayerId = null;
+    this.transport = 'connecting';
   }
 
   isConnected(): boolean {

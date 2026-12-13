@@ -17,6 +17,19 @@ import { deliver, messageFor, notifyConfig } from './notify.mjs';
 
 /** The lobby name of the tunnel server entry. */
 export const TUNNEL_NAME = 'playtest_0';
+/** The public laptop server. Its row is never adopted as the tunnel row. */
+export const PUBLIC_NAME = 'playtest_1';
+const TUNNEL_HOST = /(?:app\.lhr\.life|trycloudflare\.com|serveousercontent\.com|pinggy-free\.link|pinggy\.net|localhost\.run)$/i;
+
+/** True for an address that a free tunnel hands out. */
+export function isTunnelHost(url) {
+  try {
+    const host = new URL(String(url).replace(/^ws/i, 'http')).hostname;
+    return TUNNEL_HOST.test(host);
+  } catch {
+    return false;
+  }
+}
 export const SERVER_LIST = 'public/servers.json';
 export const DIST_LIST = 'dist/servers.json';
 const HOST_PATTERN = /https:\/\/[a-z0-9.-]*[a-z0-9]\.(?:app\.lhr\.life|trycloudflare\.com|serveousercontent\.com|pinggy-free\.link|pinggy\.net)/g;
@@ -76,13 +89,20 @@ export function withTunnelUrl(text, url) {
   }
   if (!Array.isArray(list)) return null;
   const wanted = websocketUrlOf(url);
-  const entry = list.find((item) => item && item.name === TUNNEL_NAME);
-  if (!entry) {
+  let index = list.findIndex((item) => item && item.name === TUNNEL_NAME);
+  if (index < 0) {
+    // An older copy of refresh-links.mjs wrote the tunnel under another name
+    // (playtest1). Adopt that row instead of adding a second tunnel row that
+    // would sit offline for ever.
+    index = list.findIndex((item) => item && item.name !== PUBLIC_NAME && isTunnelHost(item.url));
+  }
+  if (index < 0) {
     list.push({ name: TUNNEL_NAME, url: wanted });
     return `${JSON.stringify(list, null, 2)}\n`;
   }
-  if (entry.url === wanted) return null;
-  entry.url = wanted;
+  const entry = list[index];
+  if (entry.name === TUNNEL_NAME && entry.url === wanted) return null;
+  list[index] = { ...entry, name: TUNNEL_NAME, url: wanted };
   return `${JSON.stringify(list, null, 2)}\n`;
 }
 
@@ -99,9 +119,9 @@ async function healthy(url) {
  * True when one `ps` command line is a tunnel. It must be the program itself,
  * not a shell that mentions it, or a dead tunnel never comes back.
  */
-export function isTunnelCommand(args) {
+export function isTunnelCommand(args, port = process.env.PLAYTEST_PORT ?? '3002') {
   return /^(?:\S*\/)?ssh(\.exe)?\s/.test(String(args).trim())
-    && /:localhost:3002\b/.test(args)
+    && new RegExp(`:localhost:${port}\\b`).test(args)
     && /serveo|pinggy|localhost\.run/.test(args);
 }
 
@@ -308,7 +328,12 @@ async function checkHealth({ quiet, dryRun, list, alertSeconds }) {
       }
       if (!quiet) console.log('tunnel-links: server health changed, publishing it');
       git(['add', HEALTH_FILE]);
-      git(['commit', '-m', `Publish server health ${new Date().toISOString()}`]);
+      try {
+        git(['commit', '-m', `Publish server health ${new Date().toISOString()}`]);
+      } catch {
+        // Nothing staged: a second run (the loop plus a manual one) already
+        // published these bytes. That is not an error.
+      }
       try {
         git(['push', 'origin', 'main']);
       } catch {

@@ -282,6 +282,18 @@ interface ServerJeep extends JeepSnapshot {
 
 const BOT_AMMO_STOCK_FLOOR = 25;
 
+/** The bot count the host asked for.
+ *
+ *  `Number(process.env.SERVER_BOT_COUNT ?? 15)` turns an empty value into 0,
+ *  which silently stops every backfill and every spectator stand-in. A broken
+ *  or missing value means the default 15. */
+export function botCountFromEnv(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.SERVER_BOT_COUNT;
+  if (raw === undefined || String(raw).trim() === '') return 15;
+  const value = Number(raw);
+  return Number.isFinite(value) && value >= 0 ? value : 15;
+}
+
 export class ServerGame {
   private players: Map<string, ServerPlayer> = new Map();
   private world: ServerWorld;
@@ -2498,7 +2510,7 @@ export class ServerGame {
 
   /** Spawn a balanced set of AI bots (flank / camp / build / trench behaviors).
    *  Default fills the match to 15v15; humans replacing bots via makeRoomForHuman(). */
-  spawnDefaultBots(countPerTeam: number = Number(process.env.SERVER_BOT_COUNT ?? 15)): void {
+  spawnDefaultBots(countPerTeam: number = botCountFromEnv()): void {
     // Interleave the sides rather than filling blue first, so a half-started
     // roster is not lopsided and the last bot added is not always a blue one.
     for (let n = 0; n < countPerTeam; n++) {
@@ -2546,7 +2558,7 @@ export class ServerGame {
     }
     // Count combatants only: the dead spectator still sits in `players`, and
     // counting it would put the team one body over.
-    const target = Number(process.env.SERVER_BOT_COUNT ?? 15);
+    const target = botCountFromEnv();
     const combatants = [...this.players.values()].filter((p) =>
       p !== player && p.team === player.team && !p.isDead && !p.isSpectating,
     ).length;
@@ -4217,8 +4229,13 @@ export class ServerGame {
     const team = player?.team;
     const wasHuman = !!player && !(player instanceof ServerBot);
     if (wasHuman && team) {
-      const countOnTeam = [...this.players.values()].filter((p) => p.team === team).length;
-      const target = Number(process.env.SERVER_BOT_COUNT ?? 15);
+      // Roster bodies only: `players` also holds lobby connections that have
+      // not joined yet, and they sit on blue. Counting them made an idle tab
+      // suppress the backfill, leaving the team one body short.
+      const countOnTeam = [...this.players]
+        .filter(([id, p]) => p.team === team && this.isRosterBody(id, p))
+        .length;
+      const target = botCountFromEnv();
       if (countOnTeam < target) {
         this.addBot(team, this.nextBotName());
         log.info(`backfill bot spawned for team=${team} to keep ${target}v${target}`);
@@ -4292,6 +4309,9 @@ export class ServerGame {
     for (const [id, p] of this.players) {
       const isBot = p instanceof ServerBot;
       if (!isBot && !this.joinedPlayers.has(id)) continue;
+      // A spectating human keeps its body in `players`, and a stand-in bot took
+      // its slot: counting both read 16v15 for a 15v15 match.
+      if (!isBot && p.isSpectating && this.spectatorReplacements.has(id)) continue;
       if (p.team === 'red') red++;
       else blue++;
       if (isBot) bots++;

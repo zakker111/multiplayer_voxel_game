@@ -13259,6 +13259,7 @@ export class Game {
     document.removeEventListener('mousemove', this.boundMouseMove);
     window.removeEventListener('blur', this.boundBlur);
     this.canvas.removeEventListener('contextmenu', this.boundContextMenu);
+    this.sounds.dispose();
     this.renderer.dispose();
   }
 }
