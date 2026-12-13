@@ -139,6 +139,9 @@ export interface BotContext {
    *  picks from this list, so a squad fields the whole blueprint catalogue
    *  (guns, eyes, forward store) instead of stacking one kind. */
   availableEmplacements?: (bot: ServerBot) => Array<{ kind: string; standing: number }>;
+  /** The same list with the price ignored: what the squad still has room for.
+   *  A bot that wants a cannon the bench cannot pay for mines the difference. */
+  wantedEmplacements?: (bot: ServerBot) => Array<{ kind: string; standing: number }>;
   /** Whether a kind is still under its team limit, ignoring stock. Mining can
    *  raise the stock but never free a slot, so the two stalls differ. */
   emplacementSlotFree?: (bot: ServerBot, kind: string) => boolean;
@@ -340,6 +343,8 @@ export class ServerBot extends ServerPlayer {
   private basePost: Position | null = null;
   /** The bench could not pay for the position's gun: a mining trip is due. */
   private benchSupplyDue: boolean = false;
+  /** Blocks the supply trip must raise the team stock to (the wanted gun). */
+  private benchSupplyNeed: number = 0;
   /** Index into BASE_GUN_ATTEMPTS: how many base-gun spots have been refused. */
   private baseGunTries = 0;
   /** No base-gun retry before this time (bounded backoff). */
@@ -499,6 +504,7 @@ export class ServerBot extends ServerPlayer {
    *  their runs are not its bench count. */
   noteBenchSupplyDelivered(): void {
     this.benchSupplyDue = false;
+    this.benchSupplyNeed = 0;
     if (this.baseEngineer) this.benchSupplies += 1;
   }
 
@@ -974,8 +980,9 @@ export class ServerBot extends ServerPlayer {
       }
       if (!this.hasNearbyEnemy(ctx, 26)) {
         // Someone already topped the stock up: no trip needed after all.
-        if (this.benchSupplyDue && ctx.teamStock && ctx.teamStock() >= EMPLACEMENTS.mgNest.cost) {
+        if (this.benchSupplyDue && ctx.teamStock && ctx.teamStock() >= this.benchSupplyNeed) {
           this.benchSupplyDue = false;
+          this.benchSupplyNeed = 0;
         }
         if (this.benchSupplyDue) {
           // The bench cannot pay for the gun: the supply run comes first.
@@ -1995,11 +2002,15 @@ export class ServerBot extends ServerPlayer {
     if (!kind) {
       // A base engineer that cannot afford a gun has a job to do: mine the
       // bench's stockpile instead of standing at an unarmed position. Mining
-      // buys stock, not slots, so a nest the team is already at its limit for
-      // is not a supply job.
+      // buys stock, not slots, so a kind the team is already at its limit for
+      // is not a supply job. The trip is priced from the gun the squad still
+      // has room for, so a team at its nest limit mines for its cannon or
+      // mortar instead of idling.
       if (purpose === 'base' && this.baseEngineer && ctx.teamStock) {
-        const nestSlot = ctx.emplacementSlotFree ? ctx.emplacementSlotFree(this, 'mgNest') : true;
-        this.benchSupplyDue = nestSlot && ctx.teamStock() < EMPLACEMENTS.mgNest.cost;
+        const wanted = this.chooseWantedKind(ctx, purpose);
+        const cost = wanted ? (EMPLACEMENTS[wanted as keyof typeof EMPLACEMENTS]?.cost ?? 0) : 0;
+        this.benchSupplyNeed = cost;
+        this.benchSupplyDue = cost > 0 && ctx.teamStock() < cost;
       }
       return false;
     }
@@ -2057,11 +2068,7 @@ export class ServerBot extends ServerPlayer {
       if (options.some((option) => option.kind === 'mgNest')) return 'mgNest';
       if (ctx.teamStock && ctx.teamStock() < EMPLACEMENTS.mgNest.cost) return null;
     }
-    const weights: Record<string, number> = purpose === 'base'
-      ? { mgNest: 4, spottingPost: 1.8, cannon: 1, mortar: 0.5, supplyCrate: 0.7 }
-      : this.role === 'support'
-        ? { mgNest: 2.4, cannon: 1.2, mortar: 1.1, spottingPost: 1.1, supplyCrate: 0.9 }
-        : { mgNest: 1.2, cannon: 1.5, mortar: 1.4, spottingPost: 0.7, supplyCrate: 0.8 };
+    const weights = this.emplacementWeights(purpose);
     let total = 0;
     const scored = options.map((option) => {
       const base = weights[option.kind] ?? 1;
@@ -2075,6 +2082,44 @@ export class ServerBot extends ServerPlayer {
       if (roll <= 0) return entry.kind;
     }
     return scored[scored.length - 1].kind;
+  }
+
+  /** How much this bot wants each kind, by role and by job. Shared by the
+   *  affordable pick and the supply trip's target. */
+  private emplacementWeights(purpose: 'front' | 'base'): Record<string, number> {
+    return purpose === 'base'
+      ? { mgNest: 4, spottingPost: 1.8, cannon: 1, mortar: 0.5, supplyCrate: 0.7 }
+      : this.role === 'support'
+        ? { mgNest: 2.4, cannon: 1.2, mortar: 1.1, spottingPost: 1.1, supplyCrate: 0.9 }
+        : { mgNest: 1.2, cannon: 1.5, mortar: 1.4, spottingPost: 0.7, supplyCrate: 0.8 };
+  }
+
+  /**
+   * The kind this bot would build if the bench could pay: the price is ignored
+   * and only the team limit is checked, so a poor team still knows which gun
+   * its next mining trip is for. Null when every kind is at its limit.
+   */
+  private chooseWantedKind(ctx: BotContext, purpose: 'front' | 'base' = 'front'): string | null {
+    const options = ctx.wantedEmplacements?.(this);
+    // No server feed (unit contexts): the classic nest is the wanted gun, and
+    // a nest at its team limit is the only reason not to go mining.
+    if (!options) {
+      const free = ctx.emplacementSlotFree ? ctx.emplacementSlotFree(this, 'mgNest') : true;
+      return free ? 'mgNest' : null;
+    }
+    if (options.length === 0) return null;
+    const weights = this.emplacementWeights(purpose);
+    if (purpose === 'base' && options.some((option) => option.kind === 'mgNest')) return 'mgNest';
+    let best: string | null = null;
+    let bestScore = 0;
+    for (const option of options) {
+      const score = (weights[option.kind] ?? 1) * (option.standing === 0 ? 2 : 0.6);
+      if (score > bestScore) {
+        bestScore = score;
+        best = option.kind;
+      }
+    }
+    return best;
   }
 
   /** The enemy flag lying on the ground within `radius`, if any. */

@@ -780,13 +780,18 @@ export class ServerGame {
    * list so a squad fields the whole blueprint catalogue instead of stacking
    * nests: cost and team limits stay server rules, merely read by the AI.
    */
-  private botEmplacementOptions(team: 'red' | 'blue'): Array<{ kind: string; standing: number }> {
+  private botEmplacementOptions(
+    team: 'red' | 'blue',
+    // A supply trip needs the kind the squad wants, not only what it can pay
+    // for now: the price is the trip's target, so it must not filter the list.
+    ignoreStock = false,
+  ): Array<{ kind: string; standing: number }> {
     const options: Array<{ kind: string; standing: number }> = [];
     for (const kind of Object.keys(EMPLACEMENTS) as EmplacementKind[]) {
       const spec = EMPLACEMENTS[kind];
       // Bots already carry their ammo; the cache is a human support build.
       if (kind === 'ammoCache') continue;
-      if (this.workshopStock[team] < spec.cost) continue;
+      if (!ignoreStock && this.workshopStock[team] < spec.cost) continue;
       const standing = this.botEmplacementStanding(team, kind);
       if (standing >= emplacementTeamLimit(kind, this.betaDev)) continue;
       options.push({ kind, standing });
@@ -822,8 +827,16 @@ export class ServerGame {
     if (!verdict.ok) return false;
     if (this.workshopStock[bot.team] < spec.cost) return false;
     // A squad saving for its tank holds that price back, as Dev Mode's shop
-    // turn does, so an emplacement cannot spend the reserve.
-    if (this.botTankWanted(bot.team) && this.workshopStock[bot.team] - spec.cost < vehicleSpec('tank').cost) return false;
+    // turn does, so an emplacement cannot spend the reserve. The first cannon
+    // and the first mortar are exempt: with the reserve held, the bench never
+    // reached their price and a whole round passed with no heavy gun at all
+    // (measured: 7 minutes, 0 cannon attempts). A team still fields one of
+    // each, and the tank keeps the rest.
+    const heavyGun = kind === 'cannon' || kind === 'mortar';
+    const firstOfKind = heavyGun
+      && this.botEmplacementStanding(bot.team, kind as EmplacementKind) === 0;
+    if (!firstOfKind && this.botTankWanted(bot.team)
+      && this.workshopStock[bot.team] - spec.cost < vehicleSpec('tank').cost) return false;
     this.workshopStock[bot.team] -= spec.cost;
     this.createEmplacement(bot.team, verdict.spec, verdict.spot, verdict.rotation);
     this.broadcastWorkshops();
@@ -2766,6 +2779,7 @@ export class ServerGame {
       friendlyDroppedFlagPos: null, // filled per-bot below via closure default
       enemyFlagDropPos: null, // filled per-bot in updateBots
       availableEmplacements: (bot) => this.botEmplacementOptions(bot.team),
+      wantedEmplacements: (bot) => this.botEmplacementOptions(bot.team, true),
       emplacementSlotFree: (bot, kind) => this.botEmplacementSlotFree(bot.team, kind),
       canSee: (from, to) => this.hasLineOfSight(from, to),
       fireWeapon: (bot, target, aimDir, eyeY) => {

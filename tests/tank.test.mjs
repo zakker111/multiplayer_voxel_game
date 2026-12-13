@@ -1081,7 +1081,9 @@ test('the server sends a bot tank detail with the same numbers as Dev Mode', () 
   assert.match(source, /this\.fireVehicle\(bot\.id, role === 'driver' \? 'cannon' : 'mg'\);/);
   // The saving squad stocks to the tank price and holds it from other builds.
   assert.match(source, /return this\.botTankWanted\(team\) \? Math\.max\(BOT_LOGISTICS_MIN_STOCK, vehicleSpec\('tank'\)\.cost\)/);
-  assert.match(source, /if \(this\.botTankWanted\(bot\.team\) && this\.workshopStock\[bot\.team\] - spec\.cost < vehicleSpec\('tank'\)\.cost\) return false;/);
+  // The reserve holds for every build except the team's first cannon and mortar.
+  assert.match(source, /if \(!firstOfKind && this\.botTankWanted\(bot\.team\)/);
+  assert.match(source, /this\.workshopStock\[bot\.team\] - spec\.cost < vehicleSpec\('tank'\)\.cost\) return false;/);
 });
 
 test('a server bot crew builds, boards and drives the tank', () => {
