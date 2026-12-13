@@ -1,0 +1,138 @@
+#!/usr/bin/env node
+/**
+ * Keep the lobby's tunnel entry on the address the tunnel answers on now.
+ *
+ * A free localhost.run tunnel gets a new hostname each time it reconnects, so
+ * public/servers.json goes stale and players see an offline row. This script
+ * reads the newest hostname from the tunnel log, checks that it answers, and
+ * commits the change. `--restart` starts a new tunnel when none answers.
+ *
+ * Usage: node scripts/tunnel-links.mjs [--dry-run] [--restart] [--quiet]
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawn, execFileSync } from 'node:child_process';
+
+/** The lobby name of the tunnel server entry. */
+export const TUNNEL_NAME = 'Tunnel test server';
+export const SERVER_LIST = 'public/servers.json';
+export const DIST_LIST = 'dist/servers.json';
+const HOST_PATTERN = /https:\/\/[a-z0-9-]+\.app\.lhr\.life/g;
+const DEFAULT_LOGS = ['logs/tunnel3.log', 'logs/tunnel2.log', 'logs/tunnel-lhr.log', 'logs/tunnel-auto.log'];
+const HEALTH_TIMEOUT_MS = 8000;
+
+/** Every hostname in a log, newest last. */
+export function hostnamesOf(text) {
+  return String(text).match(HOST_PATTERN) ?? [];
+}
+
+/** The newest hostname across the given logs, newest log first. */
+export function candidatesFromLogs(files) {
+  const found = [];
+  for (const file of files) {
+    let text;
+    try {
+      text = fs.readFileSync(file, 'utf8');
+    } catch {
+      continue;
+    }
+    for (const url of hostnamesOf(text).reverse()) found.push(url);
+  }
+  return [...new Set(found)];
+}
+
+/** servers.json text with the tunnel entry set to `url`; null when it already matches. */
+export function withTunnelUrl(text, url) {
+  let list;
+  try {
+    list = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(list)) return null;
+  const entry = list.find((item) => item && item.name === TUNNEL_NAME);
+  if (!entry || entry.url === `wss:${url.slice('https:'.length)}`) return null;
+  entry.url = `wss:${url.slice('https:'.length)}`;
+  return `${JSON.stringify(list, null, 2)}\n`;
+}
+
+async function healthy(url) {
+  try {
+    const res = await fetch(`${url}/api/health`, { signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS) });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+/** Start a tunnel and return the hostname it printed, or ''. */
+async function restartTunnel(quiet) {
+  const log = 'logs/tunnel-auto.log';
+  fs.mkdirSync('logs', { recursive: true });
+  const out = fs.openSync(log, 'a');
+  const child = spawn(
+    'ssh',
+    ['-o', 'StrictHostKeyChecking=accept-new', '-o', 'ServerAliveInterval=30',
+      '-o', 'ExitOnForwardFailure=yes', '-R', '80:localhost:3002', 'nokey@localhost.run'],
+    { detached: true, stdio: ['ignore', out, out] },
+  );
+  child.unref();
+  for (let i = 0; i < 20; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    const urls = hostnamesOf(fs.readFileSync(log, 'utf8'));
+    const last = urls[urls.length - 1];
+    if (last && (await healthy(last))) {
+      if (!quiet) console.log(`tunnel-links: started tunnel ${last}`);
+      return last;
+    }
+  }
+  if (!quiet) console.error('tunnel-links: the new tunnel did not answer');
+  return '';
+}
+
+function git(args) {
+  const key = path.join(process.env.HOME ?? '', '.ssh', 'voxel_push');
+  const env = { ...process.env };
+  if (fs.existsSync(key)) env.GIT_SSH_COMMAND = `ssh -i ${key} -o IdentitiesOnly=yes`;
+  return execFileSync('git', args, { env, encoding: 'utf8' }).trim();
+}
+
+async function main() {
+  const args = new Set(process.argv.slice(2));
+  const quiet = args.has('--quiet');
+  const dryRun = args.has('--dry-run');
+  const say = (line) => { if (!quiet) console.log(`tunnel-links: ${line}`); };
+
+  let live = '';
+  for (const url of candidatesFromLogs(DEFAULT_LOGS)) {
+    if (await healthy(url)) { live = url; break; }
+  }
+  if (!live && args.has('--restart')) live = await restartTunnel(quiet);
+  if (!live) {
+    console.error('tunnel-links: no tunnel answers; run with --restart to start one');
+    process.exitCode = 1;
+    return;
+  }
+
+  const text = fs.readFileSync(SERVER_LIST, 'utf8');
+  const next = withTunnelUrl(text, live);
+  if (!next) { say(`${live} is already in ${SERVER_LIST}`); return; }
+  if (dryRun) { say(`would publish ${live}`); return; }
+
+  fs.writeFileSync(SERVER_LIST, next);
+  try {
+    fs.writeFileSync(DIST_LIST, next);
+  } catch {
+    // dist/ is optional: a machine that only serves the static build has it.
+  }
+  say(`published ${live}`);
+  git(['add', SERVER_LIST]);
+  git(['commit', '-m', `Point the tunnel test server at ${live}\n\n🤖 Generated with Codebuff\nCo-Authored-By: Codebuff <noreply@codebuff.com>`]);
+  git(['push', 'origin', 'main']);
+  say('pushed');
+}
+
+main().catch((error) => {
+  console.error(`tunnel-links: ${error.message}`);
+  process.exitCode = 1;
+});
