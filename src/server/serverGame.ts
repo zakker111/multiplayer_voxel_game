@@ -2484,8 +2484,8 @@ export class ServerGame {
   }
 
   /** Spawn a balanced set of AI bots (flank / camp / build / trench behaviors).
-   *  Default fills the match to 12v12; humans replacing bots via makeRoomForHuman(). */
-  spawnDefaultBots(countPerTeam: number = Number(process.env.SERVER_BOT_COUNT ?? 12)): void {
+   *  Default fills the match to 15v15; humans replacing bots via makeRoomForHuman(). */
+  spawnDefaultBots(countPerTeam: number = Number(process.env.SERVER_BOT_COUNT ?? 15)): void {
     // Interleave the sides rather than filling blue first, so a half-started
     // roster is not lopsided and the last bot added is not always a blue one.
     for (let n = 0; n < countPerTeam; n++) {
@@ -2495,7 +2495,7 @@ export class ServerGame {
   }
 
   /** Kick one bot off the human's newly chosen team so teams stay balanced
-   *  and total roster size stays constant (e.g. 12 per side in a 12v12). */
+   *  and total roster size stays constant (e.g. 15 per side in a 15v15). */
   private makeRoomForHuman(team: 'red' | 'blue'): void {
     if (!team) return;
     const bots = [...this.players.values()].filter(
@@ -2505,6 +2505,14 @@ export class ServerGame {
     // Remove the most recently added bot (last spawned) for a stable feel.
     const victim = bots[bots.length - 1];
     log.info(`human joined ${team} — retiring bot "${victim.name}" (${victim.id}) to keep balance`);
+    // Kill it where it stands, so the slot change reads as a death in the
+    // arena and any carried flag drops, instead of a body fading out.
+    if (!victim.isDead) {
+      victim.hp = 0;
+      victim.isDead = true;
+      this.broadcast({ type: 'playerDied', playerId: victim.id });
+      this.broadcast({ type: 'playerUpdated', playerId: victim.id, state: victim.getState() });
+    }
     this.removeBot(victim.id);
   }
 
@@ -2525,7 +2533,7 @@ export class ServerGame {
     }
     // Count combatants only: the dead spectator still sits in `players`, and
     // counting it would put the team one body over.
-    const target = Number(process.env.SERVER_BOT_COUNT ?? 12);
+    const target = Number(process.env.SERVER_BOT_COUNT ?? 15);
     const combatants = [...this.players.values()].filter((p) =>
       p !== player && p.team === player.team && !p.isDead && !p.isSpectating,
     ).length;
@@ -4190,13 +4198,13 @@ export class ServerGame {
     
     log.info(`player left id=${playerId} ip=${player?.ip ?? '?'} name=${player?.name ?? 'unnamed'} total=${this.players.size}`);
 
-    // Maintain the 12v12 roster: when a human vacates a slot, backfill it
+    // Maintain the 15v15 roster: when a human vacates a slot, backfill it
     // with a fresh bot on the SAME team so teams never fall short.
     const team = player?.team;
     const wasHuman = !!player && !(player instanceof ServerBot);
     if (wasHuman && team) {
       const countOnTeam = [...this.players.values()].filter((p) => p.team === team).length;
-      const target = Number(process.env.SERVER_BOT_COUNT ?? 12);
+      const target = Number(process.env.SERVER_BOT_COUNT ?? 15);
       if (countOnTeam < target) {
         this.addBot(team, this.nextBotName());
         log.info(`backfill bot spawned for team=${team} to keep ${target}v${target}`);
@@ -4414,7 +4422,7 @@ export class ServerGame {
           const team = isTeam(message.team) ? message.team : player.team;
           player.team = team;
           // Keep teams balanced: retire one bot from this team so the human
-          // takes their slot (e.g. stays 12v12 with bots filling the roster).
+          // takes their slot (e.g. stays 15v15 with bots filling the roster).
           // A spectating body holds no fighting slot — its stand-in bot keeps it.
           if (!player.isSpectating) this.makeRoomForHuman(team);
           if (typeof message.name === 'string' && message.name.trim()) {

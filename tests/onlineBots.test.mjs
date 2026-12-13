@@ -50,9 +50,9 @@ test('a human takes a bot slot, so their team stays full of bots', () => {
   const { game } = joinMatch('blue');
   const blue = [...game.players.values()].filter((p) => p.team === 'blue');
 
-  assert.strictEqual(blue.length, 12, 'the human must not make blue 13 strong');
-  assert.strictEqual(blue.filter((p) => p.id.startsWith('bot_')).length, 11,
-    'one bot retires for the human, eleven keep playing');
+  assert.strictEqual(blue.length, 15, 'the human must not make blue 16 strong');
+  assert.strictEqual(blue.filter((p) => p.id.startsWith('bot_')).length, 14,
+    'one bot retires for the human, fourteen keep playing');
 });
 
 // Spectating is a dev tool, not an immortal slot: the body dies where it stands
@@ -157,13 +157,13 @@ test('bots reach both teams even when the human joins red', () => {
   const redBots = players.filter((p) => p.team === 'red' && isBot(p));
   const blueBots = players.filter((p) => p.team === 'blue' && isBot(p));
 
-  assert.ok(redBots.length >= 11 && blueBots.length === 12, 'each team keeps a bot presence');
-  assert.strictEqual(players.filter((p) => p.team === 'red').length, 12);
+  assert.ok(redBots.length >= 14 && blueBots.length === 15, 'each team keeps a bot presence');
+  assert.strictEqual(players.filter((p) => p.team === 'red').length, 15);
 
   // The join ships the whole roster, not just the team standing nearby.
   const init = sent.find((m) => m.type === 'init');
   const initBots = init.players.filter(isBot);
-  assert.ok(initBots.length >= 23, `init shipped ${initBots.length} of the roster`);
+  assert.ok(initBots.length >= 29, `init shipped ${initBots.length} of the roster`);
   assert.ok(initBots.some((b) => b.state.team === 'red') && initBots.some((b) => b.state.team === 'blue'),
     'both teams are in the roster a joining red player is handed');
 });

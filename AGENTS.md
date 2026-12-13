@@ -107,7 +107,7 @@ automated harnesses start them.
      (`copyServerAddress`, 2.5 s `Copied` state) because the row itself is disabled and
      cannot be clicked. The address opens that server directly in its own tab; the https
      address of the same server can be selected normally.
-   - Server synchronizes players, positions, equipment, flag states, voxel modifications, and match scores at 20Hz. Teams are kept at a full `SERVER_BOT_COUNT` per side (12v12 by default) by retiring a bot when a human joins that team and backfilling a bot when a human leaves/is kicked/disconnects.
+   - Server synchronizes players, positions, equipment, flag states, voxel modifications, and match scores at 20Hz. Teams are kept at a full `SERVER_BOT_COUNT` per side (15v15 by default) by retiring a bot when a human joins that team and backfilling a bot when a human leaves/is kicked/disconnects.
    - Legacy client-side bots are DISABLED in online mode (server owns all bots) to prevent duplicates.
 2. **🤖 Bot Match (`'multiplayer'` client mode)**:
    - Offline local simulation with client-side tactical AI bots on Red and Blue teams across the 640m arena (only used when NOT connected to a server).
@@ -317,7 +317,7 @@ recruit radius / idle limit / low-HP exit — live in `src/shared/botBrain.ts`,
 and both hosts import them; do not re-declare one here or in `game.ts`. The
 decision models stay separate on purpose: this FSM with personality weights
 online, attacker/defender/flanker tactics offline. Body sight range is still
-per host (75 m here, 140 m offline) and belongs with that model split. Defaults: **12 per team** (`SERVER_BOT_COUNT`), **130 HP** (`SERVER_BOT_HP`; the shared `BOT_DEFAULT_MAX_HP`, which the offline match also uses), **36-block** build budget (`SERVER_BOT_BLOCKS`), 4s respawn (same as humans). Healing is one rule for every host: `healedHp` in `src/shared/types.ts` runs in the server's health pass and in the offline match, so a body heals after `REGEN_DELAY_SECONDS` at `REGEN_RATE` wherever the match runs.
+per host (75 m here, 140 m offline) and belongs with that model split. Defaults: **15 per team** (`SERVER_BOT_COUNT`), **130 HP** (`SERVER_BOT_HP`; the shared `BOT_DEFAULT_MAX_HP`, which the offline match also uses), **36-block** build budget (`SERVER_BOT_BLOCKS`), 4s respawn (same as humans). Healing is one rule for every host: `healedHp` in `src/shared/types.ts` runs in the server's health pass and in the offline match, so a body heals after `REGEN_DELAY_SECONDS` at `REGEN_RATE` wherever the match runs.
 
 ### Roles
 Every bot gets a role for life, derived deterministically from its id (no RNG draw):

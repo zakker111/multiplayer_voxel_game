@@ -53,7 +53,7 @@ export const DEFAULT_SETTINGS: ServerSettings = {
   port: 3000,
   mapSize: DEFAULT_WORLD_SIZE,
   maxPlayers: 12,
-  bots: { enabled: true, perTeam: 12, hp: BOT_DEFAULT_MAX_HP },
+  bots: { enabled: true, perTeam: 15, hp: BOT_DEFAULT_MAX_HP },
   roundMinutes: 30,
   respawnSeconds: DEFAULT_RESPAWN_SECONDS,
   respawnBlocks: null,
@@ -201,7 +201,7 @@ export function loadServerSettings(options: LoadOptions = {}): LoadResult {
         if (!['enabled', 'perTeam', 'hp'].includes(key)) warnings.push(`unknown setting "bots.${key}" in ${label} (ignored)`);
       }
       if (b.enabled !== undefined) settings.bots.enabled = readBool(label, 'bots.enabled', b.enabled);
-      if (b.perTeam !== undefined) settings.bots.perTeam = readInt(label, 'bots.perTeam', b.perTeam, 0, 24);
+      if (b.perTeam !== undefined) settings.bots.perTeam = readInt(label, 'bots.perTeam', b.perTeam, 0, 30);
       if (b.hp !== undefined) settings.bots.hp = readInt(label, 'bots.hp', b.hp, 25, 1000);
     }
   }
@@ -220,7 +220,7 @@ export function loadServerSettings(options: LoadOptions = {}): LoadResult {
     settings.maxPlayers = envInt('MAX_PLAYERS', env.MAX_PLAYERS, 1, 64);
   }
   if (env.SERVER_BOT_COUNT !== undefined && env.SERVER_BOT_COUNT !== '') {
-    const count = envInt('SERVER_BOT_COUNT', env.SERVER_BOT_COUNT, 0, 24);
+    const count = envInt('SERVER_BOT_COUNT', env.SERVER_BOT_COUNT, 0, 30);
     settings.bots.perTeam = count;
     settings.bots.enabled = count > 0;
   }

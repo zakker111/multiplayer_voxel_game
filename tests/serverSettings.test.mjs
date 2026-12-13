@@ -124,10 +124,10 @@ test('the bot count is a setting, and the shipped template keeps the default', (
   // The roster the game actually runs with is the settings file's value, so the
   // template must not quietly change it: copying the example is how a host
   // starts, and it used to say 10 per team while the default was 12.
-  assert.equal(DEFAULT_SETTINGS.bots.perTeam, 12, 'no settings file means 12v12');
+  assert.equal(DEFAULT_SETTINGS.bots.perTeam, 15, 'no settings file means 15v15');
   const example = JSON.parse(readFileSync(new URL('../server-settings.example.json', import.meta.url), 'utf8'));
   assert.equal(example.bots.perTeam, DEFAULT_SETTINGS.bots.perTeam,
-    'the example template keeps the current 12 per team');
+    'the example template keeps the current 15 per team');
   assert.equal(example.bots.enabled, DEFAULT_SETTINGS.bots.enabled);
   assert.equal(example.bots.hp, DEFAULT_SETTINGS.bots.hp);
 

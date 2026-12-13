@@ -3,7 +3,7 @@
   "maxPlayers": 16,
   "bots": {
     "enabled": true,
-    "perTeam": 12,
+    "perTeam": 15,
     "hp": 130
   },
   "roundMinutes": 30,

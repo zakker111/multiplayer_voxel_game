@@ -7,7 +7,7 @@ How to get the game live for developers and playtesters. **Render is the primary
 ## ✅ Current Game Behavior (what you're deploying)
 
 - **Single process**: `server.ts` serves the built client (`dist/`) AND the authoritative WebSocket game server on `process.env.PORT`. No separate frontend hosting needed.
-- **Always 12v12**: Server boots with `SERVER_BOT_COUNT` bots per team (default 12 → 24 total). A human joining retires one bot from *their* team; a human leaving/disconnecting/kicked triggers an instant backfill bot on that team.
+- **Always 15v15**: Server boots with `SERVER_BOT_COUNT` bots per team (default 15 → 30 total). A human joining retires one bot from *their* team; a human leaving/disconnecting/kicked triggers an instant backfill bot on that team.
 - **Server-authoritative gameplay**: damage/death/respawn/inventory, voxel edits (`canBuild()` flood-fill identical to client), and all CTF events (pickup/drop/return/capture at unified 7.0m radius) are validated server-side. Dead/spectating players' inputs are rejected (no ghost meshes). Respawn restores 20 blocks.
 - **Bots**: FSM AI (ENGAGE / FLANK / CAMP / ADVANCE / GRABFLAG / RETURN / ESCORT / DEFEND / BUILD / TRENCH / RETREAT), 130 HP, 36-block budget, revenge targeting, flag-carrier priority, LOS-checked fire with aim error and a human reaction delay, kiting/panic cover, and a four-plan defensive structure pool (trench, L-trench, bunker, firing-port bunker).
 - **Rounds & survivability**: 30-minute rounds (`ROUND_MINUTES`) with a 20s intermission that resets captures, flags, workshops and spawns; 2.5s spawn shields (cancelled by your own shot) and out-of-combat regeneration (6 HP/s after 6s). All server-authoritative.
@@ -607,7 +607,7 @@ npm run admin -- players --url https://your-app.onrender.com --token $ADMIN_TOKE
 npm run admin -- ban 203.0.113.42 "cheating" --url https://your-app.onrender.com --token $ADMIN_TOKEN
 ```
 
-Bans persist to `bans.json` (gitignored; path overridable with `BAN_FILE`) and are checked at the WebSocket upgrade stage, so banned players cannot reconnect. They survive restarts on a host with a persistent disk (local, Docker volume, VPS); on Render the filesystem is ephemeral, so a redeploy or restart clears them. Kicking a player also triggers the same-team bot backfill, keeping the match 12v12.
+Bans persist to `bans.json` (gitignored; path overridable with `BAN_FILE`) and are checked at the WebSocket upgrade stage, so banned players cannot reconnect. They survive restarts on a host with a persistent disk (local, Docker volume, VPS); on Render the filesystem is ephemeral, so a redeploy or restart clears them. Kicking a player also triggers the same-team bot backfill, keeping the match 15v15.
 
 ---
 
@@ -690,7 +690,7 @@ A cold instance (free plan, or the first request after a deploy) can take ~1 min
 
 Checklist:
 1. Open the URL → main menu loads, terrain renders.
-2. Join Multiplayer → HUD shows ~23 other entities (12v12 minus your retired bot); server log shows `human joined <team> — retiring bot`.
+2. Join Multiplayer → HUD shows ~23 other entities (15v15 minus your retired bot); server log shows `human joined <team> — retiring bot`.
 3. Close the tab → log shows backfill bot spawn; roster returns to 24.
 4. Right-click ground → exactly one block; stacking/bridging accepted; mid-air rejected.
 5. Rifle fires once per click; respawn grants 20 blocks; captures score only via the server.
