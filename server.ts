@@ -346,6 +346,23 @@ async function startServer() {
     res.json({ ok: true, kicked: ids });
   });
 
+  // Debug-only: force a player death without a shot, for tests and tooling.
+  // Admin-gated (localhost or ADMIN_TOKEN), so it is never reachable by players.
+  app.post('/api/admin/kill', adminAuth, (req, res) => {
+    const { target, attacker } = req.body || {};
+    if (!target) return res.status(400).json({ error: 'Missing "target" (playerId or name)' });
+    const ids = findTargets(String(target));
+    if (!ids.length) return res.status(404).json({ error: `No connected player matches "${target}"` });
+    const attackerIds = attacker ? findTargets(String(attacker)) : [];
+    const attackerId = attackerIds[0];
+    const killed = [];
+    for (const id of ids) {
+      if (game.debugForceDeath(id, attackerId)) killed.push(id);
+    }
+    log.info(`ADMIN kill: ${killed.join(',')} attacker=${attackerId || 'none'}`);
+    res.json({ ok: true, killed });
+  });
+
   app.post('/api/admin/ban', adminAuth, (req, res) => {
     const { kind = 'ip', value, reason } = req.body || {};
     if (!value) return res.status(400).json({ error: 'Missing "value" (ip or name)' });

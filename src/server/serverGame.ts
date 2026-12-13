@@ -3030,6 +3030,34 @@ export class ServerGame {
     }
   }
 
+  /** Debug-only: force a player death without a shot. Used by tests and admin
+   *  tooling. Bypasses spawn protection and damage; otherwise mirrors the death
+   *  path in applyDamage (playerDied broadcast, respawn timer, scoreboard). */
+  public debugForceDeath(targetId: string, attackerId?: string): boolean {
+    const target = this.players.get(targetId);
+    if (!target || target.isDead) return false;
+    this.clearSpawnProtection(targetId);
+    target.takeDamage(999999);
+    if (!target.isDead) return false;
+    const attacker = attackerId ? this.players.get(attackerId) : undefined;
+    if (attacker) {
+      if (attacker.team === 'red') this.addTeamScore('red');
+      else this.addTeamScore('blue');
+      this.getStats(attacker.id).kills++;
+    }
+    this.auditDeath(target, attackerId || '', attacker?.equipment, false);
+    this.handlePlayerDeath(targetId);
+    this.broadcast({
+      type: 'playerDied',
+      playerId: targetId,
+      killerId: attackerId || '',
+      weapon: attacker?.equipment,
+      isHeadshot: false,
+    });
+    this.respawnTimers.set(targetId, this.respawnSeconds);
+    return true;
+  }
+
   // ---------------- Spawn protection & regeneration ----------------
 
   /** Give a freshly spawned/joined player a short invulnerability window. */
