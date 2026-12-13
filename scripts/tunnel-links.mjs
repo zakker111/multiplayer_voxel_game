@@ -80,8 +80,25 @@ async function healthy(url) {
   }
 }
 
+/** True when an ssh process already forwards port 3002 through localhost.run. */
+export function tunnelProcessRunning() {
+  try {
+    execFileSync('pgrep', ['-f', 'R 80:localhost:3002'], { stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Start a tunnel and return the hostname it printed, or ''. */
 async function restartTunnel(quiet) {
+  // A dead game server makes every tunnel answer 502. Without this guard a
+  // one-minute loop would add another ssh process each minute, all of them
+  // forwarding to a port nobody listens on.
+  if (tunnelProcessRunning()) {
+    if (!quiet) console.error('tunnel-links: a tunnel process already runs, not starting another');
+    return '';
+  }
   const log = 'logs/tunnel-auto.log';
   fs.mkdirSync('logs', { recursive: true });
   const out = fs.openSync(log, 'a');
