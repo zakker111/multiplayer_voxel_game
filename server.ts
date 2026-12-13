@@ -193,6 +193,7 @@ async function startServer() {
       // Live head-count (bots included): `connectedPlayers` is sockets only, so
       // an active bot match would otherwise look empty to monitoring.
       roster: game.getRosterCounts(),
+      activeBots: game.getActiveBotCount(),
       // Host policy: the lobby asks for a password only when this says so, and
       // the server row can show the seat cap.
       maxPlayers: activeSettings.maxPlayers,

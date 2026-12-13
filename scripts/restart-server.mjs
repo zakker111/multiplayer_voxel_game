@@ -143,14 +143,18 @@ function start() {
 }
 
 async function waitUp(pid) {
-  // Wait until /api/status answers again (the process is up and listening).
+  // Wait until /api/status answers again and the bots are active, so a fresh
+  // server is not called "up" while it is still warming up.
   for (let i = 0; i < 80; i += 1) {
     const state = await status();
-    if (state) return state;
+    if (state) {
+      const expected = state.roster?.bots ?? 0;
+      if (expected === 0 || (state.activeBots ?? 0) >= expected) return state;
+    }
     if (pid && !alive(pid)) return null;
     await sleep(500);
   }
-  return null;
+  return await status();
 }
 
 const options = parseArgs(process.argv.slice(2));
@@ -186,12 +190,5 @@ if (!after) {
   console.error('restart: the new server did not answer — check ' + LOG);
   process.exit(1);
 }
-
-// A freshly started server feels laggy until its bots have moved for a few
-// seconds, so give them that time before we call the restart done. The server
-// itself is already answering; this is just the warm-up the old `ready` flag
-// used to gate on.
-say('warming up bots (8s)');
-await sleep(8000);
 
 say(`up again: version ${after.version}, roster ${after.roster?.blue ?? '?'}v${after.roster?.red ?? '?'}, ${after.roster?.total ?? '?'} players`);

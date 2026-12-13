@@ -4341,6 +4341,14 @@ export class ServerGame {
     return this.bans.isIpBanned(normalizeIp(ip)) !== null;
   }
 
+  getActiveBotCount(): number {
+    let count = 0;
+    for (const p of this.players.values()) {
+      if (p instanceof ServerBot && !p.isDead) count++;
+    }
+    return count;
+  }
+
   /** Head-count of the live roster for ops: bots included, per team and total.
    *
    *  `connectedPlayers` in /api/status is `wss.clients.size`, so a healthy
