@@ -125,6 +125,32 @@ export function tunnelProcessRunning() {
 }
 
 /**
+ * Stop every tunnel process. A free tunnel can expire while its ssh process
+ * stays alive, and the running-process guard would then block every restart.
+ */
+export function killTunnelProcesses() {
+  let text;
+  try {
+    text = execFileSync('ps', ['-eo', 'pid=,args='], { encoding: 'utf8' });
+  } catch {
+    return 0;
+  }
+  const skip = new Set([String(process.pid), String(process.ppid)]);
+  let killed = 0;
+  for (const line of text.split('\n')) {
+    const match = line.trim().match(/^(\d+)\s+(.*)$/);
+    if (!match || skip.has(match[1]) || !isTunnelCommand(match[2])) continue;
+    try {
+      process.kill(Number(match[1]), 'SIGKILL');
+      killed += 1;
+    } catch {
+      // already gone
+    }
+  }
+  return killed;
+}
+
+/**
  * Start a tunnel and return the hostname it printed, or ''. Serveo is used
  * because its free link carries both the game's WebSocket frames and a plain
  * JSON answer a browser may read. localhost.run slowed down and dropped the
