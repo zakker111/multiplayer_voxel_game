@@ -80,11 +80,30 @@ async function healthy(url) {
   }
 }
 
+/**
+ * True when the `ps` listing holds an ssh process that forwards port 3002.
+ * Only an ssh process counts: a shell, a log reader or this script's own
+ * command line can mention the forward rule without being a tunnel, and
+ * counting those blocked every restart.
+ */
+export function tunnelProcessFromPs(text, ignore = []) {
+  const skip = new Set(ignore.map(String));
+  for (const line of String(text).split('\n')) {
+    const match = line.trim().match(/^(\d+)\s+(.*)$/);
+    if (!match || skip.has(match[1])) continue;
+    const args = match[2];
+    if (!/(^|\/)ssh(\.exe)?\s/.test(`${args} `)) continue;
+    if (!/\s-R\s+80:localhost:3002\b/.test(args)) continue;
+    return true;
+  }
+  return false;
+}
+
 /** True when an ssh process already forwards port 3002 through localhost.run. */
 export function tunnelProcessRunning() {
   try {
-    execFileSync('pgrep', ['-f', 'R 80:localhost:3002'], { stdio: 'ignore' });
-    return true;
+    const text = execFileSync('ps', ['-eo', 'pid=,args='], { encoding: 'utf8' });
+    return tunnelProcessFromPs(text, [process.pid, process.ppid]);
   } catch {
     return false;
   }

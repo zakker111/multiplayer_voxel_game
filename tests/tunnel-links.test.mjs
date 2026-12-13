@@ -4,7 +4,12 @@
 // and it must leave a list alone when the address already matches.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { TUNNEL_NAME, websocketUrlOf, withTunnelUrl } from '../scripts/tunnel-links.mjs';
+import {
+  TUNNEL_NAME,
+  tunnelProcessFromPs,
+  websocketUrlOf,
+  withTunnelUrl,
+} from '../scripts/tunnel-links.mjs';
 
 const publicOnly = `${JSON.stringify([{ name: 'Playtest server', url: 'wss://public.example' }], null, 2)}\n`;
 
@@ -41,4 +46,27 @@ test('broken JSON is left alone', () => {
 
 test('the lobby gets a websocket address', () => {
   assert.equal(websocketUrlOf('https://abc.app.lhr.life'), 'wss://abc.app.lhr.life');
+});
+
+test('a shell that mentions the forward rule is not a tunnel', () => {
+  const ps = [
+    '  100 /bin/bash -c cd repo; nohup ssh -R 80:localhost:3002 nokey@localhost.run',
+    '  101 node scripts/tunnel-links.mjs --restart',
+  ].join('\n');
+  assert.equal(tunnelProcessFromPs(ps), false);
+});
+
+test('an ssh process that forwards port 3002 is a tunnel', () => {
+  const ps = '  200 ssh -o ExitOnForwardFailure=yes -R 80:localhost:3002 nokey@localhost.run';
+  assert.equal(tunnelProcessFromPs(ps), true);
+});
+
+test('the tunnel check skips the given pids', () => {
+  const ps = '  300 ssh -R 80:localhost:3002 nokey@localhost.run';
+  assert.equal(tunnelProcessFromPs(ps, [300]), false);
+});
+
+test('an ssh process for another port is not our tunnel', () => {
+  const ps = '  400 ssh -R 80:localhost:3003 nokey@localhost.run';
+  assert.equal(tunnelProcessFromPs(ps), false);
 });
