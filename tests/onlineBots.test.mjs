@@ -35,8 +35,8 @@ test('a joining client is handed the whole bot roster', () => {
   // bot-driven builds from it); only the per-tick positions are filtered by
   // interest radius (see the streaming test below).
   const bots = init.players.filter(isBot);
-  assert.ok(bots.length >= 23,
-    `init must carry the 12v12 roster minus the human's seat, got ${bots.length}`);
+  assert.ok(bots.length >= 29,
+    `init must carry the 15v15 roster minus the human's seat, got ${bots.length}`);
   const teams = [...new Set(bots.map((b) => b.state.team))].sort();
   assert.deepStrictEqual(teams, ['blue', 'red'], 'both teams must be represented');
 
@@ -166,4 +166,35 @@ test('bots reach both teams even when the human joins red', () => {
   assert.ok(initBots.length >= 29, `init shipped ${initBots.length} of the roster`);
   assert.ok(initBots.some((b) => b.state.team === 'red') && initBots.some((b) => b.state.team === 'blue'),
     'both teams are in the roster a joining red player is handed');
+});
+
+// A match must not go short-sided: the seat a human gives up goes back to a
+// bot the moment that human leaves, on the same team.
+test('a bot joins back when a player leaves, so the roster stays 15v15', () => {
+  const game = new ServerGame();
+  const add = (team, ip) => {
+    const conn = { send: () => {}, isOpen: () => true, close: () => {} };
+    const id = game.addPlayer(conn, ip);
+    game.handleMessage(id, { type: 'join', team, name: 'Probe' });
+    return id;
+  };
+  const size = (team) => [...game.players.values()].filter((p) => p.team === team).length;
+
+  const blueA = add('blue', '127.0.0.2');
+  const blueB = add('blue', '127.0.0.3');
+  const redA = add('red', '127.0.0.4');
+  assert.equal(size('blue'), 15, 'two humans must not make blue 17 strong');
+  assert.equal(size('red'), 15);
+
+  game.removePlayer(blueA);
+  assert.equal(size('blue'), 15, 'blue refills the seat the human left');
+
+  game.removePlayer(blueB);
+  game.removePlayer(redA);
+  assert.equal(size('blue'), 15);
+  assert.equal(size('red'), 15);
+
+  const bots = [...game.players.values()].filter(isBot);
+  assert.equal(bots.length, 30, 'every seat is a bot again');
+  assert.ok(bots.every((bot) => !bot.isDead), 'a backfilled bot starts alive');
 });
