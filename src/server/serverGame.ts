@@ -4323,11 +4323,15 @@ export class ServerGame {
     return { taken, maxPlayers };
   }
 
-  /** Optional death trail (`logDeaths` in the settings file). Bots would churn
-   *  the log, so this stays off unless the host asked for it. */
+  /** Death trail. A death that touches a human player is always logged: the
+   *  host needs a record of what happened while someone was playing. Bot on
+   *  bot deaths churn the log, so those wait for `logDeaths` in the settings
+   *  file. */
   private auditDeath(victim: ServerPlayer, killerId?: string, weapon?: string, headshot = false): void {
-    if (!this.logDeaths) return;
     const killer = killerId ? this.players.get(killerId) : undefined;
+    const humanInvolved = !(victim instanceof ServerBot)
+      || (killer !== undefined && !(killer instanceof ServerBot));
+    if (!this.logDeaths && !humanInvolved) return;
     audit.info(
       `death victim=${victim.name ?? 'unnamed'}(${victim.id}) team=${victim.team} ` +
       `killer=${killer ? `${killer.name ?? 'unnamed'}(${killer.id})` : 'world'}` +
@@ -4415,6 +4419,7 @@ export class ServerGame {
         {
           const seats = this.humanSeats();
           if (seats.maxPlayers > 0 && seats.taken >= seats.maxPlayers) {
+            log.warn(`join refused: server full (${seats.taken}/${seats.maxPlayers}) id=${playerId} ip=${player.ip ?? 'unknown'}`);
             this.kickPlayer(playerId, `Server full (${seats.taken}/${seats.maxPlayers})`, false);
             return;
           }

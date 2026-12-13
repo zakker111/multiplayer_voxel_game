@@ -402,6 +402,17 @@ publishes `public/health.json` and commits it, so the links page can say
 "offline for 5 minutes" in red. A server that answers again prints
 `RECOVERED: ...`. Set `ALERT_AFTER_MINUTES` to change the 3-minute delay.
 
+### What the log records
+
+The server writes one line per event to `LOG_FILE` (`logs/playtest.log` on the
+playtest host) and to stdout: startup settings, bot spawns and backfills, every
+connection and disconnect with its address and the live socket count,
+`[audit] join` and `[audit] leave` lines with name, address, team, seat count
+and minutes played, round start and end with all scores, flag pickups and
+captures, kicks, bans, and join refusals (wrong password, wrong arena size,
+banned name, server full). A death that involves a human is logged; bot-on-bot
+deaths need `logDeaths`.
+
 ### The alert on your phone
 
 Set `NTFY_TOPIC` in Settings → Project settings → Secrets. The watcher posts
