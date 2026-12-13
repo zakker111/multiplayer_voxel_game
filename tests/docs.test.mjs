@@ -294,12 +294,12 @@ test('refresh-links advertises the configured tunnel in the served server list',
   assert.equal(serverUrlOf('https://newest-words.trycloudflare.com'), 'wss://newest-words.trycloudflare.com',
     'the lobby needs a websocket URL, not the tunnel page URL');
   assert.deepEqual(JSON.parse(serverListJson('wss://newest-words.trycloudflare.com')), [
-    { name: 'playtest1', url: 'wss://newest-words.trycloudflare.com' },
+    { name: 'playtest_1', url: 'wss://newest-words.trycloudflare.com' },
   ]);
   assert.deepEqual(
     JSON.parse(serverListJson('wss://newest-words.trycloudflare.com', 'wss://play.example.lhr.life')),
     [
-      { name: 'playtest1', url: 'wss://newest-words.trycloudflare.com' },
+      { name: 'playtest_1', url: 'wss://newest-words.trycloudflare.com' },
       { name: 'playtest_0', url: 'wss://play.example.lhr.life' },
     ],
     'the lobby lists both servers under different names',

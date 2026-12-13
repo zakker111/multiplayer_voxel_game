@@ -93,7 +93,7 @@ test('an ssh session for another service is not our tunnel', () => {
 // after it has been silent long enough that a restart cannot explain it.
 test('a silent server is called out after the alert delay, once', () => {
   const start = 1_000_000;
-  const down = [{ name: 'playtest1', url: 'https://public.example', online: false }];
+  const down = [{ name: 'playtest_1', url: 'https://public.example', online: false }];
   const early = updateHealth({}, down, start, 180);
   assert.equal(early.servers[0].alert, false, 'a fresh failure is not an alert yet');
   assert.deepEqual(early.events, []);
@@ -121,8 +121,8 @@ test('a recovered server clears its timer and says so', () => {
 
 test('the alert line names the server and the minutes', () => {
   assert.equal(
-    describeEvent({ kind: 'down', name: 'playtest1', downSeconds: 240 }),
-    'ALERT: playtest1 has not answered for 4 minutes',
+    describeEvent({ kind: 'down', name: 'playtest_1', downSeconds: 240 }),
+    'ALERT: playtest_1 has not answered for 4 minutes',
   );
   assert.equal(
     describeEvent({ kind: 'recovered', name: 'playtest_0', downSeconds: 60 }),
