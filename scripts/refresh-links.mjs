@@ -63,12 +63,17 @@ export function serverUrlOf(tunnelUrl) {
   return tunnelUrl.replace(/^https:/, 'wss:');
 }
 
-/** The `Playtest server` entry already in the list, so a rewrite keeps it. */
+/** The name of the tunnel server entry in the lobby list. */
+export const TUNNEL_SERVER_NAME = 'Tunnel test server';
+/** The name of the public server entry in the lobby list. */
+export const PUBLIC_SERVER_NAME = 'Playtest server';
+
+/** The tunnel server entry already in the list, so a rewrite keeps it. */
 export function playtestUrlOf(text) {
   try {
     const list = JSON.parse(text);
     const hit = Array.isArray(list)
-      ? list.find((item) => item && item.name === 'Playtest server')
+      ? list.find((item) => item && item.name === TUNNEL_SERVER_NAME)
       : null;
     return hit && typeof hit.url === 'string' ? hit.url : '';
   } catch {
@@ -78,8 +83,8 @@ export function playtestUrlOf(text) {
 
 /** The exact bytes of public/servers.json, which is what the lobby reads. */
 export function serverListJson(publicUrl, playtestUrl = '') {
-  const list = [{ name: 'Public server', url: publicUrl }];
-  if (playtestUrl) list.push({ name: 'Playtest server', url: playtestUrl });
+  const list = [{ name: PUBLIC_SERVER_NAME, url: publicUrl }];
+  if (playtestUrl) list.push({ name: TUNNEL_SERVER_NAME, url: playtestUrl });
   return `${JSON.stringify(list, null, 2)}\n`;
 }
 

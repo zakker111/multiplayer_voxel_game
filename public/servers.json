@@ -1,10 +1,10 @@
 [
   {
-    "name": "Public server",
+    "name": "Playtest server",
     "url": "wss://poor-magazine-pregnancy-maintaining.trycloudflare.com"
   },
   {
-    "name": "Playtest server",
+    "name": "Tunnel test server",
     "url": "wss://11e15eb846cfd8.app.lhr.life"
   }
 ]
