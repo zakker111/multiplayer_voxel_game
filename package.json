@@ -43,7 +43,9 @@
     "dashboard": "node scripts/dashboard.mjs",
     "deploy": "node scripts/deploy.mjs",
     "notify:test": "node scripts/notify.mjs --test",
-    "restart:playtest": "node scripts/restart-server.mjs"
+    "restart:playtest": "node scripts/restart-server.mjs",
+    "supervise:playtest1": "node scripts/supervise-playtest.mjs",
+    "autostart:playtest1": "node scripts/install-playtest-autostart.mjs"
   },
   "dependencies": {
     "express": "^5.2.1",

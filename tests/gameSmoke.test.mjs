@@ -21,7 +21,7 @@ const freePort = () => new Promise((resolve, reject) => {
   });
 });
 
-async function startServer() {
+async function startServer(env = {}) {
   const port = await freePort();
   const child = spawn(process.execPath, [path.join(root, 'dist/tests/server.cjs')], {
     cwd: root,
@@ -35,6 +35,7 @@ async function startServer() {
       OPEN_BROWSER: '0',
       LOG_FILE: '',
       RESPAWN_SECONDS: '2',
+      ...env,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -72,6 +73,25 @@ function makeClient(url) {
   });
   return client;
 }
+
+test('a server started with bots reports activeBots equal to the roster bot count', async (t) => {
+  const perTeam = 2;
+  const server = await startServer({ SERVER_BOT_COUNT: String(perTeam) });
+  t.after(() => server.child.kill('SIGKILL'));
+
+  const deadline = Date.now() + 15_000;
+  let status = null;
+  while (Date.now() < deadline) {
+    const res = await fetch(`http://127.0.0.1:${server.port}/api/status`);
+    assert.equal(res.status, 200, '/api/status answers while using bots');
+    status = await res.json();
+    if (status.roster?.bots === perTeam * 2 && status.activeBots === status.roster.bots) break;
+    await sleep(100);
+  }
+
+  assert.equal(status.roster.bots, perTeam * 2, 'both teams spawned their bots');
+  assert.equal(status.activeBots, status.roster.bots, 'all roster bots are reported as active');
+});
 
 test('two players join and show in /api/status', async (t) => {
   const server = await startServer();

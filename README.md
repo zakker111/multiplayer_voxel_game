@@ -293,6 +293,10 @@ npm run build     # development build (unminified + sourcemaps) by default
 npm run build:prod  # minified release build (what Docker/Render/CI publish)
 npm start         # runs whatever `dist/` holds (port from env > server-settings.json > default)
 
+# Keep the laptop playtest_1 server + tunnel running (one-time autostart install; see DEPLOYMENT.md)
+npm run autostart:playtest1
+npm run supervise:playtest1     # run the supervisor by hand in this terminal
+
 # Commit pending changes and push the current branch (uses the git bundled
 # with Freebuff when none is installed; explains the token prompt)
 bash scripts/push-github.sh

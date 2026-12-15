@@ -277,7 +277,7 @@ middleware and serves the unbuilt sources, which is slow over a tunnel and
 fails on a cold page. With it, `dist/` is served and the page loads as built.
 
 `server-settings.playtest.json` binds port **3360**, allows **16** humans, keeps
-**12** bots a side and runs 30-minute rounds. It is not private, so anyone with
+**15** bots a side and runs 30-minute rounds. It is not private, so anyone with
 the tunnel link can join; set `"private": true` and a password there to close it.
 
 Put one tunnel in front of it, and keep the URL it prints:
@@ -295,6 +295,73 @@ curl -fsS https://<words>.trycloudflare.com/api/health
 A quick tunnel's name changes on every restart. For a fixed name, route
 `play.voxel.<domain>` to `http://127.0.0.1:3360` in the named tunnel from the
 section below and drop the public and dev hostnames from its ingress.
+
+#### Keep the laptop playtest_1 server up automatically
+
+`playtest_1` runs on the laptop. `scripts/supervise-playtest.mjs` keeps it up
+without hand starts:
+
+- it runs `dist/server.cjs` with `server-settings.playtest.json` (port 3360);
+- it waits until `/api/status` reports the bots active before it counts the
+  server as up;
+- it runs `cloudflared tunnel --url http://127.0.0.1:3360` after the server is
+  ready;
+- it starts either process again after an exit or a failed health check (a live
+  server gets the normal restart announcement first);
+- it writes the tunnel's new URL for `playtest_1` into `public/servers.json`,
+  commits that one file and pushes `origin main` (a quick-tunnel URL changes on
+  every boot and tunnel restart).
+
+On the laptop, pull the latest `main` first (`git pull --rebase`), then make
+sure Node 24 and `cloudflared` are ready. The installer runs
+`npm ci --include=dev` when `node_modules/` is missing and always runs
+`npm run build`, so the server includes the current code (including
+`activeBots`). `cloudflared` must be installed and on `PATH` (or set
+`CLOUDFLARED` to its full path). Keep the laptop checkout on `main`.
+`git push origin main` must work on the laptop, or the lobby will keep the old
+URL. The supervisor skips publishing while a merge or rebase is in progress.
+
+Install the autostart once:
+
+```bash
+node scripts/install-playtest-autostart.mjs
+```
+
+This starts the supervisor now and registers it for future boots. Run it again
+after a pull to rebuild and restart the supervisor:
+
+| Platform | Autostart |
+| :--- | :--- |
+| Windows | Task Scheduler task `VoxelPlaytest1`, at sign-in by default |
+| Linux | user systemd unit `voxel-playtest1.service`; `loginctl enable-linger <user>` makes it start at boot before sign-in |
+| macOS | LaunchAgent `com.voxel.playtest1`, at login |
+
+On Windows, you can also start `playtest_1` at boot before anyone signs in.
+Open an Administrator terminal and run:
+
+```powershell
+node scripts/install-playtest-autostart.mjs install --boot
+```
+
+This gives the task a boot trigger and tells Task Scheduler to run it as your
+account without saving your password (that mode is called `S4U`). It needs an
+Administrator terminal and the "Log on as a batch job" right (Administrators
+have it by default). No password is stored in a script or in Task Scheduler.
+This mode has no Windows network credentials and cannot open encrypted files.
+Outbound internet connections still work, so the tunnel and `git push` can run.
+Use an SSH key without a passphrase for `git push`. To go back to the sign-in
+task, run the installer again without `--boot`.
+
+Check or remove it, or run it by hand:
+
+```bash
+node scripts/install-playtest-autostart.mjs status
+node scripts/install-playtest-autostart.mjs uninstall
+npm run supervise:playtest1
+```
+
+Logs: `logs/playtest1-supervisor.log`, `logs/playtest1-server.log`,
+`logs/tunnel-playtest1.log`.
 
 #### TLS in front of both servers (Cloudflare tunnels)
 

@@ -4079,6 +4079,10 @@ export class ServerGame {
       ctx.friendlyDroppedFlagPos = null;
       ctx.enemyFlagDropPos = null;
     }
+    // A finished pass means every living bot has actually run its AI once.
+    for (const player of this.players.values()) {
+      if (player instanceof ServerBot && !player.isDead) player.hasTicked = true;
+    }
   }
 
   /** Shortest push out of any vehicle body a walking bot overlaps. */
@@ -4341,10 +4345,13 @@ export class ServerGame {
     return this.bans.isIpBanned(normalizeIp(ip)) !== null;
   }
 
+  /** Bots that are alive and have run at least one AI update. A freshly
+   *  spawned bot is alive from the constructor, so counting alive bots alone
+   *  made readiness pass before the game loop had run it. */
   getActiveBotCount(): number {
     let count = 0;
     for (const p of this.players.values()) {
-      if (p instanceof ServerBot && !p.isDead) count++;
+      if (p instanceof ServerBot && !p.isDead && p.hasTicked) count++;
     }
     return count;
   }

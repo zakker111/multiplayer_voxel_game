@@ -363,6 +363,8 @@ export class ServerBot extends ServerPlayer {
   /** Next tick this bot is willing to run a shell pack out to a dry gun. */
   private gunSupplyCooldownUntil: number = -100;
 
+  /** True after the server's AI loop has updated this bot at least once. */
+  hasTicked: boolean = false;
   /** Diagnostics for headless simulations/tests (not used for gameplay). */
   blocksPlaced: number = 0;
   structuresCompleted: Record<StructureKind, number> = {

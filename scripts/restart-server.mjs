@@ -18,6 +18,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { closeSync, existsSync, openSync, readFileSync, writeFileSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import path from 'node:path';
+import { waitForActiveBots } from './wait-for-active-bots.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const PORT = Number(process.env.PORT || 3002);
@@ -143,18 +144,16 @@ function start() {
 }
 
 async function waitUp(pid) {
-  // Wait until /api/status answers again and the bots are active, so a fresh
-  // server is not called "up" while it is still warming up.
-  for (let i = 0; i < 80; i += 1) {
-    const state = await status();
-    if (state) {
-      const expected = state.roster?.bots ?? 0;
-      if (expected === 0 || (state.activeBots ?? 0) >= expected) return state;
-    }
-    if (pid && !alive(pid)) return null;
-    await sleep(500);
-  }
-  return await status();
+  // Wait until /api/status answers with every bot active. Active means the
+  // bot is alive and the game loop has updated it, so a fresh server is not
+  // called "up" while its bots are only spawned and have not run yet.
+  return await waitForActiveBots({
+    getStatus: status,
+    pid,
+    isAlive: alive,
+    attempts: 80,
+    pollMs: 500,
+  });
 }
 
 const options = parseArgs(process.argv.slice(2));
@@ -187,7 +186,7 @@ say(`started pid ${newPid}, waiting for /api/status`);
 const after = await waitUp(newPid);
 
 if (!after) {
-  console.error('restart: the new server did not answer — check ' + LOG);
+  console.error('restart: the new server did not become ready with active bots — check ' + LOG);
   process.exit(1);
 }
 
