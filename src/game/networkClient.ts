@@ -768,6 +768,10 @@ export class NetworkClient {
     this.send({ type: 'reload' });
   }
 
+  sendThrowGrenade(): void {
+    this.send({ type: 'throwGrenade' });
+  }
+
   sendUseTool(tool: 'pickaxe' | 'spade', target: Position): void {
     this.send({ type: 'useTool', tool, target });
   }

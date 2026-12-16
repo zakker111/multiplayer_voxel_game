@@ -411,6 +411,8 @@ export class ServerBot extends ServerPlayer {
   private aggroBias: number;
   private campBias: number;
   private buildBias: number;
+  /** Throw accuracy, 0.65..0.95, derived from the id like the offline bots. */
+  skill: number = 0.8;
 
   constructor(
     id: string,
@@ -441,6 +443,7 @@ export class ServerBot extends ServerPlayer {
     this.buildBias = 0.3 + Math.random() * 0.35;
     let hash = 0;
     for (const ch of id) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
+    this.skill = 0.65 + ((hash % 31) / 30) * 0.3;
     // ~60% commit to the flag run; the rest hold the defensive ring. Leaving
     // every bot on attack meant both waves collided in midfield and neither
     // stand was ever reached (measured: 0 captures in 10 simulated minutes).
@@ -513,6 +516,16 @@ export class ServerBot extends ServerPlayer {
   /** Whether the bot is mid-dig or mid-blueprint and must not be pulled off. */
   get hasPendingWork(): boolean {
     return this.trenchPlan !== null || this.buildPlan !== null;
+  }
+
+  /** Hands are busy with a blueprint; a frag waits for the next free frame. */
+  get isBuilding(): boolean {
+    return this.botState === 'BUILD';
+  }
+
+  /** Hands are busy digging a trench; a frag waits for the next free frame. */
+  get isDigging(): boolean {
+    return this.botState === 'TRENCH';
   }
 
   /** True while this base engineer waits for a bench supply trip. The server

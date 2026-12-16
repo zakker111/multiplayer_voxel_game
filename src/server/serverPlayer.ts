@@ -10,6 +10,7 @@ import {
   WORLD_SIZE,
   WORLD_FLOOR_Y,
   MAX_RESERVE_MAGAZINES,
+  GRENADE_PER_LIFE,
   WEAPONS,
   gunStats,
   isEquipment,
@@ -68,6 +69,10 @@ export class ServerPlayer {
   reserveAmmo: number = 0;
   /** Shell packs carried for a cannon or mortar, bought at the bench. */
   shellPacks: number = 0;
+  /** Frag grenades left this life; the server owns the stack online. */
+  grenades: number = GRENADE_PER_LIFE;
+  /** Seconds until the next frag can be thrown. */
+  grenadeCooldown: number = 0;
   isReloading: boolean = false;
   reloadStartTime: number = 0;
   reloadTime: number = 2.0; // seconds
@@ -272,6 +277,9 @@ export class ServerPlayer {
     this.velocity = { x: 0, y: 0, z: 0 };
     this.hp = this.maxHp;
     this.isDead = false;
+    // A fresh life restocks the frag pouch and clears the throw cooldown.
+    this.grenades = GRENADE_PER_LIFE;
+    this.grenadeCooldown = 0;
     // Reset magazine and pouch on respawn
     this.applyWeaponLoadout();
   }
@@ -343,6 +351,7 @@ export class ServerPlayer {
       magazineSize: this.magazineSize,
       reserveAmmo: this.reserveAmmo,
       shellPacks: this.shellPacks,
+      grenades: this.grenades,
       isReloading: this.isReloading,
       aimTransition: this.isAiming ? 1 : 0, // Sync aiming state
       carryingFlag: this.carryingFlag,

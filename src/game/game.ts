@@ -538,9 +538,9 @@ export interface GameState {
   shellPacks: number;
   /** A friendly cannon or mortar is in reach (or manned) for an R reload. */
   shellGunNearby: boolean;
-  /** Frag grenades left this life; Dev Mode only, 0 in every other mode. */
+  /** Frag grenades left this life; Dev Mode and online play, 0 elsewhere. */
   grenades: number;
-  /** Seconds until G can throw another grenade; 0 when ready or not in Dev Mode. */
+  /** Seconds until G can throw another grenade; 0 when ready or not armed with frags. */
   grenadeCooldown: number;
   jeepNearby: boolean;
   jeepDriving: boolean;
@@ -956,6 +956,8 @@ export class Game {
   private grenadeCooldown = 0;
   private localGrenades: Array<OfflineGrenade & { mesh: THREE.Mesh }> = [];
   private localGrenadeSeq = 0;
+  /** Server-owned frags drawn locally in online play; the server owns the blast. */
+  private onlineGrenades: Array<OfflineGrenade & { mesh: THREE.Mesh }> = [];
   /** One shared sphere for every thrown grenade; meshes are removed on burst. */
   private grenadeGeometry: THREE.SphereGeometry | null = null;
   private grenadeMaterial: THREE.MeshLambertMaterial | null = null;
@@ -4552,6 +4554,21 @@ export class Game {
     bot.grenadeCooldown = 0;
   }
 
+  /** Online: ask the server to throw one frag from the camera. The server owns
+   *  the stack, cooldown, flight, blast and crater; the client only renders the
+   *  events it sends back. */
+  private throwOnlineGrenade(): void {
+    if (this.gameMode !== 'online' || this.player.isDead || this.isSpectating) return;
+    if (this.mountedEmplacementId || this.drivingJeepId || this.ridingJeepId || this.benchMenuOpen) return;
+    if (this.playerGrenades <= 0) {
+      this.showMessage('🧨 No grenades left — respawn to restock');
+      return;
+    }
+    if (this.grenadeCooldown > 0) return;
+    if (this.onlineGrenades.length >= MAX_LIVE_GRENADES) return;
+    this.networkClient?.sendThrowGrenade();
+  }
+
   /** One live grenade with its mesh. Shared geometry/material; the mesh is
    *  removed on burst or at a round reset, never disposed per throw. */
   private spawnLocalGrenade(team: Team, owner: string, from: THREE.Vector3, velocity: THREE.Vector3): void {
@@ -4573,6 +4590,58 @@ export class Game {
       landedAt: null,
       mesh,
     });
+  }
+
+  /** One server-owned frag, drawn locally with the same flight and bounce the
+   *  server steps. The fuse is left to the server's `grenadeExploded` event, so
+   *  the visual never removes a round the server still has in the air. */
+  private spawnOnlineGrenade(msg: any): void {
+    if (!msg || typeof msg.id !== 'string' || !msg.position || !msg.velocity) return;
+    if (!this.onlineGrenades) this.onlineGrenades = [];
+    if (this.onlineGrenades.length >= MAX_LIVE_GRENADES) return;
+    if (this.onlineGrenades.some((g) => g.id === msg.id)) return;
+    this.grenadeGeometry ??= new THREE.SphereGeometry(0.16, 8, 6);
+    this.grenadeMaterial ??= new THREE.MeshLambertMaterial({ color: 0x3d4a33 });
+    const mesh = new THREE.Mesh(this.grenadeGeometry, this.grenadeMaterial);
+    mesh.position.set(msg.position.x, msg.position.y, msg.position.z);
+    this.scene.add(mesh);
+    const throwAudio = this.soundsAt(msg.position);
+    this.sounds.grenadeThrow(throwAudio.distance, throwAudio.pan);
+    this.onlineGrenades.push({
+      id: msg.id,
+      team: msg.team === 'red' ? 'red' : 'blue',
+      owner: typeof msg.ownerId === 'string' ? msg.ownerId : '',
+      position: { x: msg.position.x, y: msg.position.y, z: msg.position.z },
+      velocity: { x: msg.velocity.x, y: msg.velocity.y, z: msg.velocity.z },
+      thrownAt: 0,
+      landedAt: null,
+      mesh,
+    });
+    if (msg.ownerId === this.localPlayerId) {
+      this.showMessage(`🧨 Grenade out · ${this.playerGrenades} left`);
+    }
+  }
+
+  /** Step the online frag visuals. `time = 0` keeps the shared stepper from
+   *  running its fuse: the server's `grenadeExploded` event owns the burst. */
+  private updateOnlineGrenades(dt: number): void {
+    if (!this.onlineGrenades || this.onlineGrenades.length === 0) return;
+    stepOfflineGrenades(
+      this.onlineGrenades,
+      dt,
+      this.world,
+      this.shellObstacles(),
+      0,
+      { bots: [], jeeps: [], builds: [], player: null, playerTeam: 'blue' },
+      {
+        damageBot: () => {}, damageJeep: () => {}, damageBuild: () => {}, damagePlayer: () => {},
+        onBounce: () => {},
+        onExplode: () => {},
+      },
+    );
+    for (const grenade of this.onlineGrenades) {
+      grenade.mesh.position.set(grenade.position.x, grenade.position.y, grenade.position.z);
+    }
   }
 
   /** A bot throws at a point it is not looking straight at: a flat, full-speed
@@ -4727,6 +4796,7 @@ export class Game {
     this.voxelDebris.clear();
     this.fallingBlocks.clear();
     this.clearLocalGrenades();
+    this.clearOnlineGrenades();
     this.clearServerShells();
   }
 
@@ -4763,6 +4833,13 @@ export class Game {
     if (!this.localGrenades) return;
     for (const grenade of this.localGrenades) this.scene?.remove(grenade.mesh);
     this.localGrenades.length = 0;
+  }
+
+  /** Drop every server-owned frag visual (round restart or new session). */
+  private clearOnlineGrenades(): void {
+    if (!this.onlineGrenades) return;
+    for (const grenade of this.onlineGrenades) this.scene?.remove(grenade.mesh);
+    this.onlineGrenades.length = 0;
   }
 
   /** An enemy grenade that found the local player: the same death bookkeeping
@@ -6664,6 +6741,37 @@ export class Game {
     });
   }
 
+  /** Server frag events: draw the throw, bounce and burst, and keep the HUD
+   *  stack/cooldown in step with the server's authoritative state. */
+  private registerGrenadeHandlers(): void {
+    const network = this.networkClient;
+    if (!network) return;
+    network.onMessage('grenadeFired', (msg: any) => {
+      this.spawnOnlineGrenade(msg);
+    });
+    network.onMessage('grenadeBounced', (msg: any) => {
+      if (!msg.position) return;
+      const { distance, pan } = this.soundsAt(msg.position);
+      this.sounds.grenadeBounce(distance, pan, typeof msg.speed === 'number' ? msg.speed : 0);
+    });
+    network.onMessage('grenadeExploded', (msg: any) => {
+      if (!msg.position) return;
+      const index = this.onlineGrenades?.findIndex((g) => g.id === msg.id) ?? -1;
+      if (index >= 0) {
+        const [grenade] = this.onlineGrenades.splice(index, 1);
+        this.scene.remove(grenade.mesh);
+      }
+      const radius = typeof msg.radius === 'number' && msg.radius > 0 ? msg.radius : GRENADE_BLAST_RADIUS;
+      this.spawnBlast(msg.position, radius);
+      const { distance, pan } = this.soundsAt(msg.position);
+      this.sounds.grenadeBlast(distance, pan);
+    });
+    network.onMessage('grenadeState', (msg: any) => {
+      if (typeof msg.grenades === 'number') this.playerGrenades = Math.max(0, msg.grenades);
+      if (typeof msg.cooldown === 'number') this.grenadeCooldown = Math.max(0, msg.cooldown);
+    });
+  }
+
   private initializeNetwork(): void {
     // The transport owns the join: it asserts this identity once per session,
     // from the only place that knows the token a (re)connect just issued. It
@@ -6752,6 +6860,8 @@ export class Game {
         this.player.respawnTimer = 0;
         this.player.hp = typeof st.hp === 'number' ? Math.max(st.hp, 1) : 100;
         this.spawnProtected = !!st.spawnProtected;
+        if (typeof st.grenades === 'number') this.playerGrenades = st.grenades;
+        this.grenadeCooldown = 0;
         // init is sent before the server processes our team selection.
         // Keep the selected team until the authoritative join update arrives.
         this.player.updateCamera();
@@ -6866,6 +6976,8 @@ export class Game {
       this.onlineJoinConfirmed = true;
       if (typeof state.reserveAmmo === 'number') this.ammoReserve = state.reserveAmmo;
       if (typeof state.shellPacks === 'number') this.shellPacks = state.shellPacks;
+      if (typeof state.grenades === 'number') this.playerGrenades = state.grenades;
+      this.grenadeCooldown = 0;
     });
 
     // Handle player joined: a join is a roster event, broadcast to every
@@ -6913,6 +7025,7 @@ export class Game {
           if (typeof msg.state.hp === 'number') this.player.hp = msg.state.hp;
           if (typeof msg.state.reserveAmmo === 'number') this.ammoReserve = msg.state.reserveAmmo;
           if (typeof msg.state.shellPacks === 'number') this.shellPacks = msg.state.shellPacks;
+          if (typeof msg.state.grenades === 'number') this.playerGrenades = msg.state.grenades;
           this.spawnProtected = !!msg.state.spawnProtected;
         }
         return;
@@ -7334,6 +7447,7 @@ export class Game {
       const radius = typeof msg.radius === 'number' && msg.radius > 0 ? msg.radius : 2;
       this.spawnBlast(msg.position, radius);
     });
+    this.registerGrenadeHandlers();
     // An abandoned jeep burns itself down: the blast goes up where it stood and
     // the husk smokes until the wreck timer takes it, like any other kill.
     this.networkClient.onMessage('jeepExploded', (msg: any) => {
@@ -9320,12 +9434,13 @@ export class Game {
     if (e.code === 'KeyG' && !e.repeat && !this.player.isDead && this.workshops) {
       const pos = this.workshops[this.playerTeam].position;
       const atWorkshop = this.player.position.distanceTo(new THREE.Vector3(pos.x, pos.y, pos.z)) <= WORKSHOP_REACH;
-      // Dev Mode's G is the grenade key. The workshop and a supply crate keep
-      // their contextual G actions, so the jeep build and crate draw do not
-      // move; everywhere else in the field, G lobs a frag.
+      // Dev Mode and online play use G for frags. The workshop and a supply
+      // crate keep their contextual G actions, so the jeep build and crate draw
+      // do not move; everywhere else in the field, G lobs a frag.
       const crate = this.nearbySupplyCrate();
-      if (this.devMode && !atWorkshop && !crate) {
-        this.throwPlayerGrenade();
+      if ((this.devMode || this.gameMode === 'online') && !atWorkshop && !crate) {
+        if (this.gameMode === 'online') this.throwOnlineGrenade();
+        else this.throwPlayerGrenade();
         return;
       }
       if (this.gameMode === 'online') {
@@ -10597,7 +10712,8 @@ export class Game {
     // The server resets the pouch on respawn; Dev Mode's does too.
     if (this.devMode) this.refillLocalPouch();
     // A life's frags come back on respawn, like the pouch and the block stack.
-    this.grantPlayerGrenades();
+    // Online the server restocks the stack and sends `grenadeState`.
+    if (this.gameMode !== 'online') this.grantPlayerGrenades();
     // Restore build blocks on respawn exactly as the server does (it sets the
     // starting inventory, it does not top up): online the server sends its own
     // inventoryUpdated, and a local game has no server to ask, so it restores
@@ -11051,6 +11167,7 @@ export class Game {
     this.updateBots(dt);
     this.updateLocalBotFootsteps(dt);
     this.updateLocalGrenades(dt);
+    this.updateOnlineGrenades(dt);
     if (this.gameMode !== 'online') this.updateLocalHealing(dt);
     if (this.gameMode !== 'online') this.updateLocalSpawnShield();
 
@@ -13337,8 +13454,8 @@ export class Game {
         emplacementNearby: this.nearbyMannableEmplacement() !== null,
         shellPacks: this.shellPacks,
         shellGunNearby: this.shellPackCandidate() !== null && (this.gameMode === 'online' || this.devMode),
-        grenades: this.devMode ? this.playerGrenades : 0,
-        grenadeCooldown: this.devMode ? this.grenadeCooldown : 0,
+        grenades: this.devMode || this.gameMode === 'online' ? this.playerGrenades : 0,
+        grenadeCooldown: this.devMode || this.gameMode === 'online' ? this.grenadeCooldown : 0,
         crateNearby: crate !== null,
         crateStock: crate ? crate.stock : null,
         dismantleTarget: this.dismantleCandidate()?.type ?? null,

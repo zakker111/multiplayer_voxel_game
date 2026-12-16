@@ -135,15 +135,20 @@ import {
   EMPLACEMENT_FIRE_INTERVAL, EMPLACEMENT_ROUND_DAMAGE, EMPLACEMENT_MAX_PITCH, EMPLACEMENT_GUN_HEIGHT, emplacedShotDirection,
   emplacementMgSpread, roundStrikesBody,
   EMPLACEMENT_SHELL_GRAVITY, CANNON_BLAST_RADIUS, CANNON_BLAST_DAMAGE, MORTAR_BLAST_RADIUS, MORTAR_BLAST_DAMAGE,
+  GRENADE_THROW_COOLDOWN_SECONDS, GRENADE_BOT_COOLDOWN_SECONDS,
+  GRENADE_BOT_MIN_RANGE, GRENADE_BOT_MAX_RANGE, GRENADE_BOT_CLUSTER_RADIUS,
+  GRENADE_LANDING_FUSE_SECONDS, GRENADE_BLAST_RADIUS, GRENADE_CRATER_POWER,
+  GRENADE_GRAVITY, GRENADE_THROW_SPEED, MAX_LIVE_GRENADES,
   vehicleDamageTaken, clampVehicleAim, vehicleDirectHitDamage,
   INTEREST_RADIUS,
   type Footprint, type EmplacementSpec, type EmplacementSnapshot, type BlueprintSlots, type BlueprintCounts, type SpotContact,
   type VehicleKind, type VehicleDamageSource,
 } from '../shared/types';
 import { rayVehicleDistance, surfaceGround, vehicleBlocksStep, vehicleClear, vehicleExitSpot, vehicleGround, vehicleRectsOverlap, type ClearanceBodies } from '../shared/vehiclePhysics';
-import { shellThreat } from '../shared/incoming';
-import { CANNON_SHELL_SPEED, MORTAR_SHELL_SPEED, SHELL_IMPACT_SAMPLE, ballisticVelocity, blastBuildHits, blastDistance, blastFalloff, blastVoxelHits, droppedShotImpact, mortarImpactPoint, shellHitsObstacle, shellStopsAt, type ShellObstacle } from '../shared/ballistics';
+import { fragThreat, shellThreat } from '../shared/incoming';
+import { CANNON_SHELL_SPEED, MORTAR_SHELL_SPEED, SHELL_IMPACT_SAMPLE, ballisticRange, ballisticVelocity, blastBuildHits, blastDistance, blastFalloff, blastVoxelHits, droppedShotImpact, grenadeThrowFlightSeconds, leadPoint, lobVelocity, mortarImpactPoint, shellHitsObstacle, shellStopsAt, type ShellObstacle } from '../shared/ballistics';
 import { autoShellPack, gunWantsShellPack } from '../shared/gunSupply';
+import { botGrenadeThrow, botMayThrowGrenade, grenadeThrowClears, stepOfflineGrenades, type OfflineGrenade } from '../game/localGrenades';
 
 export interface GameConnection {
   send(data: string): void;
@@ -219,6 +224,8 @@ const BOT_TANK_GUNNER_APPROACH_SECONDS = 40;
 const BOT_TANK_CANNON_RANGE = 85;
 const BOT_TANK_COOLDOWN_SECONDS = 45;
 const BOT_TANK_CREW_RADIUS = 140;
+/** One bot lob considers a few bodies, not the whole field. */
+const BOT_GRENADE_AIM_CANDIDATES = 4;
 
 /** Route state a jeep and a tank errand share (lane and staging point). */
 type BotRouteTask = { lane: number; staged: boolean };
@@ -258,6 +265,13 @@ interface ServerShell {
   velocity: Position;
   /** Server clock when it left the barrel, for the flight timeout. */
   firedAt: number;
+}
+
+/** One server-owned frag in flight. It uses the same pure flight, bounce and
+ *  blast module as Dev Mode, so the online and offline frags cannot drift. */
+interface ServerGrenade extends OfflineGrenade {
+  /** Player or bot id that threw it, for kill credit and damage attribution. */
+  ownerId: string;
 }
 
 interface ServerJeep extends JeepSnapshot {
@@ -428,6 +442,9 @@ export class ServerGame {
   private dismantles = new Map<string, { emplacementId: string; endsAt: number; lastHoldAt: number }>();
   private shells = new Map<string, ServerShell>();
   private shellSequence = 0;
+  /** Live server-owned frags, stepped by the shared Dev Mode grenade module. */
+  private grenades: ServerGrenade[] = [];
+  private grenadeSequence = 0;
   private emplacementSync = 0;
   /** Throttles spotting reports to 4Hz; markers are HUD hints, not physics. */
   private spotSync = 0;
@@ -1403,6 +1420,297 @@ export class ServerGame {
     }
   }
 
+  /** Tell one thrower's HUD what is left in the pouch and when G is ready. */
+  private sendGrenadeState(player: ServerPlayer): void {
+    if (player instanceof ServerBot) return;
+    this.sendToPlayer(player.id, {
+      type: 'grenadeState',
+      grenades: player.grenades,
+      cooldown: player.grenadeCooldown,
+    });
+  }
+
+  /** A human asked to throw a frag. The server owns the stack, cooldown, arc,
+   *  spawn shield, flight, blast and crater; the client only asks. */
+  private handleThrowGrenade(playerId: string): void {
+    const player = this.players.get(playerId);
+    if (!player || player.isDead || player.isSpectating || this.roundPhase !== 'live') return;
+    if (this.jeepOf(playerId) || this.gunnerEmplacement(playerId)) return;
+    if (player.grenades <= 0 || player.grenadeCooldown > 0) {
+      this.sendGrenadeState(player);
+      return;
+    }
+    if (this.grenades.length >= MAX_LIVE_GRENADES) {
+      this.sendGrenadeState(player);
+      return;
+    }
+    const forward = { x: -Math.sin(player.rotation.yaw), z: -Math.cos(player.rotation.yaw) };
+    const origin = {
+      x: player.position.x + forward.x * 0.45,
+      y: player.position.y + 1.5,
+      z: player.position.z + forward.z * 0.45,
+    };
+    const velocity = this.solvePlayerGrenadeThrow(player, origin);
+    player.grenades -= 1;
+    player.grenadeCooldown = GRENADE_THROW_COOLDOWN_SECONDS;
+    // Throwing gives up the spawn shield, exactly like firing a gun.
+    this.clearSpawnProtection(playerId);
+    // Send the new stack before the throw event so the client's "N left"
+    // message and HUD read the post-throw count.
+    this.sendGrenadeState(player);
+    this.spawnServerGrenade(player.team, player.id, origin, velocity);
+  }
+
+  /** Solve the human throw onto the point under the crosshair, using the
+   *  server's stored yaw/pitch and the same range-scaled lob as Dev Mode.
+   *  When the aim point is unusable (out of bounds, straight down) this falls
+   *  back to a forward lob, exactly like the Dev Mode solver. */
+  private solvePlayerGrenadeThrow(player: ServerPlayer, origin: Position): Position {
+    const maxRange = ballisticRange(GRENADE_THROW_SPEED, GRENADE_GRAVITY);
+    const yaw = player.rotation.yaw;
+    const pitch = player.rotation.pitch;
+    const cosPitch = Math.cos(pitch);
+    const direction = {
+      x: -Math.sin(yaw) * cosPitch,
+      y: Math.sin(pitch),
+      z: -Math.cos(yaw) * cosPitch,
+    };
+    const eye = { x: player.position.x, y: player.position.y + 1.5, z: player.position.z };
+    const hit = this.world.raycast(eye, direction, maxRange);
+    let dx: number;
+    let dz: number;
+    if (hit) {
+      dx = hit.voxelPos.x + 0.5 - origin.x;
+      dz = hit.voxelPos.z + 0.5 - origin.z;
+    } else {
+      let dirX = direction.x;
+      let dirZ = direction.z;
+      const horizontal = Math.hypot(dirX, dirZ);
+      if (horizontal < 0.2) {
+        dirX = -Math.sin(yaw);
+        dirZ = -Math.cos(yaw);
+      } else {
+        dirX /= horizontal;
+        dirZ /= horizontal;
+      }
+      dx = dirX * maxRange;
+      dz = dirZ * maxRange;
+    }
+    const flat = Math.hypot(dx, dz);
+    if (Number.isFinite(flat) && flat >= 1e-3) {
+      const capped = Math.min(Math.max(flat, 1.5), maxRange);
+      const x = origin.x + (dx / flat) * capped;
+      const z = origin.z + (dz / flat) * capped;
+      if (Math.abs(x) < WORLD_HALF - 1 && Math.abs(z) < WORLD_HALF - 1) {
+        const aim = { x, y: this.world.getGroundHeight(x, z), z };
+        const range = Math.hypot(aim.x - origin.x, aim.z - origin.z);
+        const flightSeconds = grenadeThrowFlightSeconds(range);
+        const solved = lobVelocity(origin, aim, GRENADE_THROW_SPEED, GRENADE_GRAVITY, flightSeconds)
+          ?? ballisticVelocity(origin, aim, GRENADE_THROW_SPEED, GRENADE_GRAVITY, 'high');
+        if (solved) return solved;
+      }
+    }
+    return {
+      x: -Math.sin(yaw) * GRENADE_THROW_SPEED,
+      y: 1.8,
+      z: -Math.cos(yaw) * GRENADE_THROW_SPEED,
+    };
+  }
+
+  /** Put one frag in the air and tell every client to draw it. */
+  private spawnServerGrenade(
+    team: 'red' | 'blue', ownerId: string, origin: Position, velocity: Position,
+  ): ServerGrenade | null {
+    if (this.grenades.length >= MAX_LIVE_GRENADES) return null;
+    const id = `grenade_${++this.grenadeSequence}`;
+    const grenade: ServerGrenade = {
+      id,
+      team,
+      owner: ownerId,
+      ownerId,
+      position: { ...origin },
+      velocity: { ...velocity },
+      thrownAt: this.world.serverTime,
+      landedAt: null,
+    };
+    this.grenades.push(grenade);
+    this.broadcast({
+      type: 'grenadeFired',
+      id,
+      team,
+      ownerId,
+      position: { ...origin },
+      velocity: { ...velocity },
+    });
+    return grenade;
+  }
+
+  /** Advance every server-owned frag and resolve its blast through the same
+   *  damage, vehicle, build and voxel paths the shells use. */
+  private updateGrenades(dt: number): void {
+    for (const player of this.players.values()) {
+      if (player.grenadeCooldown > 0) {
+        player.grenadeCooldown = Math.max(0, player.grenadeCooldown - dt);
+      }
+    }
+    if (this.grenades.length === 0) return;
+    const obstacles = this.shellObstacles();
+    const targets = [...this.players.values()];
+    for (const grenade of this.grenades) this.warnBotsIncomingGrenade(grenade);
+    stepOfflineGrenades(
+      this.grenades,
+      dt,
+      this.world,
+      obstacles,
+      this.world.serverTime,
+      {
+        bots: targets,
+        jeeps: this.jeeps.values(),
+        builds: this.emplacements.values(),
+        player: null,
+        playerTeam: 'blue',
+      },
+      {
+        damageBot: (grenade, target, damage) => {
+          this.applyDamage(target.id, damage, grenade.ownerId, false, 'grenade');
+        },
+        damageJeep: (grenade, jeep, damage) => {
+          this.damageJeep(jeep, damage, grenade.ownerId, 'grenade');
+        },
+        damageBuild: (_grenade, build, damage) => {
+          this.damageEmplacement(build.id, damage);
+        },
+        damagePlayer: () => {},
+        onBounce: (grenade, impact, speed) => {
+          this.broadcast({ type: 'grenadeBounced', id: grenade.id, position: { ...impact }, speed });
+        },
+        onExplode: (grenade, impact, radius) => {
+          this.explodeGrenade(grenade, impact, radius);
+        },
+      },
+    );
+  }
+
+  /** Warn enemy bots inside a frag's landing ring so they break sideways. */
+  private warnBotsIncomingGrenade(grenade: ServerGrenade): void {
+    const threat = fragThreat(
+      grenade.position,
+      grenade.velocity,
+      grenade.landedAt,
+      this.world.serverTime,
+      GRENADE_LANDING_FUSE_SECONDS,
+      (x, z) => this.world.getGroundHeight(x, z),
+      GRENADE_BLAST_RADIUS,
+      GRENADE_GRAVITY,
+    );
+    if (!threat) return;
+    for (const player of this.players.values()) {
+      if (!(player instanceof ServerBot) || player.isDead || player.team === grenade.team) continue;
+      if (Math.hypot(player.position.x - threat.x, player.position.z - threat.z) > threat.radius) continue;
+      player.noteIncomingShell(threat.x, threat.z, this.world.serverTime);
+    }
+  }
+
+  /** A frag burst: damage was already resolved by the shared stepper, so this
+   *  carves the lighter frag crater and tells clients where the blast went. */
+  private explodeGrenade(grenade: ServerGrenade, impact: Position, radius: number): void {
+    this.damageVoxelsInBlast(impact, radius, GRENADE_CRATER_POWER, grenade.velocity);
+    this.broadcast({
+      type: 'grenadeExploded',
+      id: grenade.id,
+      position: { ...impact },
+      radius,
+    });
+  }
+
+  /** Apply one blast's voxel damage and broadcast every chip or break. Shared
+   *  by shells and frags so their craters use the same distance falloff. */
+  private damageVoxelsInBlast(impact: Position, radius: number, power: number, direction?: Position): void {
+    for (const { x, y, z, damage } of blastVoxelHits(
+      impact, radius, power,
+      (vx, vy, vz) => this.world.isSolid(vx, vy, vz),
+      direction,
+    )) {
+      const before = this.world.getVoxel(x, y, z)?.durability ?? 0;
+      const destroyed = this.world.damageVoxel(x, y, z, damage);
+      const voxel = this.world.getVoxel(x, y, z);
+      if (!destroyed && (voxel?.durability ?? 0) === before) continue; // protected cell
+      this.broadcast({
+        type: 'voxelChanged',
+        change: { x, y, z, type: voxel ? voxel.type : VOXEL_AIR, durability: voxel ? voxel.durability : 0 },
+      });
+      if (!destroyed) continue;
+      this.collapseAndBroadcast(x, y, z);
+    }
+  }
+
+  /** Server bots carry the same frag stack as Dev Mode bots and throw under the
+   *  same rules: a covered or clustered enemy in the 7–30 m band, a traced
+   *  throw that clears their own cover, and a frag spent only when it goes. */
+  private maybeBotThrowGrenade(bot: ServerBot, ctx: BotContext): void {
+    if (this.roundPhase !== 'live' || this.grenades.length >= MAX_LIVE_GRENADES) return;
+    if (this.jeepOf(bot.id) || this.gunnerEmplacement(bot.id)) return;
+    if (!botMayThrowGrenade(bot, true)) return;
+    for (const aim of this.findBotGrenadeAims(bot, ctx)) {
+      if (!this.throwBotGrenade(bot, aim)) continue;
+      bot.grenades -= 1;
+      bot.grenadeCooldown = GRENADE_BOT_COOLDOWN_SECONDS;
+      break;
+    }
+  }
+
+  /** Enemy bodies a bot can lob at, nearest first: inside the throw band and
+   *  either behind cover or part of a cluster. Mirrors Dev Mode's aim picker. */
+  private findBotGrenadeAims(bot: ServerBot, ctx: BotContext): Position[] {
+    const candidates = ctx.targets.filter((cand) =>
+      cand.id !== bot.id && !cand.emplacement && !cand.isDead && cand.team !== bot.team,
+    );
+    const hand = { x: bot.position.x, y: bot.position.y + 1.5, z: bot.position.z };
+    const landed = (x: number, z: number) => this.world.getGroundHeight(x, z) + 0.35;
+    const aims: Array<{ aim: Position; distance: number }> = [];
+    for (const candidate of candidates) {
+      const flat = Math.hypot(candidate.position.x - bot.position.x, candidate.position.z - bot.position.z);
+      if (flat < GRENADE_BOT_MIN_RANGE || flat > GRENADE_BOT_MAX_RANGE) continue;
+      const chest = { x: candidate.position.x, y: candidate.position.y + 1.1, z: candidate.position.z };
+      const velocity = candidate.velocity ?? { x: 0, y: 0, z: 0 };
+      const aimPoint = leadPoint(
+        chest,
+        velocity,
+        hand.y,
+        (point) => botGrenadeThrow(hand, { x: point.x, y: landed(point.x, point.z), z: point.z }),
+        GRENADE_GRAVITY,
+        landed,
+      );
+      const behindCover = !this.hasLineOfSight(hand, chest);
+      const cluster = candidates.filter((other) => Math.hypot(
+        other.position.x - candidate.position.x,
+        other.position.z - candidate.position.z,
+      ) <= GRENADE_BOT_CLUSTER_RADIUS).length;
+      if (!behindCover && cluster < 2) continue;
+      aims.push({ aim: aimPoint, distance: flat });
+    }
+    aims.sort((a, b) => a.distance - b.distance);
+    return aims.slice(0, BOT_GRENADE_AIM_CANDIDATES).map((entry) => entry.aim);
+  }
+
+  /** Solve and trace one bot frag; false when the arc cannot clear its cover. */
+  private throwBotGrenade(bot: ServerBot, aim: Position): boolean {
+    if (this.grenades.length >= MAX_LIVE_GRENADES) return false;
+    const origin = { x: bot.position.x, y: bot.position.y + 1.5, z: bot.position.z };
+    const spread = (1 - bot.skill) * 2.5;
+    const target = {
+      x: aim.x + (Math.random() - 0.5) * spread * 2,
+      y: 0,
+      z: aim.z + (Math.random() - 0.5) * spread * 2,
+    };
+    target.y = this.world.getGroundHeight(target.x, target.z) + 0.35;
+    const solved = botGrenadeThrow(origin, target);
+    if (!solved) return false;
+    if (!grenadeThrowClears(origin, solved, bot.team, this.world, this.shellObstacles())) return false;
+    this.spawnServerGrenade(bot.team, bot.id, origin, solved);
+    return true;
+  }
+
   /** Where a shell would stop, or null when the path is clear. Marches the
    *  whole segment, not just its end: a cannon round covers more than two
    *  metres per substep, so an endpoint test alone lets it pass through a
@@ -1494,20 +1802,7 @@ export class ServerGame {
     // break, the ring outside them is chipped, and the same helper serves any
     // future explosive. Chipped blocks must reach clients too, or their
     // durability shading drifts from the server's.
-    for (const { x, y, z, damage } of blastVoxelHits(position, radius, maxDamage, (vx, vy, vz) => this.world.isSolid(vx, vy, vz), shell.velocity)) {
-      const before = this.world.getVoxel(x, y, z)?.durability ?? 0;
-      const destroyed = this.world.damageVoxel(x, y, z, damage);
-      const voxel = this.world.getVoxel(x, y, z);
-      if (!destroyed && (voxel?.durability ?? 0) === before) continue; // protected cell
-      this.broadcast({
-        type: 'voxelChanged',
-        change: { x, y, z, type: voxel ? voxel.type : VOXEL_AIR, durability: voxel ? voxel.durability : 0 },
-      });
-      if (!destroyed) continue;
-      // Through the shared helper: a shell's collapse is a fall like any
-      // other, and clients need the `collapsed` flag to draw it as one.
-      this.collapseAndBroadcast(x, y, z);
-    }
+    this.damageVoxelsInBlast(position, radius, maxDamage, shell.velocity);
     this.broadcast({ type: 'shellImpact', id: shell.id, kind: shell.kind, position: { ...position }, radius });
   }
 
@@ -2601,6 +2896,7 @@ export class ServerGame {
     const spawnPos = this.getSpawnPosition(player.team);
     player.respawn(spawnPos);
     this.grantSpawnProtection(player.id);
+    this.sendGrenadeState(player);
     this.inventories.set(player.id, ServerGame.respawnBlocks());
     this.resetResources(player.id);
     this.broadcast({ type: 'playerRespawned', playerId: player.id, position: spawnPos });
@@ -3011,7 +3307,7 @@ export class ServerGame {
 
   /** Centralized damage application (used by bot shots). Human shots keep
    *  their own path but respect the same death/respawn bookkeeping. */
-  private applyDamage(targetId: string, damage: number, attackerId: string, isHeadshot: boolean = false): void {
+  private applyDamage(targetId: string, damage: number, attackerId: string, isHeadshot: boolean = false, weapon?: string): void {
     const target = this.players.get(targetId);
     const attacker = this.players.get(attackerId);
     if (!target || target.isDead) return;
@@ -3039,7 +3335,8 @@ export class ServerGame {
     this.broadcast({ type: 'playerUpdated', playerId: targetId, state: target.getState() });
 
     if (target.isDead) {
-      this.auditDeath(target, attackerId, attacker?.equipment, isHeadshot);
+      const deathWeapon = weapon ?? attacker?.equipment;
+      this.auditDeath(target, attackerId, deathWeapon, isHeadshot);
       this.handlePlayerDeath(targetId);
       if (attacker) {
         if (attacker.team === 'red') this.addTeamScore('red');
@@ -3051,7 +3348,7 @@ export class ServerGame {
         type: 'playerDied',
         playerId: targetId,
         killerId: attackerId,
-        weapon: attacker?.equipment,
+        weapon: deathWeapon,
         isHeadshot,
       });
       this.respawnTimers.set(targetId, this.respawnSeconds);
@@ -3316,9 +3613,10 @@ export class ServerGame {
       this.emplacementFireAt.clear();
       this.broadcastEmplacements();
     }
-    // Shells outlive emplacements: a tank round fired at the whistle would
+    // Shells and frags outlive emplacements: a round fired at the whistle would
     // otherwise land in the next round's fresh map. Nothing stays in flight.
     this.shells.clear();
+    this.grenades.length = 0;
     this.jeeps.clear();
     this.broadcastJeeps();
     this.workshopStock = { red: WORKSHOP_START_STOCK, blue: WORKSHOP_START_STOCK };
@@ -3367,6 +3665,7 @@ export class ServerGame {
       const spawnPos = this.getSpawnPosition(player.team);
       player.respawn(spawnPos);
       this.grantSpawnProtection(player.id);
+      this.sendGrenadeState(player);
       this.inventories.set(player.id, ServerGame.respawnBlocks());
       if (player instanceof ServerBot) player.refillBlocks();
       this.broadcast({ type: 'playerRespawned', playerId: player.id, position: spawnPos });
@@ -4144,6 +4443,7 @@ export class ServerGame {
       // for its next gun before it asks for a mining trip.
       ctx.teamStock = () => this.workshopStock[player.team];
       player.botUpdate(this.tickDt, ctx);
+      this.maybeBotThrowGrenade(player, ctx);
       // Direct movements (strafe, break-contact) bypass the probe list; keep a
       // walking bot from ending a tick inside a vehicle's body.
       if (!this.jeepOf(player.id)) this.pushBotOutOfVehicles(player);
@@ -4660,6 +4960,7 @@ export class ServerGame {
           this.killBodyIntoSpectator(player);
         }
         this.sendToPlayer(playerId, { type: 'joined', state: player.getState() });
+        this.sendGrenadeState(player);
         // Announce the body before any state for it. The other order sent an
         // update for a body nobody had been told about, so a strict client had
         // to drop it and could not draw the player until the next message.
@@ -4782,6 +5083,10 @@ export class ServerGame {
       case 'shoot':
         if (!isVec3(message.origin) || !isVec3(message.direction)) break;
         this.handleShoot(playerId, message.origin, message.direction, message.targetId, message.isHeadshot, message.latencyMs);
+        break;
+
+      case 'throwGrenade':
+        this.handleThrowGrenade(playerId);
         break;
 
       case 'useTool':
@@ -4951,6 +5256,7 @@ export class ServerGame {
           const spawnPos = this.getSpawnPosition(player.team);
           player.respawn(spawnPos);
           this.grantSpawnProtection(playerId);
+          this.sendGrenadeState(player);
           // Clear any pending respawn timer so the scheduled respawn doesn't
           // fire redundantly on top of this one.
           this.respawnTimers.delete(playerId);
@@ -5838,6 +6144,7 @@ export class ServerGame {
     this.updateEmplacements();
     this.updateDismantles();
     this.updateShells(dt);
+    this.updateGrenades(dt);
     // A manned nest turns with its gunner; 10Hz is enough to read as smooth and
     // keeps aim updates off the per-message broadcast path.
     if (this.emplacements.size > 0) {
@@ -5880,6 +6187,7 @@ export class ServerGame {
             const spawnPos = this.getSpawnPosition(player.team);
             player.respawn(spawnPos);
             this.grantSpawnProtection(playerId);
+            this.sendGrenadeState(player);
             // Restore build inventory on respawn: the host's respawn budget
             // (SERVER_RESPAWN_BLOCKS), else the join-time value.
             this.inventories.set(playerId, ServerGame.respawnBlocks());

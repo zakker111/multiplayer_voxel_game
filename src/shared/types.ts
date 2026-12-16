@@ -41,6 +41,8 @@ export interface PlayerState {
   spawnProtected?: boolean; // spawn invulnerability is still active (HUD shield)
   /** Shell packs carried for a cannon or mortar; loaded beside the gun. */
   shellPacks?: number;
+  /** Frag grenades left this life; the online server owns the stack. */
+  grenades?: number;
   isBot?: boolean; // Server-authoritative: true for AI combatants (scoreboard)
   name?: string;   // Display name shown on the Tab scoreboard / nametags
 }
@@ -104,6 +106,9 @@ export type ClientMessage =
   | { type: 'join'; team: 'red' | 'blue'; position?: Position; name?: string; password?: string; mapSize?: number }
   | { type: 'playerInput'; input: PlayerInput }
   | { type: 'shoot'; origin: Position; direction: Position; targetId?: string; isHeadshot?: boolean; /** The shooter's measured round trip, so the server can rewind the target to where it was drawn. */ latencyMs?: number }
+  // Throw one frag from the camera. The server owns the stack, cooldown, arc,
+  // blast and crater; the client only asks and renders the events it sends.
+  | { type: 'throwGrenade' }
   | { type: 'useTool'; tool: 'pickaxe' | 'spade'; target: Position }
   | { type: 'build'; position: Position }
   | { type: 'depositWorkshop'; team: 'red' | 'blue' }
@@ -273,6 +278,14 @@ export type ServerMessage =
   | { type: 'emplacementMounted'; emplacementId: string; kind?: EmplacementKind; position: Position; yaw: number }
   | { type: 'shellFired'; id: string; kind: EmplacementKind; position: Position; velocity: Position }
   | { type: 'shellImpact'; id: string; kind: EmplacementKind; position: Position; radius: number }
+  /** A server-owned frag left a hand. Every client draws its flight and bounce. */
+  | { type: 'grenadeFired'; id: string; team: 'red' | 'blue'; ownerId: string; position: Position; velocity: Position }
+  /** A frag struck the ground or a wall hard enough to clank. */
+  | { type: 'grenadeBounced'; id: string; position: Position; speed: number }
+  /** A frag burst: the server already resolved damage and the voxel crater. */
+  | { type: 'grenadeExploded'; id: string; position: Position; radius: number }
+  /** The thrower's own frag stack and cooldown, for the HUD. */
+  | { type: 'grenadeState'; grenades: number; cooldown: number }
   | { type: 'emplacementExited'; position: Position }
   | { type: 'blueprintsUpdated'; blueprints: BlueprintSlots; teamBlueprints?: BlueprintCounts }
   | { type: 'jeepExited'; position: Position }
@@ -778,9 +791,8 @@ export const CANNON_BLAST_DAMAGE = 105;
 export const MORTAR_BLAST_RADIUS = 6.5;
 export const MORTAR_BLAST_DAMAGE = 90;
 
-/** Dev Mode's frag grenade, a hand-thrown alternative to the emplaced guns.
- *  It is client-only: the server never hands these out, so every number here is
- *  read by the offline game and its tests, never by serverGame. */
+/** The frag grenade, a hand-thrown alternative to the emplaced guns. Dev Mode
+ *  and the online server share these numbers and the same flight/blast code. */
 export const GRENADE_PER_LIFE = 3;
 /** Seconds of cook-off after the first ground contact. The fuse is a landing
  *  clock, not a throw clock: a frag bursts where it comes down, so a 14 m
@@ -827,8 +839,9 @@ export const GRENADE_BOT_CLUSTER_RADIUS = 4;
 export const GRENADE_BOT_MIN_THROW_CLEARANCE = 3;
 /** Live rounds across the whole match, a frame-time ceiling on a 30-bot brawl. */
 export const MAX_LIVE_GRENADES = 32;
-/** The frag stack a life starts with. Only Dev Mode's human and bots get any:
- *  the server, Bot Match, Beta and Free Sandbox all field zero. */
+/** The frag stack a life starts with. Dev Mode's humans and bots and every
+ *  online server combatant get this stack; Bot Match, Beta and Free Sandbox
+ *  field zero. */
 export function grenadesForMode(devMode: boolean): number {
   return devMode ? GRENADE_PER_LIFE : 0;
 }

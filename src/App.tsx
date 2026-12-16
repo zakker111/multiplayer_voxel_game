@@ -111,7 +111,7 @@ const KEY_BINDINGS: { group: string; rows: Array<[string, string]> }[] = [
       ['R', 'Reload / load shell pack'],
       ['1 – 4', 'Rifle, SMG, spade, pickaxe'],
       ['Wheel', 'Cycle equipment'],
-      ['G', 'Throw grenade (Dev Mode); contextual at the workshop or a crate'],
+      ['G', 'Throw grenade (Dev Mode / online); contextual at the workshop or a crate'],
       ['X (hold)', 'Dismantle build / scuttle jeep'],
     ],
   },
@@ -231,8 +231,9 @@ function HelpPanel({ onClose }: { onClose: () => void }) {
             <p className={`mt-1 ${body}`}>
               Ammunition is bought at the bench with team stock: a rifle magazine for 3 blocks, an SMG magazine for 2
               and a shell pack ({SHELL_PACK_COST} blocks) for five cannon shells or three mortar bombs. A Bot Match
-              keeps unlimited ammo. Dev Mode also gives you three frag grenades a life — <b className="text-gray-100">G</b>{' '}
-              throws one anywhere except at the workshop or a crate, where G keeps its build/draw action.
+              keeps unlimited ammo. Dev Mode and online play give you three frag grenades a life —{' '}
+              <b className="text-gray-100">G</b> throws one anywhere except at the workshop or a crate, where G keeps
+              its build/draw action.
             </p>
           </section>
 
@@ -278,8 +279,8 @@ function HelpPanel({ onClose }: { onClose: () => void }) {
               </li>
               <li>
                 <b className="text-gray-100">Dev Mode</b> — the offline 15v15 bot battle, the page-side twin of the
-                dev server on :3355. It is the only mode with the tank and frags, and where you can hand the round
-                over with <b className="text-gray-100">N</b> or run the clock at 60× with{' '}
+                dev server on :3355. It is the only offline mode with the tank and frags, and where you can hand the
+                round over with <b className="text-gray-100">N</b> or run the clock at 60× with{' '}
                 <b className="text-gray-100">K</b>.
               </li>
             </ul>
@@ -401,6 +402,7 @@ const MODE_LOADING: Record<StartMode, { name: string; blurb: string; tips: strin
       'The HUD shows LIVE once the server match is connected.',
       'Press F to man a crew-served gun; right-click zooms a cannon or mortar.',
       'Deposit harvested blocks at your workshop to fund vehicles.',
+      'Press G in the field to throw a frag (3 per life); at the workshop or a crate G keeps its build/draw action.',
     ],
   },
   multiplayer: {
@@ -2360,7 +2362,7 @@ function App() {
                       {gameState.isAiming ? 'Iron Sights — right-click to lower' : 'Right-click: iron sights'}
                     </div>
                   )}
-                  {gameMode === 'dev' && (
+                  {(gameMode === 'dev' || sessionOnline) && (
                     <div className="mt-2 border-t border-gray-700 pt-2">
                       <div className="flex items-baseline justify-between gap-2 text-sm">
                         <span className="text-gray-300">🧨 Grenades</span>
