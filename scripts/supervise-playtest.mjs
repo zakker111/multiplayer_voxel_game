@@ -42,6 +42,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { rosterReady } from './wait-for-active-bots.mjs';
+import { pidAlive } from './process-check.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -205,15 +206,6 @@ function loadConfig() {
     publish: process.env.PLAYTEST1_PUBLISH !== '0',
     noTunnel: process.env.PLAYTEST1_NO_TUNNEL === '1',
   };
-}
-
-function pidAlive(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return error?.code === 'EPERM';
-  }
 }
 
 function releaseLock(pidFile) {

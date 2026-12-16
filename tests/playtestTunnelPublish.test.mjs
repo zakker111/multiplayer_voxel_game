@@ -43,6 +43,13 @@ function freePort() {
   });
 }
 
+function copySupervisorScripts(root) {
+  mkdirSync(path.join(root, 'scripts'), { recursive: true });
+  for (const name of ['supervise-playtest.mjs', 'wait-for-active-bots.mjs', 'process-check.mjs']) {
+    copyFileSync(path.join(REPO, 'scripts', name), path.join(root, 'scripts', name));
+  }
+}
+
 function waitForExit(child, ms) {
   if (child.exitCode !== null) return Promise.resolve(true);
   return new Promise((resolve) => {
@@ -87,19 +94,11 @@ test('the supervisor publishes a fake tunnel URL to a temporary git remote', asy
   let output = '';
 
   try {
-    mkdirSync(path.join(root, 'scripts'), { recursive: true });
     mkdirSync(path.join(root, 'dist'), { recursive: true });
+    copySupervisorScripts(root);
     mkdirSync(path.join(root, 'public'), { recursive: true });
     mkdirSync(path.join(root, 'logs'), { recursive: true });
 
-    copyFileSync(
-      path.join(REPO, 'scripts', 'supervise-playtest.mjs'),
-      path.join(root, 'scripts', 'supervise-playtest.mjs'),
-    );
-    copyFileSync(
-      path.join(REPO, 'scripts', 'wait-for-active-bots.mjs'),
-      path.join(root, 'scripts', 'wait-for-active-bots.mjs'),
-    );
 
     const port = await freePort();
 
@@ -235,18 +234,10 @@ test('the supervisor restarts cloudflared when it never prints a tunnel URL', as
   let output = '';
 
   try {
-    mkdirSync(path.join(root, 'scripts'), { recursive: true });
     mkdirSync(path.join(root, 'dist'), { recursive: true });
+    copySupervisorScripts(root);
     mkdirSync(path.join(root, 'logs'), { recursive: true });
 
-    copyFileSync(
-      path.join(REPO, 'scripts', 'supervise-playtest.mjs'),
-      path.join(root, 'scripts', 'supervise-playtest.mjs'),
-    );
-    copyFileSync(
-      path.join(REPO, 'scripts', 'wait-for-active-bots.mjs'),
-      path.join(root, 'scripts', 'wait-for-active-bots.mjs'),
-    );
 
     const port = await freePort();
     writeFileSync(path.join(root, 'dist', 'server.cjs'), `

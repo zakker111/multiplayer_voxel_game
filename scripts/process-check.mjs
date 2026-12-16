@@ -1,4 +1,4 @@
-/** Process checks shared by the playtest restart and autostart scripts. */
+/** Process checks shared by the playtest supervisor, restart and autostart scripts. */
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 
