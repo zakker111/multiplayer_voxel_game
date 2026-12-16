@@ -137,7 +137,12 @@ export function runConsoleCommand(line: string, ctx: ConsoleContext): ConsoleRes
       const kind: 'ip' | 'name' = isIpLiteral(target) ? 'ip' : 'name';
       const value = kind === 'ip' ? target : (match?.name ?? target);
       const reason = args.slice(1).join(' ') || 'banned from the server console';
-      const total = ctx.ban(kind, value, reason);
+      let total = ctx.ban(kind, value, reason);
+      // A connected name target also gets an IP ban. The comment above promised
+      // this, but only the name was stored, so a rename rejoined freely.
+      if (match && kind === 'name' && isIpLiteral(match.ip)) {
+        total = ctx.ban('ip', match.ip, reason);
+      }
       const extra = match && kind === 'name' ? ` (dropped live session of ${match.ip})` : '';
       return { ok: true, message: `banned ${kind} "${value}": ${reason}${extra}. ${total} active ban(s)` };
     }

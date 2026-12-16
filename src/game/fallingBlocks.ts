@@ -82,6 +82,7 @@ export class FallingBlocks {
     this.mesh.frustumCulled = false;
     this.mesh.castShadow = false;
     this.mesh.receiveShadow = false;
+    this.mesh.visible = false;
     this.color.setHex(0xffffff);
     for (let i = 0; i < MAX_FALLING_BLOCKS; i++) {
       this.mesh.setMatrixAt(i, this.hidden);
@@ -105,6 +106,7 @@ export class FallingBlocks {
     this.next = (this.next + 1) % this.items.length;
     if (!item.active) this.activeCount++;
     item.active = true;
+    this.mesh.visible = true;
     item.type = type;
     item.x = x + 0.5;
     item.y = y + 0.5;
@@ -138,6 +140,7 @@ export class FallingBlocks {
       this.mesh.setMatrixAt(i, this.hidden);
     }
     this.activeCount = 0;
+    this.mesh.visible = false;
     this.mesh.instanceMatrix.needsUpdate = true;
   }
 
@@ -200,6 +203,7 @@ export class FallingBlocks {
       this.writeMatrix(i, item);
     }
 
+    if (this.activeCount === 0) this.mesh.visible = false;
     if (this.dirty) {
       this.mesh.instanceMatrix.needsUpdate = true;
       this.dirty = false;

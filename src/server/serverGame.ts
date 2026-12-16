@@ -1,4 +1,4 @@
-import { timingSafeEqual } from 'node:crypto';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { WebSocket } from 'ws';
 import { ServerPlayer } from './serverPlayer';
 import { ServerWorld } from './serverWorld';
@@ -139,7 +139,7 @@ import {
   type Footprint, type EmplacementSpec, type EmplacementSnapshot, type BlueprintSlots, type BlueprintCounts, type SpotContact,
   type VehicleKind, type VehicleDamageSource,
 } from '../shared/types';
-import { rayVehicleDistance, surfaceGround, vehicleBlocksStep, vehicleClear, vehicleExitSpot, vehicleGround, vehicleRectsOverlap } from '../shared/vehiclePhysics';
+import { rayVehicleDistance, surfaceGround, vehicleBlocksStep, vehicleClear, vehicleExitSpot, vehicleGround, vehicleRectsOverlap, type ClearanceBodies } from '../shared/vehiclePhysics';
 import { shellThreat } from '../shared/incoming';
 import { CANNON_SHELL_SPEED, MORTAR_SHELL_SPEED, SHELL_IMPACT_SAMPLE, ballisticVelocity, blastBuildHits, blastDistance, blastFalloff, blastVoxelHits, droppedShotImpact, mortarImpactPoint, shellHitsObstacle, shellStopsAt, type ShellObstacle } from '../shared/ballistics';
 import { autoShellPack, gunWantsShellPack } from '../shared/gunSupply';
@@ -243,6 +243,8 @@ const EMPLACEMENT_PREVIEW_INTERVAL = 90;
  *  than this is cover and must stop the round; only float rounding at the
  *  endpoint is forgiven. */
 const LOS_TOLERANCE = 0.1;
+/** A client that stops reading is dropped instead of queueing state forever. */
+const MAX_OUTBOUND_BUFFER_BYTES = 512 * 1024;
 
 /** One shell in flight. Stepped on the server tick, drawn on the client from the
  *  same spawn point, velocity and gravity. */
@@ -1342,12 +1344,17 @@ export class ServerGame {
   private updateShells(dt: number): void {
     if (this.shells.size === 0) return;
     const step = Math.min(dt, 0.05);
+    // Bodies and hardware do not move inside a tick, so build one obstacle list
+    // for all shells. Rebuild only after an explosion changes the world.
+    let obstacles = this.shellObstacles();
+    let obstaclesDirty = false;
     for (const shell of [...this.shells.values()]) {
+      if (obstaclesDirty) {
+        obstacles = this.shellObstacles();
+        obstaclesDirty = false;
+      }
       // Warn the bots standing where this one is about to land before it does.
       this.warnBotsIncoming(shell);
-      // Bodies and hardware do not move inside a tick; one list serves both
-      // substeps and matches the geometry the client draws its ring with.
-      const obstacles = this.shellObstacles();
       // Two integration substeps, and `shellImpactAt` samples the whole travel
       // of each one, so a fast cannon round cannot tunnel through a wall.
       for (let i = 0; i < 2; i++) {
@@ -1361,6 +1368,7 @@ export class ServerGame {
         const impact = this.shellImpactAt(shell, shell.position, next, obstacles);
         if (impact) {
           this.explodeShell(shell, impact);
+          obstaclesDirty = true;
           break;
         }
         shell.position = next;
@@ -1612,7 +1620,12 @@ export class ServerGame {
   /** Ground, footprint and body collisions all come from the shared vehicle
    *  rules, so the offline client judges a jeep exactly the way this server
    *  does. The wrappers only hand the helpers this game's world and bodies. */
-  private jeepClear(position: Position, yaw: number, spec: Footprint, ignoreId?: string, ignorePlayerId?: string, ignorePlayerIds: string[] = []): boolean {
+  private jeepClear(
+    position: Position, yaw: number, spec: Footprint,
+    ignoreId?: string, ignorePlayerId?: string, ignorePlayerIds: string[] = [],
+    prepared?: ClearanceBodies,
+  ): boolean {
+    if (prepared) return vehicleClear(this.world, position, yaw, spec, prepared);
     // Both seats sit inside the footprint, so both bodies must be ignored or
     // the jeep collides with its own passengers and refuses to move.
     const ignored = new Set<string>(ignorePlayerIds);
@@ -2595,7 +2608,7 @@ export class ServerGame {
   }
 
   addBot(team: 'red' | 'blue', name: string): string {
-    const botId = `bot_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    const botId = `bot_${Date.now().toString(36)}_${randomBytes(4).toString('hex')}`;
     const spawnPos = this.getSpawnPosition(team);
     const teamBots = [...this.players.values()].filter(
       (p): p is ServerBot => p instanceof ServerBot && p.team === team,
@@ -2641,6 +2654,14 @@ export class ServerGame {
     if (!this.players.has(botId)) return;
     this.botJeepTasks.delete(botId);
     this.botJeepCooldown.delete(botId);
+    this.botLogisticsTasks.delete(botId);
+    this.botRideTasks.delete(botId);
+    this.botTankTasks.delete(botId);
+    this.botTankGunners.delete(botId);
+    this.botTankCooldown.delete(botId);
+    this.dismantles.delete(botId);
+    this.emplacementPreviewAt.delete(botId);
+    this.buildRefusalAt.delete(botId);
     // Always closes an open carry; `countDeath` is false when the roster, not
     // a weapon, takes the bot out.
     this.handlePlayerDeath(botId, countDeath);
@@ -2650,13 +2671,19 @@ export class ServerGame {
     this.lastToolTime.delete(botId);
     this.inventories.delete(botId);
     this.depositableBlocks.delete(botId);
-    this.botLogisticsTasks.delete(botId);
-    this.depositableBlocks.delete(botId);
+    this.craftedBlueprints.delete(botId);
     this.spawnProtectedUntil.delete(botId);
+    this.carrierEscapeUntil.delete(botId);
     this.lastDamagedAt.delete(botId);
     this.lastHpBroadcast.delete(botId);
-    // Keep retired bots' stats until they rejoin — the scoreboard still shows
-    // their kills/captures for the match (they remain part of the battle).
+    this.joinedAt.delete(botId);
+    // A retired bot leaves the roster, so its per-bot state goes with it.
+    // Keeping these maps grew with every human join and shipped dead ids in
+    // the scoreboard snapshot.
+    this.playerStats.delete(botId);
+    this.positionHistory.delete(botId);
+    this.reportedLatency.delete(botId);
+    this.latencyByPlayer.delete(botId);
     this.broadcast({ type: 'playerLeft', playerId: botId });
   }
 
@@ -3473,7 +3500,9 @@ export class ServerGame {
       for (const ch of bot.id) laneHash = (laneHash * 31 + ch.charCodeAt(0)) >>> 0;
       this.botJeepTasks.set(bot.id, { phase: 'approach', jeepId: available?.id ?? null, startedAt: this.world.serverTime,
         lastProgressAt: this.world.serverTime, lastPosition: { ...bot.position }, recoveries: 0, recoveryUntil: 0, detour: null,
-        nextSteeringAt: 0, plannedSteering: 0, plannedThrottle: 1,
+        // Start the 0.25 s planning clock at a different phase per bot so two
+        // jeeps do not run all 400 steering trials in the same tick.
+        nextSteeringAt: this.world.serverTime + ((laneHash % 5) * 0.05), plannedSteering: 0, plannedThrottle: 1,
         lane: (laneHash % 101) / 50 - 1, staged: false });
     }
   }
@@ -3483,6 +3512,20 @@ export class ServerGame {
     let bestScore = -Infinity;
     let best = { steering: 0, throttle: 1 };
     const initialDistance = Math.hypot(target.x - jeep.position.x, target.z - jeep.position.z);
+    // 10 arcs x 40 steps = 400 clearance checks. The old code rebuilt the
+    // vehicle spec, a Set and a filtered player list on every step. Build the
+    // bodies once; neither the world nor the passengers move inside this plan.
+    const spec = vehicleSpec(jeep.kind);
+    const ignored = new Set<string>();
+    if (jeep.driverId) ignored.add(jeep.driverId);
+    if (jeep.passengerId) ignored.add(jeep.passengerId);
+    const bodies: ClearanceBodies = {
+      vehicles: [...this.jeeps.values()],
+      structures: [...this.emplacements.values()],
+      players: [...this.players.values()].filter((p) => !ignored.has(p.id)),
+      ignoreVehicleId: jeep.id,
+      ignorePlayerId: null,
+    };
     for (const steering of [0, -0.5, 0.5, -1, 1]) {
       for (const throttle of [1, 0.45]) {
         let { x, y, z } = jeep.position;
@@ -3494,8 +3537,8 @@ export class ServerGame {
           yaw += steering * Math.min(Math.abs(speed) / 4, 1) * (speed < 0 ? -1 : 1) * 1.4 * 0.05;
           const nx = x - Math.sin(yaw) * speed * 0.05;
           const nz = z - Math.cos(yaw) * speed * 0.05;
-          const ground = this.jeepGround({ x: nx, y, z: nz }, yaw, vehicleSpec(jeep.kind));
-          if (ground === null || !this.jeepClear({ x: nx, y: ground, z: nz }, yaw, vehicleSpec(jeep.kind), jeep.id, jeep.driverId ?? undefined, jeep.passengerId ? [jeep.passengerId] : [])) { blocked = true; break; }
+          const ground = this.jeepGround({ x: nx, y, z: nz }, yaw, spec);
+          if (ground === null || !this.jeepClear({ x: nx, y: ground, z: nz }, yaw, spec, jeep.id, undefined, [], bodies)) { blocked = true; break; }
           travelled += Math.hypot(nx - x, nz - z);
           x = nx; y = ground; z = nz;
         }
@@ -4109,7 +4152,10 @@ export class ServerGame {
 
   /** Issue the opaque token the HTTP transport must present with messages. */
   issueSessionToken(playerId: string): string {
-    const token = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}`;
+    // The token is the only credential for POST /api/game/message, so it must
+    // not come from Math.random(). 24 random bytes cannot be guessed from the
+    // public player/bot ids.
+    const token = `${Date.now().toString(36)}_${randomBytes(24).toString('base64url')}`;
     this.sessionTokens.set(token, playerId);
     return token;
   }
@@ -4121,7 +4167,7 @@ export class ServerGame {
   }
 
   addPlayer(ws: WebSocket | GameConnection, ip?: string): string {
-    const playerId = `player_${Date.now()}_${Math.random().toString(36).slice(2, 11)}`;
+    const playerId = `player_${Date.now()}_${randomBytes(8).toString('hex')}`;
     const spawnPos = this.getSpawnPosition('blue');
     
     const player = new ServerPlayer(playerId, spawnPos, 'blue');
@@ -4230,6 +4276,14 @@ export class ServerGame {
     this.dismountEmplacement(playerId, true);
     this.botJeepTasks.delete(playerId);
     this.botJeepCooldown.delete(playerId);
+    this.botRideTasks.delete(playerId);
+    this.botTankTasks.delete(playerId);
+    this.botTankGunners.delete(playerId);
+    this.botTankCooldown.delete(playerId);
+    this.botLogisticsTasks.delete(playerId);
+    this.dismantles.delete(playerId);
+    this.emplacementPreviewAt.delete(playerId);
+    this.buildRefusalAt.delete(playerId);
 
     const leavingTeam = player?.team;
     this.players.delete(playerId);
@@ -4477,6 +4531,14 @@ export class ServerGame {
   handleMessage(playerId: string, message: ClientMessage): void {
     const player = this.players.get(playerId);
     if (!player) return;
+    // A connection is only a lobby session until it sends `join`. Letting any
+    // other action through gave an unjoined body a gun and a place in the
+    // world before it had chosen a team or retired its bot.
+    if (!(player instanceof ServerBot) && !this.joinedPlayers.has(playerId)
+      && message.type !== 'join'
+      && message.type !== 'ping'
+      && message.type !== 'latencyProbeReply'
+      && message.type !== 'disconnect') return;
 
     switch (message.type) {
       case 'join':
@@ -4748,6 +4810,9 @@ export class ServerGame {
           log.info(`spectate refused for ${playerId} (admin-only server)`);
           break;
         }
+        // A dead body must wait for its respawn timer. Entering spectator mode
+        // and leaving again used to respawn it immediately, skipping the clock.
+        if (player.isDead && !player.isSpectating) break;
         // A spectator is frozen out of play, so a flag they were carrying would
         // be stranded on a non-moving player forever — drop it first.
                   if (!player.isSpectating) {
@@ -4875,10 +4940,15 @@ export class ServerGame {
         }
         break;
 
-      case 'ping':
-        // Echo the client's timestamp back for a latency readout (no state).
-        this.sendToPlayer(playerId, { type: 'pong', t: message.t });
+      case 'ping': {
+        // Echo only a short scalar timestamp. An arbitrary object would be
+        // serialised again on every frame or make JSON.stringify throw.
+        const rawT: unknown = message.t;
+        if (typeof rawT === 'number' && Number.isFinite(rawT)) {
+          this.sendToPlayer(playerId, { type: 'pong', t: rawT });
+        }
         break;
+      }
 
       case 'latencyProbeReply': {
         // The host's own probe came back: the elapsed time is this player's
@@ -4892,10 +4962,37 @@ export class ServerGame {
         break;
       }
 
-      case 'disconnect':
+      case 'disconnect': {
+        // Remove the body first, then release the transport. Leaving the
+        // socket or SSE stream open kept its server-side slot occupied until
+        // the client happened to close the connection.
+        const conn = this.connections.get(playerId);
         this.removePlayer(playerId);
+        try { conn?.close?.(1000, 'disconnect'); } catch { /* already gone */ }
         break;
+      }
     }
+  }
+
+  /** Test the server's aim ray against one target's body. Headshot is
+   *  decided here from the hit point, never from the client's flag. */
+  private playerRayHit(
+    origin: Position, aim: Position, feet: Position, maxDist: number,
+  ): { along: number; distance: number; isHeadshot: boolean } | null {
+    const dx = feet.x - origin.x;
+    const dy = feet.y + 1.0 - origin.y;
+    const dz = feet.z - origin.z;
+    const along = dx * aim.x + dy * aim.y + dz * aim.z;
+    if (!(along > 0) || along >= maxDist + LOS_TOLERANCE) return null;
+    const px = origin.x + aim.x * along - feet.x;
+    const py = origin.y + aim.y * along - feet.y;
+    const pz = origin.z + aim.z * along - feet.z;
+    if (Math.hypot(px, pz) >= 0.85 || py < -0.3 || py > 2.3) return null;
+    return {
+      along,
+      distance: Math.hypot(dx, dy, dz),
+      isHeadshot: py >= 1.45,
+    };
   }
 
   private handleShoot(playerId: string, origin: Position, direction: Position, clientTargetId?: string, clientIsHeadshot?: boolean, clientLatencyMs?: number): void {
@@ -4905,10 +5002,10 @@ export class ServerGame {
     // from either seat.
     if (this.jeepOf(playerId)?.jeep.kind === 'tank') return;
 
-    // The muzzle position and direction are client-supplied. Require the shot
-    // to start at the shooter's own eye position (tolerance covers one tick of
-    // movement plus lag) so a crafted frame cannot raycast from inside a wall or
-    // from the far side of the map.
+    // Direction is client-supplied, but the ray starts at the server's eye.
+    // A crafted origin a few metres ahead of the body used to raycast through
+    // cover. The client origin is still distance-checked for sanity, then
+    // ignored for every geometric test below.
     const eyeOffset = 1.6;
     const originDx = origin.x - player.position.x;
     const originDz = origin.z - player.position.z;
@@ -4916,9 +5013,8 @@ export class ServerGame {
     if (Math.hypot(originDx, originDz) > 4.0 || Math.abs(originDy) > 2.5) return;
     const dirLength = Math.hypot(direction.x, direction.y, direction.z);
     if (!(dirLength > 0.9 && dirLength < 1.1)) return;
-    // One unit aim vector for every geometric test below: the round, the cover
-    // ray and the fallback hit test must all travel the same line.
     const aim = { x: direction.x / dirLength, y: direction.y / dirLength, z: direction.z / dirLength };
+    const rayOrigin = { x: player.position.x, y: player.position.y + eyeOffset, z: player.position.z };
     // Lag compensation: a shooter aims at the picture they were sent, which is
     // half a round trip plus the client's smoothing behind the server, so the
     // hit test uses where each enemy stood back then. Damage still lands on the
@@ -4959,32 +5055,32 @@ export class ServerGame {
     this.broadcastExcept(playerId, {
       type: 'playerShot',
       playerId,
-      origin,
-      direction,
+      origin: rayOrigin,
+      direction: aim,
       weapon: player.equipment,
     });
 
     // Raycast to find terrain hit distance (extended battlefield bullet range)
-    const hit = this.world.raycast(origin, aim, 350);
+    const hit = this.world.raycast(rayOrigin, aim, 350);
     const maxDist = hit ? hit.distance : 350;
-    const vehicleHit = this.hitJeep(origin, aim, maxDist, player.team);
-    const structureHit = this.hitEmplacement(origin, aim, maxDist, player.team);
+    const vehicleHit = this.hitJeep(rayOrigin, aim, maxDist, player.team);
+    const structureHit = this.hitEmplacement(rayOrigin, aim, maxDist, player.team);
 
     // Suppression awareness: enemies within ~2m of the bullet's path were
     // nearly hit — bot victims react by seeking/digging cover ("pinned down").
     if (player.team !== undefined) {
       const rayLen = maxDist;
       for (const [tid, tgt] of this.players) {
-        if (tid === playerId || tgt.isDead || tgt.team === player.team) continue;
-        if (!(tgt instanceof ServerBot)) continue;
-        const tx = tgt.position.x - origin.x;
-        const ty = tgt.position.y + 1.0 - origin.y;
-        const tz = tgt.position.z - origin.z;
+        if (tid === playerId || tgt.isDead || tgt.isSpectating || tgt.team === player.team) continue;
+        if (!(tgt instanceof ServerBot) || !this.isRosterBody(tid, tgt)) continue;
+        const tx = tgt.position.x - rayOrigin.x;
+        const ty = tgt.position.y + 1.0 - rayOrigin.y;
+        const tz = tgt.position.z - rayOrigin.z;
         const dot = tx * aim.x + ty * aim.y + tz * aim.z;
         if (dot <= 0 || dot > rayLen) continue;
-        const px = origin.x + aim.x * dot - tgt.position.x;
-        const py = origin.y + aim.y * dot - (tgt.position.y + 1.0);
-        const pz = origin.z + aim.z * dot - tgt.position.z;
+        const px = rayOrigin.x + aim.x * dot - tgt.position.x;
+        const py = rayOrigin.y + aim.y * dot - (tgt.position.y + 1.0);
+        const pz = rayOrigin.z + aim.z * dot - tgt.position.z;
         if (Math.hypot(px, py, pz) < 2.0) {
           tgt.noteIncoming(this.world.serverTime);
         }
@@ -4993,66 +5089,46 @@ export class ServerGame {
 
     let confirmedTarget: { id: string; player: ServerPlayer; isHeadshot: boolean; distance: number } | null = null;
 
-    // 1. First priority: validate client-reported hit candidate if enemy was hit on shooter's screen
-    if (clientTargetId && this.players.has(clientTargetId)) {
-      const target = this.players.get(clientTargetId)!;
-      if (!target.isDead && target.team !== player.team) {
-          const seen = this.rewoundPosition(target.id, rewind) ?? target.position;
-          const dx = seen.x - origin.x;
-          const dy = seen.y + 1.0 - origin.y;
-          const dz = seen.z - origin.z;
-          const dist = Math.hypot(dx, dy, dz);
-          // Distance of the target along the bullet's own ray. The cover test
-          // uses that ray, not a separate ray to the torso: a wall block in
-          // the round's path used to be ignored whenever its torso line was
-          // clear, so shots passed straight through eye-level cover.
-          const along = dx * aim.x + dy * aim.y + dz * aim.z;
-          if (dist > 1e-6 && dist <= 350 && along > 0 && maxDist >= along - LOS_TOLERANCE) {
-            confirmedTarget = {
-              id: clientTargetId,
-              player: target,
-              isHeadshot: !!clientIsHeadshot,
-              distance: dist,
-            };
-          }
+    // 1. First priority: validate a client-reported target against the same
+    // body ray as every other hit. The old check only asked whether the enemy
+    // was somewhere in front along the ray, so a shot aimed 45 degrees away
+    // still hit, and the client's headshot flag was trusted outright.
+    if (clientTargetId && clientTargetId !== playerId) {
+      const target = this.players.get(clientTargetId);
+      if (target && this.isRosterBody(target.id, target)
+        && !target.isDead && !target.isSpectating && target.team !== player.team) {
+        const seen = this.rewoundPosition(target.id, rewind) ?? target.position;
+        const candidateHit = this.playerRayHit(rayOrigin, aim, seen, maxDist);
+        if (candidateHit) {
+          confirmedTarget = {
+            id: clientTargetId,
+            player: target,
+            isHeadshot: candidateHit.isHeadshot,
+            distance: candidateHit.distance,
+          };
+        }
       }
     }
 
-    // 2. Second priority / fallback: 3D raycast against all enemy players
+    // 2. Second priority / fallback: the same ray test against every enemy.
     if (!confirmedTarget) {
-      let closestDist = maxDist;
+      let closestAlong = maxDist + LOS_TOLERANCE;
 
       for (const [targetId, target] of this.players) {
-        if (targetId === playerId || target.isDead) continue;
+        if (targetId === playerId || target.isDead || target.isSpectating) continue;
+        if (!this.isRosterBody(targetId, target)) continue;
         if (target.team === player.team) continue; // No friendly fire
 
         const seen = this.rewoundPosition(targetId, rewind) ?? target.position;
-        const toTarget = {
-          x: seen.x - origin.x,
-          y: seen.y - origin.y,
-          z: seen.z - origin.z,
-        };
-
-        const dot = toTarget.x * aim.x + toTarget.y * aim.y + toTarget.z * aim.z;
-        if (dot > 0 && dot < closestDist) {
-          const pointOnRay = {
-            x: origin.x + aim.x * dot,
-            y: origin.y + aim.y * dot,
-            z: origin.z + aim.z * dot,
+        const rayHit = this.playerRayHit(rayOrigin, aim, seen, maxDist);
+        if (rayHit && rayHit.along < closestAlong) {
+          confirmedTarget = {
+            id: targetId,
+            player: target,
+            isHeadshot: rayHit.isHeadshot,
+            distance: rayHit.distance,
           };
-          const horizDist = Math.hypot(pointOnRay.x - seen.x, pointOnRay.z - seen.z);
-          const vertDist = pointOnRay.y - seen.y;
-
-          if (horizDist < 0.85 && vertDist >= -0.3 && vertDist <= 2.3) {
-            const isHeadshot = vertDist >= 1.45;
-            confirmedTarget = {
-              id: targetId,
-              player: target,
-              isHeadshot,
-              distance: Math.hypot(toTarget.x, toTarget.y, toTarget.z),
-            };
-            closestDist = dot;
-          }
+          closestAlong = rayHit.along;
         }
       }
     }
@@ -6073,10 +6149,21 @@ export class ServerGame {
   }
 
   private isConnOpen(conn: WebSocket | GameConnection): boolean {
-    if ('isOpen' in conn && typeof conn.isOpen === 'function') {
-      return conn.isOpen();
+    const open = 'isOpen' in conn && typeof conn.isOpen === 'function'
+      ? conn.isOpen()
+      : (conn as WebSocket).readyState === WebSocket.OPEN;
+    if (!open) return false;
+    // A peer that stops reading must not make the server queue every 20 Hz
+    // state frame forever. Drop that connection when its buffer is full.
+    const buffered = (conn as { bufferedAmount?: unknown }).bufferedAmount;
+    if (typeof buffered === 'number' && buffered > MAX_OUTBOUND_BUFFER_BYTES) {
+      try {
+        const socket = conn as WebSocket;
+        if (typeof socket.terminate === 'function') socket.terminate();
+      } catch { /* already gone */ }
+      return false;
     }
-    return (conn as WebSocket).readyState === WebSocket.OPEN;
+    return true;
   }
 
   private sendToPlayer(playerId: string, message: ServerMessage): void {

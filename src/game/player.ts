@@ -312,7 +312,8 @@ export class Player {
   }
 
   private findGroundBelow(x: number, z: number): number {
-    return this.world.getGroundHeight(x, z);
+    // Land on the surface under this body, not on a roof above it.
+    return this.world.getGroundHeightBelow(x, this.position.y, z);
   }
 
   update(dt: number): void {

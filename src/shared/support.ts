@@ -14,6 +14,11 @@ export type CellTypeAt = (x: number, y: number, z: number) => number;
  *  and `collapseDisconnected` reads cells back out of it. */
 export const cellKeyString = (x: number, y: number, z: number): string => `${x},${y},${z}`;
 
+/** Numeric key for the internal walks. Coordinates sit in a small bounded
+ *  world, so one integer avoids allocating a string per visited cell. */
+const cellKeyNumber = (x: number, y: number, z: number): number =>
+  ((x + 512) * 4096 + (y + 512)) * 4096 + (z + 512);
+
 const NEIGHBOURS: ReadonlyArray<readonly [number, number, number]> = [
   [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1],
 ];
@@ -26,8 +31,14 @@ const NEIGHBOURS: ReadonlyArray<readonly [number, number, number]> = [
  *  stacked on it has to come down. This is the support and collapse rule both
  *  worlds run; the client mirrors it so its build preview never offers a cell
  *  the server refuses. */
-export function hasSupport(x: number, y: number, z: number, typeAt: CellTypeAt): boolean {
-  const visited = new Set<string>([cellKeyString(x, y, z)]);
+export function hasSupport(
+  x: number, y: number, z: number, typeAt: CellTypeAt,
+  memo?: Map<number, boolean>,
+): boolean {
+  const startKey = cellKeyNumber(x, y, z);
+  const cached = memo?.get(startKey);
+  if (cached !== undefined) return cached;
+  const visited = new Set<number>([startKey]);
   // Flat x, y, z, distance quadruples with a moving head: no per-cell object,
   // and no array shift (which made a long walk quadratic).
   const queue: number[] = [x, y, z, 0];
@@ -40,7 +51,10 @@ export function hasSupport(x: number, y: number, z: number, typeAt: CellTypeAt):
 
     if (cy <= GROUND_LEVEL) {
       const type = typeAt(cx, cy, cz);
-      if (type !== VOXEL_AIR && type !== VOXEL_BUILT) return true;
+      if (type !== VOXEL_AIR && type !== VOXEL_BUILT) {
+        memo?.set(startKey, true);
+        return true;
+      }
     }
 
     if (dist >= SUPPORT_REACH) continue;
@@ -49,7 +63,7 @@ export function hasSupport(x: number, y: number, z: number, typeAt: CellTypeAt):
       const nx = cx + dx;
       const ny = cy + dy;
       const nz = cz + dz;
-      const key = cellKeyString(nx, ny, nz);
+      const key = cellKeyNumber(nx, ny, nz);
       if (visited.has(key)) continue;
       if (typeAt(nx, ny, nz) === VOXEL_AIR) continue;
 
@@ -58,6 +72,7 @@ export function hasSupport(x: number, y: number, z: number, typeAt: CellTypeAt):
     }
   }
 
+  memo?.set(startKey, false);
   return false;
 }
 
@@ -79,6 +94,7 @@ export function collectUnsupported(
   isProtected: ((x: number, z: number) => boolean) | undefined,
   out: string[],
   checked: Set<string>,
+  supportMemo?: Map<number, boolean>,
 ): void {
   const queue: number[] = [x, y, z];
   checked.add(cellKeyString(x, y, z));
@@ -99,7 +115,7 @@ export function collectUnsupported(
       if (isProtected && isProtected(nx, nz)) continue;
 
       checked.add(key);
-      if (!hasSupport(nx, ny, nz, typeAt)) queue.push(nx, ny, nz);
+      if (!hasSupport(nx, ny, nz, typeAt, supportMemo)) queue.push(nx, ny, nz);
     }
   }
 }

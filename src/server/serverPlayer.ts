@@ -155,7 +155,7 @@ export class ServerPlayer {
     if (isEquipment(input.equipment) && input.equipment !== this.equipment) {
       this.changeEquipment(input.equipment);
     }
-    if (input.isAiming !== undefined) this.isAiming = input.isAiming;
+    if (input.isAiming !== undefined) this.isAiming = !!input.isAiming;
     if (input.position) {
       const half = WORLD_SIZE / 2;
       if (

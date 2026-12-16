@@ -16,7 +16,10 @@ const conn = () => ({ send: () => {}, isOpen: () => true, close: () => {} });
 function carrierHoldingEnemyFlag() {
   const game = new ServerGame();
   const id = game.addPlayer(conn(), '127.0.0.1');
+  game.handleMessage(id, { type: 'join', team: 'blue', name: 'Carrier' });
+  game.spawnProtectedUntil.delete(id);
   const player = game.players.get(id);
+  player.spawnProtected = false;
   player.team = 'blue';
   player.carryingFlag = true;
   game.redFlagCarrier = id;
@@ -76,6 +79,7 @@ test('requestRespawn while alive neither teleports nor heals a flag carrier', ()
 test('requestRespawn while dead spawns alive at full HP', () => {
   const game = new ServerGame();
   const id = game.addPlayer(conn(), '127.0.0.1');
+  game.handleMessage(id, { type: 'join', team: 'blue', name: 'Dead' });
   const player = game.players.get(id);
   player.team = 'blue';
   player.isDead = true;

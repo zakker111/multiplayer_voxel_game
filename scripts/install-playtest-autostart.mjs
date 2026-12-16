@@ -331,19 +331,51 @@ function processCommandLine(pid) {
   return result.status === 0 ? String(result.stdout || '') : '';
 }
 
+function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function pidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === 'EPERM';
+  }
+}
+
+/** Stop a manually started supervisor and wait for it to exit, so the new
+ *  service/task can take the lock file and port without racing it. */
 function stopSupervisorPid() {
   const pidFile = path.join(ROOT, 'logs', 'playtest1-supervisor.pid');
+  let pid = 0;
   try {
-    const pid = Number(readFileSync(pidFile, 'utf8').trim());
-    if (!Number.isInteger(pid) || pid <= 0) return;
-    if (!commandIsSupervisor(processCommandLine(pid))) return;
+    pid = Number(readFileSync(pidFile, 'utf8').trim());
+  } catch {
+    return;
+  }
+  if (!Number.isInteger(pid) || pid <= 0) return;
+  if (commandIsSupervisor(processCommandLine(pid))) {
     if (process.platform === 'win32') {
       runQuiet('taskkill', ['/PID', String(pid), '/T', '/F'], { timeout: 10000 });
     } else {
-      process.kill(pid, 'SIGTERM');
+      try { process.kill(pid, 'SIGTERM'); } catch { /* already gone */ }
+      // The supervisor may wait 10 s for its server and 5 s for its tunnel
+      // before exiting; killing sooner would orphan those children.
+      for (let i = 0; i < 200 && pidAlive(pid); i += 1) sleepSync(100);
+      // A supervisor stuck past that budget would keep the lock file; force it.
+      if (pidAlive(pid) && commandIsSupervisor(processCommandLine(pid))) {
+        try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ }
+        for (let i = 0; i < 30 && pidAlive(pid); i += 1) sleepSync(100);
+      }
     }
+  }
+  // Remove the lock only when it still names the supervisor we stopped and
+  // that process is gone; a fresh supervisor may already have replaced it.
+  try {
+    if (!pidAlive(pid) && Number(readFileSync(pidFile, 'utf8').trim()) === pid) unlinkSync(pidFile);
   } catch {
-    /* not running */
+    /* already gone */
   }
 }
 
@@ -443,6 +475,9 @@ function installLinux(cloudflared) {
   if (reload.status !== 0) throw new Error(`systemctl --user daemon-reload failed: ${(reload.stderr || reload.error?.message || '').trim()}`);
   const enable = runQuiet('systemctl', ['--user', 'enable', UNIT_NAME]);
   if (enable.status !== 0) throw new Error(`systemctl --user enable ${UNIT_NAME} failed: ${(enable.stderr || enable.error?.message || '').trim()}`);
+  // A supervisor started by hand holds the pid lock; stop it before the unit
+  // starts, or the unit instance exits at once as a duplicate.
+  stopSupervisorPid();
   const start = runQuiet('systemctl', ['--user', 'restart', UNIT_NAME]);
   if (start.status !== 0) throw new Error(`systemctl --user restart ${UNIT_NAME} failed: ${(start.stderr || start.error?.message || '').trim()}`);
   say(`installed ${unitPath}; it starts now and at boot`);

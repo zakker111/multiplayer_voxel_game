@@ -89,6 +89,8 @@ export class VoxelDebrisSystem {
     this.mesh.frustumCulled = false;
     this.mesh.castShadow = false;
     this.mesh.receiveShadow = false;
+    // Empty pool draws nothing until a block is thrown.
+    this.mesh.visible = false;
     this.color.setHex(0xffffff);
     for (let i = 0; i < MAX_DEBRIS; i++) {
       this.mesh.setMatrixAt(i, this.hidden);
@@ -120,6 +122,7 @@ export class VoxelDebrisSystem {
     const item = this.items[index];
     if (!item.active) this.activeCount++;
     item.active = true;
+    this.mesh.visible = true;
     item.x = x + 0.5;
     item.y = y + 0.5;
     item.z = z + 0.5;
@@ -201,6 +204,7 @@ export class VoxelDebrisSystem {
       this.mesh.setMatrixAt(i, this.hidden);
     }
     this.activeCount = 0;
+    this.mesh.visible = false;
     this.mesh.instanceMatrix.needsUpdate = true;
   }
 
@@ -267,6 +271,7 @@ export class VoxelDebrisSystem {
       this.writeMatrix(i, item);
     }
 
+    if (this.activeCount === 0) this.mesh.visible = false;
     if (this.dirty) {
       this.mesh.instanceMatrix.needsUpdate = true;
       this.dirty = false;

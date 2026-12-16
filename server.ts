@@ -109,7 +109,8 @@ async function startServer() {
 
   // Nothing a client needs, and it names the framework for free.
   app.disable('x-powered-by');
-  app.use(express.json());
+  // Client messages are tiny. Refuse oversized HTTP bodies before parsing.
+  app.use(express.json({ limit: '64kb' }));
 
   // Cross-origin session guard. /api/game/events hands out a session token on
   // open and /api/game/message or the socket then drives the match, so a page on
@@ -164,7 +165,10 @@ async function startServer() {
 
   // Create game instance & WebSocket server
   const game = new ServerGame();
-  const wss = new WebSocketServer({ noServer: true });
+  // A normal frame is far smaller than this. The old 100 MiB default let a
+  // single client force a huge parse before the message budget saw it.
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
+  const MAX_OUTBOUND_BUFFER_BYTES = 512 * 1024;
 
   // Health and status check endpoints
   app.get('/api/health', (_req, res) => {
@@ -237,8 +241,37 @@ async function startServer() {
   // X-Real-IP and X-Forwarded-For, and all three resolve the same way.
   const CLIENT_IP_HEADERS = ['cf-connecting-ip', 'x-real-ip', 'x-forwarded-for'];
   const LOOPBACK_IPS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
+  const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1', '::ffff:127.0.0.1']);
   const socketIpOf = (req: { socket: { remoteAddress?: string } }): string =>
     normalizeIp(req.socket.remoteAddress);
+  /** A request is local only when its Host names loopback too. A page on
+   *  evil.example that resolves to 127.0.0.1 (DNS rebinding) sends that name
+   *  in Host, so it cannot borrow the tokenless admin fallback. */
+  const hostIsLoopback = (req: { headers: http.IncomingHttpHeaders }): boolean => {
+    const raw = req.headers.host;
+    if (typeof raw !== 'string' || !raw.trim()) return false;
+    const host = raw.trim().toLowerCase();
+    let hostname = host;
+    if (host.startsWith('[')) {
+      const end = host.indexOf(']');
+      if (end < 0) return false;
+      hostname = host.slice(0, end + 1);
+    } else {
+      const colon = host.indexOf(':');
+      if (colon >= 0) hostname = host.slice(0, colon);
+    }
+    return LOOPBACK_HOSTS.has(hostname);
+  };
+  const originIsLoopback = (req: { headers: http.IncomingHttpHeaders }): boolean => {
+    const origin = req.headers.origin;
+    if (typeof origin !== 'string' || !origin.trim()) return true;
+    try {
+      const host = new URL(origin).hostname.toLowerCase();
+      return LOOPBACK_HOSTS.has(host) || host === '[::1]';
+    } catch {
+      return false;
+    }
+  };
   const relayed = (req: { headers: http.IncomingHttpHeaders }): boolean =>
     PROXY_HEADERS.some((name) => req.headers[name] !== undefined);
   /** The client address a front end stamped on the request, or null if no header
@@ -248,7 +281,13 @@ async function startServer() {
       const value = req.headers[name];
       const raw = Array.isArray(value) ? value[0] : value;
       if (typeof raw !== 'string' || !raw.trim()) continue;
-      return normalizeIp(raw.split(',')[0].trim());
+      // X-Forwarded-For is appended by each proxy; nginx's $proxy_add_forwarded_for
+      // keeps a client-supplied first entry. The rightmost hop is the one our
+      // trusted proxy saw, so a caller cannot rotate fake addresses in front.
+      const parts = raw.split(',').map((part) => part.trim()).filter(Boolean);
+      if (!parts.length) continue;
+      const picked = name === 'x-forwarded-for' ? parts[parts.length - 1] : parts[0];
+      return normalizeIp(picked);
     }
     return null;
   };
@@ -257,10 +296,8 @@ async function startServer() {
     socket: { remoteAddress?: string };
   }): string => {
     if (TRUST_PROXY) {
-      const forwarded = req.headers['x-forwarded-for'];
-      if (typeof forwarded === 'string' && forwarded.trim()) {
-        return normalizeIp(forwarded.split(',')[0].trim());
-      }
+      const forwarded = relayedClientIp(req);
+      if (forwarded) return forwarded;
     }
     const peer = socketIpOf(req);
     // A loopback peer that stamped a client address is our own tunnel: trust
@@ -288,7 +325,8 @@ async function startServer() {
     const socketIp = socketIpOf(req);
     const ip = clientIpOf(req);
     // One rule, shared with clientIpOf: a loopback socket that nothing relayed.
-    const isLocal = LOOPBACK_IPS.has(socketIp) && !relayed(req);
+    const isLocal = LOOPBACK_IPS.has(socketIp) && !relayed(req)
+      && hostIsLoopback(req) && originIsLoopback(req);
     const header = req.headers.authorization || '';
     const provided = header.startsWith('Bearer ') ? header.slice(7) : (req.query.token as string) || '';
     if (isLocal || tokenOk(provided, ADMIN_TOKEN)) {
@@ -387,6 +425,7 @@ async function startServer() {
   app.post('/api/admin/unban', adminAuth, (req, res) => {
     const { kind = 'ip', value } = req.body || {};
     if (!value) return res.status(400).json({ error: 'Missing "value" (ip or name)' });
+    if (kind !== 'ip' && kind !== 'name') return res.status(400).json({ error: 'kind must be "ip" or "name"' });
     const removed = kind === 'ip' ? game.unbanIp(String(value)) : game.bans.remove('name', String(value));
     res.json({ ok: true, removed });
   });
@@ -488,11 +527,25 @@ async function startServer() {
 
     const sseConn: GameConnection & { close?: (code?: number, reason?: string) => void } = {
       send: (data: string) => {
-        if (!res.writableEnded) {
-          res.write(`data: ${data}\n\n`);
+        if (res.writableEnded || res.destroyed) return;
+        // A stalled reader must not grow server memory at 20 Hz. Drop the
+        // stream; its close handler removes the player.
+        if (res.writableLength > MAX_OUTBOUND_BUFFER_BYTES) {
+          res.destroy();
+          return;
         }
+        res.write(`data: ${data}\n\n`);
       },
-      isOpen: () => !res.writableEnded,
+      isOpen: () => {
+        if (res.writableEnded || res.destroyed) return false;
+        // Broadcasts check isOpen() before send(), so the stalled-reader drop
+        // has to happen here; the close handler then removes the player.
+        if (res.writableLength > MAX_OUTBOUND_BUFFER_BYTES) {
+          res.destroy();
+          return false;
+        }
+        return true;
+      },
       close: () => { if (!res.writableEnded) res.end(); },
     };
 
@@ -669,14 +722,14 @@ async function startServer() {
   // Handle WebSocket upgrade for root path and /ws
   server.on('upgrade', (request, socket, head) => {
     const { url, headers } = request;
-    // Don't intercept Vite HMR websocket in dev mode
-    if (
+    // Vite HMR owns its own upgrade in development only. In production the
+    // bypass left the raw socket unanswered, outside the ban, origin and rate
+    // checks every other upgrade passes through.
+    const viteUpgrade = (
       url?.startsWith('/@vite') ||
       url?.includes('vite') ||
       headers['sec-websocket-protocol'] === 'vite-hmr'
-    ) {
-      return;
-    }
+    );
     // Refuse banned clients and over-cap sockets before the handshake completes:
     // a banned client never gets a socket or a player slot, and a flood cannot
     // open thousands of connections just to have them closed afterwards.
@@ -689,6 +742,11 @@ async function startServer() {
       }
       socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
     };
+    if (viteUpgrade) {
+      if (process.env.NODE_ENV !== 'production') return;
+      rejectUpgrade('404 Not Found', 'vite upgrade in production');
+      return;
+    }
     if (game.isIpBanned(upgradeIp)) {
       rejectUpgrade('403 Forbidden', 'banned');
       return;

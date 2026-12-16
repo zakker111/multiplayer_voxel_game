@@ -337,8 +337,13 @@ async function checkHealth({ quiet, dryRun, list, alertSeconds }) {
       try {
         git(['push', 'origin', 'main']);
       } catch {
-        git(['pull', '--rebase', '--autostash', 'origin', 'main']);
-        git(['push', 'origin', 'main']);
+        try {
+          git(['pull', '--rebase', '--autostash', 'origin', 'main']);
+          git(['push', 'origin', 'main']);
+        } catch (retryError) {
+          try { git(['rebase', '--abort']); } catch { /* no rebase in progress */ }
+          throw retryError;
+        }
       }
     }
   }
@@ -409,8 +414,13 @@ async function main() {
         git(['push', 'origin', 'main']);
       } catch {
         // Someone else pushed first: replay our one commit on top, then push again.
-        git(['pull', '--rebase', '--autostash', 'origin', 'main']);
-        git(['push', 'origin', 'main']);
+        try {
+          git(['pull', '--rebase', '--autostash', 'origin', 'main']);
+          git(['push', 'origin', 'main']);
+        } catch (retryError) {
+          try { git(['rebase', '--abort']); } catch { /* no rebase in progress */ }
+          throw retryError;
+        }
       }
       say('pushed');
     }

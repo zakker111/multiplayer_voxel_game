@@ -66,6 +66,9 @@ export class NameTagBatch {
     if (!ctx) throw new Error('name tag atlas needs a 2d context');
     this.ctx = ctx;
     this.texture = new THREE.CanvasTexture(this.canvas);
+    // Canvas pixels are sRGB; without this the atlas is decoded as linear and
+    // team labels render washed out.
+    this.texture.colorSpace = THREE.SRGBColorSpace;
     this.texture.minFilter = THREE.LinearFilter;
     this.texture.magFilter = THREE.LinearFilter;
     this.texture.generateMipmaps = false;

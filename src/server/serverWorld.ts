@@ -253,6 +253,11 @@ export class ServerWorld {
       this.setVoxel(x, y, z, VOXEL_AIR, 0);
       return true;
     }
+    // Late joiners receive modifiedVoxels, not the live voxelObjects map.
+    // Without this entry a chipped surface block arrived at full durability.
+    if (!this.isGeneratingTerrain) {
+      this.modifiedVoxels.set(index, { x, y, z, type: voxel.type, durability: voxel.durability });
+    }
 
     return false;
   }
@@ -336,6 +341,10 @@ export class ServerWorld {
 
     const toCollapse: string[] = [];
     const checked = new Set<string>();
+    // One exact-support memo per blast: the same neighbour is tested on entry
+    // and again while collecting its component, and a supported boundary cell
+    // can touch many unsupported cells.
+    const supportMemo = new Map<number, boolean>();
 
     // Check all 6 neighbors of the destroyed voxel
     const neighbors = [
@@ -355,8 +364,8 @@ export class ServerWorld {
 
       // A neighbour that still reaches the ground stays, and stops the walk
       // there: the unsupported part comes down, not the pillar holding it up.
-      if (!hasSupport(nx, ny, nz, this.typeAt)) {
-        collectUnsupported(nx, ny, nz, this.typeAt, isWorkshopProtectedCell, toCollapse, checked);
+      if (!hasSupport(nx, ny, nz, this.typeAt, supportMemo)) {
+        collectUnsupported(nx, ny, nz, this.typeAt, isWorkshopProtectedCell, toCollapse, checked, supportMemo);
       }
     }
 

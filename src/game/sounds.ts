@@ -56,6 +56,9 @@ function loadAudioSettings(): AudioSettings {
 export class SoundManager {
   private audioContext: AudioContext | null = null;
   private masterGain: GainNode | null = null;
+  /** Reused 1-second white-noise buffer; each effect plays a short slice. */
+  private noiseBuffer: AudioBuffer | null = null;
+  private noiseBufferContext: AudioContext | null = null;
   private enabled: boolean = true;
   private muted: boolean = false;
   private volume: number = 1;
@@ -101,6 +104,8 @@ export class SoundManager {
     const context = this.audioContext;
     this.masterGain = null;
     this.audioContext = null;
+    this.noiseBuffer = null;
+    this.noiseBufferContext = null;
     this.listeners.clear();
     try {
       gain?.disconnect();
@@ -227,16 +232,26 @@ export class SoundManager {
     oscillator.stop(this.audioContext.currentTime + duration);
   }
 
+  /** One noise buffer per audio context: generating a fresh buffer for every
+   *  shot and hiss filled the audio thread with short-lived allocations. */
+  private getNoiseBuffer(): AudioBuffer | null {
+    const context = this.audioContext;
+    if (!context) return null;
+    if (!this.noiseBuffer || this.noiseBufferContext !== context) {
+      const size = Math.max(1, Math.ceil(context.sampleRate));
+      const buffer = context.createBuffer(1, size, context.sampleRate);
+      const data = buffer.getChannelData(0);
+      for (let i = 0; i < size; i++) data[i] = Math.random() * 2 - 1;
+      this.noiseBuffer = buffer;
+      this.noiseBufferContext = context;
+    }
+    return this.noiseBuffer;
+  }
+
   private playNoise(duration: number, volume: number = 0.3, pan: number = 0) {
     if (!this.enabled || !this.audioContext) return;
-
-    const bufferSize = this.audioContext.sampleRate * duration;
-    const buffer = this.audioContext.createBuffer(1, bufferSize, this.audioContext.sampleRate);
-    const data = buffer.getChannelData(0);
-
-    for (let i = 0; i < bufferSize; i++) {
-      data[i] = Math.random() * 2 - 1;
-    }
+    const buffer = this.getNoiseBuffer();
+    if (!buffer) return;
 
     const source = this.audioContext.createBufferSource();
     const gainNode = this.audioContext.createGain();
@@ -248,21 +263,15 @@ export class SoundManager {
     gainNode.gain.setValueAtTime(volume, this.audioContext.currentTime);
     gainNode.gain.exponentialRampToValueAtTime(0.01, this.audioContext.currentTime + duration);
 
-    source.start();
+    source.start(this.audioContext.currentTime, 0, duration);
   }
 
   /** A dry, low hiss: noise through a lowpass, so an abandoned jeep's fuse reads
    *  as escaping pressure rather than a high-frequency spray. */
   private playHiss(duration: number, volume: number, pan: number) {
     if (!this.enabled || !this.audioContext) return;
-
-    const bufferSize = Math.max(1, Math.floor(this.audioContext.sampleRate * duration));
-    const buffer = this.audioContext.createBuffer(1, bufferSize, this.audioContext.sampleRate);
-    const data = buffer.getChannelData(0);
-
-    for (let i = 0; i < bufferSize; i++) {
-      data[i] = Math.random() * 2 - 1;
-    }
+    const buffer = this.getNoiseBuffer();
+    if (!buffer) return;
 
     const source = this.audioContext.createBufferSource();
     const filter = this.audioContext.createBiquadFilter();
@@ -280,7 +289,7 @@ export class SoundManager {
     gainNode.gain.setValueAtTime(volume, this.audioContext.currentTime);
     gainNode.gain.exponentialRampToValueAtTime(0.01, this.audioContext.currentTime + duration);
 
-    source.start();
+    source.start(this.audioContext.currentTime, 0, duration);
   }
 
   rifleShot() {
@@ -510,15 +519,9 @@ export class SoundManager {
   // Spatial noise with panning
   private playSpatialNoise(duration: number, volume: number, pan: number) {
     if (!this.audioContext) return;
-    
-    const bufferSize = this.audioContext.sampleRate * duration;
-    const buffer = this.audioContext.createBuffer(1, bufferSize, this.audioContext.sampleRate);
-    const data = buffer.getChannelData(0);
-    
-    for (let i = 0; i < bufferSize; i++) {
-      data[i] = (Math.random() * 2 - 1) * 0.5;
-    }
-    
+    const buffer = this.getNoiseBuffer();
+    if (!buffer) return;
+
     const source = this.audioContext.createBufferSource();
     const gain = this.audioContext.createGain();
     const panner = this.audioContext.createStereoPanner();
@@ -530,10 +533,11 @@ export class SoundManager {
     
     panner.pan.value = Math.max(-1, Math.min(1, pan));
     
-    gain.gain.setValueAtTime(volume, this.audioContext.currentTime);
+    // The old buffer was generated at half amplitude; keep the same level.
+    gain.gain.setValueAtTime(volume * 0.5, this.audioContext.currentTime);
     gain.gain.exponentialRampToValueAtTime(0.01, this.audioContext.currentTime + duration);
     
-    source.start();
+    source.start(this.audioContext.currentTime, 0, duration);
   }
 
   // Bullet whizzing sound when bullet passes near player

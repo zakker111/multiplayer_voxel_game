@@ -238,6 +238,9 @@ async function main() {
   const subject = git('log', '-1', '--format=%s', remote);
   log(`${stamp()} deploying ${short} — ${subject}`);
 
+  // Set once this run starts replacing the runtime tree: a failure before
+  // that (fetch, build, tests, smoke) must not roll back or restart anything.
+  let swapped = false;
   try {
     git('reset', '--hard', '--quiet', remote);
     // Keep the node_modules symlink: the ignore rule ends in '/', so it does
@@ -286,6 +289,7 @@ async function main() {
     if (fs.existsSync(path.join(RUNTIME, 'dist'))) {
       spawnSync('cp', ['-a', path.join(RUNTIME, 'dist'), path.join(RUNTIME, 'dist.prev')], { stdio: 'ignore' });
     }
+    swapped = true;
     copyIntoRuntime();
 
     log('restarting service…');
@@ -307,7 +311,7 @@ async function main() {
   } catch (err) {
     console.error(`deploy: ${short} FAILED — ${String(err.message).split('\n')[0]}`);
     for (const line of String(err.message).split('\n').slice(1)) console.error(`  ${line}`);
-    if (fs.existsSync(path.join(RUNTIME, 'dist.prev'))) {
+    if (swapped && fs.existsSync(path.join(RUNTIME, 'dist.prev'))) {
       log('rolling back dist to the previous build…');
       spawnSync('rm', ['-rf', path.join(RUNTIME, 'dist')], { stdio: 'ignore' });
       spawnSync('cp', ['-a', path.join(RUNTIME, 'dist.prev'), path.join(RUNTIME, 'dist')], { stdio: 'ignore' });

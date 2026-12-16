@@ -215,6 +215,12 @@ function localRectsOverlap(
   return true;
 }
 
+/** Scratch vectors for the offline perception ray: botCanSee is synchronous
+ *  and never re-enters, so one set is enough for every candidate check. */
+const BOT_SEE_EYE = new THREE.Vector3();
+const BOT_SEE_TARGET = new THREE.Vector3();
+const BOT_SEE_DIR = new THREE.Vector3();
+
 /** What an offline bot shoots at: a body (player or bot) or an enemy build. */
 type BotTarget = {
   pos: THREE.Vector3;
@@ -977,7 +983,12 @@ export class Game {
   private emplacedSnapshots = new Map<string, EmplacementSnapshot>();
   private emplacementMeshes = new Map<string, THREE.Group>();
   /** World-space health-bar bar+background for each emplacement, hidden when full. */
-  private emplacementHealthBars = new Map<string, { bar: THREE.Mesh; bg: THREE.Mesh; material: THREE.MeshBasicMaterial }>();
+  private emplacementHealthBars = new Map<string, {
+    bar: THREE.Mesh;
+    bg: THREE.Mesh;
+    material: THREE.MeshBasicMaterial;
+    bgMaterial: THREE.MeshBasicMaterial;
+  }>();
   /** Brief white flash applied to a build right after it takes a hit. */
   private emplacementFlashes = new Map<string, { until: number; color: THREE.Color }>();
   private mountedEmplacementId: string | null = null;
@@ -1778,22 +1789,22 @@ export class Game {
 
   private renderWorkshops(workshops: Workshops): void {
     for (const group of this.workshopMeshes) {
+      // Parts draw through shared prop batches: only unparent the old group.
       this.scene.remove(group);
-      group.traverse(object => {
-        if (object instanceof THREE.Mesh) {
-          object.geometry.dispose();
-          const materials = Array.isArray(object.material) ? object.material : [object.material];
-          materials.forEach(material => material.dispose());
-        }
-      });
     }
     this.workshopMeshes = [];
     for (const team of ['blue', 'red'] as const) {
       const { position } = workshops[team];
       const group = new THREE.Group();
       group.position.set(position.x, position.y, position.z);
+      group.userData.botMeshRoot = true;
       const box = (width: number, height: number, depth: number, x: number, y: number, z: number, color: number) => {
-        const mesh = new THREE.Mesh(new THREE.BoxGeometry(width, height, depth), new THREE.MeshStandardMaterial({ color, roughness: 0.85 }));
+        const mesh = this.propPart(
+          `workshop-${width}x${height}x${depth}`,
+          () => new THREE.BoxGeometry(width, height, depth),
+          () => new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.85 }),
+          color,
+        );
         mesh.position.set(x, y, z);
         group.add(mesh);
       };
@@ -1810,6 +1821,7 @@ export class Game {
       // pressing B beside the visible bench say "stand at your blueprint bench".
       box(2.3, 1.1, 1.3, BENCH_OFFSET.x, 0.7, BENCH_OFFSET.z, 0xa27140);
       this.scene.add(group);
+      this.registerBotPartSource(group);
       this.workshopMeshes.push(group);
     }
   }
@@ -1820,14 +1832,10 @@ export class Game {
     for (const [id, jeep] of this.jeeps) {
       if (!ids.has(id)) {
         this.syncWreckSmoke(`jeep:${id}`, null);
+        // Geometry and material belong to the shared prop batches: drop the
+        // group from the scene and let the batches own their resources.
         this.scene.remove(jeep.mesh);
-        jeep.mesh.traverse(object => {
-          if (object instanceof THREE.Mesh) {
-            object.geometry.dispose();
-            const materials = Array.isArray(object.material) ? object.material : [object.material];
-            materials.forEach(material => material.dispose());
-          }
-        });
+        this.hullBurstGuards.delete(id);
         this.jeeps.delete(id);
       }
     }
@@ -5816,11 +5824,13 @@ export class Game {
     sphere.position.y = 4.0;
     group.add(sphere);
 
-    // Beacon point light for visibility across the battlefield
+    // The unlit beacon sphere is what reads at range. A real point light per
+    // flag added a shader light to every material on the map for little gain,
+    // so keep the object for the existing intensity updates but leave it out
+    // of the scene graph.
     const lightColor = team === 'blue' ? 0x4488ff : 0xff4444;
     const light = new THREE.PointLight(lightColor, 3, 22);
     light.position.y = 4.0;
-    group.add(light);
 
     // Label sprite
     const labelSprite = this.createNameTag(team, team === 'blue' ? 'BLUE FLAG' : 'RED FLAG').anchor;
@@ -6896,6 +6906,7 @@ export class Game {
         if (remote.state.team !== nextState.team) {
           // A new team paints a new label: the old cell goes back to the atlas
           // instead of being held by a tag nothing draws any more.
+          this.disposeRemoteFlag(remote);
           this.scene.remove(remote.mesh);
           this.nameTags.remove(remote.nameTag);
           const { group: mesh } = this.createBotMesh(nextState.team as Team);
@@ -7812,6 +7823,22 @@ export class Game {
     return name || `Soldier ${id.slice(-4)}`;
   }
 
+  /** Release the backpack flag built for one remote body. The flag has its
+   *  own geometry and materials (unlike the shared body batches). */
+  private disposeRemoteFlag(remote: { flagMesh?: THREE.Group }): void {
+    const flag = remote.flagMesh;
+    if (!flag) return;
+    flag.removeFromParent();
+    flag.traverse((object) => {
+      if (!(object instanceof THREE.Mesh)) return;
+      object.geometry.dispose();
+      const material = object.material;
+      if (Array.isArray(material)) material.forEach((entry) => entry.dispose());
+      else material.dispose();
+    });
+    remote.flagMesh = undefined;
+  }
+
   private removeRemotePlayer(id: string): void {
     const remote = this.remotePlayers.get(id);
     if (remote) {
@@ -7820,6 +7847,7 @@ export class Game {
       // its label cell must go back to the atlas now. The atlas cannot do this
       // on its own: an interest-culled body is out of the scene too, and comes
       // back to the same label when it streams again.
+      this.disposeRemoteFlag(remote);
       this.scene.remove(remote.mesh);
       this.nameTags.remove(remote.nameTag);
       this.remotePlayers.delete(id);
@@ -8580,13 +8608,7 @@ export class Game {
       this.scene.remove(mesh);
       this.detachHealthBar(id);
       this.emplacementFlashes.delete(id);
-      mesh.traverse((object) => {
-        const part = object as THREE.Mesh;
-        part.geometry?.dispose();
-        const material = part.material;
-        if (Array.isArray(material)) material.forEach((entry) => entry.dispose());
-        else material?.dispose();
-      });
+      // Parts draw through shared prop batches: only unparent the group.
       this.emplacementMeshes.delete(id);
       this.emplacedSnapshots.delete(id);
     }
@@ -8793,10 +8815,8 @@ export class Game {
   /** A small bar hovering just above the build: full = hidden, empty = fully red. */
   private attachHealthBar(id: string, team: 'red' | 'blue', height: number): void {
     const color = team === 'blue' ? 0x4a6fa8 : 0xa8544a;
-    const bg = new THREE.Mesh(
-      new THREE.PlaneGeometry(2.4, 0.2),
-      new THREE.MeshBasicMaterial({ color: 0x111111, transparent: true, opacity: 0.55, depthWrite: false }),
-    );
+    const bgMat = new THREE.MeshBasicMaterial({ color: 0x111111, transparent: true, opacity: 0.55, depthWrite: false });
+    const bg = new THREE.Mesh(new THREE.PlaneGeometry(2.4, 0.2), bgMat);
     bg.position.set(0, height + 0.6, 0);
     bg.rotation.x = -0.35;
     const barMat = new THREE.MeshBasicMaterial({ color, depthWrite: false });
@@ -8808,7 +8828,7 @@ export class Game {
     const mesh = this.emplacementMeshes.get(id);
     if (mesh) mesh.add(bg);
     if (mesh) mesh.add(bar);
-    this.emplacementHealthBars.set(id, { bar, bg, material: barMat });
+    this.emplacementHealthBars.set(id, { bar, bg, material: barMat, bgMaterial: bgMat });
   }
 
   private detachHealthBar(id: string): void {
@@ -8817,6 +8837,7 @@ export class Game {
     entry.bar.geometry.dispose();
     entry.bg.geometry.dispose();
     entry.material.dispose();
+    entry.bgMaterial.dispose();
     entry.bar.removeFromParent();
     entry.bg.removeFromParent();
     this.emplacementHealthBars.delete(id);
@@ -10145,7 +10166,14 @@ export class Game {
    *  twice: an attributed `jeepDamaged` arrives just before the snapshot whose
    *  lower HP the crew also reacts to. */
   private burstHullSparks(vehicleId: string, position: Position): void {
-    this.hullBurstGuards.set(vehicleId, Date.now());
+    const now = Date.now();
+    if (this.hullBurstGuards.size > 64) {
+      const cutoff = now - 10_000;
+      for (const [id, at] of this.hullBurstGuards) {
+        if (at < cutoff) this.hullBurstGuards.delete(id);
+      }
+    }
+    this.hullBurstGuards.set(vehicleId, now);
     this.createImpactSparks(new THREE.Vector3(position.x, position.y + 1.2, position.z));
   }
 
@@ -11154,10 +11182,10 @@ export class Game {
           Math.sin(this.spectatorAngle)
         ).normalize();
 
-        if (this.spectatorMoveForward) this.spectatorPos.add(forward.clone().multiplyScalar(moveSpeed));
-        if (this.spectatorMoveBackward) this.spectatorPos.sub(forward.clone().multiplyScalar(moveSpeed));
-        if (this.spectatorMoveLeft) this.spectatorPos.sub(right.clone().multiplyScalar(moveSpeed));
-        if (this.spectatorMoveRight) this.spectatorPos.add(right.clone().multiplyScalar(moveSpeed));
+        if (this.spectatorMoveForward) this.spectatorPos.addScaledVector(forward, moveSpeed);
+        if (this.spectatorMoveBackward) this.spectatorPos.addScaledVector(forward, -moveSpeed);
+        if (this.spectatorMoveLeft) this.spectatorPos.addScaledVector(right, -moveSpeed);
+        if (this.spectatorMoveRight) this.spectatorPos.addScaledVector(right, moveSpeed);
         if (this.spectatorFlyUp) this.spectatorPos.y += moveSpeed;
         if (this.spectatorFlyDown) this.spectatorPos.y -= moveSpeed;
 
@@ -11166,8 +11194,11 @@ export class Game {
         if (this.spectatorPos.y < groundY) this.spectatorPos.y = groundY;
 
         this.player.camera.position.copy(this.spectatorPos);
-        const lookTarget = this.spectatorPos.clone().add(forward);
-        this.player.camera.lookAt(lookTarget);
+        this.player.camera.lookAt(
+          this.spectatorPos.x + forward.x,
+          this.spectatorPos.y + forward.y,
+          this.spectatorPos.z + forward.z,
+        );
       }
     } else if (seatedJeep && seatedJeep.state.kind === 'tank') {
       // The cannon is the driver's weapon, so the view is the gunner's sight:
@@ -11266,14 +11297,15 @@ export class Game {
   /** Terrain line of sight from a bot's eyes to a target point: the ray the
    *  server applies to every perception candidate before a bot may acquire it,
    *  from the same eye height and with the same tolerance (botBrain.ts). */
-  private botCanSee(bot: Bot, target: THREE.Vector3): boolean {
-    const eye = bot.position.clone().add(new THREE.Vector3(0, BOT_EYE_HEIGHT, 0));
-    return botCanSee(eye, target, (from, to) => {
-      const dir = to.clone().sub(from);
-      const dist = dir.length();
+  private botCanSee(bot: Bot, target: { x: number; y: number; z: number }): boolean {
+    BOT_SEE_EYE.set(bot.position.x, bot.position.y + BOT_EYE_HEIGHT, bot.position.z);
+    BOT_SEE_TARGET.set(target.x, target.y, target.z);
+    return botCanSee(BOT_SEE_EYE, BOT_SEE_TARGET, (from, to) => {
+      BOT_SEE_DIR.subVectors(to, from);
+      const dist = BOT_SEE_DIR.length();
       if (dist < 1e-6) return null;
-      dir.multiplyScalar(1 / dist);
-      const hit = this.world.raycast(from, dir, dist);
+      BOT_SEE_DIR.multiplyScalar(1 / dist);
+      const hit = this.world.raycast(from, BOT_SEE_DIR, dist);
       return hit ? hit.distance : null;
     });
   }
@@ -11282,26 +11314,35 @@ export class Game {
     let nearest: BotTarget | null = null;
     let nearestDist = Infinity;
 
-    const botForward = new THREE.Vector3(-Math.sin(bot.mesh.rotation.y), 0, -Math.cos(bot.mesh.rotation.y));
+    const forwardX = -Math.sin(bot.mesh.rotation.y);
+    const forwardZ = -Math.cos(bot.mesh.rotation.y);
     const wasRecentlyHit = Date.now() - bot.lastDamageTime < 3500;
+    const botX = bot.position.x;
+    const botZ = bot.position.z;
+    // Dot product against the bot's facing without a Vector3 clone or
+    // normalize per candidate, so a 24-bot scan allocates nothing.
+    const facingDot = (dx: number, dz: number, dist: number) =>
+      (dx * forwardX + dz * forwardZ) / dist;
 
     // Prioritize enemy flag carrier if our team's flag is stolen!
     const friendlyFlag = bot.team === 'blue' ? this.blueFlag : this.redFlag;
     if (friendlyFlag && friendlyFlag.carrier) {
       if (friendlyFlag.carrier.isPlayer && bot.team !== this.playerTeam && !this.player.isDead) {
-        const dist = bot.position.distanceTo(this.player.position);
+        const dx = this.player.position.x - botX;
+        const dz = this.player.position.z - botZ;
+        const dist = Math.hypot(dx, dz);
         if (dist < 160) {
-          const toEnemy = this.player.position.clone().sub(bot.position).normalize();
-          const dotProduct = botForward.dot(toEnemy);
+          const dotProduct = facingDot(dx, dz, dist);
           if ((dist < 28 || wasRecentlyHit || dotProduct > -0.25) && this.botCanSee(bot, this.player.position)) {
             return { pos: this.player.position.clone(), isPlayer: true };
           }
         }
       } else if (friendlyFlag.carrier.bot && !friendlyFlag.carrier.bot.isDead && friendlyFlag.carrier.bot.team !== bot.team) {
-        const dist = bot.position.distanceTo(friendlyFlag.carrier.bot.position);
+        const dx = friendlyFlag.carrier.bot.position.x - botX;
+        const dz = friendlyFlag.carrier.bot.position.z - botZ;
+        const dist = Math.hypot(dx, dz);
         if (dist < 160) {
-          const toEnemy = friendlyFlag.carrier.bot.position.clone().sub(bot.position).normalize();
-          const dotProduct = botForward.dot(toEnemy);
+          const dotProduct = facingDot(dx, dz, dist);
           if ((dist < 28 || wasRecentlyHit || dotProduct > -0.25)
             && this.botCanSee(bot, friendlyFlag.carrier.bot.position)) {
             return { pos: friendlyFlag.carrier.bot.position.clone(), isPlayer: false, bot: friendlyFlag.carrier.bot };
@@ -11333,10 +11374,11 @@ export class Game {
 
     // Check player
     if (bot.team !== this.playerTeam && !this.player.isDead) {
-      const dist = bot.position.distanceTo(this.player.position);
+      const dx = this.player.position.x - botX;
+      const dz = this.player.position.z - botZ;
+      const dist = Math.hypot(dx, dz);
       if (dist < nearestDist && dist < 140) {
-        const toPlayer = this.player.position.clone().sub(bot.position).normalize();
-        const dotProduct = botForward.dot(toPlayer);
+        const dotProduct = facingDot(dx, dz, dist);
         // Detect if close (hearing footsteps/spades), if recently took damage, or if in wide FOV
         if ((dist < 24 || wasRecentlyHit || dotProduct > -0.25) && this.botCanSee(bot, this.player.position)) {
           nearestDist = dist;
@@ -11348,10 +11390,11 @@ export class Game {
     // Check other bots
     for (const otherBot of this.bots) {
       if (otherBot === bot || otherBot.isDead || otherBot.team === bot.team) continue;
-      const dist = bot.position.distanceTo(otherBot.position);
+      const dx = otherBot.position.x - botX;
+      const dz = otherBot.position.z - botZ;
+      const dist = Math.hypot(dx, dz);
       if (dist < nearestDist && dist < 140) {
-        const toEnemy = otherBot.position.clone().sub(bot.position).normalize();
-        const dotProduct = botForward.dot(toEnemy);
+        const dotProduct = facingDot(dx, dz, dist);
         if ((dist < 24 || wasRecentlyHit || dotProduct > -0.25) && this.botCanSee(bot, otherBot.position)) {
           nearestDist = dist;
           nearest = { pos: otherBot.position.clone(), isPlayer: false, bot: otherBot };
@@ -11367,7 +11410,7 @@ export class Game {
     const build = nearestBuildTarget(
       bot.position, bot.team, this.localEmplacements,
       Math.min(BOT_BUILD_SIGHT_RANGE, nearestDist),
-      (point) => this.botCanSee(bot, new THREE.Vector3(point.x, point.y, point.z)),
+      (point) => this.botCanSee(bot, point),
     );
     if (build) {
       const pos = new THREE.Vector3(build.position.x, build.position.y, build.position.z);
@@ -11382,7 +11425,7 @@ export class Game {
     if (!nearest) {
       const nest = mannedNestEngageTarget(
         bot.position, bot.team, this.localEmplacements,
-        (point) => this.botCanSee(bot, new THREE.Vector3(point.x, point.y, point.z)),
+        (point) => this.botCanSee(bot, point),
       );
       if (nest) {
         return {

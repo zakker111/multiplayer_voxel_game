@@ -139,6 +139,22 @@ export class VoxelWorld {
   /** True while a collapse is removing cells (see `collapseDisconnected`). */
   get isCollapsing(): boolean { return this.collapseDepth > 0; }
 
+  /** Static hex colours by voxel type, looked up without building an object. */
+  private static baseColor(type: number): number {
+    switch (type) {
+      case VOXEL_DIRT: return 0x8B6914;
+      case VOXEL_STONE: return 0x808080;
+      case VOXEL_GRASS: return 0x4a8c3f;
+      case VOXEL_BUILT: return 0xc4a35a;
+      default: return 0xffffff;
+    }
+  }
+
+  /** Reused by updateVoxelColor so a chipped block does not allocate. */
+  private readonly colorScratch = new THREE.Color();
+  /** Chunks waiting for a remesh; lets an idle frame skip the whole chunk map. */
+  private dirtyChunks = 0;
+
   private static sharedGeometry: THREE.BufferGeometry | null = null;
   private static sharedMaterial: THREE.MeshLambertMaterial | null = null;
   /** One rotation per face, mapping the plane's +Z normal to +X, -X, +Y, -Y,
@@ -214,7 +230,7 @@ export class VoxelWorld {
       const chunkZ = Math.floor(z / CHUNK_SIZE);
       chunk = {
         voxels: new Map(),
-        dirty: true,
+        dirty: false,
         minX: chunkX * CHUNK_SIZE,
         maxX: (chunkX + 1) * CHUNK_SIZE - 1,
         minZ: chunkZ * CHUNK_SIZE,
@@ -223,6 +239,20 @@ export class VoxelWorld {
         mergedCells: new Set(),
         batch: VoxelWorld.batchIndex(chunkX, chunkZ),
       };
+      // `dirty` is the single source of truth: its setter keeps the pending
+      // count in step, so a write from anywhere (not only setVoxel) is seen.
+      let dirty = false;
+      Object.defineProperty(chunk, 'dirty', {
+        enumerable: true,
+        configurable: true,
+        get: () => dirty,
+        set: (value: boolean) => {
+          const next = !!value;
+          if (next === dirty) return;
+          dirty = next;
+          this.dirtyChunks += next ? 1 : -1;
+        },
+      });
       this.chunks.set(key, chunk);
     }
     return chunk;
@@ -385,9 +415,7 @@ export class VoxelWorld {
 
   private markNeighborChunkDirty(x: number, z: number): void {
     const chunk = this.chunks.get(this.getChunkKey(x, z));
-    if (chunk) {
-      chunk.dirty = true;
-    }
+    if (chunk) chunk.dirty = true;
   }
 
   isSolid(x: number, y: number, z: number): boolean {
@@ -570,23 +598,11 @@ export class VoxelWorld {
     return { count: toCollapse.length, voxels: collapsedVoxels };
   }
 
-  private getBaseColor(type: number): number {
-    const colors: Record<number, number> = {
-      [VOXEL_DIRT]: 0x8B6914,
-      [VOXEL_STONE]: 0x808080,
-      [VOXEL_GRASS]: 0x4a8c3f,
-      [VOXEL_BUILT]: 0xc4a35a,
-    };
-    return colors[type] || 0xffffff;
-  }
-
   private getColorWithDurability(type: number, durability: number): THREE.Color {
-    const baseColor = this.getBaseColor(type);
     const factor = durability / VOXEL_MAX_DURABILITY;
-    const r = ((baseColor >> 16) & 0xFF) / 255 * factor;
-    const g = ((baseColor >> 8) & 0xFF) / 255 * factor;
-    const b = (baseColor & 0xFF) / 255 * factor;
-    return new THREE.Color(r, g, b);
+    // setHex converts sRGB to the renderer's linear working space, like every
+    // other colour in the scene; multiplyScalar darkens in that same space.
+    return this.colorScratch.setHex(VoxelWorld.baseColor(type)).multiplyScalar(factor);
   }
 
   // Fast color update using instance colors
@@ -803,15 +819,11 @@ export class VoxelWorld {
       matrix.compose(position, quats[q.face], scale);
       mesh.setMatrixAt(offset + i, matrix);
 
-      // Durability darkens the block; computed inline to keep a rebuild free of
-      // one Color allocation per quad.
-      const base = this.getBaseColor(q.type);
+      // Durability darkens the block directly in linear space; setHex converts
+      // the base sRGB colour so terrain matches the rest of the scene.
+      const base = VoxelWorld.baseColor(q.type);
       const factor = q.durability / VOXEL_MAX_DURABILITY;
-      color.setRGB(
-        ((base >> 16) & 0xFF) / 255 * factor,
-        ((base >> 8) & 0xFF) / 255 * factor,
-        (base & 0xFF) / 255 * factor,
-      );
+      color.setHex(base).multiplyScalar(factor);
       mesh.setColorAt(offset + i, color);
 
       // A one-block quad is the only kind a damage recolour can patch in place.
@@ -1019,6 +1031,12 @@ export class VoxelWorld {
     // time budget instead. It always rebuilds at least one chunk, so the queue
     // cannot stall on a frame that is already over budget, then stops as soon as
     // the budget is spent and leaves the rest for the frames that follow.
+    if (!forceAll && this.dirtyChunks === 0) {
+      this.lastRemeshMs = 0;
+      this.lastRebuilt = 0;
+      this.remeshBacklog = 0;
+      return;
+    }
     const budget = forceAll ? Infinity : this.remeshBudgetMs;
     const started = performance.now();
     let rebuilt = 0;
@@ -1031,9 +1049,7 @@ export class VoxelWorld {
     }
     this.lastRemeshMs = performance.now() - started;
     this.lastRebuilt = rebuilt;
-    let backlog = 0;
-    for (const chunk of this.chunks.values()) if (chunk.dirty) backlog++;
-    this.remeshBacklog = backlog;
+    this.remeshBacklog = this.dirtyChunks;
   }
 
   raycast(origin: THREE.Vector3, direction: THREE.Vector3, maxDist: number): {

@@ -313,12 +313,14 @@ export class NetworkClient {
 
   connect(): Promise<void> {
     this.closedByUser = false;
+    // disconnect() closes the BroadcastChannel; a reconnect opens a fresh one.
+    if (!this.channel) this.initBroadcastChannel();
     // A previous connect() must not act on the socket this one is opening.
     this.clearConnectTimers();
     return new Promise((resolve) => {
       let settled = false;
 
-      const finishConnect = (transportType: 'websocket' | 'sse') => {
+      const finishConnect = (transportType: 'websocket' | 'sse', connectedBefore?: boolean) => {
         // A real transport makes this client connected even when connect() has
         // already given up and settled on the multi-tab mesh. Booting the arena
         // blocks the main thread for ~50s on a slow GPU (measured: 21s WebGL
@@ -327,7 +329,7 @@ export class NetworkClient {
         // that late socket as "nothing to do" and left wsConnected false for the
         // whole session: state streamed in while the loading screen told the
         // player the server never answered and the match gave up on them.
-        const wasConnected = this.isConnected();
+        const wasConnected = connectedBefore ?? this.isConnected();
         if (transportType === 'websocket') {
           this.wsConnected = true;
           // The socket owns the session now: a stream opened while it was
@@ -484,7 +486,7 @@ export class NetworkClient {
     });
   }
 
-  private connectSSE(onSuccess?: (type: 'sse') => void): void {
+  private connectSSE(onSuccess?: (type: 'sse', connectedBefore?: boolean) => void): void {
     // A fallback timer from the previous connection can fire after the player
     // left; it must not revive a session that was deliberately ended.
     if (this.closedByUser) return;
@@ -504,11 +506,14 @@ export class NetworkClient {
           this.closeSseStream();
           return;
         }
+        // Measure connectivity before marking the stream open: finishConnect
+        // uses this to tell a first connection from a fallback replacement.
+        const wasConnected = this.isConnected();
         this.sseConnected = true;
         this.disconnectNotified = false;
         this.transport = 'sse';
-        if (onSuccess) onSuccess('sse');
-        else if (this.onConnectCallback) this.onConnectCallback();
+        if (onSuccess) onSuccess('sse', wasConnected);
+        else if (!wasConnected) this.onConnectCallback?.();
       };
 
       this.sse.onmessage = (event) => {

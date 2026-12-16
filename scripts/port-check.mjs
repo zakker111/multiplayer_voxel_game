@@ -134,8 +134,8 @@ if (open > 0) {
 
 console.log(`RESULT: port ${t.port} is CLOSED from ${closed} nodes — nothing arrives from the internet.`);
 console.log('Smallest next fix, in order:');
-console.log('  1. Router: Advanced Setup -> NAT -> Virtual Servers -> Add: TCP, external 3333,');
-console.log(`     internal 3333 -> this PC's LAN IP (${process.env.LAN_IP ?? 'see: hostname -I'}).`);
+console.log(`  1. Router: Advanced Setup -> NAT -> Virtual Servers -> Add: TCP, external ${t.port},`);
+console.log(`     internal ${localPort} -> this PC's LAN IP (${process.env.LAN_IP ?? 'see: hostname -I'}).`);
 console.log('  2. Router status page: WAN IPv4 must equal the address checked above. If it shows');
 console.log('     10.x, 172.16-31.x or 100.64-100.127.x, the line is behind carrier NAT (CGNAT)');
 console.log('     and no forwarding rule can help — a tunnel or public IP is needed instead.');

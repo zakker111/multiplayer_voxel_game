@@ -154,8 +154,15 @@ function publish(fileText) {
   } catch {
     // Someone pushed while this ran: replay the single-file commit on top.
     git(['fetch', '--quiet', 'origin', 'main']);
-    git(['rebase', '--quiet', 'origin/main']);
-    git(['push', '--quiet', 'origin', 'HEAD:main']);
+    try {
+      git(['rebase', '--quiet', 'origin/main']);
+      git(['push', '--quiet', 'origin', 'HEAD:main']);
+    } catch (retryError) {
+      // A conflicting replay leaves the checkout mid-rebase. Put it back on
+      // our commit so the next timer run starts from a clean tree.
+      try { git(['rebase', '--abort']); } catch { /* no rebase in progress */ }
+      throw retryError;
+    }
   }
   return true;
 }

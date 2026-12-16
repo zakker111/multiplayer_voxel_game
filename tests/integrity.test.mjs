@@ -26,6 +26,7 @@ const conn = () => ({ send: () => {}, isOpen: () => true, close: () => {} });
 function playerOnEnemyStand() {
   const game = new ServerGame();
   const id = game.addPlayer(conn(), '127.0.0.1');
+  game.handleMessage(id, { type: 'join', team: 'blue', name: 'Tester' });
   const player = game.players.get(id);
   player.team = 'blue';
   player.position = { x: 0, y: 0, z: RED_FLAG_POS.z };
@@ -75,6 +76,7 @@ test('a non-string join password never reaches the gate', () => {
 test('an unknown equipment id never reaches game state', () => {
   const game = new ServerGame();
   const id = game.addPlayer(conn(), '127.0.0.1');
+  game.handleMessage(id, { type: 'join', team: 'blue', name: 'Tester' });
   const player = game.players.get(id);
 
   game.handleMessage(id, { type: 'playerInput', input: { moveX: 0, moveZ: 0, equipment: 'banana' } });
@@ -101,6 +103,7 @@ test('building far outside reach is rejected', () => {
 test('a shot from a spoofed origin does not cost ammo', () => {
   const game = new ServerGame();
   const id = game.addPlayer(conn(), '127.0.0.1');
+  game.handleMessage(id, { type: 'join', team: 'blue', name: 'Shooter' });
   const player = game.players.get(id);
   const ammoBefore = player.currentAmmo;
 
