@@ -23,7 +23,6 @@ import { spawnSync } from 'node:child_process';
 import {
   existsSync,
   mkdirSync,
-  readFileSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -31,6 +30,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { resolveCloudflared } from './supervise-playtest.mjs';
+import { commandIsSupervisor, pidAlive, processCommandLine, readPidFile } from './process-check.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SCRIPT = path.join(ROOT, 'scripts', 'supervise-playtest.mjs');
@@ -38,6 +38,10 @@ const TASK_NAME = 'VoxelPlaytest1';
 const UNIT_NAME = 'voxel-playtest1.service';
 const PLIST_LABEL = 'com.voxel.playtest1';
 const PLIST_NAME = `${PLIST_LABEL}.plist`;
+const SUPERVISOR_PID_FILE = path.join(ROOT, 'logs', 'playtest1-supervisor.pid');
+
+// Re-exported for tests and callers that import the matcher from this installer.
+export { commandIsSupervisor };
 
 export function xmlEscape(value) {
   return String(value).replace(/[<>&'"]/g, (char) => ({
@@ -305,56 +309,15 @@ function currentWindowsUser() {
   return domain ? `${domain}\\${name}` : name;
 }
 
-/** True when a process command line is this supervisor, not a reused PID. */
-export function commandIsSupervisor(commandLine) {
-  return /supervise-playtest\.mjs(?:["'\s]|$)/i.test(String(commandLine ?? ''));
-}
-
-function processCommandLine(pid) {
-  if (process.platform === 'linux') {
-    try {
-      return readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0/g, ' ');
-    } catch {
-      return '';
-    }
-  }
-  if (process.platform === 'win32') {
-    const result = runQuiet('powershell.exe', [
-      '-NoProfile',
-      '-NonInteractive',
-      '-Command',
-      `(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").CommandLine`,
-    ], { timeout: 10000 });
-    return result.status === 0 ? String(result.stdout || '') : '';
-  }
-  const result = runQuiet('ps', ['-p', String(pid), '-o', 'command=']);
-  return result.status === 0 ? String(result.stdout || '') : '';
-}
-
 function sleepSync(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-}
-
-function pidAlive(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return error?.code === 'EPERM';
-  }
 }
 
 /** Stop a manually started supervisor and wait for it to exit, so the new
  *  service/task can take the lock file and port without racing it. */
 function stopSupervisorPid() {
-  const pidFile = path.join(ROOT, 'logs', 'playtest1-supervisor.pid');
-  let pid = 0;
-  try {
-    pid = Number(readFileSync(pidFile, 'utf8').trim());
-  } catch {
-    return;
-  }
-  if (!Number.isInteger(pid) || pid <= 0) return;
+  const pid = readPidFile(SUPERVISOR_PID_FILE);
+  if (!pid) return;
   if (commandIsSupervisor(processCommandLine(pid))) {
     if (process.platform === 'win32') {
       runQuiet('taskkill', ['/PID', String(pid), '/T', '/F'], { timeout: 10000 });
@@ -373,7 +336,7 @@ function stopSupervisorPid() {
   // Remove the lock only when it still names the supervisor we stopped and
   // that process is gone; a fresh supervisor may already have replaced it.
   try {
-    if (!pidAlive(pid) && Number(readFileSync(pidFile, 'utf8').trim()) === pid) unlinkSync(pidFile);
+    if (!pidAlive(pid) && readPidFile(SUPERVISOR_PID_FILE) === pid) unlinkSync(SUPERVISOR_PID_FILE);
   } catch {
     /* already gone */
   }
@@ -445,13 +408,7 @@ function statusWindows() {
     const xmlText = raw[0] === 0xff && raw[1] === 0xfe ? raw.toString('utf16le') : raw.toString('utf8');
     const startsAtBoot = xml.status === 0 && /<BootTrigger>/i.test(xmlText);
     say(`task ${TASK_NAME} is installed (${startsAtBoot ? 'at boot and sign-in, no stored password' : 'at sign-in'})`);
-    const pidFile = path.join(ROOT, 'logs', 'playtest1-supervisor.pid');
-    let pid = 0;
-    try {
-      pid = Number(readFileSync(pidFile, 'utf8').trim()) || 0;
-    } catch {
-      /* no supervisor running */
-    }
+    const pid = readPidFile(SUPERVISOR_PID_FILE);
     if (pid > 0) say(`supervisor pid file: ${pid}`);
     console.log(query.stdout.trim());
   } else {

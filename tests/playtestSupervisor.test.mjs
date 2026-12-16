@@ -3,6 +3,9 @@
 // definitions for the laptop on each platform.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import {
   SERVER_NAME,
   restartDelayMs,
@@ -19,6 +22,12 @@ import {
   commandIsSupervisor,
   xmlEscape,
 } from '../scripts/install-playtest-autostart.mjs';
+import {
+  commandIsSupervisor as sharedCommandIsSupervisor,
+  pidAlive,
+  processCommandLine,
+  readPidFile,
+} from '../scripts/process-check.mjs';
 
 const list = `${JSON.stringify([
   { name: 'playtest_1', url: 'wss://old.trycloudflare.com' },
@@ -161,4 +170,29 @@ test('the macOS LaunchAgent keeps the supervisor alive and escapes paths', () =>
   assert.match(plist, /<key>KeepAlive<\/key>\s*<true\/>/);
   assert.ok(plist.includes('/Users/me/voxel &amp; stuff'));
   assert.equal(xmlEscape('<a "b">'), '&lt;a &quot;b&quot;&gt;');
+});
+
+test('shared process checks validate pids, commands and pid files', () => {
+  assert.equal(sharedCommandIsSupervisor, commandIsSupervisor, 'the installer re-exports the shared matcher');
+  assert.equal(pidAlive(process.pid), true);
+  assert.equal(pidAlive(0), false);
+  assert.equal(pidAlive(-1), false);
+  assert.equal(pidAlive(Number.NaN), false);
+  assert.equal(pidAlive(99999999), false);
+  assert.ok(processCommandLine(process.pid).length > 0, 'the current process has a command line');
+  assert.equal(processCommandLine(99999999), '');
+
+  const dir = mkdtempSync(path.join(tmpdir(), 'voxel-process-check-'));
+  try {
+    assert.equal(readPidFile(path.join(dir, 'missing.pid')), 0);
+    const file = path.join(dir, 'supervisor.pid');
+    writeFileSync(file, '4321\n');
+    assert.equal(readPidFile(file), 4321);
+    writeFileSync(file, 'not-a-pid\n');
+    assert.equal(readPidFile(file), 0);
+    writeFileSync(file, '0\n');
+    assert.equal(readPidFile(file), 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

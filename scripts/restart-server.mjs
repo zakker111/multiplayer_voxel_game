@@ -17,10 +17,11 @@
  *      PLAYTEST1_PID_FILE.
  */
 import { execFileSync, spawn } from 'node:child_process';
-import { closeSync, existsSync, openSync, readFileSync, writeFileSync } from 'node:fs';
+import { closeSync, openSync, readFileSync, writeFileSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import path from 'node:path';
 import { waitForActiveBots } from './wait-for-active-bots.mjs';
+import { commandIsSupervisor, pidAlive, processCommandLine, readPidFile } from './process-check.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const SETTINGS = process.env.SERVER_SETTINGS || process.env.PLAYTEST1_SETTINGS || 'server-settings.playtest.json';
@@ -85,63 +86,20 @@ async function announce(message) {
   }
 }
 
-function alive(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return error?.code === 'EPERM';
-  }
-}
-
-/** The command line of a process, or '' when it cannot be read. */
-function commandOf(pid) {
-  if (!alive(pid)) return '';
-  if (process.platform === 'linux') {
-    try {
-      return readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0/g, ' ').trim();
-    } catch {
-      return '';
-    }
-  }
-  if (process.platform === 'win32') {
-    try {
-      const out = execFileSync('powershell.exe', [
-        '-NoProfile', '-NonInteractive', '-Command',
-        `(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").CommandLine`,
-      ], { encoding: 'utf8', timeout: 10000, stdio: ['ignore', 'pipe', 'ignore'] });
-      return out.trim();
-    } catch {
-      return '';
-    }
-  }
-  try {
-    return execFileSync('ps', ['-p', String(pid), '-o', 'command='], { encoding: 'utf8' }).trim();
-  } catch {
-    return '';
-  }
-}
-
 function isServerCommand(command) {
   return /dist[\\/]server\.cjs(?:[\s"']|$)/i.test(String(command));
 }
 
 function isServerPid(pid) {
-  return pid > 0 && alive(pid) && isServerCommand(commandOf(pid));
-}
-
-function isSupervisorCommand(command) {
-  return /supervise-playtest\.mjs(?:[\s"']|$)/i.test(String(command));
+  return pidAlive(pid) && isServerCommand(processCommandLine(pid));
 }
 
 /** A live supervisor pid, or 0. The supervisor restarts its own server child,
  *  so starting a second server beside it would collide on the port. */
 function findSupervisorPid() {
   const candidates = [];
-  if (existsSync(SUPERVISOR_PID_FILE)) {
-    const fromFile = Number(readFileSync(SUPERVISOR_PID_FILE, 'utf8').trim());
-    if (fromFile > 0) candidates.push(fromFile);
-  }
+  const fromFile = readPidFile(SUPERVISOR_PID_FILE);
+  if (fromFile) candidates.push(fromFile);
   if (process.platform !== 'win32') {
     try {
       const out = execFileSync('pgrep', ['-f', 'supervise-playtest.mjs'], { encoding: 'utf8' });
@@ -154,7 +112,7 @@ function findSupervisorPid() {
     }
   }
   for (const pid of candidates) {
-    if (pid !== process.pid && alive(pid) && isSupervisorCommand(commandOf(pid))) return pid;
+    if (pid !== process.pid && pidAlive(pid) && commandIsSupervisor(processCommandLine(pid))) return pid;
   }
   return 0;
 }
@@ -205,10 +163,8 @@ function findPid(hint) {
     if (isServerPid(hint)) return hint;
     say(`pid ${hint} is not a dist/server.cjs process — ignoring it`);
   }
-  if (existsSync(PID_FILE)) {
-    const fromFile = Number(readFileSync(PID_FILE, 'utf8').trim());
-    if (isServerPid(fromFile)) return fromFile;
-  }
+  const fromFile = readPidFile(PID_FILE);
+  if (isServerPid(fromFile)) return fromFile;
   const fromPort = pidOnPort();
   if (fromPort) return fromPort;
   if (process.platform !== 'win32') {
@@ -225,10 +181,10 @@ function findPid(hint) {
 }
 
 async function stop(pid) {
-  if (!pid || !alive(pid)) return;
+  if (!pid || !pidAlive(pid)) return;
   process.kill(pid, 'SIGTERM');
   for (let i = 0; i < 40; i += 1) {
-    if (!alive(pid)) return;
+    if (!pidAlive(pid)) return;
     await sleep(250);
   }
   say(`pid ${pid} did not stop in 10 s — killing it`);
@@ -268,7 +224,7 @@ async function waitUp(pid) {
   return await waitForActiveBots({
     getStatus: status,
     pid,
-    isAlive: alive,
+    isAlive: pidAlive,
     attempts: 80,
     pollMs: 500,
   });
