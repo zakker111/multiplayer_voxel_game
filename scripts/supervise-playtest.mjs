@@ -192,6 +192,7 @@ function loadConfig() {
     origins: process.env.ALLOWED_ORIGINS || 'https://zakker111.github.io',
     intervalMs: Math.max(250, envNumber('PLAYTEST1_INTERVAL_MS', 5000)),
     readyPollMs: Math.max(100, envNumber('PLAYTEST1_READY_POLL_MS', 500)),
+    tunnelReadyTimeoutMs: Math.max(100, envNumber('PLAYTEST1_TUNNEL_READY_TIMEOUT_MS', TUNNEL_READY_TIMEOUT_MS)),
     noticeSeconds: envNumber('RESTART_NOTICE_SECONDS', 15),
     serverBundle: path.join(ROOT, 'dist', 'server.cjs'),
     serverLog,
@@ -707,8 +708,8 @@ async function main() {
           }
         }
 
-        if (!tunnelReady && Date.now() - tunnelStartedAt > TUNNEL_READY_TIMEOUT_MS) {
-          say(`cloudflared did not become ready within ${Math.round(TUNNEL_READY_TIMEOUT_MS / 1000)} s; restarting`);
+        if (!tunnelReady && Date.now() - tunnelStartedAt > cfg.tunnelReadyTimeoutMs) {
+          say(`cloudflared did not become ready within ${Math.round(cfg.tunnelReadyTimeoutMs / 1000)} s; restarting`);
           await stopTunnel('not ready');
           tunnelReady = false;
           nextTunnelStartAt = 0;

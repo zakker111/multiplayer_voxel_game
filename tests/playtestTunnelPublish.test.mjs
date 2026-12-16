@@ -226,3 +226,107 @@ if (target) {
     rmSync(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
+
+
+test('the supervisor restarts cloudflared when it never prints a tunnel URL', async () => {
+  const temp = mkdtempSync(path.join(os.tmpdir(), 'voxel-supervisor-nourl-'));
+  const root = path.join(temp, 'repo');
+  let child = null;
+  let output = '';
+
+  try {
+    mkdirSync(path.join(root, 'scripts'), { recursive: true });
+    mkdirSync(path.join(root, 'dist'), { recursive: true });
+    mkdirSync(path.join(root, 'logs'), { recursive: true });
+
+    copyFileSync(
+      path.join(REPO, 'scripts', 'supervise-playtest.mjs'),
+      path.join(root, 'scripts', 'supervise-playtest.mjs'),
+    );
+    copyFileSync(
+      path.join(REPO, 'scripts', 'wait-for-active-bots.mjs'),
+      path.join(root, 'scripts', 'wait-for-active-bots.mjs'),
+    );
+
+    const port = await freePort();
+    writeFileSync(path.join(root, 'dist', 'server.cjs'), `
+const http = require('node:http');
+const server = http.createServer((req, res) => {
+  res.setHeader('Content-Type', 'application/json');
+  if (req.url === '/api/status') {
+    res.end(JSON.stringify({
+      version: 'e2e-test',
+      roster: { bots: 1, blue: 1, red: 0, total: 1 },
+      activeBots: 1,
+    }));
+    return;
+  }
+  if (req.url === '/api/health') {
+    res.end(JSON.stringify({ status: 'ok' }));
+    return;
+  }
+  res.statusCode = 404;
+  res.end(JSON.stringify({ error: 'not found' }));
+});
+server.listen(Number(process.env.PORT), process.env.HOST || '127.0.0.1');
+const stop = () => server.close(() => process.exit(0));
+process.on('SIGTERM', stop);
+process.on('SIGINT', stop);
+`);
+
+    // This fake cloudflared records each start but never prints a URL.
+    const startsFile = path.join(root, 'logs', 'tunnel-starts.log');
+    writeFileSync(path.join(root, 'tunnel'), `
+const fs = require('node:fs');
+fs.appendFileSync(${JSON.stringify(startsFile)}, process.pid + '\\n');
+setInterval(() => {}, 60000);
+`);
+
+    writeFileSync(path.join(root, 'server-settings.playtest.json'), `${JSON.stringify({ port }, null, 2)}\n`);
+
+    child = spawn(process.execPath, ['scripts/supervise-playtest.mjs'], {
+      cwd: root,
+      env: {
+        ...process.env,
+        PLAYTEST1_PORT: String(port),
+        PLAYTEST1_SETTINGS: 'server-settings.playtest.json',
+        PLAYTEST1_INTERVAL_MS: '200',
+        PLAYTEST1_READY_POLL_MS: '100',
+        PLAYTEST1_TUNNEL_READY_TIMEOUT_MS: '1000',
+        PLAYTEST1_PUBLISH: '0',
+        CLOUDFLARED: process.execPath,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    child.stdout.on('data', (chunk) => { output += chunk; });
+    child.stderr.on('data', (chunk) => { output += chunk; });
+
+    const deadline = Date.now() + 15000;
+    let starts = [];
+    while (Date.now() < deadline) {
+      try {
+        starts = readFileSync(startsFile, 'utf8').split(/\r?\n/).filter(Boolean);
+      } catch {
+        starts = [];
+      }
+      if (starts.length >= 2 && output.includes('did not become ready within 1 s; restarting')) break;
+      if (child.exitCode !== null) break;
+      await sleep(100);
+    }
+
+    assert.ok(
+      starts.length >= 2,
+      `cloudflared should restart after the short test timeout\n--- supervisor output ---\n${output}`,
+    );
+    assert.notEqual(starts[0], starts[1], 'the restart is a new cloudflared process');
+    assert.match(
+      output,
+      /cloudflared did not become ready within 1 s; restarting/,
+      'the supervisor used the short test timeout',
+    );
+    assert.equal(child.exitCode, null, 'the supervisor stays running');
+  } finally {
+    await stopChild(child);
+    rmSync(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
