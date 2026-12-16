@@ -688,6 +688,12 @@ The single source of truth is `ClientMessage` in `src/shared/types.ts`.
 - `spectatorToggled`, `footstep`, `gameState`, `kicked`: spectator mirroring, remote
   footstep audio (`{ playerId, position, volume, pitch }`, also sent for grounded
   walking bots), full-state fallback and kick/ban notices.
+- Footstep cadence and world volume live in one shared table (`src/shared/footsteps.ts`):
+  crouch 0.75 s / 0.15, walk 0.5 s / 0.3, sprint 0.3 s / 0.8, with lower first-person
+  volume (0.12 / 0.3 / 0.55). Crouch wins over sprint in every host. Human footsteps
+  come from held move input on a grounded body; server bots step from measured per-tick
+  displacement, so a stationary miner, builder, gunner or dead body is silent even when
+  its last movement command left `velocity` nonzero.
 
 ---
 
