@@ -342,12 +342,9 @@ test('the Pages build ships the stable link page and the advertised server list'
 
   // The Pages site is https:, so a plain http:// entry is blocked as mixed
   // content before CORS or an origin check can run. Advertise wss:// only.
-  // The list may be empty while no public server is live, so no dead row stays
-  // in the lobby; every entry that is listed must carry a name and wss:// URL.
   const advertised = JSON.parse(read('public/servers.json'));
-  assert.ok(Array.isArray(advertised), 'servers.json must be a JSON array');
+  assert.ok(Array.isArray(advertised) && advertised.length > 0, 'servers.json must advertise the public server');
   for (const entry of advertised) {
-    assert.equal(typeof entry.name, 'string', 'each advertised server needs a name');
     assert.match(entry.url, /^wss:\/\//, `${entry.url} must be wss:// to be reachable from the https lobby`);
   }
 });

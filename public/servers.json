@@ -1,1 +1,10 @@
-[]
+[
+  {
+    "name": "playtest_1",
+    "url": "wss://poor-magazine-pregnancy-maintaining.trycloudflare.com"
+  },
+  {
+    "name": "playtest_0",
+    "url": "wss://aaddd7b5eed08b8c-32-197-207-158.serveousercontent.com"
+  }
+]
