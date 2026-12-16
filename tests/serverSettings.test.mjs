@@ -26,6 +26,18 @@ test('a server with no settings file runs on the defaults', () => {
   assert.equal(result.settings.logFile, 'logs/server.log');
 });
 
+test('Render defaults to the 12v12 roster render.yaml configures', () => {
+  const cwd = mkdtempSync(path.join(dir, 'render-'));
+  const render = loadServerSettings({ cwd, env: { RENDER: 'true' } });
+  assert.equal(render.settings.bots.perTeam, 12);
+  assert.equal(render.settings.bots.enabled, true);
+  assert.equal(loadServerSettings({ cwd, env: { RENDER: 'true', SERVER_BOT_COUNT: '6' } }).settings.bots.perTeam, 6);
+  assert.equal(loadServerSettings({ cwd, env: { RENDER: 'true', SERVER_BOT_COUNT: '' } }).settings.bots.perTeam, 12);
+  assert.equal(loadServerSettings({ cwd, env: {} }).settings.bots.perTeam, 15);
+  const file = fileIn('render-bots.json', { bots: { perTeam: 4 } });
+  assert.equal(loadServerSettings({ file, env: { RENDER: 'true' } }).settings.bots.perTeam, 4);
+});
+
 test('mapSize defaults to the current 640 arena and can be changed on the 32-block grid', () => {
   assert.equal(DEFAULT_SETTINGS.mapSize, 640);
   assert.equal(loadServerSettings({ file: fileIn('map.json', { mapSize: 960 }), env: {} }).settings.mapSize, 960);

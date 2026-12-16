@@ -152,6 +152,14 @@ export function loadServerSettings(options: LoadOptions = {}): LoadResult {
     bots: { ...DEFAULT_SETTINGS.bots },
   };
 
+  // render.yaml pins SERVER_BOT_COUNT=12 for the public Render service. A
+  // dashboard-managed Render service without that variable should still boot
+  // the documented 12v12 roster instead of the local 15v15 default; an
+  // explicit SERVER_BOT_COUNT or server-settings.json still wins.
+  if (env.RENDER === 'true' && (env.SERVER_BOT_COUNT === undefined || env.SERVER_BOT_COUNT === '')) {
+    settings.bots.perTeam = 12;
+  }
+
   const explicit = options.file ?? env.SERVER_SETTINGS;
   const filePath = explicit
     ? path.resolve(options.cwd ?? process.cwd(), explicit)
