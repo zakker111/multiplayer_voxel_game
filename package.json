@@ -10,8 +10,9 @@
   "scripts": {
     "dev": "tsx server.ts",
     "serve": "node scripts/start-local.mjs",
-    "build": "vite build --mode development --minify false --sourcemap && esbuild server.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist/server.cjs && esbuild scripts/admin.ts --bundle --platform=node --format=cjs --outfile=dist/admin.cjs --log-level=error",
-    "build:dev": "vite build --mode development --minify false --sourcemap && esbuild server.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist/server.cjs && esbuild scripts/admin.ts --bundle --platform=node --format=cjs --outfile=dist/admin.cjs --log-level=error",
+    "build": "node scripts/build.mjs",
+    "build:dev": "node scripts/build.mjs",
+    "build:local": "vite build --mode development --minify false --sourcemap && esbuild server.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist/server.cjs && esbuild scripts/admin.ts --bundle --platform=node --format=cjs --outfile=dist/admin.cjs --log-level=error",
     "build:prod": "vite build && esbuild server.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist/server.cjs && esbuild scripts/admin.ts --bundle --platform=node --format=cjs --outfile=dist/admin.cjs --log-level=error",
     "build:server": "esbuild server.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist/server.cjs",
     "build:admin": "esbuild scripts/admin.ts --bundle --platform=node --format=cjs --outfile=dist/admin.cjs --log-level=error",

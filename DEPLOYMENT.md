@@ -621,6 +621,8 @@ This repo ships [`render.yaml`](render.yaml), so Render configures the whole ser
 
 Change any of these by editing `render.yaml` and pushing to `main`; the Blueprint re-syncs itself. Use the dashboard **Environment** tab only for secret values.
 
+A dashboard-managed Render service that runs `npm run build` still publishes the same minified release bundle: Render sets `RENDER=true` at build time, so `scripts/build.mjs` selects `build:prod` (the `render.yaml` command) for both `npm run build` and `npm run build:dev`. Local and LAN builds stay unminified with sourcemaps (`build:local`).
+
 ### ADMIN_TOKEN during setup
 
 `ADMIN_TOKEN` is declared with `sync: false`, which means Render asks for it during Blueprint creation and never reads the value back from git.
