@@ -1,0 +1,293 @@
+import * as THREE from 'three';
+import { BENCH_OFFSET, type EmplacementKind } from '../../shared/types';
+import { geometryKey, geometryOf, place, type GeometrySpec, type Placement, type Vec3 } from './kit';
+
+/**
+ * STRUCTURE (EMPLACEMENT) MODELS
+ * ==============================
+ * Edit STRUCTURE_MODELS to change how placeable builds look:
+ * mgNest, cannon, mortar, supplyCrate, ammoCache and spottingPost.
+ * Edit STRUCTURE_COLORS / STRUCTURE_MATERIALS for their team paint, gun tint
+ * and finishes, and WORKSHOP_MODEL / WORKSHOP_COLORS for the team workshop and
+ * blueprint bench props.
+ *
+ * All distances are metres; `at` is the centre of the part in the build's
+ * local space. +Y is up, -Z is the front (barrels point to -Z). The model is
+ * built on y = 0 ground level.
+ *
+ * `role: 'base'` parts use the team paint tint; `role: 'gun'` parts (default
+ * 'base') use the dark gun-metal tint. `pivot: true` attaches a part to the
+ * aiming `gunPivot` group so it turns with the gun; omitted parts stay fixed on
+ * the build's base. Parts with the same kind, role, shape and size share one
+ * draw call.
+ *
+ * Weapon builds also need their marker names: bases get `gunPivot` (the group
+ * aimed with the mouse), and armed builds get `emplacementMuzzle` at the tip
+ * of the barrel. The muzzle sits in gunPivot space. Keep those entries when
+ * you move a barrel: `emplacementModel.test.mjs` checks the cannon's barrel
+ * centre and muzzle both sit on the 1.5 m gun line.
+ */
+
+export type StructurePartRole = 'base' | 'gun';
+
+export type StructurePart = GeometrySpec & Placement & {
+  /** Which tint/material the part uses. Omit for 'base'. */
+  role?: StructurePartRole;
+  /** True for parts that aim with `gunPivot` (shield, receiver, barrel). Omit
+   *  for fixed base parts. Tint and mounting are separate: a gun-tinted part
+   *  can stay fixed (for example the MG nest's pintle post). */
+  pivot?: boolean;
+  name?: string;
+};
+
+export interface StructureModel {
+  parts: StructurePart[];
+  /** Weapon builds: marker position [x, y, z] in gunPivot space. */
+  muzzle?: Vec3;
+}
+
+/** The two sides a team-painted build can belong to. */
+export type Team = 'red' | 'blue';
+
+/** Structure paint and gun-metal tints. */
+export const STRUCTURE_COLORS: {
+  /** Team paint for placed builds. */
+  team: Record<Team, number>;
+  /** Dark metal used by every `role: 'gun'` part. */
+  gun: number;
+  /** Neutral team tint for the ghost preview and headless model tests. */
+  neutralTeam: number;
+} = {
+  team: { blue: 0x4a6fa8, red: 0xa8544a },
+  gun: 0x2b2f36,
+  neutralTeam: 0x9a9a9a,
+};
+
+export type StructureMaterialSlot = 'paint' | 'gun';
+
+/** Roughness / metalness for structure parts (colour is the part's tint). */
+export const STRUCTURE_MATERIALS: Record<StructureMaterialSlot, { roughness: number; metalness?: number }> = {
+  paint: { roughness: 0.85 },
+  gun: { metalness: 0.55, roughness: 0.4 },
+};
+
+/** Material factory for one structure batch slot (always white, tinted per part). */
+export function structureMaterialFactory(slot: StructureMaterialSlot): () => THREE.Material {
+  const def = STRUCTURE_MATERIALS[slot];
+  const options: THREE.MeshStandardMaterialParameters = { color: 0xffffff, roughness: def.roughness };
+  if (def.metalness !== undefined) options.metalness = def.metalness;
+  return () => new THREE.MeshStandardMaterial(options);
+}
+
+export interface StructureTints {
+  team: number;
+  gun: number;
+}
+
+export const DEFAULT_STRUCTURE_TINTS: StructureTints = {
+  team: STRUCTURE_COLORS.neutralTeam,
+  gun: STRUCTURE_COLORS.gun,
+};
+
+/** Team paint and gun tint for a placed build. */
+export function structureTints(team: Team): StructureTints {
+  return { team: STRUCTURE_COLORS.team[team], gun: STRUCTURE_COLORS.gun };
+}
+
+export const STRUCTURE_MODELS: Record<EmplacementKind, StructureModel> = {
+  // Low sandbag parapet with a pintle-mounted MG in the middle: receiver,
+  // jacket and a long barrel have to read as a machine gun from 10 m out.
+  mgNest: {
+    parts: [
+      { shape: 'box', size: [2.2, 0.3, 2.2], at: [0, 0.15, 0] }, // sandbag floor
+      { shape: 'box', size: [0.34, 0.75, 1.95], at: [-0.93, 0.675, 0] },
+      { shape: 'box', size: [0.34, 0.75, 1.95], at: [0.93, 0.675, 0] },
+      { shape: 'box', size: [2.2, 0.75, 0.34], at: [0, 0.675, 0.93] },
+      // Fixed pintle post, then the gun that turns on the pivot: shield,
+      // receiver, jacket, barrel and ammo box.
+      { shape: 'box', size: [0.18, 0.9, 0.18], at: [0, 1.05, 0.1], role: 'gun' },
+      { shape: 'box', size: [0.9, 0.55, 0.12], at: [0, 1.125, -0.72], role: 'gun', pivot: true },
+      { shape: 'box', size: [0.5, 0.42, 1.15], at: [0, 1.23, 0.05], role: 'gun', pivot: true },
+      { shape: 'box', size: [0.3, 0.3, 0.55], at: [0, 1.23, -0.72], role: 'gun', pivot: true },
+      { shape: 'box', size: [0.16, 0.16, 1.25], at: [0, 1.23, -1.45], role: 'gun', pivot: true },
+      { shape: 'box', size: [0.42, 0.34, 0.4], at: [0.42, 1.12, 0.18], role: 'gun', pivot: true },
+    ],
+    muzzle: [0, 1.23, -2.08],
+  },
+
+  cannon: {
+    parts: [
+      { shape: 'box', size: [1.9, 0.3, 1.9], at: [0, 0.15, 0] }, // base plate
+      // Fixed side cheeks, then the gun that turns on the pivot: shield,
+      // breech and barrel.
+      { shape: 'box', size: [0.28, 0.85, 0.85], at: [-1, 0.575, 0.35], role: 'gun' },
+      { shape: 'box', size: [0.28, 0.85, 0.85], at: [1, 0.575, 0.35], role: 'gun' },
+      { shape: 'box', size: [1.7, 0.9, 0.14], at: [0, 0.8, -0.75], role: 'gun', pivot: true }, // shield
+      // The breech reaches the raised barrel; the barrel's centre is on the
+      // 1.5 gun line so the visible muzzle and the shell share one origin.
+      { shape: 'box', size: [0.55, 0.55, 0.7], at: [0, 1.075, 0.05], role: 'gun', pivot: true },
+      { shape: 'box', size: [0.28, 0.28, 2.2], at: [0, 1.5, -1.25], role: 'gun', pivot: true },
+    ],
+    muzzle: [0, 1.5, -2.35],
+  },
+
+  mortar: {
+    parts: [
+      { shape: 'box', size: [1.3, 0.18, 1.3], at: [0, 0.09, 0] },
+      // Fixed bipod legs.
+      { shape: 'box', size: [0.12, 0.85, 0.12], at: [-0.45, 0.575, -0.25], role: 'gun' },
+      { shape: 'box', size: [0.12, 0.85, 0.12], at: [0.45, 0.575, -0.25], role: 'gun' },
+      // Elevated toward -z (-0.55 rad), the mortar's lob. The tube turns on
+      // the pivot.
+      { shape: 'box', size: [0.26, 1.9, 0.26], at: [0, 1.3, -0.2], rot: [-0.55, 0, 0], role: 'gun', pivot: true },
+    ],
+    // Tube tip at the same -0.55 rad tilt: centre + half length along the tube.
+    muzzle: [0, 2.109898, -0.696553],
+  },
+
+  supplyCrate: {
+    parts: [
+      { shape: 'box', size: [1.4, 1.0, 1.4], at: [0, 0.5, 0] },
+      { shape: 'box', size: [1.5, 0.12, 1.5], at: [0, 1.06, 0] }, // lid
+      { shape: 'box', size: [1.46, 0.14, 0.16], at: [0, 0.37, 0.66], role: 'gun' },
+      { shape: 'box', size: [1.46, 0.14, 0.16], at: [0, 0.77, 0.66], role: 'gun' },
+    ],
+  },
+
+  ammoCache: {
+    parts: [
+      { shape: 'box', size: [1.4, 1.0, 1.4], at: [0, 0.5, 0] },
+      { shape: 'box', size: [1.5, 0.12, 1.5], at: [0, 1.06, 0] }, // lid
+      { shape: 'box', size: [1.46, 0.14, 0.16], at: [0, 0.37, 0.66], role: 'gun' },
+      { shape: 'box', size: [1.46, 0.14, 0.16], at: [0, 0.77, 0.66], role: 'gun' },
+      // Rounds stacked on the lid: the cache reads apart from a supply crate.
+      { shape: 'box', size: [0.5, 0.5, 0.5], at: [-0.36, 1.3, 0.1], role: 'gun' },
+      { shape: 'box', size: [0.5, 0.5, 0.5], at: [0.36, 1.3, 0.1], role: 'gun' },
+    ],
+  },
+
+  spottingPost: {
+    parts: [
+      { shape: 'box', size: [0.16, 3.6, 0.16], at: [-0.5, 1.8, -0.5] },
+      { shape: 'box', size: [0.16, 3.6, 0.16], at: [0.5, 1.8, -0.5] },
+      { shape: 'box', size: [0.16, 3.6, 0.16], at: [-0.5, 1.8, 0.5] },
+      { shape: 'box', size: [0.16, 3.6, 0.16], at: [0.5, 1.8, 0.5] },
+      { shape: 'box', size: [1.5, 0.16, 1.5], at: [0, 3.68, 0] }, // roof
+      { shape: 'box', size: [1.5, 0.12, 0.12], at: [0, 4.26, -0.69], role: 'gun' },
+      { shape: 'box', size: [1.5, 0.12, 0.12], at: [0, 4.26, 0.69], role: 'gun' },
+      { shape: 'box', size: [0.12, 0.12, 1.5], at: [-0.69, 4.26, 0], role: 'gun' },
+      { shape: 'box', size: [0.12, 0.12, 1.5], at: [0.69, 4.26, 0], role: 'gun' },
+      { shape: 'box', size: [0.3, 0.4, 0.3], at: [0, 3.96, 0], role: 'gun' }, // scope
+    ],
+  },
+};
+
+/** Batched builds get a shared instanced part; ghosts get a plain mesh. */
+export type StructurePartFactory = (
+  partKind: string,
+  geometry: THREE.BufferGeometry,
+  tint: number,
+) => THREE.Object3D;
+
+export function buildStructureModel(
+  kind: EmplacementKind,
+  material: THREE.Material | null,
+  weaponMaterial: THREE.Material | null = material,
+  batched?: StructurePartFactory,
+  tints: StructureTints = DEFAULT_STRUCTURE_TINTS,
+): THREE.Group {
+  const model = STRUCTURE_MODELS[kind] ?? STRUCTURE_MODELS.spottingPost;
+  const group = new THREE.Group();
+  // The gun swings inside the build's arc; the base it stands on does not.
+  const pivot = new THREE.Group();
+  pivot.name = 'gunPivot';
+  group.add(pivot);
+
+  for (const spec of model.parts) {
+    const weapon = spec.role === 'gun';
+    const tint = weapon ? tints.gun : tints.team;
+    const geometry = geometryOf(spec);
+    const mesh = batched
+      ? batched(
+          `emp-${kind}-${weapon ? 'gun' : 'base'}-${geometryKey(spec)}`,
+          geometry,
+          tint,
+        )
+      : new THREE.Mesh(geometry, weapon ? weaponMaterial! : material!);
+    // Remember the paint so a damage flash can restore it exactly.
+    mesh.userData.baseColor = tint;
+    place(mesh, spec);
+    if (spec.name) mesh.name = spec.name;
+    (spec.pivot ? pivot : group).add(mesh);
+  }
+
+  if (model.muzzle) {
+    const marker = new THREE.Object3D();
+    marker.name = 'emplacementMuzzle';
+    marker.position.set(model.muzzle[0], model.muzzle[1], model.muzzle[2]);
+    pivot.add(marker);
+  }
+  return group;
+}
+
+/* --------------------------------------------------------------------------
+ * Workshop and blueprint bench props (fixed scenery at each team's base)
+ * ------------------------------------------------------------------------ */
+
+export interface WorkshopColors {
+  /** Team walls. */
+  team: number;
+  /** Base floor slab. */
+  floor: number;
+  /** Roof slab. */
+  roof: number;
+  /** Yellow front sign above the opening. */
+  sign: number;
+  /** Outer bench pad. */
+  pad: number;
+  /** Blueprint bench crate, placed at BENCH_OFFSET so it matches the reach. */
+  bench: number;
+}
+
+export const WORKSHOP_COLORS: Record<Team, WorkshopColors> = {
+  blue: { team: 0x2859bc, floor: 0x555b63, roof: 0x333c49, sign: 0xf0ca48, pad: 0x777c80, bench: 0xa27140 },
+  red: { team: 0xb62e2e, floor: 0x555b63, roof: 0x333c49, sign: 0xf0ca48, pad: 0x777c80, bench: 0xa27140 },
+};
+
+export type WorkshopPart = GeometrySpec & Placement & {
+  /** Colour slot from WORKSHOP_COLORS. */
+  color: keyof WorkshopColors;
+};
+
+export const WORKSHOP_MODEL: WorkshopPart[] = [
+  { shape: 'box', size: [8, 0.35, 8], at: [0, 0, 0], color: 'floor' },
+  { shape: 'box', size: [8, 3.4, 0.7], at: [0, 1.8, -3.7], color: 'team' }, // back wall
+  { shape: 'box', size: [0.7, 3.4, 8], at: [-3.7, 1.8, 0], color: 'team' }, // left wall
+  { shape: 'box', size: [0.7, 3.4, 8], at: [3.7, 1.8, 0], color: 'team' }, // right wall
+  { shape: 'box', size: [8, 0.55, 8], at: [0, 3.7, 0], color: 'roof' },
+  { shape: 'box', size: [5, 0.8, 0.3], at: [0, 3, 3.7], color: 'sign' },
+  { shape: 'box', size: [8, 0.18, 8], at: [11, 0, 0], color: 'pad' },
+  // The bench crate is drawn where BENCH_REACH is measured from, not at the
+  // pad centre: a marker 5.8 m away from the interaction point is what made
+  // pressing B beside the visible bench say "stand at your blueprint bench".
+  { shape: 'box', size: [2.3, 1.1, 1.3], at: [BENCH_OFFSET.x, 0.7, BENCH_OFFSET.z], color: 'bench' },
+];
+
+/** Build one team's workshop and bench prop from WORKSHOP_MODEL. */
+export function buildWorkshopModel(
+  team: Team,
+  position: Vec3,
+  partFactory: StructurePartFactory,
+): THREE.Group {
+  const colors = WORKSHOP_COLORS[team];
+  const group = new THREE.Group();
+  group.position.set(position[0], position[1], position[2]);
+  for (const spec of WORKSHOP_MODEL) {
+    const tint = colors[spec.color];
+    const geometry = geometryOf(spec);
+    const mesh = partFactory(`workshop-${geometryKey(spec)}`, geometry, tint);
+    place(mesh, spec);
+    group.add(mesh);
+  }
+  return group;
+}

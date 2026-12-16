@@ -1,4 +1,6 @@
 import * as THREE from 'three';
+import { BOT_GUN_MODELS, BOT_TOOL_MODELS } from './models/guns';
+import { geometryOf, place } from './models/kit';
 
 /** The two sides a body can belong to ("red" | "blue" in shared/types). */
 export type Team = 'red' | 'blue';
@@ -83,74 +85,19 @@ export function createBotRig(
   rightLeg.position.set(0.15, 0.3, 0);
   group.add(rightLeg);
 
-  // Weapon group (Rifle or SMG)
+  // Weapon group (Rifle or SMG). The part tables live in models/guns.ts.
   const weaponGroup = new THREE.Group();
-  if (weaponType === 'rifle') {
-    // Long wooden rifle stock
-    const stock = part('rifle-stock', () => new THREE.BoxGeometry(0.07, 0.12, 0.38), () => new THREE.MeshLambertMaterial({ color: 0x7a4b28 }));
-    stock.position.set(0, 0, 0.12);
-    weaponGroup.add(stock);
-
-    // Dark metal receiver
-    const receiver = part('rifle-receiver', () => new THREE.BoxGeometry(0.075, 0.08, 0.26), () => new THREE.MeshLambertMaterial({ color: 0x2e2e2e }));
-    receiver.position.set(0, 0.02, -0.15);
-    weaponGroup.add(receiver);
-
-    // Long cylindrical rifle barrel
-    const barrel = part('rifle-barrel', () => new THREE.CylinderGeometry(0.018, 0.018, 0.52, 8), () => new THREE.MeshLambertMaterial({ color: 0x161616 }));
-    barrel.rotation.x = Math.PI / 2;
-    barrel.position.set(0, 0.03, -0.45);
-    weaponGroup.add(barrel);
-
-    // Front iron sight
-    const sight = part('rifle-sight', () => new THREE.BoxGeometry(0.015, 0.03, 0.02), () => new THREE.MeshLambertMaterial({ color: 0x111111 }));
-    sight.position.set(0, 0.06, -0.65);
-    weaponGroup.add(sight);
-
-    // Bot rifle barrel muzzle locator
-    const botMuzzle = new THREE.Object3D();
-    botMuzzle.name = 'barrelMuzzle';
-    botMuzzle.position.set(0, 0.03, -0.72);
-    weaponGroup.add(botMuzzle);
-
-    // Bot rifle receiver ejection port locator
-    const botEjection = new THREE.Object3D();
-    botEjection.name = 'ejectionPort';
-    botEjection.position.set(0.045, 0.03, -0.15);
-    weaponGroup.add(botEjection);
-  } else {
-    // SMG: Compact receiver
-    const bodySmg = part('smg-body', () => new THREE.BoxGeometry(0.08, 0.1, 0.32), () => new THREE.MeshLambertMaterial({ color: 0x252525 }));
-    bodySmg.position.set(0, 0, -0.08);
-    weaponGroup.add(bodySmg);
-
-    // Distinctive drum magazine
-    const drum = part('smg-drum', () => new THREE.CylinderGeometry(0.075, 0.075, 0.08, 12), () => new THREE.MeshLambertMaterial({ color: 0x141414 }));
-    drum.position.set(0, -0.09, -0.06);
-    weaponGroup.add(drum);
-
-    // Tactical front foregrip
-    const grip = part('smg-grip', () => new THREE.BoxGeometry(0.035, 0.11, 0.035), () => new THREE.MeshLambertMaterial({ color: 0x181818 }));
-    grip.position.set(0, -0.08, -0.22);
-    weaponGroup.add(grip);
-
-    // Short barrel shroud
-    const barrel = part('smg-barrel', () => new THREE.CylinderGeometry(0.028, 0.028, 0.22, 8), () => new THREE.MeshLambertMaterial({ color: 0x111111 }));
-    barrel.rotation.x = Math.PI / 2;
-    barrel.position.set(0, 0.02, -0.32);
-    weaponGroup.add(barrel);
-
-    // Bot SMG barrel muzzle locator
-    const botMuzzle = new THREE.Object3D();
-    botMuzzle.name = 'barrelMuzzle';
-    botMuzzle.position.set(0, 0.02, -0.44);
-    weaponGroup.add(botMuzzle);
-
-    // Bot SMG receiver ejection port locator
-    const botEjection = new THREE.Object3D();
-    botEjection.name = 'ejectionPort';
-    botEjection.position.set(0.048, 0.02, -0.08);
-    weaponGroup.add(botEjection);
+  const gun = BOT_GUN_MODELS[weaponType];
+  for (const spec of gun.parts) {
+    const mesh = part(spec.kind, () => geometryOf(spec), () => new THREE.MeshLambertMaterial({ color: spec.color }));
+    place(mesh, spec);
+    weaponGroup.add(mesh);
+  }
+  for (const [name, pos] of Object.entries(gun.sockets)) {
+    const socket = new THREE.Object3D();
+    socket.name = name;
+    socket.position.set(pos[0], pos[1], pos[2]);
+    weaponGroup.add(socket);
   }
 
   weaponGroup.position.set(0.38, 1.1, -0.25);
@@ -158,22 +105,22 @@ export function createBotRig(
 
   // Spade tool (shown during trench digging)
   const spadeGroup = new THREE.Group();
-  const spadeHandle = part('spade-handle', () => new THREE.CylinderGeometry(0.02, 0.02, 0.65, 8), () => new THREE.MeshLambertMaterial({ color: 0x8b5a2b }));
-  spadeHandle.rotation.x = Math.PI / 3;
-  spadeGroup.add(spadeHandle);
-
-  const spadeBlade = part('spade-blade', () => new THREE.BoxGeometry(0.18, 0.02, 0.22), () => new THREE.MeshLambertMaterial({ color: 0x888888 }));
-  spadeBlade.position.set(0, -0.25, -0.22);
-  spadeGroup.add(spadeBlade);
+  for (const spec of BOT_TOOL_MODELS.spade) {
+    const mesh = part(spec.kind, () => geometryOf(spec), () => new THREE.MeshLambertMaterial({ color: spec.color }));
+    place(mesh, spec);
+    spadeGroup.add(mesh);
+  }
   spadeGroup.position.set(0.4, 1.1, -0.1);
   spadeGroup.visible = false;
   group.add(spadeGroup);
 
   // Block mesh (shown during cover building)
   const blockGroup = new THREE.Group();
-  const miniBlock = part('build-block', () => new THREE.BoxGeometry(0.24, 0.24, 0.24), () => new THREE.MeshLambertMaterial({ color: 0x4a7c59 }));
-  miniBlock.position.set(0, 0, -0.2);
-  blockGroup.add(miniBlock);
+  for (const spec of BOT_TOOL_MODELS.buildBlock) {
+    const mesh = part(spec.kind, () => geometryOf(spec), () => new THREE.MeshLambertMaterial({ color: spec.color }));
+    place(mesh, spec);
+    blockGroup.add(mesh);
+  }
   blockGroup.position.set(0.4, 1.1, -0.1);
   blockGroup.visible = false;
   group.add(blockGroup);

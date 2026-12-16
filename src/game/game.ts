@@ -4,6 +4,12 @@ import { VoxelDebrisSystem } from './voxelDebris';
 import { FallingBlocks } from './fallingBlocks';
 import { RagdollSystem } from './ragdoll';
 import { createBotRig } from './botRig';
+import { buildFirstPersonWeapon, IRON_SIGHTS, ironSightAdsPosition } from './models/guns';
+import { createVehicleModel, JEEP_WHEEL_RADIUS } from './models/vehicles';
+import {
+  DEFAULT_STRUCTURE_TINTS, buildStructureModel, buildWorkshopModel,
+  structureMaterialFactory, structureTints, type StructureTints,
+} from './models/structures';
 import { INSTANCE_COLOR_KEY, INSTANCE_EMISSIVE_KEY, MAX_BOT_PART_INSTANCES, MAX_PROP_PART_INSTANCES, bakePartSources, collectPartEntries, createPartBatch, type PartBatch, type PartSource } from './bodyParts';
 import { NameTagBatch, type NameTagHandle } from './nameTags';
 import { frameProfile } from './frameProfile';
@@ -158,31 +164,10 @@ const VEHICLE_LERP_TARGET = new THREE.Vector3();
 /** Where the first-person weapon is pulled each frame (hip / ADS / reload). */
 const WEAPON_TARGET = new THREE.Vector3();
 
-/** First-person iron sights for both guns. The front post tip, the rear
- *  notch/ring centre and the camera's eye line all sit at `sightY` above the
- *  gun origin, so the ADS pose puts the sight line exactly on the aim ray
- *  (screen centre) — the same ray bullets follow. */
-export interface IronSightSpec {
-  /** Local height of the sight line above the gun origin. */
-  sightY: number;
-  /** How far the gun origin sits in front of the eye while aiming (metres). */
-  adsDistance: number;
-  /** Local z of the rear sight (nearer the eye) and the front sight post. */
-  rearZ: number;
-  frontZ: number;
-}
-
-export const IRON_SIGHTS: Record<'rifle' | 'smg', IronSightSpec> = {
-  rifle: { sightY: 0.1, adsDistance: 0.72, rearZ: 0.03, frontZ: -0.9 },
-  smg: { sightY: 0.1, adsDistance: 0.6, rearZ: 0.02, frontZ: -0.56 },
-};
-
-/** Camera-space ADS pose for one gun: y = -sightY puts the sight line on the
- *  camera axis, z = -adsDistance sets how far the gun sits from the eye. */
-export function ironSightAdsPosition(gun: 'rifle' | 'smg'): THREE.Vector3 {
-  const spec = IRON_SIGHTS[gun];
-  return new THREE.Vector3(0, -spec.sightY, -spec.adsDistance);
-}
+// Gun sight constants live with the gun models in models/guns.ts; keep them
+// re-exported here for callers and tests that import from game.
+export { IRON_SIGHTS, ironSightAdsPosition };
+export type { IronSightSpec } from './models/guns';
 /** Paint burned off a destroyed vehicle or build. Dark enough to read as
  *  charcoal, light enough that the facets still catch the light. */
 const WRECK_CHAR_COLOR = 0x57514a;
@@ -310,8 +295,6 @@ const BOT_JEEP_MAX_DRIVERS_PER_TEAM = 1;
  *  see: slow enough to keep the belt for the fight, often enough that a mortar
  *  is not scenery. */
 const BOT_AREA_FIRE_SECONDS = 8;
-/** Wheel radius used for both the jeep model and its rolling speed. */
-const JEEP_WHEEL_RADIUS = 0.45;
 /** Chunks farther than this from the camera are fully fogged, so they are not
  *  drawn at all. Matches `THREE.Fog(0x87CEEB, 120, 400)` in the constructor. */
 const WORLD_RENDER_RADIUS = 400;
@@ -1837,33 +1820,16 @@ export class Game {
       this.scene.remove(group);
     }
     this.workshopMeshes = [];
+    // The workshop/bench part tables live in models/structures.ts.
+    const paintMaterial = structureMaterialFactory('paint');
     for (const team of ['blue', 'red'] as const) {
       const { position } = workshops[team];
-      const group = new THREE.Group();
-      group.position.set(position.x, position.y, position.z);
+      const group = buildWorkshopModel(
+        team,
+        [position.x, position.y, position.z],
+        (partKind, geometry, tint) => this.propPart(partKind, () => geometry, paintMaterial, tint),
+      );
       group.userData.botMeshRoot = true;
-      const box = (width: number, height: number, depth: number, x: number, y: number, z: number, color: number) => {
-        const mesh = this.propPart(
-          `workshop-${width}x${height}x${depth}`,
-          () => new THREE.BoxGeometry(width, height, depth),
-          () => new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.85 }),
-          color,
-        );
-        mesh.position.set(x, y, z);
-        group.add(mesh);
-      };
-      const color = team === 'blue' ? 0x2859bc : 0xb62e2e;
-      box(8, 0.35, 8, 0, 0, 0, 0x555b63);
-      box(8, 3.4, 0.7, 0, 1.8, -3.7, color);
-      box(0.7, 3.4, 8, -3.7, 1.8, 0, color);
-      box(0.7, 3.4, 8, 3.7, 1.8, 0, color);
-      box(8, 0.55, 8, 0, 3.7, 0, 0x333c49);
-      box(5, 0.8, 0.3, 0, 3, 3.7, 0xf0ca48);
-      box(8, 0.18, 8, 11, 0, 0, 0x777c80);
-      // The bench crate is drawn where BENCH_REACH is measured from, not at the
-      // pad centre: a marker 5.8 m away from the interaction point is what made
-      // pressing B beside the visible bench say "stand at your blueprint bench".
-      box(2.3, 1.1, 1.3, BENCH_OFFSET.x, 0.7, BENCH_OFFSET.z, 0xa27140);
       this.scene.add(group);
       this.registerBotPartSource(group);
       this.workshopMeshes.push(group);
@@ -1887,163 +1853,13 @@ export class Game {
       const priorHp = this.jeeps.get(state.id)?.state.hp;
       let jeep = this.jeeps.get(state.id);
       if (!jeep) {
-        const mesh = new THREE.Group();
         // Vehicles draw through the instanced batches: one shared geometry and
         // material per part kind, with this vehicle's paint as an instance colour.
-        const box = (w: number, h: number, d: number, x: number, y: number, z: number, color: number) => {
-          const part = this.propPart(
-            `jeep-${w}x${h}x${d}`,
-            () => new THREE.BoxGeometry(w, h, d),
-            () => new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.8 }),
-            color,
-          );
-          part.position.set(x, y, z);
-          mesh.add(part);
-        };
-        const color = state.team === 'blue' ? 0x335ec4 : 0xb83535;
-        // Seated crew: a jeep reads as crewed even though the occupant's own
-        // body is hidden inside the vehicle. Team colours, helmet on top.
-        const seatFigure = (x: number, z: number, baseY = 0) => {
-          const seat = new THREE.Group();
-          // Raised so the shoulders clear the tub and the rear deck: a crew
-          // reads as two bodies, not two helmets behind the bodywork.
-          // Lighter than the body paint so a seated crew reads against it.
-          const torso = this.propPart(
-            'jeep-crew-torso',
-            () => new THREE.BoxGeometry(0.62, 0.8, 0.42),
-            () => new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.85 }),
-            state.team === 'blue' ? 0x5b8ae8 : 0xd9635f,
-          );
-          torso.position.y = 1.8;
-          const head = this.propPart(
-            'jeep-crew-head',
-            () => new THREE.BoxGeometry(0.34, 0.34, 0.34),
-            () => new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.9 }),
-            0xe0b48c,
-          );
-          head.position.y = 2.36;
-          const helmet = this.propPart(
-            'jeep-crew-helmet',
-            () => new THREE.BoxGeometry(0.4, 0.16, 0.4),
-            () => new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.75 }),
-            state.team === 'blue' ? 0x1d3f86 : 0x7d2424,
-          );
-          helmet.position.y = 2.56;
-          seat.add(torso, head, helmet);
-          seat.position.set(x, baseY, z);
-          seat.visible = false;
-          mesh.add(seat);
-          return seat;
-        };
-        let wheels: THREE.Object3D[] = [];
-        let turret: THREE.Object3D | undefined;
-        let gun: THREE.Object3D | undefined;
-        let mgMount: THREE.Object3D | undefined;
-        if (state.kind === 'tank') {
-          // Blocky hull, treads and a two-weapon turret, all from the same
-          // instanced part batches as the jeep.
-          box(3.6, 1.0, 5.4, 0, 1.1, 0, color);
-          box(3.2, 0.5, 1.6, 0, 1.78, -1.45, color);
-          box(3.0, 0.4, 1.3, 0, 1.78, 1.5, color);
-          for (const side of [-1, 1]) {
-            box(0.72, 0.9, 5.2, side * 2.02, 0.72, 0, 0x252930);
-            for (const z of [-1.9, -0.95, 0, 0.95, 1.9]) {
-              box(0.76, 0.18, 0.34, side * 2.04, 0.38, z, 0x8a9099);
-            }
-          }
-          box(0.45, 0.22, 0.12, -1.1, 1.55, -2.73, 0xffdf77);
-          box(0.45, 0.22, 0.12, 1.1, 1.55, -2.73, 0xffdf77);
-          turret = new THREE.Group();
-          turret.position.set(0, 2.05, 0.15);
-          mesh.add(turret);
-          const turretBox = (w: number, h: number, d: number, x: number, y: number, z: number, paint: number) => {
-            const part = this.propPart(
-              `tank-${w}x${h}x${d}`,
-              () => new THREE.BoxGeometry(w, h, d),
-              () => new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.8 }),
-              paint,
-            );
-            part.position.set(x, y, z);
-            turret!.add(part);
-            return part;
-          };
-          turretBox(2.4, 0.75, 2.6, 0, 0.38, 0, color);
-          // The cannon gets its own elevation group on the turret roof. It used
-          // to sit near the turret floor with the whole turret box tilting for
-          // pitch, so the crew view saw only the roof and the gun was hidden
-          // under it; on the roof the barrel is in frame from the sight.
-          gun = new THREE.Group();
-          gun.position.set(0, 0.9, -0.85);
-          turret.add(gun);
-          const gunBox = (w: number, h: number, d: number, x: number, y: number, z: number, paint: number) => {
-            const part = this.propPart(
-              `tank-gun-${w}x${h}x${d}`,
-              () => new THREE.BoxGeometry(w, h, d),
-              () => new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.8 }),
-              paint,
-            );
-            part.position.set(x, y, z);
-            gun!.add(part);
-          };
-          // A readable gunmetal rather than near-black: from the sight this
-          // barrel fills the lower centre of the frame, and the old shade read
-          // as a black wall against the terrain.
-          gunBox(0.38, 0.38, 3.2, 0, 0, -1.4, 0x66707d);
-          mgMount = new THREE.Group();
-          mgMount.position.set(0.72, 0.92, 0.15);
-          turret.add(mgMount);
-          const mgBox = (w: number, h: number, d: number, x: number, y: number, z: number, paint: number) => {
-            const part = this.propPart(
-              `tank-mg-${w}x${h}x${d}`,
-              () => new THREE.BoxGeometry(w, h, d),
-              () => new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.8 }),
-              paint,
-            );
-            part.position.set(x, y, z);
-            mgMount!.add(part);
-          };
-          mgBox(0.22, 0.55, 0.22, 0, 0, 0, 0x252930);
-          mgBox(0.16, 0.16, 1.25, 0, 0.18, -0.72, 0x3d434c);
-        } else {
-          box(2, 0.65, 3.4, 0, 0.9, 0, color);
-          box(1.8, 0.45, 1.15, 0, 1.42, -1, color);
-          box(1.8, 0.4, 0.7, 0, 1.45, 1, color);
-          box(1.65, 0.65, 0.12, 0, 1.8, -0.35, 0xaad8ee);
-          // Wheels are their own pivots so the animate loop can roll them at the
-          // jeep's real speed. The tire is a chunky box, matching the blocky voxel
-          // world rather than a smooth cylinder; the lighter hub sticking out of
-          // both faces is what makes the spin readable.
-          const wheel = (x: number, z: number) => {
-            const pivot = new THREE.Group();
-            pivot.position.set(x, 0.5, z);
-            const tire = this.propPart(
-              'jeep-tire',
-              () => new THREE.BoxGeometry(0.62, JEEP_WHEEL_RADIUS * 2, JEEP_WHEEL_RADIUS * 2),
-              () => new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.95, flatShading: true }),
-              0x252930,
-            );
-            const hub = this.propPart(
-              'jeep-hub',
-              () => new THREE.BoxGeometry(0.7, 0.22, 0.5),
-              () => new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.7 }),
-              0x8a9099,
-            );
-            pivot.add(tire, hub);
-            mesh.add(pivot);
-            return pivot;
-          };
-          wheels = [wheel(-1.15, -1.1), wheel(1.15, -1.1), wheel(-1.15, 1.1), wheel(1.15, 1.1)];
-          box(0.45, 0.25, 0.12, -0.65, 1, -1.76, 0xffdf77);
-          box(0.45, 0.25, 0.12, 0.65, 1, -1.76, 0xffdf77);
-        }
-        // Side by side inside the cockpit: behind the windshield (z = -0.35)
-        // and in front of the rear deck (z = 0.65), not out on the hood.
-        const seats = state.kind === 'tank'
-          // Both crew stand in hatches above the turret roof. The old bases put
-          // the driver inside the turret box and the gunner inside the hull, so
-          // a crewed tank showed no crew at all.
-          ? { driver: seatFigure(-0.55, 0.65, 0.95), passenger: seatFigure(0.72, 0.95, 0.95) }
-          : { driver: seatFigure(-0.45, 0.15), passenger: seatFigure(0.45, 0.15) };
+        const { mesh, seats, wheels, turret, gun, mgMount } = createVehicleModel(
+          state.kind,
+          state.team,
+          (partKind, geometry, material, tint) => this.propPart(partKind, geometry, material, tint),
+        );
         mesh.position.set(state.position.x, state.position.y, state.position.z);
         mesh.rotation.y = state.yaw;
         this.scene.add(mesh);
@@ -5740,121 +5556,11 @@ export class Game {
   }
 
   private createWeaponModels(): void {
-    const gunMetal = new THREE.MeshStandardMaterial({ color: 0x4d5358, metalness: 0.65, roughness: 0.4 });
-    const darkSteel = new THREE.MeshStandardMaterial({ color: 0x24282c, metalness: 0.6, roughness: 0.36 });
-    const barrelMetal = new THREE.MeshStandardMaterial({ color: 0x383d42, metalness: 0.75, roughness: 0.28 });
-    const wood = new THREE.MeshStandardMaterial({ color: 0x6b3f22, metalness: 0.05, roughness: 0.82 });
-    const woodDark = new THREE.MeshStandardMaterial({ color: 0x452715, metalness: 0.05, roughness: 0.86 });
-    const brass = new THREE.MeshStandardMaterial({ color: 0xc9a24a, metalness: 0.6, roughness: 0.35 });
-    const addBox = (
-      group: THREE.Group,
-      w: number, h: number, d: number,
-      material: THREE.Material,
-      x: number, y: number, z: number,
-      name?: string,
-    ): THREE.Mesh => {
-      const mesh = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), material);
-      mesh.position.set(x, y, z);
-      if (name) mesh.name = name;
-      group.add(mesh);
-      return mesh;
-    };
-
-    // Rifle (M1 Garand style): the stock drops away below the sight line, the
-    // receiver carries a tall rear notch leaf, and the hooded front post tip
-    // (with a brass bead) marks the point of aim.
-    const rifle = new THREE.Group();
-    const rSight = IRON_SIGHTS.rifle;
-    addBox(rifle, 0.062, 0.07, 0.42, gunMetal, 0, 0, -0.08);
-    // Stock: a slimmer wrist into a wider butt, with a dark butt plate.
-    addBox(rifle, 0.048, 0.06, 0.1, wood, 0, -0.015, 0.145);
-    addBox(rifle, 0.06, 0.08, 0.15, wood, 0, -0.04, 0.26);
-    addBox(rifle, 0.064, 0.084, 0.008, woodDark, 0, -0.04, 0.339);
-    addBox(rifle, 0.054, 0.042, 0.50, wood, 0, 0.002, -0.56);
-    const rifleBarrel = new THREE.Mesh(new THREE.CylinderGeometry(0.013, 0.013, 0.55, 10), barrelMetal);
-    rifleBarrel.rotation.x = Math.PI / 2;
-    rifleBarrel.position.set(0, 0.018, -0.655);
-    rifle.add(rifleBarrel);
-    const rifleMuzzle = new THREE.Object3D();
-    rifleMuzzle.name = 'barrelMuzzle';
-    rifleMuzzle.position.set(0, 0.018, -0.93);
-    rifle.add(rifleMuzzle);
-    const rifleEjection = new THREE.Object3D();
-    rifleEjection.name = 'ejectionPort';
-    rifleEjection.position.set(0.036, 0.02, -0.05);
-    rifle.add(rifleEjection);
-    addBox(rifle, 0.016, 0.014, 0.055, gunMetal, 0.036, 0.012, 0.0);
-    // Front sight ramp and post, topped by a small brass bead at sightY.
-    addBox(rifle, 0.022, 0.045, 0.032, darkSteel, 0, 0.0535, rSight.frontZ);
-    const rPostH = rSight.sightY - 0.076;
-    addBox(rifle, 0.009, rPostH, 0.012, darkSteel, 0, 0.076 + rPostH / 2, rSight.frontZ, 'rifleFrontPost');
-    addBox(rifle, 0.0105, 0.004, 0.013, brass, 0, rSight.sightY + 0.0005, rSight.frontZ - 0.001);
-    // Rear notch leaf: base block plus two ears that top out on the aim line.
-    const rEarBase = 0.076;
-    addBox(rifle, 0.026, rEarBase - 0.035, 0.03, darkSteel, 0, (0.035 + rEarBase) / 2, rSight.rearZ);
-    const rEarH = rSight.sightY - rEarBase;
-    addBox(rifle, 0.010, rEarH, 0.018, darkSteel, -0.018, rEarBase + rEarH / 2, rSight.rearZ, 'rifleRearSightLeft');
-    addBox(rifle, 0.010, rEarH, 0.018, darkSteel, 0.018, rEarBase + rEarH / 2, rSight.rearZ, 'rifleRearSightRight');
-    rifle.position.copy(this.hipPosition);
-    this.weaponModels.set('rifle', rifle);
-
-    // SMG (Thompson style): rear peep/aperture ring on a raised tower and a
-    // hooded front post with a brass bead.
-    const smg = new THREE.Group();
-    const sSight = IRON_SIGHTS.smg;
-    addBox(smg, 0.072, 0.072, 0.36, gunMetal, 0, 0, -0.10);
-    addBox(smg, 0.052, 0.03, 0.18, gunMetal, 0, -0.05, -0.06);
-    addBox(smg, 0.046, 0.058, 0.08, wood, 0, -0.015, 0.14);
-    addBox(smg, 0.056, 0.075, 0.12, wood, 0, -0.035, 0.235);
-    addBox(smg, 0.06, 0.079, 0.008, woodDark, 0, -0.035, 0.299);
-    addBox(smg, 0.05, 0.036, 0.20, wood, 0, -0.008, -0.40);
-    const smgBarrel = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.012, 0.34, 10), barrelMetal);
-    smgBarrel.rotation.x = Math.PI / 2;
-    smgBarrel.position.set(0, 0.016, -0.45);
-    smg.add(smgBarrel);
-    const smgMuzzle = new THREE.Object3D();
-    smgMuzzle.name = 'barrelMuzzle';
-    smgMuzzle.position.set(0, 0.016, -0.62);
-    smg.add(smgMuzzle);
-    const smgEjection = new THREE.Object3D();
-    smgEjection.name = 'ejectionPort';
-    smgEjection.position.set(0.04, 0.02, -0.08);
-    smg.add(smgEjection);
-    addBox(smg, 0.02, 0.047, 0.03, darkSteel, 0, 0.0515, sSight.frontZ);
-    const sPostH = sSight.sightY - 0.075;
-    addBox(smg, 0.009, sPostH, 0.012, darkSteel, 0, 0.075 + sPostH / 2, sSight.frontZ, 'smgFrontPost');
-    addBox(smg, 0.0105, 0.004, 0.013, brass, 0, sSight.sightY + 0.0005, sSight.frontZ - 0.001);
-    addBox(smg, 0.004, 0.058, 0.012, darkSteel, -0.015, 0.067, sSight.frontZ);
-    addBox(smg, 0.004, 0.058, 0.012, darkSteel, 0.015, 0.067, sSight.frontZ);
-    addBox(smg, 0.024, 0.044, 0.024, darkSteel, 0, 0.058, sSight.rearZ);
-    const smgRing = new THREE.Mesh(new THREE.TorusGeometry(0.019, 0.0032, 8, 24), darkSteel);
-    smgRing.name = 'smgRearSightRing';
-    smgRing.position.set(0, sSight.sightY, sSight.rearZ);
-    smg.add(smgRing);
-    smg.position.copy(this.hipPosition);
-    this.weaponModels.set('smg', smg);
-
-    // Spade
-    const spade = new THREE.Group();
-    const spadeHandle = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.02, 0.5, 8), new THREE.MeshLambertMaterial({ color: 0x6b4423 }));
-    spadeHandle.position.set(0, 0, -0.2);
-    spade.add(spadeHandle);
-    const spadeBlade = new THREE.Mesh(new THREE.BoxGeometry(0.15, 0.02, 0.2), new THREE.MeshLambertMaterial({ color: 0x888888 }));
-    spadeBlade.position.set(0, -0.25, -0.45);
-    spade.add(spadeBlade);
-    spade.position.copy(this.hipPosition);
-    this.weaponModels.set('spade', spade);
-
-    // Pickaxe
-    const pickaxe = new THREE.Group();
-    const pickHandle = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.02, 0.5, 8), new THREE.MeshLambertMaterial({ color: 0x6b4423 }));
-    pickHandle.position.set(0, 0, -0.2);
-    pickaxe.add(pickHandle);
-    const pickHead = new THREE.Mesh(new THREE.BoxGeometry(0.25, 0.04, 0.04), new THREE.MeshLambertMaterial({ color: 0x888888 }));
-    pickHead.position.set(0, 0.25, -0.45);
-    pickaxe.add(pickHead);
-    pickaxe.position.copy(this.hipPosition);
-    this.weaponModels.set('pickaxe', pickaxe);
+    for (const type of ['rifle', 'smg', 'spade', 'pickaxe'] as const) {
+      const model = buildFirstPersonWeapon(type);
+      model.position.copy(this.hipPosition);
+      this.weaponModels.set(type, model);
+    }
   }
 
   private switchWeaponModel(type: EquipmentType): void {
@@ -8545,99 +8251,16 @@ export class Game {
 
   /** Blocky models for every build. Each armed one carries its gun on a pivot
    *  named `gunPivot` so the barrel follows the nest's aim, plus a marker named
-   *  `emplacementMuzzle` where the flash and tracer start. */
+   *  `emplacementMuzzle` where the flash and tracer start. The data tables
+   *  live in models/structures.ts. */
   private createEmplacementMesh(
     kind: EmplacementKind,
     material: THREE.Material | null,
     weaponMaterial: THREE.Material | null = material,
     batched?: (partKind: string, geometry: THREE.BufferGeometry, tint: number) => THREE.Object3D,
-    tints: { team: number; gun: number } = { team: 0x9a9a9a, gun: 0x2b2f36 },
+    tints: StructureTints = DEFAULT_STRUCTURE_TINTS,
   ): THREE.Group {
-    const group = new THREE.Group();
-    const box = (
-      parent: THREE.Object3D, w: number, h: number, d: number,
-      x: number, y: number, z: number, weapon = false, tiltX = 0,
-    ) => {
-      const tint = weapon ? tints.gun : tints.team;
-      const geometry = new THREE.BoxGeometry(w, h, d);
-      let mesh: THREE.Object3D;
-      if (batched) {
-        mesh = batched(`emp-${kind}-${weapon ? 'gun' : 'base'}-${w}x${h}x${d}`, geometry, tint);
-      } else {
-        mesh = new THREE.Mesh(geometry, weapon ? weaponMaterial! : material!);
-      }
-      // Remember the paint so a damage flash can restore it exactly.
-      mesh.userData.baseColor = tint;
-      mesh.position.set(x, y + h / 2, z);
-      if (tiltX) mesh.rotation.x = tiltX;
-      parent.add(mesh);
-      return mesh;
-    };
-    // The gun swings inside the build's arc; the base it stands on does not.
-    const pivot = new THREE.Group();
-    pivot.name = 'gunPivot';
-    group.add(pivot);
-    const muzzle = (y: number, z: number) => {
-      const marker = new THREE.Object3D();
-      marker.name = 'emplacementMuzzle';
-      marker.position.set(0, y, z);
-      pivot.add(marker);
-    };
-
-    if (kind === 'mgNest') {
-      // Low sandbag parapet with a pintle-mounted MG in the middle: receiver,
-      // jacket and a long barrel have to read as a machine gun from 10 m out.
-      box(group, 2.2, 0.3, 2.2, 0, 0, 0);
-      box(group, 0.34, 0.75, 1.95, -0.93, 0.3, 0);
-      box(group, 0.34, 0.75, 1.95, 0.93, 0.3, 0);
-      box(group, 2.2, 0.75, 0.34, 0, 0.3, 0.93);
-      box(group, 0.18, 0.9, 0.18, 0, 0.6, 0.1, true);
-      box(pivot, 0.9, 0.55, 0.12, 0, 0.85, -0.72, true);
-      box(pivot, 0.5, 0.42, 1.15, 0, 1.02, 0.05, true);
-      box(pivot, 0.3, 0.3, 0.55, 0, 1.08, -0.72, true);
-      box(pivot, 0.16, 0.16, 1.25, 0, 1.15, -1.45, true);
-      box(pivot, 0.42, 0.34, 0.4, 0.42, 0.95, 0.18, true);
-      muzzle(1.23, -2.08);
-    } else if (kind === 'cannon') {
-      box(group, 1.9, 0.3, 1.9, 0, 0, 0);
-      box(group, 0.28, 0.85, 0.85, -1.0, 0.15, 0.35, true);
-      box(group, 0.28, 0.85, 0.85, 1.0, 0.15, 0.35, true);
-      box(pivot, 1.7, 0.9, 0.14, 0, 0.35, -0.75, true);
-      // The breech reaches the raised barrel; the barrel's centre is on the
-      // 1.5 gun line so the visible muzzle and the shell share one origin.
-      box(pivot, 0.55, 0.55, 0.7, 0, 0.8, 0.05, true);
-      box(pivot, 0.28, 0.28, 2.2, 0, 1.36, -1.25, true);
-      muzzle(1.5, -2.35);
-    } else if (kind === 'mortar') {
-      box(group, 1.3, 0.18, 1.3, 0, 0, 0);
-      box(group, 0.12, 0.85, 0.12, -0.45, 0.15, -0.25, true);
-      box(group, 0.12, 0.85, 0.12, 0.45, 0.15, -0.25, true);
-      // Elevated toward -z, the mortar's lob.
-      box(pivot, 0.26, 1.9, 0.26, 0, 0.35, -0.2, true, -0.55);
-      muzzle(1.3 + Math.cos(0.55) * 0.95, -0.2 - Math.sin(0.55) * 0.95);
-    } else if (kind === 'supplyCrate' || kind === 'ammoCache') {
-      box(group, 1.4, 1.0, 1.4, 0, 0, 0);
-      box(group, 1.5, 0.12, 1.5, 0, 1.0, 0);
-      box(group, 1.46, 0.14, 0.16, 0, 0.3, 0.66, true);
-      box(group, 1.46, 0.14, 0.16, 0, 0.7, 0.66, true);
-      if (kind === 'ammoCache') {
-        // Rounds stacked on the lid: the cache reads apart from a supply crate.
-        box(group, 0.5, 0.5, 0.5, -0.36, 1.05, 0.1, true);
-        box(group, 0.5, 0.5, 0.5, 0.36, 1.05, 0.1, true);
-      }
-    } else {
-      box(group, 0.16, 3.6, 0.16, -0.5, 0, -0.5);
-      box(group, 0.16, 3.6, 0.16, 0.5, 0, -0.5);
-      box(group, 0.16, 3.6, 0.16, -0.5, 0, 0.5);
-      box(group, 0.16, 3.6, 0.16, 0.5, 0, 0.5);
-      box(group, 1.5, 0.16, 1.5, 0, 3.6, 0);
-      box(group, 1.5, 0.12, 0.12, 0, 4.2, -0.69, true);
-      box(group, 1.5, 0.12, 0.12, 0, 4.2, 0.69, true);
-      box(group, 0.12, 0.12, 1.5, -0.69, 4.2, 0, true);
-      box(group, 0.12, 0.12, 1.5, 0.69, 4.2, 0, true);
-      box(group, 0.3, 0.4, 0.3, 0, 3.76, 0, true);
-    }
-    return group;
+    return buildStructureModel(kind, material, weaponMaterial, batched, tints);
   }
 
   /** A mannable nest of your team within reach, or null. */
@@ -8711,18 +8334,18 @@ export class Game {
       this.emplacedSnapshots.set(snapshot.id, snapshot);
       let mesh = this.emplacementMeshes.get(snapshot.id);
       if (!mesh) {
-        const teamTint = snapshot.team === 'blue' ? 0x4a6fa8 : 0xa8544a;
+        // Paint, gun tint and finishes live in models/structures.ts.
         // Guns are bare metal, not team paint: a sandbag nest should not hide
         // its barrel just because the base is blue or red.
-        const gunTint = 0x2b2f36;
-        const paintMaterial = () => new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.85 });
-        const gunMaterial = () => new THREE.MeshStandardMaterial({ color: 0xffffff, metalness: 0.55, roughness: 0.4 });
+        const tints = structureTints(snapshot.team);
+        const paintMaterial = structureMaterialFactory('paint');
+        const gunMaterial = structureMaterialFactory('gun');
         mesh = this.createEmplacementMesh(
           snapshot.kind, null, null,
           (partKind, geometry, tint) => this.propPart(
-            partKind, () => geometry, tint === gunTint ? gunMaterial : paintMaterial, tint,
+            partKind, () => geometry, tint === tints.gun ? gunMaterial : paintMaterial, tint,
           ),
-          { team: teamTint, gun: gunTint },
+          tints,
         );
         this.scene.add(mesh);
         mesh.userData.botMeshRoot = true;

@@ -5,11 +5,11 @@
  * counts what the renderer would be asked to draw.
  *
  * What is real here: `VoxelWorld` (terrain region batches), `createBotRig` (the
- * bot bodies) and `createPartBatch` / `bakePartSources` (the instancing path the
- * game's `propPart` uses). What is representative rather than real: the prop set,
- * whose part kinds and shapes are copied from the jeep and emplacement builders
- * in `game.ts` so their material and draw-call weight is exercised without
- * pulling the whole Game (camera rig, audio, sockets, DOM) into Node.
+ * bot bodies), `createVehicleModel` and `buildStructureModel` (the jeep, tank
+ * and emplacement models) and `createPartBatch` / `bakePartSources` (the
+ * instancing path the game's `propPart` uses). The prop mix is representative:
+ * six props draw jeeps, tanks, MG nests and spotting posts without pulling the
+ * whole Game (camera rig, audio, sockets, DOM) into Node.
  *
  * The numbers the probe reports are the ones a regression moves:
  *   - draw calls: meshes the camera would actually draw, one per instanced mesh
@@ -24,6 +24,8 @@ import {
   type PartBatch, type PartSource,
 } from '../../src/game/bodyParts';
 import { createBotRig } from '../../src/game/botRig';
+import { createVehicleModel } from '../../src/game/models/vehicles';
+import { buildStructureModel } from '../../src/game/models/structures';
 import {
   EFFECT_FAMILIES, EFFECT_NO_ROTATION, EFFECT_ONE, EffectWriter, MAX_LIVE_SPARKS, MAX_LIVE_TRACERS,
   createEffectBatch, pushRetiringOldest, trimSparksToCap,
@@ -74,33 +76,6 @@ export interface ClientPerfReport {
   /** Effects, the other half of a firefight's draw calls. */
   effects: EffectPerfReport;
 }
-
-/** Part kinds the jeep builder in `game.ts` draws, as [kind, size]. */
-const JEEP_PARTS: Array<[string, [number, number, number]]> = [
-  ['jeep-2x0.65x3.4', [2, 0.65, 3.4]],
-  ['jeep-1.8x0.45x1.15', [1.8, 0.45, 1.15]],
-  ['jeep-1.8x0.4x0.7', [1.8, 0.4, 0.7]],
-  ['jeep-1.65x0.65x0.12', [1.65, 0.65, 0.12]],
-  ['jeep-0.45x0.25x0.12', [0.45, 0.25, 0.12]],
-  ['jeep-tire', [0.62, 0.9, 0.9]],
-  ['jeep-hub', [0.7, 0.22, 0.5]],
-  ['jeep-crew-torso', [0.62, 0.8, 0.42]],
-  ['jeep-crew-head', [0.34, 0.34, 0.34]],
-  ['jeep-crew-helmet', [0.4, 0.16, 0.4]],
-];
-
-/** Part kinds the emplacement builders draw, as [kind, size]. */
-const EMPLACEMENT_PARTS: Array<[string, [number, number, number]]> = [
-  ['emp-base', [2.2, 0.3, 2.2]],
-  ['emp-wall-a', [0.34, 0.75, 1.95]],
-  ['emp-wall-b', [0.34, 0.75, 1.95]],
-  ['emp-post', [0.2, 1.2, 0.2]],
-  ['emp-gun-mount', [0.5, 0.4, 0.5]],
-  ['emp-barrel', [0.18, 0.18, 1.4]],
-  ['emp-shield', [0.9, 0.6, 0.12]],
-  ['emp-crate', [0.8, 0.6, 0.8]],
-  ['emp-marking', [1.4, 0.02, 0.3]],
-];
 
 const median = (sorted: number[], p: number): number =>
   sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * p))];
@@ -159,21 +134,38 @@ export function measureClientScene(options: ClientPerfOptions = {}): ClientPerfR
   }
 
   for (let i = 0; i < props; i++) {
-    const group = new THREE.Group();
-    group.position.set((i % 4) * 5 - 7, 0.5, Math.floor(i / 4) * 5);
-    const jeep = i % 2 === 0;
-    const tint = jeep ? 0x6b7a55 : (i % 4 === 1 ? 0x4a6fa8 : 0xa8544a);
-    const parts = jeep ? JEEP_PARTS : EMPLACEMENT_PARTS;
-    for (const [kind, size] of parts) {
-      const mesh = batchedPart(
+    let group: THREE.Group;
+    if (i % 2 === 0) {
+      // Alternate jeep and tank so both vehicle models are measured.
+      const kind = i % 4 === 0 ? 'jeep' : 'tank';
+      const team = i % 3 === 0 ? 'red' : 'blue';
+      group = createVehicleModel(
         kind,
-        () => new THREE.BoxGeometry(size[0], size[1], size[2]),
-        () => new THREE.MeshLambertMaterial({ color: 0xffffff }),
-        tint,
+        team,
+        (partKind, geometry, material, tint) => batchedPart(partKind, geometry, material, tint),
+      ).mesh;
+    } else {
+      // Alternate an armed build and a spotting post so both structure shapes
+      // (and their tinted gun parts) are measured.
+      const kind = i % 4 === 1 ? 'mgNest' : 'spottingPost';
+      const teamTint = i % 3 === 0 ? 0xa8544a : 0x4a6fa8;
+      const gunTint = 0x2b2f36;
+      group = buildStructureModel(
+        kind,
+        null,
+        null,
+        (partKind, geometry, tint) => batchedPart(
+          partKind,
+          () => geometry,
+          () => tint === gunTint
+            ? new THREE.MeshStandardMaterial({ color: 0xffffff, metalness: 0.55, roughness: 0.4 })
+            : new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.85 }),
+          tint,
+        ),
+        { team: teamTint, gun: gunTint },
       );
-      mesh.position.set((i % 3) - 1, 0.6, (Math.floor(i / 3) % 3) - 1);
-      group.add(mesh);
     }
+    group.position.set((i % 4) * 5 - 7, 0.5, Math.floor(i / 4) * 5);
     scene.add(group);
     sources.push({ group, entries: collectPartEntries(group) });
   }

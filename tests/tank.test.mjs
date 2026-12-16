@@ -976,13 +976,15 @@ test('a tank crew keeps the tank and its guns in view', () => {
 
 test('tank crew stand in their hatches instead of inside the vehicle', () => {
   const src = readFileSync(new URL('../src/game/game.ts', import.meta.url), 'utf8');
-  assert.match(src, /driver: seatFigure\(-0\.55, 0\.65, 0\.95\), passenger: seatFigure\(0\.72, 0\.95, 0\.95\)/,
+  const vehicleSrc = readFileSync(new URL('../src/game/models/vehicles.ts', import.meta.url), 'utf8');
+  const tankSeats = vehicleSrc.slice(vehicleSrc.indexOf('  tank: {'));
+  assert.match(tankSeats, /seats:\s*\{\s*driver:\s*\[-0\.55,\s*0\.95,\s*0\.65\],\s*passenger:\s*\[0\.72,\s*0\.95,\s*0\.95\]\s*\}/,
     'both crew figures stand above the turret roof');
-  assert.doesNotMatch(src, /mgBox\(0\.36, 0\.2, 0\.3/, 'no ammo can sits in either sight line');
-  assert.doesNotMatch(src, /gunBox\(0\.55, 0\.4, 0\.5/, 'no mantlet box blocks the cannon sight');
+  assert.doesNotMatch(vehicleSrc, /size:\s*\[0\.36,\s*0\.2,\s*0\.3\]/, 'no ammo can sits in either sight line');
+  assert.doesNotMatch(vehicleSrc, /size:\s*\[0\.55,\s*0\.4,\s*0\.5\]/, 'no mantlet box blocks the cannon sight');
   assert.match(src, /const seatedHere = state\.driverId === localId \|\| state\.passengerId === localId;/,
     'a tank seat hides both crew figures from the camera');
-  assert.doesNotMatch(src, /seatFigure\(0\.72, -0\.15, 0\.95\)/, 'the gunner figure is not buried in the hull');
+  assert.doesNotMatch(vehicleSrc, /\[0\.72, -0\.15, 0\.95\]/, 'the gunner figure is not buried in the hull');
 });
 
 test('a positive cannon pitch lifts the barrel instead of dipping it', () => {
