@@ -116,8 +116,15 @@ async function startServer() {
   // open and /api/game/message or the socket then drives the match, so a page on
   // another site must not be able to open a session through a visitor's browser.
   // Same-origin and Origin-less requests pass; ALLOWED_ORIGINS covers a client
-  // served from another host (the GitHub Pages build).
-  const ALLOWED_ORIGINS = normalizeAllowedOrigins(process.env.ALLOWED_ORIGINS);
+  // served from another host. The project's GitHub Pages build is always
+  // allowed, because it is the static public client for this server. A
+  // third-party page gets no CORS header and is refused on the session
+  // endpoints.
+  const PAGES_ORIGIN = 'https://zakker111.github.io';
+  const ALLOWED_ORIGINS = [...new Set([
+    ...normalizeAllowedOrigins(process.env.ALLOWED_ORIGINS),
+    PAGES_ORIGIN,
+  ])];
   log.info(
     ALLOWED_ORIGINS.length
       ? `origin policy: same-origin + ${ALLOWED_ORIGINS.join(', ')}`

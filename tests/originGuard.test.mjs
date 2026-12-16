@@ -62,7 +62,7 @@ async function freePort() {
   return port;
 }
 
-async function startServer() {
+async function startServer(overrides = {}) {
   const port = await freePort();
   const child = spawn(process.execPath, [path.join(root, 'dist/tests/server.cjs')], {
     cwd: root,
@@ -77,6 +77,7 @@ async function startServer() {
       OPEN_BROWSER: '0',
       LOG_FILE: '',
       ALLOWED_ORIGINS: ALLOWED,
+      ...overrides,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -198,4 +199,25 @@ test('live: the endpoints open a session for the page, refuse another site', asy
   assert.equal(scriptSocket.opened, true);
 
   assert.match(server.output(), /cross-origin request refused/, 'a refusal is logged');
+});
+
+test('live: the GitHub Pages origin works without ALLOWED_ORIGINS set', async (t) => {
+  const pages = 'https://zakker111.github.io';
+  const server = await startServer({ ALLOWED_ORIGINS: '' });
+  t.after(() => server.child.kill());
+  const same = `http://127.0.0.1:${server.port}`;
+
+  // The lobby probes /api/status with an Origin header; without CORS the
+  // browser hides the answer and shows the server as offline.
+  const status = await fetch(`${same}/api/status`, { headers: { Origin: pages } });
+  assert.equal(status.status, 200);
+  assert.equal(status.headers.get('access-control-allow-origin'), pages);
+
+  const session = await openSession(server.port, pages);
+  t.after(() => session.close());
+  assert.equal(session.status, 200);
+  assert.ok(session.init?.sessionToken, 'Pages origin must get a session token');
+
+  const socket = await openSocket(server.port, pages);
+  assert.equal(socket.opened, true, 'Pages origin may open a game socket');
 });

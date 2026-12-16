@@ -41,6 +41,11 @@ services:
       # X-Forwarded-For for per-IP caps and IP bans to work.
       - key: TRUST_PROXY
         value: "1"
+      # The static public client runs on GitHub Pages, a different host. The
+      # server also allows this origin by default so existing deployments get
+      # the fix without a dashboard change.
+      - key: ALLOWED_ORIGINS
+        value: "https://zakker111.github.io"
       # Secret: never stored here. Render prompts for it once during Blueprint
       # creation; leave it blank to keep the admin API localhost-only.
       - key: ADMIN_TOKEN

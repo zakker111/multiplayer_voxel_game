@@ -363,7 +363,7 @@ host's environment (Render/dashboard, `docker compose`, or `export`); a local
 | `BAN_FILE` | `bans.json` | Where persistent bans are written |
 | `LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error` |
 | `ADMIN_TOKEN` | *(empty)* | Required for remote/tunneled kick/ban CLI access; an unrelayed loopback caller (the local CLI) needs no token; empty = remote admin disabled |
-| `ALLOWED_ORIGINS` | *(empty)* | Comma-separated page origins allowed to open a game session besides this server's own. Same-origin pages and scripts (no `Origin` header) always work; set this when the client is served from another host, e.g. `https://<user>.github.io` for the GitHub Pages build. Any other site is refused with 403 |
+| `ALLOWED_ORIGINS` | `https://zakker111.github.io` | Extra comma-separated page origins allowed to open a game session besides this server's own. Same-origin pages and scripts (no `Origin` header) always work. The project's GitHub Pages client is allowed by default; add more origins only for another host. Any other site is refused with 403 |
 | `MAX_PLAYERS` | `12` | Human seats (bots excluded) |
 | `SERVER_PRIVATE` / `SERVER_PASSWORD` | `0` / *(empty)* | Require a join password |
 | `LOG_FILE` | `logs/server.log` | Log file (rotates at 5 MB); empty = terminal only |

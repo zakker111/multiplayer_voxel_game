@@ -31,7 +31,7 @@ How to get the game live for developers and playtesters. **Render is the primary
 | `ADMIN_TOKEN` | *(empty)* | Gates admin API access for tunneled/remote callers; an unrelayed loopback caller (the local CLI) is always allowed; empty = remote admin disabled |
 | `SERVER_PRIVATE` / `SERVER_PASSWORD` | `0` / *(empty)* | Require a join password |
 | `TRUST_PROXY` | `0` | `1` only behind a reverse proxy (per-IP caps + IP bans use `X-Forwarded-For`) |
-| `ALLOWED_ORIGINS` | *(empty)* | Extra page origins allowed to open a game session (comma-separated), besides this server's own. Set it to the static client's origin — e.g. `https://<user>.github.io` — when the page is served from GitHub Pages; every other site gets 403 on `/api/game/events`, `/api/game/message` and the socket upgrade |
+| `ALLOWED_ORIGINS` | `https://zakker111.github.io` | Extra page origins allowed to open a game session (comma-separated), besides this server's own. The project's GitHub Pages client is allowed by default; add more origins when another static host serves the client. Every other site gets 403 on `/api/game/events`, `/api/game/message` and the socket upgrade |
 | `LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error` |
 | `LOG_FILE` | `logs/server.log` | Append logs here; empty = terminal only (rotates at 5 MB) |
 | `LOG_DEATHS` | `0` | One audit line per death |
