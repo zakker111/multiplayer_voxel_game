@@ -180,7 +180,7 @@ export function pitRampCell(
     const ground = groundAt(cell.x, cell.z);
     // Only a cell at the body's own level takes a block on the floor it is
     // already standing on; one that is higher is another wall.
-    if (ground > 0 && ground - from.y <= BOT_STEP_UP) {
+    if (ground !== 0 && Math.abs(ground - from.y) <= 0.5) {
       return { x: cell.x, y: Math.floor(from.y) + 1, z: cell.z };
     }
   }

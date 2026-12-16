@@ -112,3 +112,21 @@ test('a later joiner is not handed an idle body from the init snapshot', () => {
   // is not part of anyone's roster.
   assert.equal(game.listPlayers().length, 0);
 });
+
+test('an unjoined lobby body is not a target, obstacle or damage victim', () => {
+  const game = new ServerGame();
+  const idle = game.addPlayer(conn([]), '10.4.0.1');
+  const idlePlayer = game.players.get(idle);
+  idlePlayer.position = { x: 100, y: 20, z: 100 };
+
+  const ctx = game.getBotContext();
+  assert.equal(ctx.targets.some((t) => t.id === idle), false, 'not a bot target');
+  assert.equal(
+    game.shellObstacles().some((o) => o.kind === 'body' && o.position.x === 100 && o.position.z === 100),
+    false,
+    'not a shell obstacle',
+  );
+  const hp = idlePlayer.hp;
+  game.applyDamage(idle, 50, 'nobody');
+  assert.equal(idlePlayer.hp, hp, 'unjoined body cannot be damaged');
+});

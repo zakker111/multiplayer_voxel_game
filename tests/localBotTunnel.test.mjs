@@ -126,3 +126,11 @@ test('Dev Mode fields exactly one digger a side, and it owns the frame', () => {
   assert.match(SOURCE, /if \(ground - bot\.position\.y > BOT_STEP_UP\) \{/,
     'the walker and the cut share one step height, so a cut never leaves a wall the bot cannot climb');
 });
+
+test('the digger cuts a column below y=0', () => {
+  assert.deepEqual(
+    tunnelCutCell(at(0, -8.5, 0), { x: 0, z: -1 }, () => -8.5),
+    { x: 0, y: -9, z: -2 },
+    'negative ground is a real column, not a void',
+  );
+});

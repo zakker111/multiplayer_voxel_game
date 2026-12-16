@@ -186,3 +186,11 @@ test('a shot lands earlier when the ground is raised', () => {
   assert.ok(hill.impact.x < flat.impact.x, 'terrain in the way stops the shell sooner');
   assert.ok(hill.points.length < flat.points.length);
 });
+
+test('a mortar aimed at its own position still scatters to a finite point', () => {
+  const from = { x: 10, y: 9, z: 10 };
+  const impact = mortarImpactPoint({ x: 10, z: 10 }, from, { minRange: 8, maxRange: 80 }, () => 9, () => 0);
+  assert.ok(Number.isFinite(impact.x) && Number.isFinite(impact.z), 'finite impact');
+  assert.ok(Math.abs(impact.x - (from.x + 8)) < 1e-9, 'at least minRange away');
+  assert.equal(blastFalloff(CANNON_BLAST_DAMAGE, CANNON_BLAST_RADIUS, NaN), 0, 'NaN distance deals no damage');
+});

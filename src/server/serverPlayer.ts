@@ -4,6 +4,7 @@ import {
   Rotation,
   PlayerInput,
   JUMP_FORCE,
+  PLAYER_GRAVITY,
   PLAYER_MAX_SPEED,
   PLAYER_MOVE_BURST_SECONDS,
   PLAYER_MAX_FALL_SPEED,
@@ -25,6 +26,8 @@ import { footstepProfile } from '../shared/footsteps';
  * long-range teleports on purpose set it for their feature sweep.
  */
 const MOVE_VALIDATION = process.env.MOVE_VALIDATION !== 'off';
+/** Highest a real jump can lift the body above its launch point, plus margin. */
+const MAX_JUMP_RISE = (JUMP_FORCE * JUMP_FORCE) / (2 * PLAYER_GRAVITY) + 0.25;
 
 export class ServerPlayer {
   id: string;
@@ -52,6 +55,8 @@ export class ServerPlayer {
   /** Distance this player may still travel, credited by elapsed time. */
   private moveBudget = PLAYER_MAX_SPEED * PLAYER_MOVE_BURST_SECONDS;
   private lastMoveCreditAt = 0;
+  /** Upward distance a fresh jump may still spend before the body lands again. */
+  private upBudget = MAX_JUMP_RISE;
   
   // Footstep sound tracking
   lastFootstepTime: number = 0;
@@ -202,10 +207,19 @@ export class ServerPlayer {
     this.moveBudget -= allowed;
     const scale = distance > 0 ? allowed / distance : 0;
 
-    // Vertical: jump/fall envelope only, so a hand-crafted y cannot levitate.
-    const maxUp = JUMP_FORCE * elapsed + 0.25;
-    const maxDown = PLAYER_MAX_FALL_SPEED * elapsed + 0.5;
-    const y = Math.min(Math.max(target.y, this.position.y - maxDown), this.position.y + maxUp);
+    // Vertical: a jump may spend at most its real apex before landing again.
+    // Per-message elapsed alone would still allow a paced 20 Hz client to climb
+    // at JUMP_FORCE forever; the budget resets only when the body is grounded.
+    const dy = target.y - this.position.y;
+    let y: number;
+    if (dy > 0) {
+      const allowedUp = Math.min(dy, Math.max(0, this.upBudget), JUMP_FORCE * elapsed);
+      this.upBudget -= allowedUp;
+      y = this.position.y + allowedUp;
+    } else {
+      const maxDown = PLAYER_MAX_FALL_SPEED * elapsed;
+      y = Math.max(target.y, this.position.y - maxDown);
+    }
 
     return { x: this.position.x + dx * scale, y, z: this.position.z + dz * scale };
   }
@@ -231,6 +245,9 @@ export class ServerPlayer {
     // player's footsteps; server spawns sit 0.5 m above the client's exact top.
     const floorY = world.getGroundHeightBelow(this.position.x, this.position.y, this.position.z) - 0.5;
     this.isGrounded = Math.abs(this.position.y - floorY) < 0.8;
+    // Standing on the floor (allow for the 0.5 m spawn/client offset) restores
+    // the next jump's whole rise budget.
+    if (Math.abs(this.position.y - floorY) <= 0.51) this.upBudget = MAX_JUMP_RISE;
 
     // Footsteps are emitted by getFootstepData(), which owns the throttle. It
     // used to be throttled here as well, and because the game loop calls this
@@ -277,6 +294,7 @@ export class ServerPlayer {
     this.velocity = { x: 0, y: 0, z: 0 };
     this.hp = this.maxHp;
     this.isDead = false;
+    this.upBudget = MAX_JUMP_RISE;
     // A fresh life restocks the frag pouch and clears the throw cooldown.
     this.grenades = GRENADE_PER_LIFE;
     this.grenadeCooldown = 0;

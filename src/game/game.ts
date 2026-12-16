@@ -673,7 +673,7 @@ interface Bot {
   weaponMesh: THREE.Group | null;
   ammo: number;
   maxAmmo: number;
-  /** Frag grenades left this life (Dev Mode only; 0 elsewhere). */
+  /** Frag grenades left this life (Dev Mode stack or server grenadeState). */
   grenades: number;
   /** Seconds before this bot will lob another one. */
   grenadeCooldown: number;
@@ -1549,7 +1549,7 @@ export class Game {
 
     window.addEventListener('resize', this.boundResize);
     canvas.addEventListener('mousedown', this.boundMouseDown);
-    canvas.addEventListener('mouseup', this.boundMouseUp);
+    window.addEventListener('mouseup', this.boundMouseUp);
     canvas.addEventListener('wheel', this.boundWheel);
     document.addEventListener('keydown', this.boundKeyDown);
     document.addEventListener('keyup', this.boundKeyUp);
@@ -4634,6 +4634,7 @@ export class Game {
    *  session): the server clears its own shells, so a client that kept them
    *  would fly last round's rounds across a fresh map. */
   private clearServerShells(): void {
+    if (!this.shells) return;
     for (const shell of this.shells.values()) {
       this.scene?.remove(shell.mesh);
       shell.mesh.geometry.dispose();
@@ -5731,7 +5732,7 @@ export class Game {
    * drop, return, capture) and broadcasts events. Here we only sync visuals:
    * hide taken flags, pulse dropped ones, and reposition them from events.
    */
-  private updateFlagsVisualsOnline(): void {
+  private updateFlagsVisualsOnline(dt: number): void {
     // Consistency guard: a flag is EITHER at its post, carried by exactly one
     // player, or dropped on the ground — never two of those at once. If an
     // event ordering slip leaves a stale carrier id while the server says the
@@ -5751,11 +5752,22 @@ export class Game {
       }
       if (carrierId) {
         // Carried: invisible at its post (the carrier wears a backpack flag)
+        flag.isCaptured = false;
+        flag.capturedTimer = 0;
         flag.mesh.visible = false;
         flag.light.intensity = 0;
         return;
       }
+      if (flag.isCaptured) {
+        // Captured: hidden until the server returns it after the respawn shadow.
+        flag.mesh.visible = false;
+        flag.light.intensity = 0;
+        flag.capturedTimer = Math.max(0, flag.capturedTimer - dt);
+        return;
+      }
       // Dropped somewhere on the battlefield (position set by flagDropped event)
+      flag.isCaptured = false;
+      flag.capturedTimer = 0;
       flag.mesh.visible = true;
       flag.mesh.position.copy(flag.currentPos);
       flag.light.intensity = 2 + Math.sin(performance.now() * 0.01) * 1.5;
@@ -5806,7 +5818,7 @@ export class Game {
     // capture are broadcast as events). The client only renders those events,
     // so running local pickup/capture logic here would double-score and desync.
     if (this.gameMode === 'online') {
-      this.updateFlagsVisualsOnline();
+      this.updateFlagsVisualsOnline(dt);
       return;
     }
 
@@ -7248,6 +7260,8 @@ export class Game {
         flag.mesh.position.copy(flag.currentPos);
         flag.carrier = null;
         flag.isDropped = true;
+        flag.isCaptured = false;
+        flag.capturedTimer = 0;
         flag.mesh.visible = true; // Dropped flag appears on battlefield!
         this.showMessage(`🚩 ${msg.flagTeam.toUpperCase()} FLAG DROPPED on the battlefield!`);
       }
@@ -7321,6 +7335,10 @@ export class Game {
 
     this.networkClient.onMessage('roundEnded', (msg: any) => {
       this.roundsEnabled = true;
+      // The server drops every shell and frag at the whistle; clear the
+      // matching visuals so nothing flies through the intermission.
+      this.clearOnlineGrenades();
+      this.clearServerShells();
       if (msg.captures) {
         this.blueCaptures = msg.captures.blue || 0;
         this.redCaptures = msg.captures.red || 0;
@@ -7968,6 +7986,10 @@ export class Game {
     }
     this.benchMenuOpen = true;
     this.benchFeedback = '';
+    // A held trigger must not keep firing behind the panel.
+    this.isMouseDown = false;
+    this.isLeftDown = false;
+    this.isRightDown = false;
     // A ghost left over from a previous pick would sit behind the panel.
     this.cancelBlueprint();
     if (document.pointerLockElement) document.exitPointerLock();
@@ -7989,6 +8011,10 @@ export class Game {
   toggleHelp(): void {
     if (this.helpOpen) { this.closeHelp(); return; }
     this.helpOpen = true;
+    // A held trigger must not keep firing behind the page.
+    this.isMouseDown = false;
+    this.isLeftDown = false;
+    this.isRightDown = false;
     // A ghost left up would place a build on the next click after closing.
     this.cancelBlueprint();
     // The bench menu is a smaller panel on the same pointer; the help page
@@ -9421,25 +9447,6 @@ export class Game {
       }
     }
 
-    if (hitRemoteId) {
-      this.hitMarkerTimer = 0.25;
-      this.sounds.hitMarker();
-      if (hitRemoteHeadshot) this.sounds.headshot();
-      this.createImpactSparks(actualImpactPoint);
-    }
-
-    // Send shoot event to network server with hit candidate
-    if (this.networkClient && this.networkClient.isConnected()) {
-      this.networkClient.sendShoot(
-        { x: cameraPos.x, y: cameraPos.y, z: cameraPos.z },
-        { x: dir.x, y: dir.y, z: dir.z },
-        hitRemoteId ? { targetId: hitRemoteId, isHeadshot: hitRemoteHeadshot } : undefined,
-        // No fresh measurement means no rewind claim; the server clamps whatever
-        // it gets, so a stale number would only over-rewind the target.
-        this.latency.read(Date.now()),
-      );
-    }
-
     // Check hit on enemy bots with precision 3D ray-cylinder intersection
     let hitBot: Bot | null = null;
     let hitBotHeadshot = false;
@@ -9463,6 +9470,7 @@ export class Game {
           if (horizontalDist < 0.65 && verticalDist >= -0.1 && verticalDist <= 2.15) {
             hitBot = bot;
             hitBotHeadshot = verticalDist >= 1.45;
+            hitRemoteId = null; // a closer bot wins over a stale remote hit
             closestTargetDist = t;
             actualImpactPoint = new THREE.Vector3(rayX, rayY, rayZ);
           }
@@ -9478,6 +9486,7 @@ export class Game {
       closestTargetDist = structureHit.distance;
       actualImpactPoint = cameraPos.clone().add(dir.clone().multiplyScalar(structureHit.distance));
       hitBot = null; // the sandbags stopped the round before any body behind them
+      hitRemoteId = null;
       this.damageLocalEmplacement(structureHit.build.id, shooterDamage('playerBullet', weapon, structureHit.distance));
       this.hitMarkerTimer = 0.25;
       this.sounds.hitMarker();
@@ -9505,12 +9514,33 @@ export class Game {
         cameraPos.z + dir.z * near,
       );
       hitBot = null; // the bodywork stopped the round before any body behind it
+      hitRemoteId = null;
     }
     if (hitLocalJeep) {
       this.damageLocalJeep(hitLocalJeep, jeepRoundDamage(weapon));
       this.hitMarkerTimer = 0.25;
       this.sounds.hitMarker();
       this.createImpactSparks(actualImpactPoint);
+    }
+
+    if (hitRemoteId) {
+      this.hitMarkerTimer = 0.25;
+      this.sounds.hitMarker();
+      if (hitRemoteHeadshot) this.sounds.headshot();
+      this.createImpactSparks(actualImpactPoint);
+    }
+
+    // Send shoot event to network server with hit candidate
+    if (this.networkClient && this.networkClient.isConnected()) {
+      this.networkClient.sendShoot(
+        { x: cameraPos.x, y: cameraPos.y, z: cameraPos.z },
+        { x: dir.x, y: dir.y, z: dir.z },
+        hitRemoteId ? { targetId: hitRemoteId, isHeadshot: hitRemoteHeadshot } : undefined,
+        // No fresh measurement means no rewind claim; the server clamps whatever
+        // it gets, so a stale number would only over-rewind the target.
+        this.latency.read(Date.now()),
+        this.equipment,
+      );
     }
 
     if (hitBot) {
@@ -10600,7 +10630,7 @@ export class Game {
       }
     }
 
-    if (this.mountedEmplacementId && this.isLeftDown && !this.player.isDead) {
+    if (this.mountedEmplacementId && this.isLeftDown && !this.player.isDead && !this.helpOpen && !this.benchMenuOpen) {
       this.fireMannedEmplacement();
     }
     // Tank weapons auto-repeat while the trigger is held; the weapon's own
@@ -10608,7 +10638,7 @@ export class Game {
     // One seat lookup per frame: three separate calls used to scan the vehicle
     // list three times for the same answer.
     const tankSeat = this.tankSeatState();
-    if (this.isLeftDown && !this.player.isDead && tankSeat) {
+    if (this.isLeftDown && !this.player.isDead && tankSeat && !this.helpOpen && !this.benchMenuOpen) {
       this.fireTankWeapon();
     }
     if (this.isLeftDown && !this.player.isDead && !this.benchMenuOpen && !this.helpOpen && !this.mountedEmplacementId && !tankSeat) {
@@ -12786,10 +12816,6 @@ export class Game {
     }
   }
 
-  handleBuildClick(): void {
-    this.tryBuild();
-  }
-
   /** Mirror the authoritative round state into the HUD state. */
   private applyRoundSnapshot(round: RoundSnapshot): void {
     this.roundsEnabled = true;
@@ -13210,7 +13236,7 @@ export class Game {
     }
     window.removeEventListener('resize', this.boundResize);
     this.canvas.removeEventListener('mousedown', this.boundMouseDown);
-    this.canvas.removeEventListener('mouseup', this.boundMouseUp);
+    window.removeEventListener('mouseup', this.boundMouseUp);
     this.canvas.removeEventListener('wheel', this.boundWheel);
     document.removeEventListener('keydown', this.boundKeyDown);
     document.removeEventListener('keyup', this.boundKeyUp);

@@ -527,14 +527,14 @@ export class ServerGame {
     const hasPost = { red: posts.red.length > 0, blue: posts.blue.length > 0 };
 
     for (const [id, player] of this.players) {
-      if (player instanceof ServerBot || player.isDead || player.isSpectating) continue;
+      if (!this.isRosterBody(id, player) || player instanceof ServerBot || player.isDead || player.isSpectating) continue;
       if (!hasPost[player.team]) {
         if (this.spotHadPost[player.team]) this.sendToPlayer(id, { type: 'spotReport', contacts: [] });
         continue;
       }
       const contacts: SpotContact[] = [];
-      for (const other of this.players.values()) {
-        if (other.team === player.team || other.isDead || other.isSpectating) continue;
+      for (const [otherId, other] of this.players) {
+        if (!this.isRosterBody(otherId, other) || other.team === player.team || other.isDead || other.isSpectating) continue;
         const seen = posts[player.team].some((post) =>
           Math.hypot(other.position.x - post.position.x, other.position.z - post.position.z) <= SPOTTING_POST_RADIUS);
         if (seen) contacts.push({ id: other.id, team: other.team, position: { ...other.position } });
@@ -707,7 +707,7 @@ export class ServerGame {
    */
   private dismantleEmplacement(playerId: string, emplacementId: unknown): void {
     const player = this.players.get(playerId);
-    if (!player || player.isDead || player.isSpectating || typeof emplacementId !== 'string') return;
+    if (!player || player.isDead || player.isSpectating || this.roundPhase !== 'live' || typeof emplacementId !== 'string') return;
     if (this.jeepOf(playerId)) return;
     const emplacement = this.emplacements.get(emplacementId);
     if (!emplacement || emplacement.wreck) return;
@@ -1027,7 +1027,7 @@ export class ServerGame {
    *  a modified client cannot man it from across the map. */
   private mountEmplacement(playerId: string, emplacementId: unknown): void {
     const player = this.players.get(playerId);
-    if (!player || player.isDead || player.isSpectating || typeof emplacementId !== 'string') return;
+    if (!player || player.isDead || player.isSpectating || this.roundPhase !== 'live' || typeof emplacementId !== 'string') return;
     if (this.jeepOf(playerId) || this.gunnerEmplacement(playerId)) return;
     if (player.carryingFlag) return this.emplacementMessage(playerId, 'Drop the flag before manning a nest');
     const emplacement = this.emplacements.get(emplacementId);
@@ -1075,7 +1075,7 @@ export class ServerGame {
         for (const dx of [-0.45, 0.45]) for (const dz of [-0.45, 0.45]) for (const dy of [0.3, 1, 1.8]) {
           if (this.world.isSolid(Math.round(x + dx), Math.round(y + dy), Math.round(z + dz))) clear = false;
         }
-        if (!clear || [...this.players.values()].some(p => p.id !== playerId && !p.isDead && !p.isSpectating && Math.abs(p.position.y - y) < 2 && Math.hypot(p.position.x - x, p.position.z - z) < 1)) continue;
+        if (!clear || [...this.players.values()].some(p => this.isRosterBody(p.id, p) && p.id !== playerId && !p.isDead && !p.isSpectating && Math.abs(p.position.y - y) < 2 && Math.hypot(p.position.x - x, p.position.z - z) < 1)) continue;
         if ([...this.emplacements.values()].some(e => e.id !== emplacement.id && Math.abs(e.position.y - y) < 2 && Math.hypot(e.position.x - x, e.position.z - z) < 2)) continue;
         return { x, y, z };
       }
@@ -1129,7 +1129,7 @@ export class ServerGame {
     const structure = this.hitEmplacement(origin, direction, range, emplacement.team);
     if (structure) range = Math.min(range, structure.distance);
     for (const [id, target] of this.players) {
-      if (id === emplacement.gunnerId || target.isDead || target.isSpectating || target.team === emplacement.team) continue;
+      if (!this.isRosterBody(id, target) || id === emplacement.gunnerId || target.isDead || target.isSpectating || target.team === emplacement.team) continue;
       const hit = roundStrikesBody(origin, direction, target.position, range);
       if (hit) range = Math.min(range, hit.distance);
     }
@@ -1227,7 +1227,7 @@ export class ServerGame {
     // shot that clips the head counts as one.
     let best: { id: string; distance: number; headshot: boolean } | null = null;
     for (const [id, target] of this.players) {
-      if (id === playerId || target.isDead || target.isSpectating || target.team === emplacement.team) continue;
+      if (!this.isRosterBody(id, target) || id === playerId || target.isDead || target.isSpectating || target.team === emplacement.team) continue;
       const hit = roundStrikesBody(origin, direction, target.position, limit);
       if (hit && (!best || hit.distance < best.distance)) {
         best = { id, distance: hit.distance, headshot: hit.headshot };
@@ -1736,8 +1736,8 @@ export class ServerGame {
    *  the marker can never promise a burst the projectile does not deliver. */
   private shellObstacles(): ShellObstacle[] {
     const obstacles: ShellObstacle[] = [];
-    for (const player of this.players.values()) {
-      if (player.isDead || player.isSpectating) continue;
+    for (const [id, player] of this.players) {
+      if (!this.isRosterBody(id, player) || player.isDead || player.isSpectating) continue;
       obstacles.push({ kind: 'body', team: player.team, position: player.position });
     }
     for (const jeep of this.jeeps.values()) {
@@ -1763,7 +1763,7 @@ export class ServerGame {
     const maxDamage = isMortar ? MORTAR_BLAST_DAMAGE : CANNON_BLAST_DAMAGE;
 
     for (const [id, target] of this.players) {
-      if (target.isDead || target.isSpectating || target.team === shell.team) continue;
+      if (!this.isRosterBody(id, target) || target.isDead || target.isSpectating || target.team === shell.team) continue;
       // An armoured tank's crew is behind its hull: the shell resolves against
       // the vehicle below and must never kill the crew through the armour.
       if (this.jeepOf(id)?.jeep.kind === 'tank') continue;
@@ -1888,7 +1888,7 @@ export class ServerGame {
     if (structureHit) maxDist = Math.min(maxDist, structureHit.distance);
     let bodyHit: { id: string; distance: number; headshot: boolean } | null = null;
     for (const [id, target] of this.players) {
-      if (target.isDead || target.isSpectating || target.team === jeep.team) continue;
+      if (!this.isRosterBody(id, target) || target.isDead || target.isSpectating || target.team === jeep.team) continue;
       if (this.jeepOf(id)?.jeep.kind === 'tank') continue;
       const hit = roundStrikesBody(origin, direction, target.position, maxDist);
       if (hit && (!bodyHit || hit.distance < bodyHit.distance)) bodyHit = { id, distance: hit.distance, headshot: hit.headshot };
@@ -1926,9 +1926,8 @@ export class ServerGame {
     // the jeep collides with its own passengers and refuses to move.
     const ignored = new Set<string>(ignorePlayerIds);
     if (ignorePlayerId) ignored.add(ignorePlayerId);
-    const players = ignored.size > 0
-      ? [...this.players.values()].filter((p) => !ignored.has(p.id))
-      : this.players.values();
+    const players = [...this.players.values()]
+      .filter((p) => !ignored.has(p.id) && this.isRosterBody(p.id, p));
     return vehicleClear(this.world, position, yaw, spec, {
       vehicles: this.jeeps.values(),
       structures: this.emplacements.values(),
@@ -2001,7 +2000,7 @@ export class ServerGame {
    */
   private scuttleJeep(playerId: string, vehicleId: unknown): void {
     const player = this.players.get(playerId);
-    if (!player || player.isDead || player.isSpectating || typeof vehicleId !== 'string') return;
+    if (!player || player.isDead || player.isSpectating || this.roundPhase !== 'live' || typeof vehicleId !== 'string') return;
     const seated = this.jeepOf(playerId);
     if (seated) return this.jeepMessage(playerId, `Step out of the ${seated.jeep.kind} before scuttling it`);
     const jeep = this.jeeps.get(vehicleId);
@@ -2026,13 +2025,13 @@ export class ServerGame {
   }
 
   private humanNearJeep(team: 'red' | 'blue', position: Position): boolean {
-    return [...this.players.values()].some(p => !(p instanceof ServerBot) && p.team === team && !p.isDead && !p.isSpectating &&
+    return [...this.players.values()].some(p => this.isRosterBody(p.id, p) && !p.isBotFlag && p.team === team && !p.isDead && !p.isSpectating &&
       Math.hypot(p.position.x - position.x, p.position.y - position.y, p.position.z - position.z) <= BOT_JEEP_HUMAN_PRIORITY_RADIUS);
   }
 
   private enterJeep(playerId: string, vehicleId: unknown): void {
     const player = this.players.get(playerId);
-    if (!player || player.isDead || player.isSpectating || player.carryingFlag || this.blueFlagCarrier === playerId || this.redFlagCarrier === playerId || this.jeepOf(playerId) || typeof vehicleId !== 'string') return;
+    if (!player || player.isDead || player.isSpectating || this.roundPhase !== 'live' || player.carryingFlag || this.blueFlagCarrier === playerId || this.redFlagCarrier === playerId || this.jeepOf(playerId) || typeof vehicleId !== 'string') return;
     if (!(player instanceof ServerBot) && !this.joinedPlayers.has(playerId)) return;
     const jeep = this.jeeps.get(vehicleId);
     if (!jeep || jeep.wreck || jeep.team !== player.team || Math.hypot(player.position.x - jeep.position.x, player.position.y - jeep.position.y, player.position.z - jeep.position.z) > vehicleSpec(jeep.kind).enterReach) return;
@@ -2065,7 +2064,7 @@ export class ServerGame {
     if (!this.players.has(playerId)) return null;
     return vehicleExitSpot(this.world, jeep, {
       vehicles: this.jeeps.values(),
-      players: this.players.values(),
+      players: [...this.players.values()].filter((p) => this.isRosterBody(p.id, p)),
       ignoreVehicleId: jeep.id,
       ignorePlayerId: playerId,
     });
@@ -2580,7 +2579,7 @@ export class ServerGame {
 
   private depositWorkshop(playerId: string, team: unknown): void {
     const player = this.players.get(playerId);
-    if (!player || player.isDead || player.isSpectating || !isTeam(team) || player.team !== team) return;
+    if (!player || player.isDead || player.isSpectating || this.roundPhase !== 'live' || !isTeam(team) || player.team !== team) return;
     const position = this.getWorkshops()[team].position;
     if (Math.hypot(player.position.x - position.x, player.position.y - position.y, player.position.z - position.z) > WORKSHOP_REACH) return;
     // Only natural terrain mined this life can be banked. The free spawn/respawn
@@ -3091,6 +3090,7 @@ export class ServerGame {
   private getBotContext(): BotContext {
     const targets: BotTargetInfo[] = [];
     for (const [id, p] of this.players) {
+      if (!this.isRosterBody(id, p)) continue;
       targets.push({
         id,
         position: { ...p.position },
@@ -3223,7 +3223,12 @@ export class ServerGame {
         return;
       }
       const dist = Math.hypot(aimPoint.x - origin.x, aimPoint.y - origin.y, aimPoint.z - origin.z);
+      const vehicleHit = this.hitJeep(origin, direction, dist, bot.team);
       const structureHit = this.hitEmplacement(origin, direction, dist, bot.team);
+      if (vehicleHit && (!structureHit || vehicleHit.distance <= structureHit.distance)) {
+        this.damageJeep(vehicleHit.jeep, jeepRoundDamage(weapon));
+        return;
+      }
       if (structureHit && structureHit.emplacement.id === targetId) {
         this.damageEmplacement(targetId, weaponDamage(weapon, false, dist));
       }
@@ -3231,7 +3236,7 @@ export class ServerGame {
     }
 
     const targetPlayer = this.players.get(targetId);
-    if (!targetPlayer || bot.isDead || targetPlayer.isDead) return;
+    if (!targetPlayer || !this.isRosterBody(targetId, targetPlayer) || bot.isDead || targetPlayer.isDead) return;
     if (targetPlayer.team === bot.team) return;
 
     // Terrain must not block the bullet
@@ -3251,8 +3256,13 @@ export class ServerGame {
     const isHeadshot = dist < 25 && Math.random() < 0.18;
     const damage = weaponDamage(weapon, isHeadshot, dist);
 
-    // An enemy structure lined up in front of the target takes the round.
+    // Enemy bodywork or a structure lined up in front of the target takes the round.
+    const vehicleHit = this.hitJeep(origin, direction, dist, bot.team);
     const structureHit = this.hitEmplacement(origin, direction, dist, bot.team);
+    if (vehicleHit && (!structureHit || vehicleHit.distance <= structureHit.distance)) {
+      this.damageJeep(vehicleHit.jeep, jeepRoundDamage(weapon));
+      return;
+    }
     if (structureHit) {
       this.damageEmplacement(structureHit.emplacement.id, weaponDamage(weapon, false, structureHit.distance));
       return;
@@ -3308,9 +3318,10 @@ export class ServerGame {
   /** Centralized damage application (used by bot shots). Human shots keep
    *  their own path but respect the same death/respawn bookkeeping. */
   private applyDamage(targetId: string, damage: number, attackerId: string, isHeadshot: boolean = false, weapon?: string): void {
+    if (this.roundPhase !== 'live') return;
     const target = this.players.get(targetId);
     const attacker = this.players.get(attackerId);
-    if (!target || target.isDead) return;
+    if (!target || target.isDead || !this.isRosterBody(targetId, target)) return;
     // Generic last line of defence: no body-damage path can hurt a tank crew
     // through the hull, whatever routed it here.
     if (this.jeepOf(targetId)?.jeep.kind === 'tank') return;
@@ -3433,6 +3444,7 @@ export class ServerGame {
   private updateHealth(dt: number): void {
     const now = this.world.serverTime;
     for (const player of this.players.values()) {
+      if (!this.isRosterBody(player.id, player)) continue;
       // Shield expiry: flip the flag and tell clients the shield is gone.
       const escapeUntil = this.carrierEscapeUntil.get(player.id) ?? 0;
       if (escapeUntil > 0 && escapeUntil <= now) this.carrierEscapeUntil.delete(player.id);
@@ -3563,6 +3575,9 @@ export class ServerGame {
     this.logRoundTelemetry(telemetry);
 
     this.resetFlags();
+    // Nothing fired at the whistle may land during the intermission.
+    this.shells.clear();
+    this.grenades.length = 0;
     this.broadcast({
       type: 'roundEnded',
       round: this.roundNumber,
@@ -3659,6 +3674,7 @@ export class ServerGame {
   /** Every combatant restarts the round alive at their own spawn. */
   private resetPlayersForRound(): void {
     for (const player of this.players.values()) {
+      if (!this.isRosterBody(player.id, player)) continue;
       this.resetResources(player.id);
       if (player.isSpectating) continue; // spectators keep watching
       this.respawnTimers.delete(player.id);
@@ -3822,7 +3838,7 @@ export class ServerGame {
     const bodies: ClearanceBodies = {
       vehicles: [...this.jeeps.values()],
       structures: [...this.emplacements.values()],
-      players: [...this.players.values()].filter((p) => !ignored.has(p.id)),
+      players: [...this.players.values()].filter((p) => !ignored.has(p.id) && this.isRosterBody(p.id, p)),
       ignoreVehicleId: jeep.id,
       ignorePlayerId: null,
     };
@@ -4188,8 +4204,8 @@ export class ServerGame {
     const half = weapon.arc / 2;
     let target: Position | null = null;
     let best = range;
-    for (const other of this.players.values()) {
-      if (other.team === bot.team || other.isDead || other.isSpectating) continue;
+    for (const [otherId, other] of this.players) {
+      if (!this.isRosterBody(otherId, other) || other.team === bot.team || other.isDead || other.isSpectating) continue;
       const dx = other.position.x - tank.position.x;
       const dz = other.position.z - tank.position.z;
       const distance = Math.hypot(dx, dz);
@@ -4688,7 +4704,7 @@ export class ServerGame {
     const player = this.players.get(playerId);
     if (!player) return false;
 
-    if (ban && player.ip) {
+    if (ban && player.ip && player.ip !== 'unknown') {
       this.bans.add('ip', player.ip, reason);
       audit.warn(`ban ip=${player.ip} player=${player.name ?? 'unnamed'} (${playerId}) reason="${reason}" file=${this.bans.filePath}`);
     } else {
@@ -4775,7 +4791,9 @@ export class ServerGame {
    *  else and inflated the HUD's "Live: N Players" past the real roster (which
    *  already counted only seated humans). */
   private isRosterBody(playerId: string, player: ServerPlayer): boolean {
-    return player instanceof ServerBot || this.joinedPlayers.has(playerId);
+    // isBotFlag also covers a ServerBot instance created by a test bundle,
+    // where `instanceof` against this bundle's class would be false.
+    return player instanceof ServerBot || player.isBotFlag || this.joinedPlayers.has(playerId);
   }
 
   /** Human seats in use and the host's cap (0 = no cap). Bots never count. */
@@ -4928,7 +4946,7 @@ export class ServerGame {
             );
             if (nameBan) {
               log.warn(`Rejected join by banned name "${name}" from ${player.ip ?? '?'}`);
-              this.kickPlayer(playerId, `Banned account: ${nameBan.reason}`, false);
+              this.kickPlayer(playerId, `Banned account: ${nameBan.reason}`, true);
               return;
             }
           } else if (!player.name || player.name === 'unnamed') {
@@ -5337,7 +5355,7 @@ export class ServerGame {
 
   private handleShoot(playerId: string, origin: Position, direction: Position, clientTargetId?: string, clientIsHeadshot?: boolean, clientLatencyMs?: number): void {
     const player = this.players.get(playerId);
-    if (!player || player.isDead || player.isSpectating || this.driverJeep(playerId)) return;
+    if (!player || player.isDead || player.isSpectating || this.roundPhase !== 'live' || !this.isRosterBody(playerId, player) || this.driverJeep(playerId)) return;
     // Tank crew weapons live on the vehicle; a personal rifle must never fire
     // from either seat.
     if (this.jeepOf(playerId)?.jeep.kind === 'tank') return;
@@ -5443,12 +5461,24 @@ export class ServerGame {
         const seen = this.rewoundPosition(target.id, rewind) ?? target.position;
         const candidateHit = this.playerRayHit(rayOrigin, aim, seen, maxDist);
         if (candidateHit) {
-          confirmedTarget = {
-            id: clientTargetId,
-            player: target,
-            isHeadshot: candidateHit.isHeadshot,
-            distance: candidateHit.distance,
-          };
+          // A claimed target is only valid when no other enemy is closer on
+          // the same ray; otherwise a client could name a body behind cover.
+          let blockedByCloser = false;
+          for (const [otherId, other] of this.players) {
+            if (otherId === playerId || otherId === clientTargetId || other.isDead || other.isSpectating) continue;
+            if (!this.isRosterBody(otherId, other) || other.team === player.team) continue;
+            const otherSeen = this.rewoundPosition(otherId, rewind) ?? other.position;
+            const otherHit = this.playerRayHit(rayOrigin, aim, otherSeen, maxDist);
+            if (otherHit && otherHit.along < candidateHit.along) { blockedByCloser = true; break; }
+          }
+          if (!blockedByCloser) {
+            confirmedTarget = {
+              id: clientTargetId,
+              player: target,
+              isHeadshot: candidateHit.isHeadshot,
+              distance: candidateHit.distance,
+            };
+          }
         }
       }
     }
@@ -5602,7 +5632,7 @@ export class ServerGame {
 
   private handleUseTool(playerId: string, tool: 'pickaxe' | 'spade', target: Position): void {
     const player = this.players.get(playerId);
-    if (!player || player.isDead || player.isSpectating || this.jeepOf(playerId)) return;
+    if (!player || player.isDead || player.isSpectating || this.roundPhase !== 'live' || this.jeepOf(playerId)) return;
 
     if ((tool !== 'pickaxe' && tool !== 'spade') || player.equipment !== tool) return;
     const { x, y, z } = target;
@@ -5730,8 +5760,8 @@ export class ServerGame {
         return { ok: false, reason: 'A vehicle is in the way' };
       }
     }
-    for (const player of this.players.values()) {
-      if (player.isDead) continue;
+    for (const [id, player] of this.players) {
+      if (!this.isRosterBody(id, player) || player.isDead || player.isSpectating) continue;
       const pr = 0.45;
       const ph = 1.9;
       if (
@@ -5759,7 +5789,7 @@ export class ServerGame {
 
   private handleBuild(playerId: string, position: Position): void {
     const player = this.players.get(playerId);
-    if (!player || player.isDead || player.isSpectating || this.jeepOf(playerId)) return;
+    if (!player || player.isDead || player.isSpectating || this.roundPhase !== 'live' || this.jeepOf(playerId)) return;
 
     const inventory = this.inventories.get(playerId) ?? 0;
     const depositable = this.depositableBlocks.get(playerId) ?? 0;
@@ -5804,7 +5834,7 @@ export class ServerGame {
   private handleFlagPickup(playerId: string): void {
     if (this.roundPhase !== 'live') return; // no objective play between rounds
     const player = this.players.get(playerId);
-    if (!player || player.isDead || player.isSpectating || this.jeepOf(playerId)) return;
+    if (!player || !this.isRosterBody(playerId, player) || player.isDead || player.isSpectating || this.jeepOf(playerId)) return;
 
     // Check if player is already carrying a flag
     if (this.blueFlagCarrier === playerId || this.redFlagCarrier === playerId) {
@@ -5816,6 +5846,10 @@ export class ServerGame {
     const dx = player.position.x - enemyFlagPos.x;
     const dz = player.position.z - enemyFlagPos.z;
     const distance = Math.sqrt(dx * dx + dz * dz);
+    // The flag stands on the base floor: a body far above or below it cannot
+    // reach it. Without this, a modified client could pick up from underground.
+    const flagGroundY = this.world.getGroundHeight(enemyFlagPos.x, enemyFlagPos.z);
+    if (Math.abs(player.position.y - flagGroundY) > 2.0) return;
 
     if (distance < this.CAPTURE_DISTANCE) {
       // Check if flag is at base
@@ -5993,7 +6027,7 @@ export class ServerGame {
 
     // Snap the dropped flag to solid ground so clients (and late joiners
     // reading the init snapshot) never render it floating in mid-air.
-    const dropY = this.world.getGroundHeight(player.position.x, player.position.z);
+    const dropY = this.world.getGroundHeightBelow(player.position.x, player.position.y, player.position.z);
     const position = { x: player.position.x, y: dropY + 0.5, z: player.position.z };
 
     if (this.blueFlagCarrier === playerId) {
@@ -6215,6 +6249,7 @@ export class ServerGame {
     const botCtx = this.getBotContext();
     for (const player of this.players.values()) {
       if (player instanceof ServerBot) continue; // handled below via botUpdate
+      if (!this.isRosterBody(player.id, player)) continue;
       player.update(dt, this.world);
       // A jeep or tank seat, a manned nest, a dead body and a spectator all keep
       // stale move input on the server; none of them is walking.
@@ -6303,7 +6338,7 @@ export class ServerGame {
   
   private checkFlagCaptures(): void {
     for (const [playerId, player] of this.players) {
-      if (player.isDead || player.isSpectating || this.jeepOf(playerId)) continue;
+      if (!this.isRosterBody(playerId, player) || player.isDead || player.isSpectating || this.jeepOf(playerId)) continue;
 
       if (!player.carryingFlag) {
         // Auto-check flag pickup
@@ -6316,7 +6351,8 @@ export class ServerGame {
         const distance = Math.hypot(dx, dz);
 
         if (distance < this.CAPTURE_SCORE_RADIUS) {
-          this.awardCapture(playerId, player);
+          const homeGroundY = this.world.getGroundHeight(homeBase.x, homeBase.z);
+          if (Math.abs(player.position.y - homeGroundY) <= 2.0) this.awardCapture(playerId, player);
         }
       }
 
@@ -6327,7 +6363,8 @@ export class ServerGame {
         if (droppedFlag.team === friendlyTeam) {
           const dx = player.position.x - droppedFlag.position.x;
           const dz = player.position.z - droppedFlag.position.z;
-          if (Math.hypot(dx, dz) < 3.5) {
+          if (Math.hypot(dx, dz) < 3.5
+            && Math.abs(player.position.y - droppedFlag.position.y) <= 2.5) {
             this.droppedFlags.splice(i, 1);
             if (friendlyTeam === 'blue') this.blueFlagAtBase = true;
             else this.redFlagAtBase = true;

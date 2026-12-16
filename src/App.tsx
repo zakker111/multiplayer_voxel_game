@@ -1146,7 +1146,6 @@ function App() {
 
   const handleRightClick = (e: React.MouseEvent) => {
     e.preventDefault();
-    if (gameRef.current) gameRef.current.handleBuildClick();
   };
 
   const equipmentNames: Record<string, string> = {

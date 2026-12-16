@@ -528,3 +528,13 @@ test('an intentional disconnect cancels the pending connect fallback', async () 
   assert.equal(client.isConnected(), false);
   assert.equal(client.transport, 'connecting');
 });
+
+test('a mirrored peer shot carries the weapon that fired it', () => {
+  const client = new NetworkClient('http://127.0.0.1:3377', 'blue', 'Tester');
+  const posted = [];
+  client.channel = { postMessage: (msg) => posted.push(msg) };
+  client.sendShoot({ x: 0, y: 1, z: 0 }, { x: 0, y: 0, z: 1 }, undefined, 10, 'smg');
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].type, 'peer_shot');
+  assert.equal(posted[0].weapon, 'smg');
+});

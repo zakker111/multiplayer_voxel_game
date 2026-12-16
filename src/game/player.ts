@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { VoxelWorld } from './world';
-import { BLUE_SPAWN_Z_MIN, BLUE_SPAWN_Z_MAX, RED_SPAWN_Z_MIN, RED_SPAWN_Z_MAX, SPAWN_X_RANGE, DEFAULT_RESPAWN_SECONDS, isOutOfWorld } from '../shared/types';
+import { BLUE_SPAWN_Z_MIN, BLUE_SPAWN_Z_MAX, RED_SPAWN_Z_MIN, RED_SPAWN_Z_MAX, SPAWN_X_RANGE, DEFAULT_RESPAWN_SECONDS, JUMP_FORCE, PLAYER_GRAVITY, isOutOfWorld } from '../shared/types';
 
 /** Grace time after walking off a ledge during which a jump still fires. */
 const COYOTE_TIME = 0.1;
@@ -27,10 +27,10 @@ export class Player {
   speed: number = 5;
   sprintMultiplier: number = 1.6;
   crouchMultiplier: number = 0.3; // Slower crouching
-  jumpForce: number = 8;
+  jumpForce: number = JUMP_FORCE;
   /** Heavier than the old 20: a 0.64 s hop across a 1.28 m arc feels crisp
    *  instead of floaty, and still clears a one-block step. */
-  gravity: number = 25;
+  gravity: number = PLAYER_GRAVITY;
   sensitivity: number = 0.002;
   respawnTimer: number = 0;
   // Set by the Game class in online mode so the server stays authoritative

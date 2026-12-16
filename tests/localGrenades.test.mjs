@@ -358,3 +358,16 @@ test('a throw clears at 3 m, with the refusal line on the constant', () => {
   assert.ok(Math.abs(high - GRENADE_BOT_MIN_THROW_CLEARANCE) < 0.15,
     `the threshold is ${high.toFixed(2)} m, the constant is ${GRENADE_BOT_MIN_THROW_CLEARANCE}`);
 });
+
+test('a grenade under a roof lands on the floor below it, not the roof', () => {
+  const world = {
+    getGroundHeight: () => 12,
+    getGroundHeightBelow: (_x, y) => (y < 12 ? 0 : 12),
+  };
+  const live = grenade({ position: { x: 0, y: 2, z: 0 }, velocity: { x: 0, y: 0, z: 0 } });
+  stepOfflineGrenades([live], 0.8, world, noObstacles, 0.8, {
+    bots: [], jeeps: [], builds: [], player: null, playerTeam: 'blue',
+  }, recorder().handlers);
+  assert.ok(live.position.y < 1, `landed at ${live.position.y}, not on the roof`);
+  assert.ok(live.landedAt !== null, 'landing armed the fuse');
+});

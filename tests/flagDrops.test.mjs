@@ -9,6 +9,7 @@ import assert from 'node:assert';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
+const { VOXEL_BUILT, VOXEL_MAX_DURABILITY, RED_FLAG_POS, BLUE_FLAG_POS, WORLD_FLOOR_Y } = require('../dist/tests/sharedTypes.cjs');
 
 const conn = () => ({ send: () => {}, isOpen: () => true, close: () => {} });
 
@@ -99,8 +100,10 @@ test('requestRespawn while dead spawns alive at full HP', () => {
 test('a requestRespawn cannot shortcut the 4s death timer', () => {
   const game = new ServerGame();
   const id = game.addPlayer(conn(), '127.0.0.1');
+  game.handleMessage(id, { type: 'join', team: 'blue', name: 'Dead' });
   const player = game.players.get(id);
-  player.team = 'blue';
+  game.spawnProtectedUntil.delete(id);
+  player.spawnProtected = false;
   const killerId = game.addBot('red', 'Killer');
 
   game.applyDamage(id, 1000, killerId);
@@ -131,8 +134,10 @@ test('RESPAWN_SECONDS sets the respawn timer the server schedules', () => {
   try {
     const game = new ServerGame();
     const id = game.addPlayer(conn(), '127.0.0.1');
+    game.handleMessage(id, { type: 'join', team: 'blue', name: 'Dead' });
     const player = game.players.get(id);
-    player.team = 'blue';
+    game.spawnProtectedUntil.delete(id);
+    player.spawnProtected = false;
     const killerId = game.addBot('red', 'Killer');
 
     game.applyDamage(id, 1000, killerId);
@@ -154,8 +159,10 @@ test('RESPAWN_SECONDS=0 respawns on the next server tick', () => {
   try {
     const game = new ServerGame();
     const id = game.addPlayer(conn(), '127.0.0.1');
+    game.handleMessage(id, { type: 'join', team: 'blue', name: 'Dead' });
     const player = game.players.get(id);
-    player.team = 'blue';
+    game.spawnProtectedUntil.delete(id);
+    player.spawnProtected = false;
     const killerId = game.addBot('red', 'Killer');
 
     game.applyDamage(id, 1000, killerId);
@@ -179,4 +186,53 @@ test('retiring a bot while it carries drops the flag', () => {
 
   assert.strictEqual(game.blueFlagCarrier, null);
   assert.strictEqual(game.droppedFlags.filter((f) => f.team === 'blue').length, 1);
+});
+
+test('a dropped flag snaps to the ground below the carrier, not a roof above', () => {
+  const { game, id, player } = carrierHoldingEnemyFlag();
+  const x = 0, z = 60;
+  const groundY = game.world.getGroundHeight(x, z);
+  player.position = { x, y: groundY, z };
+  // A roof three blocks above the carrier: topmost ground is the roof, but the
+  // flag must fall to the floor the carrier was standing on.
+  game.world.setVoxel(x, Math.floor(groundY) + 3, z, VOXEL_BUILT, VOXEL_MAX_DURABILITY);
+  const killerId = game.addBot('red', 'Killer');
+  game.applyDamage(id, 1000, killerId);
+  const dropped = game.droppedFlags.find((f) => f.team === 'red');
+  assert.ok(dropped, 'the flag dropped');
+  assert.ok(Math.abs(dropped.position.y - (groundY + 0.5)) < 0.01,
+    `dropped at y=${dropped.position.y}, expected ground ${groundY + 0.5}`);
+});
+
+test('a body underground cannot pick up the flag', () => {
+  const game = new ServerGame();
+  const id = game.addPlayer(conn(), '127.0.0.1');
+  game.handleMessage(id, { type: 'join', team: 'blue', name: 'Digger' });
+  const player = game.players.get(id);
+  player.position = { x: RED_FLAG_POS.x, y: WORLD_FLOOR_Y, z: RED_FLAG_POS.z };
+  game.handleFlagPickup(id);
+  assert.equal(player.carryingFlag, false, 'the flag was not taken');
+  assert.equal(game.redFlagAtBase, true, 'the flag stays at its stand');
+});
+
+test('a body underground cannot score a capture', () => {
+  const { game, id, player } = carrierHoldingEnemyFlag();
+  player.position = { x: BLUE_FLAG_POS.x, y: WORLD_FLOOR_Y, z: BLUE_FLAG_POS.z };
+  const before = { ...game.captures };
+  game.checkFlagCaptures();
+  assert.deepEqual(game.captures, before, 'no score from underground');
+  assert.equal(player.carryingFlag, true, 'still carrying');
+});
+
+test('an unjoined lobby body cannot return a dropped flag', () => {
+  const game = new ServerGame();
+  const idle = game.addPlayer(conn(), '127.0.0.1');
+  const body = game.players.get(idle);
+  const groundY = game.world.getGroundHeight(0, 0);
+  body.position = { x: 0, y: groundY, z: 0 };
+  game.blueFlagAtBase = false;
+  game.droppedFlags.push({ team: 'blue', position: { x: 0, y: groundY + 0.5, z: 0 }, respawnTimer: 60 });
+  game.checkFlagCaptures();
+  assert.equal(game.droppedFlags.length, 1, 'the flag is still dropped');
+  assert.equal(game.blueFlagAtBase, false, 'an unjoined body does not return it');
 });

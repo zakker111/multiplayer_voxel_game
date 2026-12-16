@@ -54,7 +54,7 @@ export function liftCameraOverSightLine(options: SightLineOptions): number {
       const t = step / steps;
       const clear = options.groundAt(options.camX + spanX * t, options.camZ + spanZ * t) + SIGHT_CLEARANCE + margin;
       const needed = (clear - options.sightY * t) / (1 - t);
-      if (needed > camY) camY = Math.min(needed, options.liftCap);
+      if (needed > camY) camY = Math.max(camY, Math.min(needed, options.liftCap));
     }
   }
   return camY;

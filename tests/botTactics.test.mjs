@@ -479,3 +479,21 @@ test('a body crawling over rough ground is freed by the spade', () => {
   assert.equal(swings[0].x, 1, 'on the goal line, one cell ahead');
   assert.equal(bot.isDigging, true, 'and the body knows it is digging');
 });
+
+test('a pit ramp works on negative ground and refuses a lower cell', () => {
+  const ground = (x, z) => (Math.abs(x) <= 1 && Math.abs(z) <= 1 ? -8.5 : -5.5);
+  const escape = pitEscape(at(0, -8.5, 0), ground);
+  assert.ok(escape, 'the negative crater is a hole');
+  assert.deepEqual(
+    pitRampCell(at(0, -8.5, 0), escape, ground),
+    { x: 0, y: -8, z: 1 },
+    'one block on the level floor beside the body',
+  );
+
+  const lower = (x, z) => (x === 0 && z === 0 ? 8.5 : 0.5);
+  assert.equal(
+    pitRampCell(at(0, 8.5, 0), { dirX: 1, dirZ: 0, rise: 3, distance: 1, wall: null }, lower),
+    null,
+    'a lower cell is a drop, not a place to build a ramp',
+  );
+});

@@ -247,3 +247,12 @@ test('the loop watchdog alerts once per dead episode and reports the recovery', 
   assert.equal(beat, null, 'the watchdog interval is cleared');
   assert.equal(reported.length, 2);
 });
+
+test('a circular context is reported as unserializable instead of throwing', async () => {
+  const h = harness();
+  const context = { phase: 'live' };
+  context.self = context;
+  assert.equal(await h.reporter.report({ kind: 'tick-failure', message: 'circular', context }), true);
+  assert.equal(h.sent.length, 1);
+  assert.equal(h.sent[0].context, '[unserializable context]');
+});

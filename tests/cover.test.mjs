@@ -170,3 +170,28 @@ test('a bot round is stopped by cover the same way', () => {
   assert.equal(env.b.hp, before, 'a hugging wall stops the bot round too');
   assert.ok(hugging.durability < VOXEL_MAX_DURABILITY, 'the hugging wall takes the bot round');
 });
+
+test('a bot round is stopped by enemy bodywork before the body behind it', () => {
+  const env = arena();
+  const bot = new ServerBot('cover-bot', { x: 10, y: env.a.position.y, z: 10 }, 'blue', 'CoverBot');
+  env.game.players.set(bot.id, bot);
+  env.game.spawnProtectedUntil.delete(bot.id);
+  const origin = { x: 10, y: env.a.position.y + 1.6, z: 10 };
+  const aimLength = Math.hypot(env.b.position.x - origin.x, env.b.position.y + 1.0 - origin.y, env.b.position.z - origin.z);
+  const botAim = {
+    x: (env.b.position.x - origin.x) / aimLength,
+    y: (env.b.position.y + 1.0 - origin.y) / aimLength,
+    z: (env.b.position.z - origin.z) / aimLength,
+  };
+  const jeep = {
+    id: 'jeep-cover', kind: 'jeep', team: 'red',
+    position: { x: 10, y: env.a.position.y, z: 13 }, yaw: 0, speed: 0,
+    hp: 100, driverId: null, passengerId: null, wreck: false, idleSince: 0,
+  };
+  env.game.jeeps.set(jeep.id, jeep);
+  const before = env.b.hp;
+
+  env.game.botShoot(bot.id, origin, botAim, env.bId);
+  assert.equal(env.b.hp, before, 'the body behind the jeep is spared');
+  assert.ok(jeep.hp < 100, 'the jeep took the bot round');
+});

@@ -43,6 +43,8 @@ export interface OfflineGrenade {
 
 export interface OfflineGrenadeWorld {
   getGroundHeight(x: number, z: number): number;
+  /** Height-aware lookup used when a grenade is under a roof or bridge. */
+  getGroundHeightBelow?(x: number, currentY: number, z: number): number;
 }
 
 export interface OfflineGrenadeBotTarget {
@@ -141,7 +143,9 @@ function stepOnce<
 
     // A grenade lands and rolls instead of bursting on contact: clamp it to the
     // ground and bounce, shedding speed each time so it settles.
-    const ground = world.getGroundHeight(grenade.position.x, grenade.position.z);
+    const ground = world.getGroundHeightBelow
+      ? world.getGroundHeightBelow(grenade.position.x, from.y, grenade.position.z)
+      : world.getGroundHeight(grenade.position.x, grenade.position.z);
     if (grenade.position.y <= ground) {
       grenade.position.y = ground;
       // The first ground contact arms the landing fuse; later bounces and the

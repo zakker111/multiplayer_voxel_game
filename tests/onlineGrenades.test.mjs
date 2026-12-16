@@ -4,6 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
+import { readFileSync } from 'node:fs';
 import * as THREE from 'three';
 const require = createRequire(import.meta.url);
 process.env.SERVER_BOT_COUNT = '0';
@@ -284,4 +285,35 @@ test('online G key and network handlers drive the client HUD and visuals', () =>
   assert.equal(game.onlineGrenades.length, 0);
   assert.equal(sounds.blast, 1);
   assert.equal(blast.radius, GRENADE_BLAST_RADIUS);
+});
+
+test('intermission refuses damage and clears in-flight ordnance', () => {
+  const game = new ServerGame();
+  const blue = join(game, 'blue');
+  const red = join(game, 'red');
+  blue.player.position = { x: 0, y: game.world.getGroundHeight(0, 0), z: 0 };
+  red.player.position = { x: 0, y: blue.player.position.y, z: 6 };
+  game.grenades.push({ id: 'g1' });
+  game.shells.set('s1', { id: 's1' });
+
+  game.endRound();
+  assert.equal(game.roundPhase, 'intermission');
+  assert.equal(game.grenades.length, 0, 'frags are cleared at the whistle');
+  assert.equal(game.shells.size, 0, 'shells are cleared at the whistle');
+
+  const hp = red.player.hp;
+  game.applyDamage(red.id, 50, blue.id);
+  assert.equal(red.player.hp, hp, 'no damage during intermission');
+  const ammo = blue.player.currentAmmo;
+  game.handleShoot(blue.id, { x: 0, y: blue.player.position.y + 1.6, z: 0 }, { x: 0, y: 0, z: 1 }, red.id, false, 0);
+  assert.equal(blue.player.currentAmmo, ammo, 'no shot during intermission');
+});
+
+test('roundEnded clears in-flight client ordnance visuals', () => {
+  const src = readFileSync(new URL('../src/game/game.ts', import.meta.url), 'utf8');
+  const start = src.indexOf("onMessage('roundEnded'");
+  assert.ok(start > -1, 'roundEnded handler exists');
+  const body = src.slice(start, start + 900);
+  assert.match(body, /clearOnlineGrenades\(\)/, 'frag visuals are removed');
+  assert.match(body, /clearServerShells\(\)/, 'shell visuals are removed');
 });

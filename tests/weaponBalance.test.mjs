@@ -107,6 +107,7 @@ test('server player magazines and reload times come from the table', () => {
 test('a rate-limited shot costs no ammo and cannot beat the fire rate', () => {
   const game = new ServerGame();
   const id = game.addPlayer({ send() {} }, '127.0.0.1');
+  game.handleMessage(id, { type: 'join', team: 'blue', name: 'Shooter' });
   const player = game.players.get(id);
   player.changeEquipment('rifle');
   const origin = { x: player.position.x, y: player.position.y + 1.5, z: player.position.z };

@@ -393,3 +393,9 @@ test('vehicleClear keeps its own scratch while the sampler projects other bodies
     assert.ok(asked > 0, `case ${i} never consulted the world`);
   }
 });
+
+test('vehicleGround finds ground below y=0', () => {
+  const deep = { isSolid: (_x, y) => y <= -10 };
+  assert.equal(vehicleGround(deep, at(0, -9.5, 0), 0, JEEP), -9.5,
+    'a vehicle below sea level still rests on its floor');
+});

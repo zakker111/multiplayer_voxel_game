@@ -38,7 +38,7 @@ export class BanStore {
   }
 
   private key(kind: 'ip' | 'name', value: string): string {
-    return `${kind}:${value.toLowerCase()}`;
+    return `${kind}:${kind === 'ip' ? normalizeIp(value) : value.toLowerCase()}`;
   }
 
   loadFromDisk(): void {
@@ -86,7 +86,10 @@ export class BanStore {
     if (now - this.lastLoadAt < 2000) return; // poll at most every 2s
     this.lastLoadAt = now;
     try {
-      if (!fs.existsSync(this.filePath)) return;
+      if (!fs.existsSync(this.filePath)) {
+        this.loadFromDisk();
+        return;
+      }
       const mtime = fs.statSync(this.filePath).mtimeMs;
       if (mtime !== this.lastMtimeMs) {
         log.info('Ban file changed on disk, reloading');
@@ -98,14 +101,15 @@ export class BanStore {
   }
 
   add(kind: 'ip' | 'name', value: string, reason = 'no reason given', durationMin: number | null = null): BanEntry {
+    const normalized = kind === 'ip' ? normalizeIp(value) : value.toLowerCase();
     const entry: BanEntry = {
-      value: kind === 'name' ? value.toLowerCase() : value,
+      value: normalized,
       kind,
       reason,
       bannedAt: Date.now(),
       expiresAt: durationMin === null ? null : Date.now() + durationMin * 60_000,
     };
-    this.bans.set(this.key(kind, value), entry);
+    this.bans.set(this.key(kind, normalized), entry);
     this.saveToDisk();
     return entry;
   }

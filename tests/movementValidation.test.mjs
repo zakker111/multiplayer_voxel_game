@@ -86,3 +86,33 @@ test('vertical is bounded so a crafted y cannot levitate', () => {
 
   assert.ok(player.position.y - startY < 4, `climbed ${(player.position.y - startY).toFixed(1)}u in one input`);
 });
+
+test('rapid vertical inputs cannot ratchet upward', () => {
+  const { game, id, player } = joined();
+  const startY = player.position.y;
+  moveTo(game, id, { x: player.position.x, y: startY, z: player.position.z });
+  for (let i = 1; i <= 20; i++) {
+    moveTo(game, id, { x: player.position.x, y: startY + 0.25 * i, z: player.position.z });
+  }
+  assert.ok(player.position.y - startY < 0.5,
+    `climbed ${(player.position.y - startY).toFixed(2)}u from rapid inputs`);
+});
+
+test('paced 20 Hz upward inputs stop at jump height', () => {
+  const { game, id, player } = joined();
+  const realNow = Date.now;
+  let clock = 1_000_000;
+  Date.now = () => clock;
+  try {
+    const startY = player.position.y;
+    moveTo(game, id, { x: player.position.x, y: startY, z: player.position.z });
+    for (let i = 1; i <= 25; i++) {
+      clock += 50;
+      moveTo(game, id, { x: player.position.x, y: startY + 0.4 * i, z: player.position.z });
+    }
+    assert.ok(player.position.y - startY <= 1.6,
+      `climbed ${(player.position.y - startY).toFixed(2)}u from paced inputs`);
+  } finally {
+    Date.now = realNow;
+  }
+});

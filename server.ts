@@ -328,7 +328,8 @@ async function startServer() {
     const isLocal = LOOPBACK_IPS.has(socketIp) && !relayed(req)
       && hostIsLoopback(req) && originIsLoopback(req);
     const header = req.headers.authorization || '';
-    const provided = header.startsWith('Bearer ') ? header.slice(7) : (req.query.token as string) || '';
+    const queryToken = typeof req.query.token === 'string' ? req.query.token : '';
+    const provided = header.startsWith('Bearer ') ? header.slice(7) : queryToken;
     if (isLocal || tokenOk(provided, ADMIN_TOKEN)) {
       return next();
     }
@@ -416,7 +417,7 @@ async function startServer() {
     } else {
       game.bans.add('name', String(value).toLowerCase(), reason || 'banned by admin');
       const ids = game.listPlayers().filter((p) => p.name.toLowerCase() === String(value).toLowerCase()).map((p) => p.id);
-      for (const id of ids) { game.kickPlayer(id, reason || 'banned by admin', false); kicked.push(id); }
+      for (const id of ids) { game.kickPlayer(id, reason || 'banned by admin', true); kicked.push(id); }
       log.info(`ADMIN name-ban: ${value} reason="${reason || 'n/a'}"`);
     }
     res.json({ ok: true, kicked, bansTotal: game.bans.list().length });

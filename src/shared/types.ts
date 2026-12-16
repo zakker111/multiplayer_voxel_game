@@ -105,7 +105,7 @@ export type ClientMessage =
   // a resized host refuses that join instead of seating it in the wrong world.
   | { type: 'join'; team: 'red' | 'blue'; position?: Position; name?: string; password?: string; mapSize?: number }
   | { type: 'playerInput'; input: PlayerInput }
-  | { type: 'shoot'; origin: Position; direction: Position; targetId?: string; isHeadshot?: boolean; /** The shooter's measured round trip, so the server can rewind the target to where it was drawn. */ latencyMs?: number }
+  | { type: 'shoot'; origin: Position; direction: Position; targetId?: string; isHeadshot?: boolean; /** The shooter's measured round trip, so the server can rewind the target to where it was drawn. */ latencyMs?: number; weapon?: string }
   // Throw one frag from the camera. The server owns the stack, cooldown, arc,
   // blast and crater; the client only asks and renders the events it sends.
   | { type: 'throwGrenade' }
@@ -1043,6 +1043,8 @@ export function relativeBearingDegrees(
 export const PLAYER_SPEED = 5;
 export const SPRINT_MULTIPLIER = 1.6;
 export const JUMP_FORCE = 8;
+/** Downward acceleration on a walking body, shared by client and server. */
+export const PLAYER_GRAVITY = 25;
 
 /**
  * Hard ceiling on how far a client-reported position may travel per second.

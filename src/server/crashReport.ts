@@ -160,7 +160,7 @@ export function createCrashReporter(options: CrashReporterOptions = {}): CrashRe
     const folded = suppressed;
     suppressed = 0;
     const text = `[${service}] ${incident.kind}: ${incident.message}`;
-    const body = JSON.stringify({
+    const payload = {
       text,
       content: text,
       event: incident.kind,
@@ -174,7 +174,13 @@ export function createCrashReporter(options: CrashReporterOptions = {}): CrashRe
       ...(incident.stack ? { stack: incident.stack } : {}),
       ...(folded > 0 ? { suppressed: folded } : {}),
       ...(incident.context ? { context: incident.context } : {}),
-    });
+    };
+    let body: string;
+    try {
+      body = JSON.stringify(payload);
+    } catch {
+      body = JSON.stringify({ ...payload, context: '[unserializable context]' });
+    }
 
     const sending = Promise.resolve()
       .then(() => send(url, body, AbortSignal.timeout(timeoutMs)))

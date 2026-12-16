@@ -5,6 +5,7 @@ process.env.SERVER_BOT_COUNT = '0';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
+import { readFileSync } from 'node:fs';
 const require = createRequire(import.meta.url);
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
 const {
@@ -219,4 +220,9 @@ test('partial voxel damage is recorded for late joiners', () => {
   assert.ok(modified, 'chipped block is present in modified voxels');
   assert.ok(modified.durability < VOXEL_MAX_DURABILITY, 'chipped block keeps reduced durability');
   assert.equal(modified.type, before.type);
+});
+
+test('right-click context menu does not place a second block', () => {
+  const app = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
+  assert.ok(!app.includes('handleBuildClick()'), 'the contextmenu handler must not call the build path');
 });

@@ -16,6 +16,7 @@ function connectedGame() {
   const messages = [];
   // readyState 1 = open: the server only delivers to connections it sees as open.
   const id = game.addPlayer({ send: (d) => messages.push(JSON.parse(d)), readyState: 1 }, '127.0.0.1');
+  game.handleMessage(id, { type: 'join', team: 'blue', name: 'Round' });
   return { game, id, messages, player: game.players.get(id) };
 }
 

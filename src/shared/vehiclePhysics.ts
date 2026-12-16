@@ -1,4 +1,4 @@
-import { WORLD_HALF, vehicleSpec, emplacementSpec, type Footprint, type Position, type VehicleKind } from './types';
+import { WORLD_FLOOR_Y, WORLD_HALF, vehicleSpec, emplacementSpec, type Footprint, type Position, type VehicleKind } from './types';
 
 /**
  * Vehicle physics shared by the authoritative server and the offline client:
@@ -317,7 +317,7 @@ export function vehicleGround(sampler: SolidSampler, position: Position, yaw: nu
     // before the body touches the step, or the body clips the step and the move
     // is refused. Then search all the way down to the world floor: the drop
     // that follows is the vehicle's fall, not a refusal.
-    for (let y = Math.floor(position.y + climb + 0.5); y >= 0; y--) {
+    for (let y = Math.floor(position.y + climb + 0.5); y >= WORLD_FLOOR_Y; y--) {
       if (sampler.isSolid(x, y, z)) { top = y + 0.5; break; }
     }
     if (top === null) return null;

@@ -311,8 +311,10 @@ export function mortarImpactPoint(
   const dz = z - from.z;
   const flat = Math.hypot(dx, dz);
   const capped = Math.min(Math.max(flat, spec.minRange), spec.maxRange);
-  x = from.x + (dx / flat) * capped;
-  z = from.z + (dz / flat) * capped;
+  const dirX = flat > 1e-6 ? dx / flat : Math.cos(angle);
+  const dirZ = flat > 1e-6 ? dz / flat : Math.sin(angle);
+  x = from.x + dirX * capped;
+  z = from.z + dirZ * capped;
   return { x, y: groundAt(x, z), z };
 }
 
@@ -479,7 +481,7 @@ export function blastDistance(impact: Position, point: Position, direction?: Pos
  * because player and bot HP is a float pool.
  */
 export function blastFalloff(power: number, radius: number, distance: number): number {
-  if (!(radius > 0) || distance > radius) return 0;
+  if (!Number.isFinite(distance) || !(radius > 0) || distance > radius) return 0;
   return Math.max(1, power * (1 - distance / radius));
 }
 

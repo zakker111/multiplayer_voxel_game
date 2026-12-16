@@ -19,6 +19,8 @@ function connectedGame() {
   const messages = [];
   // readyState 1 = open: the server only delivers to connections it sees as open.
   const id = game.addPlayer({ send: (d) => messages.push(JSON.parse(d)), readyState: 1 }, '127.0.0.1');
+  // Join the roster: objective checks ignore unjoined lobby bodies.
+  game.handleMessage(id, { type: 'join', team: 'blue', name: 'Tester' });
   return { game, id, messages, player: game.players.get(id) };
 }
 
@@ -37,7 +39,7 @@ test('a round with a steal but no capture is awarded to the team that stole the 
   player.team = 'blue';
 
   // Stand on the red stand: the authoritative pickup path runs inside update().
-  player.position = { x: RED_FLAG_POS.x, y: 10, z: RED_FLAG_POS.z };
+  player.position = { x: RED_FLAG_POS.x, y: game.world.getGroundHeight(RED_FLAG_POS.x, RED_FLAG_POS.z), z: RED_FLAG_POS.z };
   game.update(0.25);
 
   assert.strictEqual(player.carryingFlag, true, 'the blue player must carry the red flag');
@@ -46,7 +48,7 @@ test('a round with a steal but no capture is awarded to the team that stole the 
   assert.deepStrictEqual(afterSteal.touches, { red: 0, blue: 1 }, 'the steal is counted as a touch');
 
   // Carry it to the middle of the map so the round ends without a capture.
-  player.position = { x: 0, y: 10, z: 0 };
+  player.position = { x: 0, y: game.world.getGroundHeight(0, 0), z: 0 };
   advance(game, 3.5);
 
   const ended = messages.filter((m) => m.type === 'roundEnded').pop();
@@ -84,8 +86,9 @@ test('returning your own dropped flag breaks a tied touch count', () => {
   // Both sides stole once: touches are level, so the chain moves to returns.
   game.flagTouches = { red: 1, blue: 1 };
   // A red flag lying on the ground and a red player standing on it.
-  game.droppedFlags.push({ position: { x: 0, y: 10, z: 0 }, team: 'red', respawnTimer: 30 });
-  player.position = { x: 0, y: 10, z: 0 };
+  const groundY = game.world.getGroundHeight(0, 0);
+  game.droppedFlags.push({ position: { x: 0, y: groundY + 0.5, z: 0 }, team: 'red', respawnTimer: 30 });
+  player.position = { x: 0, y: groundY, z: 0 };
   game.update(0.25);
 
   assert.deepStrictEqual(

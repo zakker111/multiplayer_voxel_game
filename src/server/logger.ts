@@ -55,6 +55,7 @@ class Logger {
     this.linesSinceRotateCheck = 0;
     try {
       if (fs.statSync(this.filePath).size < MAX_LOG_BYTES) return;
+      fs.rmSync(`${this.filePath}.1`, { force: true });
       fs.renameSync(this.filePath, `${this.filePath}.1`);
     } catch {
       // Missing file or a rename race: keep appending rather than losing lines.

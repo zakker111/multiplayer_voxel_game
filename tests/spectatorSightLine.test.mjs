@@ -125,3 +125,18 @@ test('sampling is dense enough to cover a voxel wall at any offset', () => {
     assert.ok(camY > BASE_CAM_Y, `a wall at z ${(11 + offset).toFixed(3)} was missed`);
   }
 });
+
+test('a lift cap below the base camera never lowers the camera', () => {
+  const groundAt = groundWith([{ from: 4, to: 14, top: 15 }]);
+  const camY = liftCameraOverSightLine({
+    camX: CAM.x,
+    camZ: CAM.z,
+    targetX: TARGET.x,
+    targetZ: TARGET.z,
+    sightY: SIGHT_Y,
+    baseCamY: BASE_CAM_Y,
+    liftCap: BASE_CAM_Y - 5,
+    groundAt,
+  });
+  assert.equal(camY, BASE_CAM_Y, 'the base height is a floor, not a ceiling');
+});

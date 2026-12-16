@@ -267,3 +267,10 @@ test('new connections are bounded per IP inside a window, across both transports
   await sleep(200);
   assert.match(output, /new streams per/);
 });
+
+test('duplicate admin token query params are refused, not a 500', async () => {
+  const res = await fetch(`${base}/api/admin/players?token=${ADMIN}&token=${ADMIN}`, {
+    headers: { 'cf-connecting-ip': '198.51.100.77' },
+  });
+  assert.equal(res.status, 401, 'an array token is not a valid credential');
+});

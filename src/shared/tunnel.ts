@@ -34,7 +34,7 @@ export function tunnelCutCell(
   const z = Math.round(from.z + dir.z * reach);
   const ground = groundAt(x, z);
   // No solid column (a void, or a hole already cut): there is nothing to mine.
-  if (ground <= 0) return null;
+  if (ground === 0) return null;
   // A lower column is a drop the walker takes on its own.
   if (ground < from.y) return null;
   return { x, y: Math.floor(ground), z };
