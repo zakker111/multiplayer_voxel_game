@@ -45,7 +45,7 @@ function freePort() {
 
 function copySupervisorScripts(root) {
   mkdirSync(path.join(root, 'scripts'), { recursive: true });
-  for (const name of ['supervise-playtest.mjs', 'wait-for-active-bots.mjs', 'process-check.mjs']) {
+  for (const name of ['supervise-playtest.mjs', 'wait-for-active-bots.mjs', 'process-check.mjs', 'tunnel-config.mjs']) {
     copyFileSync(path.join(REPO, 'scripts', name), path.join(root, 'scripts', name));
   }
 }
@@ -316,6 +316,138 @@ setInterval(() => {}, 60000);
       'the supervisor used the short test timeout',
     );
     assert.equal(child.exitCode, null, 'the supervisor stays running');
+  } finally {
+    await stopChild(child);
+    rmSync(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+
+test('the supervisor uses the fixed named tunnel when tunnel.config.json has a domain', async () => {
+  const temp = mkdtempSync(path.join(os.tmpdir(), 'voxel-supervisor-named-'));
+  const root = path.join(temp, 'repo');
+  const remote = path.join(temp, 'remote.git');
+  const fixedWs = 'wss://play.voxel.example.test';
+  let child = null;
+  let output = '';
+
+  try {
+    mkdirSync(path.join(root, 'dist'), { recursive: true });
+    copySupervisorScripts(root);
+    mkdirSync(path.join(root, 'public'), { recursive: true });
+    mkdirSync(path.join(root, 'logs'), { recursive: true });
+    writeFileSync(path.join(root, 'tunnel.config.json'), `${JSON.stringify({ domain: 'example.test' }, null, 2)}\n`);
+
+    const port = await freePort();
+    writeFileSync(path.join(root, 'dist', 'server.cjs'), `
+const http = require('node:http');
+const server = http.createServer((req, res) => {
+  res.setHeader('Content-Type', 'application/json');
+  if (req.url === '/api/status') {
+    res.end(JSON.stringify({
+      version: 'e2e-test',
+      roster: { bots: 1, blue: 1, red: 0, total: 1 },
+      activeBots: 1,
+    }));
+    return;
+  }
+  if (req.url === '/api/health') {
+    res.end(JSON.stringify({ status: 'ok' }));
+    return;
+  }
+  res.statusCode = 404;
+  res.end(JSON.stringify({ error: 'not found' }));
+});
+server.listen(Number(process.env.PORT), process.env.HOST || '127.0.0.1');
+const stop = () => server.close(() => process.exit(0));
+process.on('SIGTERM', stop);
+process.on('SIGINT', stop);
+`);
+
+    const argsFile = path.join(root, 'logs', 'tunnel-args.log');
+    writeFileSync(path.join(root, 'tunnel'), `
+const fs = require('node:fs');
+fs.appendFileSync(${JSON.stringify(argsFile)}, JSON.stringify(process.argv.slice(2)) + '\\n');
+process.stdout.write('INF Registered tunnel connection\\n');
+setInterval(() => {}, 60000);
+`);
+
+    const preload = path.join(temp, 'fetch-rewrite.mjs');
+    writeFileSync(preload, `
+const target = process.env.PLAYTEST_E2E_TUNNEL_TARGET;
+if (target) {
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (input, init) => {
+    const raw = typeof input === 'string' ? input : input instanceof URL ? input.href : input?.url;
+    const match = String(raw ?? '').match(/^https:\\/\\/play\\.voxel\\.example\\.test(\\/.*)?$/i);
+    if (match) return realFetch(target + (match[1] ?? ''), init);
+    return realFetch(input, init);
+  };
+}
+`);
+
+    writeFileSync(path.join(root, 'server-settings.playtest.json'), `${JSON.stringify({ port }, null, 2)}\n`);
+    writeFileSync(path.join(root, '.gitignore'), 'logs/\n');
+    writeFileSync(path.join(root, 'public', 'servers.json'), `${JSON.stringify([
+      { name: 'playtest_1', url: 'wss://old.trycloudflare.com' },
+      { name: 'playtest_0', url: 'wss://other.example' },
+    ], null, 2)}\n`);
+
+    mkdirSync(remote, { recursive: true });
+    git(temp, ['init', '--bare', 'remote.git']);
+    git(root, ['init', '-b', 'main']);
+    git(root, ['config', 'user.name', 'Supervisor E2E']);
+    git(root, ['config', 'user.email', 'supervisor-e2e@example.invalid']);
+    git(root, ['add', '.']);
+    git(root, ['commit', '-m', 'Initial test repository']);
+    git(root, ['remote', 'add', 'origin', remote]);
+    git(root, ['push', '-u', 'origin', 'main']);
+
+    child = spawn(process.execPath, ['--import', pathToFileURL(preload).href, 'scripts/supervise-playtest.mjs'], {
+      cwd: root,
+      env: {
+        ...process.env,
+        PLAYTEST1_PORT: String(port),
+        PLAYTEST1_SETTINGS: 'server-settings.playtest.json',
+        PLAYTEST1_INTERVAL_MS: '250',
+        PLAYTEST1_READY_POLL_MS: '100',
+        PLAYTEST1_GIT_SSH_KEY: '',
+        TUNNEL_CONFIG: '',
+        PLAYTEST1_TUNNEL_CONFIG: '',
+        CLOUDFLARED: process.execPath,
+        PLAYTEST_E2E_TUNNEL_TARGET: `http://127.0.0.1:${port}`,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    child.stdout.on('data', (chunk) => { output += chunk; });
+    child.stderr.on('data', (chunk) => { output += chunk; });
+
+    const deadline = Date.now() + 20000;
+    let pushed = null;
+    while (Date.now() < deadline && !pushed) {
+      const show = spawnSync('git', ['-C', remote, 'show', 'main:public/servers.json'], { encoding: 'utf8' });
+      if (show.status === 0) {
+        try {
+          const list = JSON.parse(show.stdout);
+          if (list.find((row) => row?.name === 'playtest_1')?.url === fixedWs) pushed = list;
+        } catch {
+          /* remote not updated yet */
+        }
+      }
+      if (child.exitCode !== null) break;
+      await sleep(100);
+    }
+
+    assert.ok(pushed, `the fixed playtest_1 URL was pushed to the temp remote\n--- supervisor output ---\n${output}`);
+    assert.deepEqual(pushed, [
+      { name: 'playtest_1', url: fixedWs },
+      { name: 'playtest_0', url: 'wss://other.example' },
+    ]);
+    const starts = readFileSync(argsFile, 'utf8').trim().split(/\r?\n/);
+    const args = JSON.parse(starts[0]);
+    assert.equal(args.includes('--url'), false, 'the named tunnel is not started as a quick tunnel');
+    assert.ok(args.includes('run') && args.includes('voxel'), `cloudflared should run the named tunnel: ${args.join(' ')}`);
+    assert.match(output, /named tunnel voxel/, 'the log names the fixed tunnel');
   } finally {
     await stopChild(child);
     rmSync(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });

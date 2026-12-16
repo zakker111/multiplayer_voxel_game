@@ -3,8 +3,10 @@
  * Install (or remove) playtest_1 autostart on the laptop.
  *
  * The installed autostart runs scripts/supervise-playtest.mjs, which starts the
- * game server and Cloudflare quick tunnel, waits for the bots to be active,
- * restarts either process if it stops, and publishes the tunnel URL.
+ * game server and its Cloudflare tunnel, waits for the bots to be active,
+ * restarts either process if it stops, and publishes the tunnel URL. A domain
+ * in tunnel.config.json selects the fixed named tunnel (play.voxel.<domain>);
+ * an empty domain keeps the quick tunnel.
  *
  * Platform behaviour:
  *   Windows: Task Scheduler task "VoxelPlaytest1". By default it runs at

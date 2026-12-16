@@ -1,20 +1,5 @@
 {
-  "changedAt": "2026-12-14T22:10:37.950Z",
+  "changedAt": "2026-12-16T04:38:41.179Z",
   "alertSeconds": 180,
-  "servers": [
-    {
-      "name": "playtest_1",
-      "url": "https://poor-magazine-pregnancy-maintaining.trycloudflare.com",
-      "online": false,
-      "downSeconds": 0,
-      "alert": false
-    },
-    {
-      "name": "playtest_0",
-      "url": "https://aaddd7b5eed08b8c-32-197-207-158.serveousercontent.com",
-      "online": true,
-      "downSeconds": 0,
-      "alert": false
-    }
-  ]
+  "servers": []
 }

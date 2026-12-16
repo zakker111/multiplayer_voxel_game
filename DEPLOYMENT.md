@@ -280,7 +280,7 @@ fails on a cold page. With it, `dist/` is served and the page loads as built.
 **15** bots a side and runs 30-minute rounds. It is not private, so anyone with
 the tunnel link can join; set `"private": true` and a password there to close it.
 
-Put one tunnel in front of it, and keep the URL it prints:
+A quick tunnel is the fallback while `tunnel.config.json` has no `domain`:
 
 ```bash
 cloudflared tunnel --url http://127.0.0.1:3360
@@ -292,9 +292,25 @@ Check the link answers before sharing it:
 curl -fsS https://<words>.trycloudflare.com/api/health
 ```
 
-A quick tunnel's name changes on every restart. For a fixed name, route
-`play.voxel.<domain>` to `http://127.0.0.1:3360` in the named tunnel from the
-section below and drop the public and dev hostnames from its ingress.
+For a stable lobby URL, fill `domain` in `tunnel.config.json` (for example
+`example.com`), then create the named tunnel and route `play.voxel.<domain>` to
+`http://127.0.0.1:3360` as shown under [Fixed names](#fixed-names-named-tunnel).
+Put only that host in the laptop's `~/.cloudflared/config.yml`:
+
+```yaml
+tunnel: <tunnel-id>
+credentials-file: /home/<user>/.cloudflared/<tunnel-id>.json
+ingress:
+  - hostname: play.voxel.<domain>
+    service: http://127.0.0.1:3360
+  - service: http_status:404
+```
+
+Once `domain` is set, `scripts/supervise-playtest.mjs` starts
+`cloudflared tunnel --no-autoupdate run voxel` instead of a quick tunnel. The
+address stays `wss://play.voxel.<domain>` across restarts and reboots, and the
+supervisor publishes that same address once `/api/health` answers. Check it
+with `npm run tunnel:url -- playtest_1`.
 
 #### Keep the laptop playtest_1 server up automatically
 
@@ -304,13 +320,17 @@ without hand starts:
 - it runs `dist/server.cjs` with `server-settings.playtest.json` (port 3360);
 - it waits until `/api/status` reports the bots active before it counts the
   server as up;
-- it runs `cloudflared tunnel --url http://127.0.0.1:3360` after the server is
-  ready;
+- it runs the tunnel after the server is ready. With a `domain` in
+  `tunnel.config.json` it runs `cloudflared tunnel --no-autoupdate run <name>`
+  and the fixed host is `https://play.voxel.<domain>`; while `domain` is empty
+  it runs `cloudflared tunnel --url http://127.0.0.1:3360` (quick tunnel);
 - it starts either process again after an exit or a failed health check (a live
   server gets the normal restart announcement first);
-- it writes the tunnel's new URL for `playtest_1` into `public/servers.json`,
-  commits that one file and pushes `origin main` (a quick-tunnel URL changes on
-  every boot and tunnel restart).
+- it writes the `playtest_1` URL into `public/servers.json`, commits that one
+  file and pushes `origin main`. A quick tunnel gets a new URL on every boot or
+  tunnel restart; the named tunnel keeps `wss://play.voxel.<domain>`, so the
+  lobby row stops changing. `PLAYTEST1_TUNNEL_NAME` overrides the default tunnel
+  name `voxel`.
 
 On the laptop, pull the latest `main` first (`git pull --rebase`), then make
 sure Node 24 and `cloudflared` are ready. The installer runs
@@ -386,8 +406,9 @@ the apex domain that is active in Cloudflare, for example:
 { "domain": "example.com" }
 ```
 
-The link scripts derive both hosts from that value — `voxel.example.com` for the
-public server and `dev.voxel.example.com` for the dev server — so the domain is
+The link scripts derive three hosts from that value — `voxel.example.com` for
+the public server, `dev.voxel.example.com` for the dev server, and
+`play.voxel.example.com` for the laptop `playtest_1` server — so the domain is
 never copied into `servers.json`, a unit file or this guide. Leave it empty
 until Cloudflare authorization is complete; the quick tunnel below keeps working
 in the meantime. Commit the one-value config change before running
@@ -395,32 +416,36 @@ in the meantime. Commit the one-value config change before running
 changes alone, so the timer publishes after the commit.
 
 After `cloudflared tunnel login` has authorized this machine, create one named
-tunnel and route both names to it:
+tunnel and route the names you use to it:
 
 ```bash
 cloudflared tunnel create voxel
 cloudflared tunnel route dns voxel voxel.<domain>
 cloudflared tunnel route dns voxel dev.voxel.<domain>
+cloudflared tunnel route dns voxel play.voxel.<domain>
 ```
 
-Put both hostnames in that tunnel's config (`~/.cloudflared/config.yml`):
+Put the hostnames that machine serves in that tunnel's config
+(`~/.cloudflared/config.yml`). For `playtest_1` on the laptop, map only
+`play.voxel.<domain>` to port 3360:
 
 ```yaml
 tunnel: <tunnel-id>
 credentials-file: /home/<user>/.cloudflared/<tunnel-id>.json
 ingress:
-  - hostname: voxel.<domain>
-    service: http://127.0.0.1:3333
-  - hostname: dev.voxel.<domain>
-    service: http://127.0.0.1:3355
+  - hostname: play.voxel.<domain>
+    service: http://127.0.0.1:3360
   - service: http_status:404
 ```
 
-Point the existing user units at `cloudflared tunnel run voxel` instead of the
-quick-tunnel `--url` command; both units can run the same tunnel, whose ingress
-covers both hostnames. A named tunnel needs no per-restart URL: the two names,
-the certificate and the DNS routes stay put, and the game still speaks plain
-HTTP/WS on loopback behind the edge.
+On the shared public/dev host, map `voxel.<domain>` to `http://127.0.0.1:3333`
+and `dev.voxel.<domain>` to `http://127.0.0.1:3355` in the same way. A named
+tunnel needs no per-restart URL: the names, the certificate and the DNS routes
+stay put, and the game still speaks plain HTTP/WS on loopback behind the edge.
+The `playtest_1` supervisor reads `domain` from `tunnel.config.json` and starts
+`cloudflared tunnel --no-autoupdate run voxel` itself; on the shared host point
+the existing user units at `cloudflared tunnel run voxel` instead of the
+quick-tunnel `--url` command.
 
 ```bash
 systemctl --user enable --now voxel-tunnel.service voxel-tunnel-dev.service
@@ -429,7 +454,9 @@ npm run tunnel:url     # fixed public/dev hosts, each checked against /api/healt
 
 `tunnel:url` reads `domain` from `tunnel.config.json`; once it is filled it asks
 `https://voxel.<domain>/api/health` and `https://dev.voxel.<domain>/api/health`
-and exits non-zero if either name is missing or silent.
+and exits non-zero if either name is missing or silent. `npm run tunnel:url --
+playtest_1` asks only `https://play.voxel.<domain>/api/health` (for the laptop),
+and `npm run tunnel:url -- all` asks all three hosts.
 
 ##### Quick tunnel (fallback until the named tunnel is authorized)
 
@@ -495,7 +522,7 @@ Quiet hours are `QUIET_FROM` (22:00) to `QUIET_TO` (09:00) on the
 `npm run notify:test` sends one test message.
 
 `scripts/refresh-links.mjs` keeps that list current. When `tunnel.config.json`
-has a domain, it derives `wss://voxel.<domain>`, requires it to answer
+has a domain, it derives `wss://play.voxel.<domain>`, requires it to answer
 `/api/health`, and writes it to `public/servers.json`. A fixed name does not
 flap, so no debounce is needed. While `domain` is empty, the script keeps the
 old quick-tunnel path: read the newest URL from the public tunnel log, require

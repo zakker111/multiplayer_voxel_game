@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 /**
- * Keep the advertised public server address current. Once the Cloudflare
- * named tunnel is authorized, the fixed hostname comes from the one `domain`
- * value in tunnel.config.json; until then the script falls back to the newest
- * quick-tunnel URL in the public tunnel log, exactly as it did before.
+ * Keep the advertised playtest_1 server address current. Once the Cloudflare
+ * named tunnel is authorized, the fixed hostname `play.voxel.<domain>` comes
+ * from the one `domain` value in tunnel.config.json; until then the script
+ * falls back to the newest quick-tunnel URL in the public tunnel log, exactly
+ * as it did before.
  *
  * The client lobby already fetches `servers.json` from its own origin and probes
  * each entry, and the GitHub Pages build publishes `public/servers.json`. So the
@@ -32,7 +33,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { readTunnelConfig, tunnelHosts } from './tunnel-config.mjs';
+import { playtestTunnelUrl, readTunnelConfig, tunnelHosts } from './tunnel-config.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const REPO = path.resolve(process.env.REFRESH_LINKS_REPO || ROOT);
@@ -179,11 +180,11 @@ async function main() {
     process.exitCode = 1;
     return;
   }
-  const { publicHost, devHost } = tunnelHosts(config.domain);
+  const { publicHost, devHost, playHost } = tunnelHosts(config.domain);
   let tunnelUrl;
 
   if (publicHost) {
-    tunnelUrl = `https://${publicHost}`;
+    tunnelUrl = playtestTunnelUrl(config.domain);
   } else {
     let log;
     try {
@@ -213,7 +214,8 @@ async function main() {
     }
     if (publicHost) {
       console.log(`domain  ${config.domain}  (${config.file})`);
-      console.log(`public  ${tunnelUrl}`);
+      console.log(`play    ${tunnelUrl}`);
+      console.log(`public  https://${publicHost}`);
       console.log(`dev     https://${devHost}`);
     } else {
       console.log(`tunnel  ${tunnelUrl}`);
@@ -230,7 +232,7 @@ async function main() {
     if (publicHost) {
       console.error(
         `refresh-links: ${tunnelUrl} is not answering /api/health yet — check ` +
-        `\`cloudflared tunnel run voxel\` and the DNS route for ${publicHost}`,
+        `\`cloudflared tunnel run voxel\` and the DNS route for ${playHost}`,
       );
     } else {
       console.error(`refresh-links: ${tunnelUrl} is not answering /api/health yet`);

@@ -273,15 +273,27 @@ test('a muzzle flash reuses one shared light instead of adding one per shot', ()
 // what keeps that list pointing at the live host.
 test('refresh-links advertises the configured tunnel in the served server list', async () => {
   const { latestTunnelUrl, serverUrlOf, serverListJson, playtestUrlOf, playLink } = await import('../scripts/refresh-links.mjs');
-  const { tunnelHosts, publicTunnelUrl } = await import('../scripts/tunnel-config.mjs');
+  const { tunnelHosts, publicTunnelUrl, playtestTunnelUrl } = await import('../scripts/tunnel-config.mjs');
   assert.deepEqual(tunnelHosts('example.com'), {
     publicHost: 'voxel.example.com',
     devHost: 'dev.voxel.example.com',
-  }, 'the one apex domain derives both fixed hosts');
-  assert.deepEqual(tunnelHosts(''), { publicHost: '', devHost: '' },
+    playHost: 'play.voxel.example.com',
+  }, 'the one apex domain derives the public, dev and playtest fixed hosts');
+  assert.deepEqual(tunnelHosts(''), { publicHost: '', devHost: '', playHost: '' },
     'an empty config keeps the quick-tunnel fallback');
   assert.equal(publicTunnelUrl('example.com'), 'https://voxel.example.com',
     'the public tunnel origin is derived from the same value');
+  assert.equal(playtestTunnelUrl('example.com'), 'https://play.voxel.example.com',
+    'playtest_1 has its own fixed named-tunnel origin');
+  assert.equal(playtestTunnelUrl(''), '', 'an empty domain has no fixed playtest origin');
+  const { tunnelTargets } = await import('../scripts/tunnel-url.mjs');
+  assert.deepEqual(tunnelTargets('example.com').map((target) => target.label), ['public', 'dev'],
+    'the default tunnel check keeps the shared public and dev hosts');
+  assert.deepEqual(tunnelTargets('example.com', 'play').map((target) => target.url),
+    ['https://play.voxel.example.com'], 'the play check asks the fixed playtest_1 host');
+  assert.deepEqual(tunnelTargets('example.com', 'all').map((target) => target.label),
+    ['public', 'dev', 'play']);
+  assert.deepEqual(tunnelTargets('').map((target) => target.label), ['public', 'dev']);
   assert.equal(publicTunnelUrl('https://example.com/'), 'https://voxel.example.com',
     'a pasted scheme or trailing slash is normalized');
   const log = [
@@ -330,9 +342,12 @@ test('the Pages build ships the stable link page and the advertised server list'
 
   // The Pages site is https:, so a plain http:// entry is blocked as mixed
   // content before CORS or an origin check can run. Advertise wss:// only.
+  // The list may be empty while no public server is live, so no dead row stays
+  // in the lobby; every entry that is listed must carry a name and wss:// URL.
   const advertised = JSON.parse(read('public/servers.json'));
-  assert.ok(Array.isArray(advertised) && advertised.length > 0, 'servers.json must advertise the public server');
+  assert.ok(Array.isArray(advertised), 'servers.json must be a JSON array');
   for (const entry of advertised) {
+    assert.equal(typeof entry.name, 'string', 'each advertised server needs a name');
     assert.match(entry.url, /^wss:\/\//, `${entry.url} must be wss:// to be reachable from the https lobby`);
   }
 });

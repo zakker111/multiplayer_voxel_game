@@ -3,12 +3,14 @@
  * The one place the fixed Cloudflare tunnel domain is configured.
  *
  * Fill `domain` in ../tunnel.config.json with the apex domain that is active in
- * Cloudflare (for example `example.com`), then run `npm run links:refresh`.
- * The public and dev hosts are derived from it, so the domain is never copied
- * into servers.json, the docs, or a systemd unit by hand:
+ * Cloudflare (for example `example.com`), then run `npm run links:refresh` or
+ * `npm run supervise:playtest1`. The public, dev and playtest hosts are derived
+ * from it, so the domain is never copied into servers.json, the docs, or a
+ * systemd unit by hand:
  *
  *   domain: example.com  ->  voxel.example.com
  *                            dev.voxel.example.com
+ *                            play.voxel.example.com  (playtest_1, port 3360)
  *
  * Leave it empty while the Cloudflare quick tunnel is still in use; the link
  * scripts then keep their existing quick-tunnel behaviour.
@@ -33,17 +35,27 @@ export function normalizeDomain(value) {
     .replace(/^\.+|\.+$/g, '');
 }
 
-/** The public and dev hostnames for one apex domain. */
+/** The public, dev and playtest hostnames for one apex domain. */
 export function tunnelHosts(domain) {
   const apex = normalizeDomain(domain);
-  if (!apex) return { publicHost: '', devHost: '' };
-  return { publicHost: `voxel.${apex}`, devHost: `dev.voxel.${apex}` };
+  if (!apex) return { publicHost: '', devHost: '', playHost: '' };
+  return {
+    publicHost: `voxel.${apex}`,
+    devHost: `dev.voxel.${apex}`,
+    playHost: `play.voxel.${apex}`,
+  };
 }
 
 /** The public tunnel origin (https) for one apex domain, or ''. */
 export function publicTunnelUrl(domain) {
   const { publicHost } = tunnelHosts(domain);
   return publicHost ? `https://${publicHost}` : '';
+}
+
+/** The fixed playtest_1 origin (https) for one apex domain, or ''. */
+export function playtestTunnelUrl(domain) {
+  const { playHost } = tunnelHosts(domain);
+  return playHost ? `https://${playHost}` : '';
 }
 
 /** Read the tracked config, or a file named by TUNNEL_CONFIG. */

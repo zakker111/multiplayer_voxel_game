@@ -769,13 +769,15 @@ the public host and only commits that file.
 
 The fixed setup keeps the domain in one place: `tunnel.config.json`'s `domain`
 value is the apex (e.g. `example.com`), and `scripts/tunnel-config.mjs` derives
-`voxel.<domain>` and `dev.voxel.<domain>` from it. `links:refresh` writes
-`wss://voxel.<domain>` to `servers.json` after `/api/health` answers; there is no
-hostname debounce because the name does not change. While `domain` is empty it
-falls back to the old quick-tunnel log path (newest URL, health-checked, same URL
-on two timer runs). `voxel-links.timer` runs it every two minutes. Never bake a
-hostname into a doc, a chat answer or a bookmark; fill the config value and let
-the script publish it.
+`voxel.<domain>`, `dev.voxel.<domain>` and `play.voxel.<domain>` from it.
+`links:refresh` and the `playtest_1` supervisor (`scripts/supervise-playtest.mjs`)
+write `wss://play.voxel.<domain>` to `servers.json` after `/api/health` answers;
+there is no hostname debounce because the name does not change. While `domain`
+is empty, the supervisor runs a quick tunnel (`cloudflared tunnel --url ...`) and
+`links:refresh` falls back to the old quick-tunnel log path (newest URL,
+health-checked, same URL on two timer runs). `voxel-links.timer` runs it every
+two minutes. Never bake a hostname into a doc, a chat answer or a bookmark; fill
+the config value and let the script publish it.
 
 ### One-click launcher (`scripts/start-local.mjs`) and the headless server
 

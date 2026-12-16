@@ -238,12 +238,13 @@ is up, with its live socket count:
 - **This server** — the one that served the page, always listed.
 - **Entries from `public/servers.json`** — a JSON array; add your own as
   `{ "name": "My LAN game", "url": "http://192.168.1.24:3000" }` (`ws://`,
-  `wss://` and bare `host:port` also work). The public game server is advertised
-  by its fixed named-tunnel hostname, filled in once as the `domain` value in
-  `tunnel.config.json`; `npm run links:refresh` derives the `wss://` entry from
-  that value and writes it, so a visitor on the GitHub Pages build sees a live
-  row that is reachable from `https:` instead of an empty list. While the domain
-  is empty, `links:refresh` keeps using the current quick-tunnel hostname.
+  `wss://` and bare `host:port` also work). The `playtest_1` server is advertised
+  by its fixed named-tunnel hostname, `play.voxel.<domain>`, derived from the
+  `domain` value in `tunnel.config.json`; `npm run links:refresh` and the laptop
+  supervisor write that `wss://` entry after it answers health, so a visitor on
+  the GitHub Pages build sees a live row that is reachable from `https:` instead
+  of an empty list. While the domain is empty, the supervisor keeps using a
+  quick tunnel and `links:refresh` uses the current quick-tunnel hostname.
 - **Saved servers** — every server this browser has joined before.
 
 Every online row carries the build the server reports on `/api/status`: a small

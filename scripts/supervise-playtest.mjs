@@ -4,25 +4,32 @@
  *
  * The supervisor owns two child processes:
  *   - the game server: `node dist/server.cjs` with server-settings.playtest.json
- *   - a Cloudflare quick tunnel: `cloudflared tunnel --url http://127.0.0.1:<port>`
+ *   - a Cloudflare tunnel: `cloudflared tunnel --no-autoupdate run <name>` for
+ *     the fixed `play.voxel.<domain>` host when tunnel.config.json has a
+ *     `domain`, or `cloudflared tunnel --url http://127.0.0.1:<port>` while it
+ *     is empty.
  *
  * It waits for `/api/status` to report the bots active before it calls the
- * server ready, starts the tunnel after that, and publishes the tunnel's new
- * hostname into public/servers.json (and pushes it) so the lobby can find the
- * laptop after every boot or tunnel restart.
+ * server ready, starts the tunnel after that, and publishes the tunnel URL
+ * into public/servers.json (and pushes it) so the lobby can find the laptop
+ * after every boot or tunnel restart. A named tunnel publishes the same fixed
+ * `wss://play.voxel.<domain>` address on every boot; a quick tunnel publishes
+ * each new hostname.
  *
  * Restarts:
  *   - a child that exits is started again after a short backoff;
  *   - a live server that fails `/api/health` gets an announcement first, then
  *     a restart after the notice delay;
- *   - a tunnel that stops answering is restarted and its new URL is published.
+ *   - a tunnel that stops answering is restarted; its URL is published again
+ *     only when it differs (a quick tunnel's new hostname).
  *
  * Usage:
  *   node scripts/supervise-playtest.mjs
  *   npm run supervise:playtest1
  *
  * Env: PLAYTEST1_SETTINGS, PLAYTEST1_PORT, ALLOWED_ORIGINS, CLOUDFLARED,
- *      RESTART_NOTICE_SECONDS, PLAYTEST1_NO_TUNNEL, PLAYTEST1_PUBLISH.
+ *      RESTART_NOTICE_SECONDS, PLAYTEST1_NO_TUNNEL, PLAYTEST1_PUBLISH,
+ *      TUNNEL_CONFIG, PLAYTEST1_TUNNEL_CONFIG, PLAYTEST1_TUNNEL_NAME.
  */
 import { spawn, execFileSync } from 'node:child_process';
 import {
@@ -43,11 +50,14 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { rosterReady } from './wait-for-active-bots.mjs';
 import { pidAlive } from './process-check.mjs';
+import { playtestTunnelUrl, readTunnelConfig, tunnelHosts } from './tunnel-config.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 /** The lobby entry this supervisor keeps current. */
 export const SERVER_NAME = 'playtest_1';
+/** Default named Cloudflare tunnel that carries the play.voxel.<domain> host. */
+export const TUNNEL_NAME = 'voxel';
 const SERVER_LIST = 'public/servers.json';
 const TUNNEL_URL_PATTERN = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/gi;
 const READY_TIMEOUT_MS = 90_000;
@@ -87,6 +97,28 @@ export function withServerUrl(text, wsUrl, name = SERVER_NAME) {
   if (index === -1) list.push({ name, url: wsUrl });
   else list[index] = { ...list[index], url: wsUrl };
   return { text: `${JSON.stringify(list, null, 2)}\n`, changed: true };
+}
+
+/**
+ * Tunnel settings for playtest_1: a filled `domain` in tunnel.config.json
+ * selects the fixed named tunnel (`play.voxel.<domain>`); an empty domain or a
+ * missing config file keeps the quick-tunnel fallback.
+ */
+export function playtestTunnelSettings({ configPath = '', env = process.env } = {}) {
+  const file = configPath || env.PLAYTEST1_TUNNEL_CONFIG || env.TUNNEL_CONFIG || '';
+  let config = { domain: '' };
+  try {
+    config = readTunnelConfig(file || undefined);
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error;
+  }
+  const { playHost } = tunnelHosts(config.domain);
+  return {
+    domain: config.domain,
+    playHost,
+    fixedUrl: playHost ? playtestTunnelUrl(config.domain) : '',
+    name: env.PLAYTEST1_TUNNEL_NAME || TUNNEL_NAME,
+  };
 }
 
 /** Wait before a restart: 2 s, 4 s, 8 s, 16 s, then 30 s at most. */
@@ -185,6 +217,13 @@ function loadConfig() {
     if (existsSync(candidate)) gitSshKey = candidate;
   }
 
+  let tunnel;
+  try {
+    tunnel = playtestTunnelSettings({ env: process.env });
+  } catch (error) {
+    throw new Error(`cannot read tunnel config: ${error.message}`);
+  }
+
   return {
     root: ROOT,
     port,
@@ -201,6 +240,9 @@ function loadConfig() {
     supervisorLog,
     pidFile,
     cloudflared: resolveCloudflared(ROOT, process.env),
+    tunnelName: tunnel.name,
+    tunnelHost: tunnel.playHost,
+    tunnelFixedUrl: tunnel.fixedUrl,
     git: process.env.PLAYTEST1_GIT || 'git',
     gitSshKey,
     publish: process.env.PLAYTEST1_PUBLISH !== '0',
@@ -526,9 +568,13 @@ async function main() {
       return;
     }
 
+    const named = Boolean(cfg.tunnelFixedUrl);
+    const args = named
+      ? ['tunnel', '--no-autoupdate', 'run', cfg.tunnelName]
+      : ['tunnel', '--url', `http://127.0.0.1:${cfg.port}`, '--no-autoupdate'];
     let child;
     try {
-      child = spawn(cfg.cloudflared, ['tunnel', '--url', `http://127.0.0.1:${cfg.port}`, '--no-autoupdate'], {
+      child = spawn(cfg.cloudflared, args, {
         cwd: cfg.root,
         env: { ...process.env },
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -544,12 +590,14 @@ async function main() {
 
     tunnel = child;
     tunnelStartedAt = Date.now();
-    tunnelUrl = '';
+    tunnelUrl = named ? cfg.tunnelFixedUrl : '';
     tunnelReady = false;
     tunnelHealthFailures = 0;
     tunnelBuffer = '';
     nextTunnelProbeAt = 0;
-    say(`started cloudflared pid ${child.pid} for http://127.0.0.1:${cfg.port}`);
+    say(named
+      ? `started cloudflared pid ${child.pid} (named tunnel ${cfg.tunnelName}) for ${cfg.tunnelFixedUrl}`
+      : `started cloudflared pid ${child.pid} for http://127.0.0.1:${cfg.port}`);
 
     const onChunk = (chunk) => {
       try {
@@ -557,6 +605,7 @@ async function main() {
       } catch {
         /* log file closed during shutdown */
       }
+      if (named) return;
       tunnelBuffer += chunk.toString('utf8');
       if (tunnelBuffer.length > 16384) tunnelBuffer = tunnelBuffer.slice(-8192);
       const found = tunnelUrlFromText(tunnelBuffer);
@@ -701,7 +750,10 @@ async function main() {
         }
 
         if (!tunnelReady && Date.now() - tunnelStartedAt > cfg.tunnelReadyTimeoutMs) {
-          say(`cloudflared did not become ready within ${Math.round(cfg.tunnelReadyTimeoutMs / 1000)} s; restarting`);
+          const hint = cfg.tunnelFixedUrl
+            ? ` (${cfg.tunnelUrl} did not answer through named tunnel ${cfg.tunnelName}; check its DNS route and ingress for http://127.0.0.1:${cfg.port})`
+            : '';
+          say(`cloudflared did not become ready within ${Math.round(cfg.tunnelReadyTimeoutMs / 1000)} s; restarting${hint}`);
           await stopTunnel('not ready');
           tunnelReady = false;
           nextTunnelStartAt = 0;
@@ -767,6 +819,9 @@ async function main() {
   if (process.platform === 'win32') process.once('SIGBREAK', () => shutdown('SIGBREAK'));
 
   say(`starting supervisor for ${SERVER_NAME} on port ${cfg.port} (settings ${cfg.settingsPath})`);
+  say(cfg.tunnelFixedUrl
+    ? `tunnel mode: named ${cfg.tunnelName} -> ${cfg.tunnelFixedUrl}`
+    : 'tunnel mode: Cloudflare quick tunnel (set domain in tunnel.config.json for a fixed address)');
   if (cfg.noTunnel) say('tunnel supervision is disabled (PLAYTEST1_NO_TUNNEL=1)');
   if (!cfg.publish) say('publishing is disabled (PLAYTEST1_PUBLISH=0)');
 

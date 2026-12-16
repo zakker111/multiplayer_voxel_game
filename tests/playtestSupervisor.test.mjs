@@ -8,6 +8,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
   SERVER_NAME,
+  TUNNEL_NAME,
+  playtestTunnelSettings,
   restartDelayMs,
   serverUrlOf,
   tunnelUrlFromText,
@@ -62,6 +64,40 @@ test('the playtest_1 entry is added when the list has no row for it', () => {
 test('broken or non-list server files are not rewritten', () => {
   assert.equal(withServerUrl('not json', 'wss://new.trycloudflare.com'), null);
   assert.equal(withServerUrl('{"a":1}', 'wss://new.trycloudflare.com'), null);
+});
+
+test('a filled tunnel domain selects the fixed playtest_1 host and named tunnel', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'voxel-tunnel-config-'));
+  try {
+    const file = path.join(dir, 'tunnel.config.json');
+    writeFileSync(file, JSON.stringify({ domain: 'example.com' }));
+    const settings = playtestTunnelSettings({ configPath: file, env: {} });
+    assert.equal(settings.domain, 'example.com');
+    assert.equal(settings.playHost, 'play.voxel.example.com');
+    assert.equal(settings.fixedUrl, 'https://play.voxel.example.com');
+    assert.equal(settings.name, TUNNEL_NAME);
+
+    const custom = playtestTunnelSettings({ configPath: file, env: { PLAYTEST1_TUNNEL_NAME: 'playtest' } });
+    assert.equal(custom.name, 'playtest', 'the named tunnel can have another name');
+    assert.equal(custom.fixedUrl, 'https://play.voxel.example.com');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('an empty or missing tunnel config keeps the quick-tunnel fallback', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'voxel-tunnel-config-'));
+  try {
+    const empty = path.join(dir, 'empty.json');
+    writeFileSync(empty, JSON.stringify({ domain: '' }));
+    const settings = playtestTunnelSettings({ configPath: empty, env: {} });
+    assert.equal(settings.fixedUrl, '');
+    assert.equal(settings.playHost, '');
+    const missing = playtestTunnelSettings({ configPath: path.join(dir, 'missing.json'), env: {} });
+    assert.equal(missing.fixedUrl, '', 'a checkout without tunnel.config.json still uses a quick tunnel');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('the newest quick-tunnel URL is read from cloudflared output', () => {
