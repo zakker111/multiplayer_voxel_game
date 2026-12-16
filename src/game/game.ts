@@ -24,6 +24,7 @@ import {
 } from '../shared/gunSupply';
 import { liftCameraOverSightLine } from '../shared/spectatorCamera';
 import { PlayerState, Position, PlayerStats, Workshops, JeepSnapshot, WorkshopSnapshot, isLegacyInterestCull } from '../shared/types';
+import { footstepProfile, footstepStance, LOCAL_FOOTSTEP_VOLUME } from '../shared/footsteps';
 import { LatencyTracker } from '../shared/latency';
 import { explainRound, roundOutcome, roundResultNote } from '../shared/roundResult';
 // Dev Mode and dev-server inventory numbers (shared with the server).
@@ -154,6 +155,34 @@ const TRACER_HEAD = new THREE.Vector3();
 /** Where a vehicle mesh is lerped to each frame. Written before every lerp, so
  *  a 24-vehicle match no longer allocates a Vector3 per vehicle per frame. */
 const VEHICLE_LERP_TARGET = new THREE.Vector3();
+/** Where the first-person weapon is pulled each frame (hip / ADS / reload). */
+const WEAPON_TARGET = new THREE.Vector3();
+
+/** First-person iron sights for both guns. The front post tip, the rear
+ *  notch/ring centre and the camera's eye line all sit at `sightY` above the
+ *  gun origin, so the ADS pose puts the sight line exactly on the aim ray
+ *  (screen centre) — the same ray bullets follow. */
+export interface IronSightSpec {
+  /** Local height of the sight line above the gun origin. */
+  sightY: number;
+  /** How far the gun origin sits in front of the eye while aiming (metres). */
+  adsDistance: number;
+  /** Local z of the rear sight (nearer the eye) and the front sight post. */
+  rearZ: number;
+  frontZ: number;
+}
+
+export const IRON_SIGHTS: Record<'rifle' | 'smg', IronSightSpec> = {
+  rifle: { sightY: 0.1, adsDistance: 0.72, rearZ: 0.03, frontZ: -0.9 },
+  smg: { sightY: 0.1, adsDistance: 0.6, rearZ: 0.02, frontZ: -0.56 },
+};
+
+/** Camera-space ADS pose for one gun: y = -sightY puts the sight line on the
+ *  camera axis, z = -adsDistance sets how far the gun sits from the eye. */
+export function ironSightAdsPosition(gun: 'rifle' | 'smg'): THREE.Vector3 {
+  const spec = IRON_SIGHTS[gun];
+  return new THREE.Vector3(0, -spec.sightY, -spec.adsDistance);
+}
 /** Paint burned off a destroyed vehicle or build. Dark enough to read as
  *  charcoal, light enough that the facets still catch the light. */
 const WRECK_CHAR_COLOR = 0x57514a;
@@ -286,6 +315,8 @@ const JEEP_WHEEL_RADIUS = 0.45;
 /** Chunks farther than this from the camera are fully fogged, so they are not
  *  drawn at all. Matches `THREE.Fog(0x87CEEB, 120, 400)` in the constructor. */
 const WORLD_RENDER_RADIUS = 400;
+/** Another body's footsteps fade out by this distance in metres. */
+const FOOTSTEP_AUDIBLE_RANGE = 40;
 /** A blast throws its blocks into view up to this far from the camera — the
  *  distance the fog starts at, so every explosion a player can see throws
  *  chips. The debris pool is fixed, so a longer throw adds no draw calls: only
@@ -526,7 +557,6 @@ export interface GameState {
   isDead: boolean;
   respawnTimer: number;
   hitMarker: boolean;
-  targetInfo: string;
   /** The toast to show, '' when none is up. */
   message: string;
   buildMode: boolean;
@@ -612,6 +642,8 @@ interface Bot {
   burstTimer: number;
   headY: number;
   grounded: boolean;
+  /** Seconds until this offline bot's next footsteps. */
+  footstepTimer: number;
   team: Team;
   name: string;
   /** Dev Mode's named guest (`eppo`): its tag wears gold instead of the team
@@ -1106,7 +1138,11 @@ export class Game {
   aimTransition: number = 0;
 
   hipPosition: THREE.Vector3 = new THREE.Vector3(0.28, -0.28, -0.55);
-  adsPosition: THREE.Vector3 = new THREE.Vector3(0, -0.165, -0.42);
+  /** Per-gun ADS pose, precomputed once: the iron-sight line sits on the aim ray. */
+  readonly adsPositions: Record<'rifle' | 'smg', THREE.Vector3> = {
+    rifle: ironSightAdsPosition('rifle'),
+    smg: ironSightAdsPosition('smg'),
+  };
 
   pickaxeAnimationTime: number = 0;
   isPickaxeAnimating: boolean = false;
@@ -1150,8 +1186,11 @@ export class Game {
    *  'fall' immediately after. */
   private debrisMode: 'fall' | 'none' = 'fall';
   /** The HUD is a React tree; rebuilding and reconciling it every frame cost
-   *  more than the render did. Ten updates a second still reads as live. */
+   *  more than the render did. Twenty updates a second keeps hit markers and
+   *  the weapon readout snappy without re-rendering every frame. */
   private stateEmitTimer = 0;
+  /** Seconds until the local player's next footstep sound. */
+  private localFootstepTimer = 0;
   /** The last state handed to React, serialised. A tick that produces the same
    *  numbers is not sent again: a new object re-renders the whole HUD tree. */
   private lastEmittedStateJson = '';
@@ -1174,6 +1213,8 @@ export class Game {
   reloadAnimationTime: number = 0;
   isReloadAnimating: boolean = false;
   reloadAnimationDuration: number = 1.5;
+  /** Viewmodel recoil kick, 0..1: rises on every shot and eases back to rest. */
+  private weaponKick: number = 0;
 
   bulletShells: Array<{
     position: THREE.Vector3;
@@ -1432,6 +1473,7 @@ export class Game {
     this.player.yaw = team === 'blue' ? Math.PI : 0;
     this.player.updateCamera();
     this.player.onRespawn = () => this.handlePlayerRespawn();
+    this.player.onJump = () => this.sounds.jump();
     // Jeep bodywork is solid to the local player too. The same hitbox the bots
     // probe covers both the server's snapshots and a local match's jeeps.
     this.player.vehicleBlocked = (x, z, y) => this.infantryBlockedByVehicle(x, z, y);
@@ -2032,6 +2074,7 @@ export class Game {
     const driving = states.find(state => state.driverId === localId && !state.wreck);
     if (driving && this.drivingJeepId !== driving.id) {
       this.drivingJeepId = driving.id;
+      this.setAiming(false);
       this.player.clearKeys(); this.jeepBrake = false;
       this.isLeftDown = false; this.isRightDown = false;
       this.weaponContainer.visible = false;
@@ -2044,6 +2087,7 @@ export class Game {
     const riding = states.find(state => state.passengerId === localId && !state.wreck);
     if (riding && this.ridingJeepId !== riding.id) {
       this.ridingJeepId = riding.id;
+      this.setAiming(false);
       this.player.clearKeys(); this.jeepBrake = false;
       this.isLeftDown = false; this.isRightDown = false;
       // A jeep seat leaves no hand free, rider or driver; the frame loop
@@ -2482,6 +2526,7 @@ export class Game {
     } else jeep.passengerId = playerId;
     this.player.position.set(jeep.position.x, jeep.position.y, jeep.position.z);
     this.player.velocity.set(0, 0, 0);
+    this.setAiming(false);
     this.applyJeeps(this.localJeeps);
   }
 
@@ -2510,6 +2555,7 @@ export class Game {
     } else jeep.passengerId = null;
     this.drivingJeepId = null;
     this.ridingJeepId = null;
+    this.setAiming(false);
     this.player.clearKeys();
     this.weaponContainer.visible = !this.isSpectating;
     if (spot) this.player.position.set(spot.x, spot.y, spot.z);
@@ -3239,6 +3285,7 @@ export class Game {
     this.player.pitch = 0;
     this.player.updateCamera();
     this.mountedEmplacementId = emplacement.id;
+    this.setAiming(false);
     this.cancelBlueprint();
     this.weaponContainer.visible = false;
     this.applyEmplacements(this.localEmplacements);
@@ -3273,6 +3320,7 @@ export class Game {
     const emplacement = this.localEmplacements.find(e => e.id === this.mountedEmplacementId);
     this.mountedEmplacementId = null;
     this.isLeftDown = false;
+    this.setAiming(false);
     this.weaponContainer.visible = !this.isSpectating;
     if (!emplacement) return;
     emplacement.gunnerId = null;
@@ -5615,113 +5663,97 @@ export class Game {
   }
 
   private createWeaponModels(): void {
-    // Rifle - WW2 style with visible colors
+    const gunMetal = new THREE.MeshStandardMaterial({ color: 0x4d5358, metalness: 0.65, roughness: 0.4 });
+    const darkSteel = new THREE.MeshStandardMaterial({ color: 0x24282c, metalness: 0.6, roughness: 0.36 });
+    const barrelMetal = new THREE.MeshStandardMaterial({ color: 0x383d42, metalness: 0.75, roughness: 0.28 });
+    const wood = new THREE.MeshStandardMaterial({ color: 0x6b3f22, metalness: 0.05, roughness: 0.82 });
+    const woodDark = new THREE.MeshStandardMaterial({ color: 0x452715, metalness: 0.05, roughness: 0.86 });
+    const brass = new THREE.MeshStandardMaterial({ color: 0xc9a24a, metalness: 0.6, roughness: 0.35 });
+    const addBox = (
+      group: THREE.Group,
+      w: number, h: number, d: number,
+      material: THREE.Material,
+      x: number, y: number, z: number,
+      name?: string,
+    ): THREE.Mesh => {
+      const mesh = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), material);
+      mesh.position.set(x, y, z);
+      if (name) mesh.name = name;
+      group.add(mesh);
+      return mesh;
+    };
+
+    // Rifle (M1 Garand style): the stock drops away below the sight line, the
+    // receiver carries a tall rear notch leaf, and the hooded front post tip
+    // (with a brass bead) marks the point of aim.
     const rifle = new THREE.Group();
-    const rifleBody = new THREE.Mesh(
-      new THREE.BoxGeometry(0.08, 0.08, 0.55),
-      new THREE.MeshStandardMaterial({ color: 0x5a5a5a, metalness: 0.7, roughness: 0.3 })
-    );
-    rifleBody.position.set(0, 0, -0.15);
-    rifle.add(rifleBody);
-
-    // Rifle receiver ejection port locator (right side of receiver)
-    const rifleEjection = new THREE.Object3D();
-    rifleEjection.name = 'ejectionPort';
-    rifleEjection.position.set(0.046, 0.025, -0.15);
-    rifle.add(rifleEjection);
-
-    // Visible ejection port recess
-    const riflePortDetail = new THREE.Mesh(
-      new THREE.BoxGeometry(0.006, 0.028, 0.08),
-      new THREE.MeshStandardMaterial({ color: 0x1a1a1a, metalness: 0.9, roughness: 0.2 })
-    );
-    riflePortDetail.position.set(0.041, 0.025, -0.15);
-    rifle.add(riflePortDetail);
-    
-    const rifleBarrel = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.025, 0.025, 0.6, 8),
-      new THREE.MeshStandardMaterial({ color: 0x3a3a3a, metalness: 0.8, roughness: 0.2 })
-    );
+    const rSight = IRON_SIGHTS.rifle;
+    addBox(rifle, 0.062, 0.07, 0.42, gunMetal, 0, 0, -0.08);
+    // Stock: a slimmer wrist into a wider butt, with a dark butt plate.
+    addBox(rifle, 0.048, 0.06, 0.1, wood, 0, -0.015, 0.145);
+    addBox(rifle, 0.06, 0.08, 0.15, wood, 0, -0.04, 0.26);
+    addBox(rifle, 0.064, 0.084, 0.008, woodDark, 0, -0.04, 0.339);
+    addBox(rifle, 0.054, 0.042, 0.50, wood, 0, 0.002, -0.56);
+    const rifleBarrel = new THREE.Mesh(new THREE.CylinderGeometry(0.013, 0.013, 0.55, 10), barrelMetal);
     rifleBarrel.rotation.x = Math.PI / 2;
-    rifleBarrel.position.set(0, 0.01, -0.65);
+    rifleBarrel.position.set(0, 0.018, -0.655);
     rifle.add(rifleBarrel);
-
-    // Rifle barrel muzzle locator (right at the physical tip of the barrel)
     const rifleMuzzle = new THREE.Object3D();
     rifleMuzzle.name = 'barrelMuzzle';
-    rifleMuzzle.position.set(0, 0.01, -0.96);
+    rifleMuzzle.position.set(0, 0.018, -0.93);
     rifle.add(rifleMuzzle);
-
-    // Front iron sight post for precision ADS alignment
-    const rifleSight = new THREE.Mesh(
-      new THREE.BoxGeometry(0.008, 0.032, 0.015),
-      new THREE.MeshStandardMaterial({ color: 0x222222, metalness: 0.9, roughness: 0.1 })
-    );
-    rifleSight.position.set(0, 0.042, -0.9);
-    rifle.add(rifleSight);
-    
-    const rifleStock = new THREE.Mesh(
-      new THREE.BoxGeometry(0.08, 0.12, 0.3),
-      new THREE.MeshStandardMaterial({ color: 0x8B4513, metalness: 0.1, roughness: 0.8 })
-    );
-    rifleStock.position.set(0, -0.02, 0.25);
-    rifle.add(rifleStock);
-    
+    const rifleEjection = new THREE.Object3D();
+    rifleEjection.name = 'ejectionPort';
+    rifleEjection.position.set(0.036, 0.02, -0.05);
+    rifle.add(rifleEjection);
+    addBox(rifle, 0.016, 0.014, 0.055, gunMetal, 0.036, 0.012, 0.0);
+    // Front sight ramp and post, topped by a small brass bead at sightY.
+    addBox(rifle, 0.022, 0.045, 0.032, darkSteel, 0, 0.0535, rSight.frontZ);
+    const rPostH = rSight.sightY - 0.076;
+    addBox(rifle, 0.009, rPostH, 0.012, darkSteel, 0, 0.076 + rPostH / 2, rSight.frontZ, 'rifleFrontPost');
+    addBox(rifle, 0.0105, 0.004, 0.013, brass, 0, rSight.sightY + 0.0005, rSight.frontZ - 0.001);
+    // Rear notch leaf: base block plus two ears that top out on the aim line.
+    const rEarBase = 0.076;
+    addBox(rifle, 0.026, rEarBase - 0.035, 0.03, darkSteel, 0, (0.035 + rEarBase) / 2, rSight.rearZ);
+    const rEarH = rSight.sightY - rEarBase;
+    addBox(rifle, 0.010, rEarH, 0.018, darkSteel, -0.018, rEarBase + rEarH / 2, rSight.rearZ, 'rifleRearSightLeft');
+    addBox(rifle, 0.010, rEarH, 0.018, darkSteel, 0.018, rEarBase + rEarH / 2, rSight.rearZ, 'rifleRearSightRight');
     rifle.position.copy(this.hipPosition);
     this.weaponModels.set('rifle', rifle);
 
-    // SMG - Thompson style with visible colors
+    // SMG (Thompson style): rear peep/aperture ring on a raised tower and a
+    // hooded front post with a brass bead.
     const smg = new THREE.Group();
-    const smgBody = new THREE.Mesh(
-      new THREE.BoxGeometry(0.09, 0.09, 0.35),
-      new THREE.MeshStandardMaterial({ color: 0x5a5a5a, metalness: 0.7, roughness: 0.3 })
-    );
-    smgBody.position.set(0, 0, -0.1);
-    smg.add(smgBody);
-
-    // SMG receiver ejection port locator (right side of receiver)
-    const smgEjection = new THREE.Object3D();
-    smgEjection.name = 'ejectionPort';
-    smgEjection.position.set(0.05, 0.025, -0.1);
-    smg.add(smgEjection);
-
-    // Visible ejection port recess
-    const smgPortDetail = new THREE.Mesh(
-      new THREE.BoxGeometry(0.006, 0.026, 0.06),
-      new THREE.MeshStandardMaterial({ color: 0x1a1a1a, metalness: 0.9, roughness: 0.2 })
-    );
-    smgPortDetail.position.set(0.046, 0.025, -0.1);
-    smg.add(smgPortDetail);
-    
-    const smgBarrel = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.025, 0.025, 0.35, 8),
-      new THREE.MeshStandardMaterial({ color: 0x3a3a3a, metalness: 0.8, roughness: 0.2 })
-    );
+    const sSight = IRON_SIGHTS.smg;
+    addBox(smg, 0.072, 0.072, 0.36, gunMetal, 0, 0, -0.10);
+    addBox(smg, 0.052, 0.03, 0.18, gunMetal, 0, -0.05, -0.06);
+    addBox(smg, 0.046, 0.058, 0.08, wood, 0, -0.015, 0.14);
+    addBox(smg, 0.056, 0.075, 0.12, wood, 0, -0.035, 0.235);
+    addBox(smg, 0.06, 0.079, 0.008, woodDark, 0, -0.035, 0.299);
+    addBox(smg, 0.05, 0.036, 0.20, wood, 0, -0.008, -0.40);
+    const smgBarrel = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.012, 0.34, 10), barrelMetal);
     smgBarrel.rotation.x = Math.PI / 2;
-    smgBarrel.position.set(0, 0.01, -0.4);
+    smgBarrel.position.set(0, 0.016, -0.45);
     smg.add(smgBarrel);
-
-    // SMG barrel muzzle locator (right at the physical tip of the barrel)
     const smgMuzzle = new THREE.Object3D();
     smgMuzzle.name = 'barrelMuzzle';
-    smgMuzzle.position.set(0, 0.01, -0.58);
+    smgMuzzle.position.set(0, 0.016, -0.62);
     smg.add(smgMuzzle);
-
-    // Front sight post for SMG
-    const smgSight = new THREE.Mesh(
-      new THREE.BoxGeometry(0.008, 0.028, 0.015),
-      new THREE.MeshStandardMaterial({ color: 0x222222, metalness: 0.9, roughness: 0.1 })
-    );
-    smgSight.position.set(0, 0.038, -0.55);
-    smg.add(smgSight);
-    
-    const smgStock = new THREE.Mesh(
-      new THREE.BoxGeometry(0.07, 0.1, 0.18),
-      new THREE.MeshStandardMaterial({ color: 0x8B4513, metalness: 0.1, roughness: 0.8 })
-    );
-    smgStock.position.set(0, -0.01, 0.18);
-    smg.add(smgStock);
-    
+    const smgEjection = new THREE.Object3D();
+    smgEjection.name = 'ejectionPort';
+    smgEjection.position.set(0.04, 0.02, -0.08);
+    smg.add(smgEjection);
+    addBox(smg, 0.02, 0.047, 0.03, darkSteel, 0, 0.0515, sSight.frontZ);
+    const sPostH = sSight.sightY - 0.075;
+    addBox(smg, 0.009, sPostH, 0.012, darkSteel, 0, 0.075 + sPostH / 2, sSight.frontZ, 'smgFrontPost');
+    addBox(smg, 0.0105, 0.004, 0.013, brass, 0, sSight.sightY + 0.0005, sSight.frontZ - 0.001);
+    addBox(smg, 0.004, 0.058, 0.012, darkSteel, -0.015, 0.067, sSight.frontZ);
+    addBox(smg, 0.004, 0.058, 0.012, darkSteel, 0.015, 0.067, sSight.frontZ);
+    addBox(smg, 0.024, 0.044, 0.024, darkSteel, 0, 0.058, sSight.rearZ);
+    const smgRing = new THREE.Mesh(new THREE.TorusGeometry(0.019, 0.0032, 8, 24), darkSteel);
+    smgRing.name = 'smgRearSightRing';
+    smgRing.position.set(0, sSight.sightY, sSight.rearZ);
+    smg.add(smgRing);
     smg.position.copy(this.hipPosition);
     this.weaponModels.set('smg', smg);
 
@@ -5751,6 +5783,7 @@ export class Game {
   private switchWeaponModel(type: EquipmentType): void {
     this.isReloadAnimating = false;
     this.reloadAnimationTime = 0;
+    this.weaponKick = 0;
     for (const key of Object.keys(this.weapons)) {
       this.weapons[key].isReloading = false;
     }
@@ -6282,7 +6315,7 @@ export class Game {
         shootTimer: 0.8 + Math.random() * 1.5,
         burstRemaining: 0,
         burstTimer: 0,
-        headY: 1.8, grounded: false,
+        headY: 1.8, grounded: false, footstepTimer: 0,
         team, name: botName, isDevGuest: devGuest, role, laneOffset,
         nameTag,
         isCrouching: false, crouchTimer: 0,
@@ -6913,8 +6946,10 @@ export class Game {
           const nameTag = this.createNameTag(nextState.team as Team, this.remoteBodyName(nextState, msg.playerId));
           nameTag.anchor.position.y = 2.6;
           mesh.add(nameTag.anchor);
-          // Keep the body where it was: a new mesh starts at the origin.
+          // Keep the body where it was: a new mesh starts at the origin and
+          // facing +Z, so copy both the old position and its current yaw.
           mesh.position.copy(remote.mesh.position);
+          if (mesh.rotation && remote.mesh.rotation) mesh.rotation.y = remote.mesh.rotation.y;
           this.scene.add(mesh);
           remote.mesh = mesh;
           remote.nameTag = nameTag;
@@ -7244,6 +7279,7 @@ export class Game {
     });
     this.networkClient.onMessage('emplacementMounted', (msg: any) => {
       this.mountedEmplacementId = typeof msg.emplacementId === 'string' ? msg.emplacementId : null;
+      this.setAiming(false);
       this.cancelBlueprint();
       this.weaponContainer.visible = false;
       if (msg.position) {
@@ -7264,6 +7300,7 @@ export class Game {
     this.networkClient.onMessage('emplacementExited', (msg: any) => {
       this.mountedEmplacementId = null;
       this.isLeftDown = false;
+      this.setAiming(false);
       this.weaponContainer.visible = !this.isSpectating;
       if (msg.position) {
         this.player.position.set(msg.position.x, msg.position.y, msg.position.z);
@@ -7318,6 +7355,7 @@ export class Game {
     this.networkClient.onMessage('jeepExited', (msg: any) => {
       this.drivingJeepId = null;
       this.ridingJeepId = null;
+      this.setAiming(false);
       this.player.clearKeys();
       this.weaponContainer.visible = !this.isSpectating;
       if (msg.position) {
@@ -7507,9 +7545,7 @@ export class Game {
     });
 
     this.networkClient.onMessage('footstep', (msg: any) => {
-      // Play footstep sound for other players using SoundManager
-      const pan = Math.sin(Math.atan2(msg.position?.x || 0, msg.position?.z || 0) - this.player.yaw);
-      this.sounds.playFootstepRemote(msg.volume, msg.pitch, pan);
+      this.playRemoteFootstep(msg);
     });
 
     // Server kicked/banned this client — hand the reason to the lobby and stop
@@ -7796,6 +7832,10 @@ export class Game {
     }
     const { group: mesh } = this.createBotMesh(state.team as Team);
     mesh.position.set(state.position.x, state.position.y, state.position.z);
+    // Start facing the way the body already looks. Smooth yaw then only turns
+    // for real changes instead of spinning a fresh 180-degree mesh into place.
+    const initialYaw = state.rotation?.yaw ?? 0;
+    if (mesh.rotation) mesh.rotation.y = initialYaw;
 
     const nameTag = this.createNameTag(state.team as Team, this.remoteBodyName(state, id));
     nameTag.anchor.position.y = 2.6;
@@ -7807,7 +7847,7 @@ export class Game {
       nameTag,
       state,
       targetPosition: new THREE.Vector3(state.position.x, state.position.y, state.position.z),
-      targetRotation: new THREE.Euler(0, state.rotation.yaw, 0, 'YXZ'),
+      targetRotation: new THREE.Euler(0, initialYaw, 0, 'YXZ'),
       lastShootingTime: 0,
       damageFlashTimer: 0,
       lastViewerDistance: null,
@@ -8980,6 +9020,21 @@ export class Game {
     this.ghostRequestedAt = 0; // ask again at once in case that spot is taken now
   }
 
+  /** Aim down sights is read by the game (FOV, weapon pose, online input) and
+   *  by the player (look sensitivity, sway, keyboard turning). Both flags stay
+   *  in step through this one setter. */
+  private setAiming(aiming: boolean): void {
+    this.isAiming = aiming;
+    this.player.isAiming = aiming;
+  }
+
+  /** Pose the held gun blends toward: its own iron-sight line while aiming,
+   *  otherwise the hip pose. */
+  private weaponTargetPosition(): THREE.Vector3 {
+    if (!this.isAiming) return this.hipPosition;
+    return this.equipment === 'smg' ? this.adsPositions.smg : this.adsPositions.rifle;
+  }
+
   private onMouseDown(e: MouseEvent): void {
     // The help page covers the canvas and owns the pointer while it is up.
     if (this.helpOpen) return;
@@ -9039,8 +9094,11 @@ export class Game {
       this.isMouseDown = true;
       this.isRightDown = true;
       if (this.equipment === 'rifle' || this.equipment === 'smg') {
-        this.isAiming = !this.isAiming;
-        this.player.isAiming = this.isAiming;
+        // A reload keeps the sights down until the gun comes back up.
+        const weapon = this.weapons[this.equipment];
+        if (!weapon?.isReloading && !this.isReloadAnimating) {
+          this.setAiming(!this.isAiming);
+        }
       } else if (!wasRightDown) {
         // One click = one block. Guard against repeated mousedown events
         // while the button is held so holding never places multiple blocks.
@@ -9085,14 +9143,16 @@ export class Game {
    *  server's `carriedAmmo` does, so a swap takes only the rounds bought for
    *  that gun; online takes its pouch from the server and a Bot Match has none. */
   private changeEquipment(next: EquipmentType): void {
+    // Pressing the slot already in hand must not reset the model, reload or ADS.
+    if (next === this.equipment) return;
     if (this.devMode) {
       this.storeLocalPouch();
       this.ammoReserve = next === 'rifle' || next === 'smg' ? this.localPouches[next] : 0;
     }
     this.equipment = next;
     this.switchWeaponModel(next);
-    this.isAiming = false;
-    this.player.isAiming = false;
+    this.sounds?.weaponSwitch?.();
+    this.setAiming(false);
   }
 
   /** Save the live pouch under the gun that owns it. */
@@ -9326,7 +9386,7 @@ export class Game {
       this.startReload();
       return;
     }
-    this.player.handleKeyDown(e.code);
+    this.player.handleKeyDown(e.code, e.repeat);
   }
 
   private onKeyUp(e: KeyboardEvent): void {
@@ -9417,10 +9477,9 @@ export class Game {
       this.isLeftDown = false;
       this.isRightDown = false;
       this.spectatorMode = 'action';
-      // Both flags together: `player.isAiming` scales the look sensitivity, so
-      // leaving it set made the view feel slow after spectating while aiming.
-      this.isAiming = false;
-      this.player.isAiming = false;
+      // `player.isAiming` scales the look sensitivity, so leaving it set made
+      // the view feel slow after spectating while aiming.
+      this.setAiming(false);
 
       // Clear player keys so character doesn't keep running in spectator
       this.player.clearKeys();
@@ -9552,6 +9611,8 @@ export class Game {
     weapon.currentAmmo--;
     // Shooting gives up the spawn shield, so it is never an attack shield.
     this.clearLocalSpawnShield();
+    // Viewmodel kick: the rifle punches harder than one SMG round.
+    this.weaponKick = Math.min(1, this.weaponKick + (this.equipment === 'rifle' ? 0.85 : 0.4));
 
     // High accuracy aiming direction (pinpoint when ADS, virtually zero rifle hip spread)
     let dir = this.player.getAimDirection();
@@ -10281,7 +10342,66 @@ export class Game {
     for (const writer of this.effectWriters.values()) writer.finish();
   }
 
+  /** Another body's step: pan it left/right and fade it with distance from
+   *  the listener. A frame without a position (an older server) still plays
+   *  centred at the volume it sent. */
+  private playRemoteFootstep(msg: any): void {
+    let pan = 0;
+    let gain = 1;
+    const pos = msg?.position;
+    if (pos && Number.isFinite(pos.x) && Number.isFinite(pos.z)) {
+      const dx = pos.x - this.player.position.x;
+      const dz = pos.z - this.player.position.z;
+      const distance = Math.hypot(dx, dz);
+      gain = Math.max(0, 1 - distance / FOOTSTEP_AUDIBLE_RANGE);
+      if (gain <= 0.02) return;
+      pan = Math.sin(Math.atan2(dx, dz) - this.player.yaw);
+    }
+    const volume = Math.max(0, Math.min(1, Number(msg?.volume ?? 0.3))) * gain;
+    const pitch = Number.isFinite(msg?.pitch) ? msg.pitch : 1;
+    this.sounds.playFootstepRemote(volume, pitch, pan);
+  }
+
+  /** Own footsteps: the server only broadcasts other bodies' steps and an
+   *  offline match has no server, so without this the local walk is silent. */
+  private updateLocalFootsteps(dt: number): void {
+    this.localFootstepTimer = Math.max(0, this.localFootstepTimer - dt);
+    if (this.player.isDead || this.isSpectating || this.drivingJeepId || this.ridingJeepId || this.mountedEmplacementId) return;
+    if (!this.player.isGrounded) return;
+    if (Math.hypot(this.player.velocity.x, this.player.velocity.z) < 0.8) return;
+    if (this.localFootstepTimer > 0) return;
+    // Same cadence as the server's broadcast steps, set a little quieter in
+    // first person so your own boots sit under gunfire and nearby enemies.
+    const profile = footstepProfile(this.player.isCrouching, this.player.isSprinting);
+    const stance = footstepStance(this.player.isCrouching, this.player.isSprinting);
+    this.localFootstepTimer = profile.interval;
+    this.sounds.playFootstepRemote(LOCAL_FOOTSTEP_VOLUME[stance], 0.9 + Math.random() * 0.2, 0);
+  }
+
+  /** Offline bots' boots: the same walk cadence as the server's bots, panned
+   *  and faded near the listener so a bot match is not a silent movie. */
+  private updateLocalBotFootsteps(dt: number): void {
+    const listener = this.player.position;
+    for (const bot of this.bots) {
+      bot.footstepTimer = Math.max(0, bot.footstepTimer - dt);
+      if (bot.isDead || !bot.grounded || !bot.mesh.visible) continue;
+      if (Math.hypot(bot.velocity.x, bot.velocity.z) < 0.8) continue;
+      if (bot.footstepTimer > 0) continue;
+      const dx = bot.position.x - listener.x;
+      const dz = bot.position.z - listener.z;
+      if (Math.hypot(dx, dz) > FOOTSTEP_AUDIBLE_RANGE) continue;
+      const profile = footstepProfile(bot.isCrouching, false);
+      bot.footstepTimer = profile.interval;
+      this.playRemoteFootstep({
+        position: bot.position,
+        volume: profile.volume,
+        pitch: 0.9 + Math.random() * 0.2,
+      });
+    }
+  }
+
   private startReload(): void {
+    if (this.player.isDead || this.isSpectating) return;
     const weapon = this.weapons[this.equipment];
     if (!weapon || weapon.magazineSize === 0 || weapon.isReloading || weapon.currentAmmo === weapon.magazineSize) return;
     // The pouch is empty: no reload is possible until magazines are bought at
@@ -10294,14 +10414,21 @@ export class Game {
       );
       return;
     }
+    // A reload lowers the sights: staying zoomed hides the weapon dip and
+    // leaves the player scoped while the gun is out of action.
+    this.setAiming(false);
     weapon.isReloading = true;
     weapon.reloadStartTime = performance.now() / 1000;
     this.isReloadAnimating = true;
     this.reloadAnimationTime = 0;
-    this.reloadAnimationDuration = weapon.reloadTime;
+    // Online, the server starts its reload half a round trip after this click.
+    // Stretch the local clock by that much so the HUD does not finish early.
+    const connected = !!(this.networkClient && this.networkClient.isConnected());
+    const halfRttSeconds = connected ? Math.min(Math.max(0, this.latency?.read?.(Date.now()) ?? 0) / 2000, 0.25) : 0;
+    this.reloadAnimationDuration = weapon.reloadTime + halfRttSeconds;
     this.sounds.reload();
-    if (this.networkClient && this.networkClient.isConnected()) {
-      this.networkClient.sendReload();
+    if (connected) {
+      this.networkClient!.sendReload();
     }
   }
 
@@ -10450,8 +10577,7 @@ export class Game {
     const spawnPos = customPos || this.getSafeSpawnPos(this.playerTeam);
     // Aim down sights ends with the life: FOV and look sensitivity are driven
     // by these flags, so a respawn kept the zoom of the last death.
-    this.isAiming = false;
-    this.player.isAiming = false;
+    this.setAiming(false);
     // Crouch is a toggle, so a body that died low would respawn low: a lower
     // camera and a third of the walking speed for the whole next life.
     this.player.isCrouching = false;
@@ -10483,6 +10609,8 @@ export class Game {
     this.player.carryingFlag = false;
     this.isReloadAnimating = false;
     this.reloadAnimationTime = 0;
+    this.weaponKick = 0;
+    this.localFootstepTimer = 0;
     this.sounds.respawn();
     this.showMessage(`🎖️ Respawned at ${this.playerTeam.toUpperCase()} Base!`);
 
@@ -10588,6 +10716,7 @@ export class Game {
     const riding = this.ridingJeepId ? this.jeeps.get(this.ridingJeepId) : undefined;
     const seatedJeep = driving && !this.isSpectating && !this.player.isDead ? driving : undefined;
     const seatedPassenger = riding && !this.isSpectating && !this.player.isDead ? riding : undefined;
+    let playerCameraSynced = false;
     if (seatedJeep) {
       const state = seatedJeep.state;
       this.player.position.set(state.position.x, state.position.y, state.position.z);
@@ -10612,7 +10741,11 @@ export class Game {
         this.clampMountedView(nest);
       }
       this.player.velocity.set(0, 0, 0);
-    } else this.player.update(dt);
+    } else {
+      this.player.update(dt);
+      playerCameraSynced = true;
+    }
+    this.updateLocalFootsteps(dt);
     // An offline death lands on the human's row exactly once: every path that
     // kills the player (a bot's rifle, an enemy nest, falling out of the world)
     // ends in `isDead`. Online, the server's tallies own the map instead.
@@ -10645,11 +10778,12 @@ export class Game {
     // A tank gunner sits above the cupola with the hull in view, unlike a jeep
     // passenger whose cockpit camera would be filled by the tub.
     const rideHull = seatedPassenger && seatedPassenger.state.kind !== 'tank' ? seatedPassenger.mesh : null;
+    const vehicleBlend = 1 - Math.exp(-14 * dt);
     for (const { state, mesh, wheels, turret, gun, mgMount } of this.jeeps.values()) {
       VEHICLE_LERP_TARGET.set(state.position.x, state.position.y, state.position.z);
-      mesh.position.lerp(VEHICLE_LERP_TARGET, Math.min(dt * 14, 1));
+      mesh.position.lerp(VEHICLE_LERP_TARGET, vehicleBlend);
       const delta = Math.atan2(Math.sin(state.yaw - mesh.rotation.y), Math.cos(state.yaw - mesh.rotation.y));
-      mesh.rotation.y += delta * Math.min(dt * 14, 1);
+      mesh.rotation.y += delta * vehicleBlend;
       // Roll the wheels by the jeep's own forward speed: rolling distance per
       // frame divided by the radius gives the angle. Speed is 0 when parked or
       // wrecked, so the wheels stop instead of idling, and reverse spins them
@@ -10756,14 +10890,35 @@ export class Game {
     // A gun seat owns the view: a rifle ADS left on from before mounting must
     // not shrink the gunner's field of view.
     else if (this.isAiming && !this.mountedEmplacementId && !tankSeat) targetFov = this.equipment === 'rifle' ? 45 : 55;
+    const adsBlend = 1 - Math.exp(-16 * dt);
     if (Math.abs(this.player.camera.fov - targetFov) > 0.1) {
-      this.player.camera.fov += (targetFov - this.player.camera.fov) * Math.min(dt * 12, 1);
+      this.player.camera.fov += (targetFov - this.player.camera.fov) * adsBlend;
       this.player.camera.updateProjectionMatrix();
     }
 
+    // Recoil kick eases back to rest; a shot in the same frame as a frame step
+    // still shows its punch.
+    this.weaponKick *= Math.exp(-18 * dt);
+    if (this.weaponKick < 0.001) this.weaponKick = 0;
     if (this.currentWeaponModel) {
-      const targetPos = this.isAiming ? this.adsPosition : this.hipPosition;
-      this.currentWeaponModel.position.lerp(targetPos, Math.min(dt * 10, 1));
+      // Reload dip: lower and cant the gun while the magazine is out, then
+      // raise it back over the last sixth of the reload.
+      let reloadDip = 0;
+      if (this.isReloadAnimating && this.reloadAnimationDuration > 0) {
+        const progress = Math.min(1, this.reloadAnimationTime / this.reloadAnimationDuration);
+        reloadDip = Math.max(0, Math.min(1, progress / 0.12, (1 - progress) / 0.16));
+      }
+      const kick = this.weaponKick;
+      WEAPON_TARGET.copy(this.weaponTargetPosition());
+      WEAPON_TARGET.x += 0.02 * reloadDip;
+      WEAPON_TARGET.y += -0.2 * reloadDip + 0.006 * kick;
+      WEAPON_TARGET.z += 0.05 * reloadDip + 0.03 * kick;
+      this.currentWeaponModel.position.lerp(WEAPON_TARGET, adsBlend);
+      this.currentWeaponModel.rotation.set(
+        0.2 * kick - 0.55 * reloadDip,
+        0.22 * reloadDip,
+        0.42 * reloadDip,
+      );
     }
 
     if (this.isReloadAnimating) {
@@ -10894,6 +11049,7 @@ export class Game {
 
     this.updateFlags(dt);
     this.updateBots(dt);
+    this.updateLocalBotFootsteps(dt);
     this.updateLocalGrenades(dt);
     if (this.gameMode !== 'online') this.updateLocalHealing(dt);
     if (this.gameMode !== 'online') this.updateLocalSpawnShield();
@@ -10925,10 +11081,16 @@ export class Game {
     // hidden until the server streams it again.
     this.updateRemoteBodyVisibility();
 
-    // Smoothly interpolate remote players
+    // Smoothly interpolate remote players. Exponential blending is the same at
+    // any frame rate, and the yaw takes the shortest turn instead of snapping.
+    const remoteBlend = 1 - Math.exp(-15 * dt);
     for (const [, remote] of this.remotePlayers) {
-      remote.mesh.position.lerp(remote.targetPosition, Math.min(dt * 15, 1));
-      remote.mesh.rotation.y = remote.targetRotation.y;
+      remote.mesh.position.lerp(remote.targetPosition, remoteBlend);
+      const yawDelta = Math.atan2(
+        Math.sin(remote.targetRotation.y - remote.mesh.rotation.y),
+        Math.cos(remote.targetRotation.y - remote.mesh.rotation.y),
+      );
+      remote.mesh.rotation.y += yawDelta * remoteBlend;
 
       const dist = remote.mesh.position.distanceTo(remote.targetPosition);
       const isMoving = dist > 0.05;
@@ -10998,65 +11160,6 @@ export class Game {
         this.localPlayerMesh.position.copy(this.player.position);
         this.localPlayerMesh.rotation.y = this.player.yaw;
       }
-    }
-
-    // Update target under crosshair for HUD information
-    if (!this.player.isDead && !this.isSpectating) {
-      const aimDir = this.player.getAimDirection();
-      const eyePos = this.player.getEyePosition();
-      const terrainHit = this.world.raycast(eyePos, aimDir, 350);
-      const maxCheckDist = terrainHit ? terrainHit.distance : 350;
-      let closestTargetName = '';
-      let closestDist = maxCheckDist;
-
-      for (const bot of this.bots) {
-        if (bot.isDead || bot.team === this.playerTeam) continue;
-        const dx = bot.position.x - eyePos.x;
-        const dz = bot.position.z - eyePos.z;
-        const horizDirSq = aimDir.x * aimDir.x + aimDir.z * aimDir.z;
-        if (horizDirSq > 0.0001) {
-          const t = (dx * aimDir.x + dz * aimDir.z) / horizDirSq;
-          if (t > 0.4 && t < closestDist) {
-            const rx = eyePos.x + aimDir.x * t;
-            const rz = eyePos.z + aimDir.z * t;
-            const ry = eyePos.y + aimDir.y * t;
-            const hDist = Math.hypot(rx - bot.position.x, rz - bot.position.z);
-            const vDist = ry - bot.position.y;
-            if (hDist < 0.65 && vDist >= -0.1 && vDist <= 2.15) {
-              closestDist = t;
-              const isHead = vDist >= 1.45;
-              closestTargetName = `🎯 [${bot.team.toUpperCase()}] ${bot.name} • ${Math.round(t)}m ${isHead ? '(HEADSHOT)' : ''}`;
-            }
-          }
-        }
-      }
-
-      for (const remote of this.remotePlayers.values()) {
-        if (remote.hiddenByInterest || remote.state.isDead || remote.state.team === this.playerTeam) continue;
-        const targetPos = remote.mesh.position;
-        const dx = targetPos.x - eyePos.x;
-        const dz = targetPos.z - eyePos.z;
-        const horizDirSq = aimDir.x * aimDir.x + aimDir.z * aimDir.z;
-        if (horizDirSq > 0.0001) {
-          const t = (dx * aimDir.x + dz * aimDir.z) / horizDirSq;
-          if (t > 0.4 && t < closestDist) {
-            const rx = eyePos.x + aimDir.x * t;
-            const rz = eyePos.z + aimDir.z * t;
-            const ry = eyePos.y + aimDir.y * t;
-            const hDist = Math.hypot(rx - targetPos.x, rz - targetPos.z);
-            const vDist = ry - targetPos.y;
-            if (hDist < 0.72 && vDist >= -0.1 && vDist <= 2.25) {
-              closestDist = t;
-              const isHead = vDist >= 1.45;
-              closestTargetName = `🎯 [${remote.state.team.toUpperCase()}] ${remote.state.name} • ${Math.round(t)}m ${isHead ? '(HEADSHOT)' : ''}`;
-            }
-          }
-        }
-      }
-
-      this.player.targetInfo = closestTargetName;
-    } else {
-      this.player.targetInfo = '';
     }
 
     // Dynamic Spectator camera view with action tracking and free fly controls
@@ -11246,9 +11349,11 @@ export class Game {
       const seat = new THREE.Vector3(0.45, 1.5, 0.15).applyAxisAngle(new THREE.Vector3(0, 1, 0), mesh.rotation.y);
       this.player.camera.position.set(mesh.position.x + seat.x, mesh.position.y + seat.y, mesh.position.z + seat.z);
       this.player.camera.rotation.set(this.player.pitch, this.player.yaw, 0, 'YXZ');
-    } else {
-      // First-person player camera
-      this.player.updateCamera();
+    } else if (!playerCameraSynced) {
+      // First-person camera for a body Player.update did not run for (mounted
+      // nest or a seated frame). Otherwise update(dt) already placed it this
+      // frame; calling again with the default dt doubled bob and decay speed.
+      this.player.updateCamera(dt);
     }
 
     if (this.messageTimer > 0) {
@@ -11267,7 +11372,7 @@ export class Game {
 
     this.stateEmitTimer -= dt;
     if (this.stateEmitTimer <= 0) {
-      this.stateEmitTimer = 0.1;
+      this.stateEmitTimer = 0.05;
       this.emitState();
     }
     this.updateEmplacementFlashes(performance.now());
@@ -12283,7 +12388,7 @@ export class Game {
       let yawDiff = targetYaw - currentYaw;
       while (yawDiff > Math.PI) yawDiff -= Math.PI * 2;
       while (yawDiff < -Math.PI) yawDiff += Math.PI * 2;
-      bot.mesh.rotation.y += yawDiff * Math.min(dt * 14, 1);
+      bot.mesh.rotation.y += yawDiff * (1 - Math.exp(-14 * dt));
 
       // Aggressive speed tuning: rapid sprints to seize or return the flag
       let speed = bot.carryingFlag ? 7.8 : (bot.tacticalState === 'capturing' ? 7.0 : (bot.role === 'attacker' ? 6.2 : 5.0));
@@ -13244,7 +13349,6 @@ export class Game {
         isDead: this.player.isDead,
         respawnTimer: this.player.respawnTimer,
         hitMarker: this.hitMarkerTimer > 0,
-        targetInfo: this.player.targetInfo || '',
         // Sent only while it is up: the countdown itself was a float that
         // changed on every emit, which defeated the unchanged-state check below
         // for as long as a message was on screen.

@@ -284,7 +284,7 @@ export type ServerMessage =
   | { type: 'flagDropped'; position: Position; flagTeam: 'red' | 'blue'; playerId?: string }
   | { type: 'flagReturned'; flagTeam: 'red' | 'blue' }
   | { type: 'spectatorToggled'; playerId: string; isSpectating: boolean }
-  | { type: 'footstep'; playerId: string; volume: number; pitch: number }
+  | { type: 'footstep'; playerId: string; volume: number; pitch: number; position?: Position }
   | { type: 'kicked'; reason: string; banned: boolean };
 
 export interface GameState {

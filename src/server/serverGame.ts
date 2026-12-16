@@ -4,6 +4,7 @@ import { ServerPlayer } from './serverPlayer';
 import { ServerWorld } from './serverWorld';
 import { ServerBot, BotContext, BotTargetInfo, BotGunContext, BotGunSeat } from './serverBot';
 import { createLogger } from './logger';
+import { footstepProfile } from '../shared/footsteps';
 const log = createLogger('game');
 /** Host-facing record: who joined from where, round changes, admin actions.
  *  Kept under its own scope so a host can grep `[audit]` in the log file. */
@@ -4077,6 +4078,33 @@ export class ServerGame {
     return true;
   }
 
+  /** Server bots walk with the same footsteps as humans. They have no input
+   *  vector, so read their measured ground speed and stance instead. Bots have
+   *  no sprint stance (botUpdate keeps isSprinting false); their cadence and
+   *  volume match the offline bot match, crouch-walk only when crouched. */
+  private broadcastBotFootsteps(ctx: BotContext): void {
+    for (const player of this.players.values()) {
+      if (!player.isBotFlag) continue;
+      const bot = player as ServerBot;
+      // Sample every bot every tick, even while silent, so a dead body, a jeep
+      // seat or a gunner never returns with a stale position sample.
+      const speed = bot.measureFootstepSpeed(this.world.serverTime);
+      if (player.isDead || !player.isGrounded || this.jeepOf(player.id)) continue;
+      if (ctx.guns?.manned(bot)) continue;
+      if (speed < 0.8) continue;
+      const { interval, volume } = footstepProfile(player.isCrouching, false);
+      if (this.world.serverTime - player.lastFootstepTime < interval) continue;
+      player.lastFootstepTime = this.world.serverTime;
+      this.broadcastExcept(player.id, {
+        type: 'footstep',
+        playerId: player.id,
+        position: { x: player.position.x, y: player.position.y, z: player.position.z },
+        volume,
+        pitch: 0.9 + Math.random() * 0.2,
+      });
+    }
+  }
+
   private updateBots(ctx: BotContext): void {
     this.assignBotLogisticsTasks();
     this.assignBotJeepTasks();
@@ -4843,9 +4871,15 @@ export class ServerGame {
         const volume = Number(message.volume);
         const pitch = Number(message.pitch);
         if (!Number.isFinite(volume) || !Number.isFinite(pitch)) break;
+        const walker = this.players.get(playerId);
+        // Old clients can still send the legacy footstep message; a dead body,
+        // a spectator or a seated gunner is not walking.
+        if (!walker || walker.isDead || walker.isSpectating || this.jeepOf(playerId) || this.gunnerEmplacement(playerId)) break;
         this.broadcastExcept(playerId, {
           type: 'footstep',
           playerId,
+          // The walker's spot lets listeners pan and fade the step.
+          position: { x: walker.position.x, y: walker.position.y, z: walker.position.z },
           volume: Math.min(1, Math.max(0, volume)),
           pitch: Math.min(2, Math.max(0.5, pitch)),
         });
@@ -5025,7 +5059,10 @@ export class ServerGame {
     const weapon = WEAPONS[player.equipment as 'rifle' | 'smg'];
     if (!weapon) return;
 
-    // Check magazine state
+    // Check magazine state. Finish a reload whose timer elapsed since the last
+    // 20 Hz tick first, so a shot sent at the end of the reload bar is not
+    // rejected while the server is waiting for its next update.
+    player.updateReload();
     if (player.isReloading) return;
 
     // Rate limit BEFORE consuming ammo: a shot rejected here must not cost a
@@ -5871,14 +5908,18 @@ export class ServerGame {
     for (const player of this.players.values()) {
       if (player instanceof ServerBot) continue; // handled below via botUpdate
       player.update(dt, this.world);
-      if (this.jeepOf(player.id)) continue;
-      
+      // A jeep or tank seat, a manned nest, a dead body and a spectator all keep
+      // stale move input on the server; none of them is walking.
+      if (player.isDead || player.isSpectating || this.jeepOf(player.id) || this.gunnerEmplacement(player.id)) continue;
+
       // Check and broadcast footstep sounds
       const footstepData = player.getFootstepData(this.world);
       if (footstepData) {
         this.broadcastExcept(player.id, {
           type: 'footstep',
           playerId: player.id,
+          // The walker's spot lets listeners pan and fade the step.
+          position: { x: player.position.x, y: player.position.y, z: player.position.z },
           volume: footstepData.volume,
           pitch: footstepData.pitch,
         });
@@ -5887,6 +5928,7 @@ export class ServerGame {
 
     // Run bot AI (movement, aiming, flanking, camping, building)
     this.updateBots(botCtx);
+    this.broadcastBotFootsteps(botCtx);
     // Snapshot every body for the next shot's lag compensation.
     this.recordPositions();
     

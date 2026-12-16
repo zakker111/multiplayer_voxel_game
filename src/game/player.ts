@@ -2,6 +2,13 @@ import * as THREE from 'three';
 import { VoxelWorld } from './world';
 import { BLUE_SPAWN_Z_MIN, BLUE_SPAWN_Z_MAX, RED_SPAWN_Z_MIN, RED_SPAWN_Z_MAX, SPAWN_X_RANGE, DEFAULT_RESPAWN_SECONDS, isOutOfWorld } from '../shared/types';
 
+/** Grace time after walking off a ledge during which a jump still fires. */
+const COYOTE_TIME = 0.1;
+/** How early a jump press is remembered before landing. */
+const JUMP_BUFFER_TIME = 0.12;
+/** Eye height as a share of the body height (crouching lowers both). */
+const EYE_HEIGHT_FACTOR = 0.85;
+
 export class Player {
   camera: THREE.PerspectiveCamera;
   position: THREE.Vector3;
@@ -21,7 +28,9 @@ export class Player {
   sprintMultiplier: number = 1.6;
   crouchMultiplier: number = 0.3; // Slower crouching
   jumpForce: number = 8;
-  gravity: number = 20;
+  /** Heavier than the old 20: a 0.64 s hop across a 1.28 m arc feels crisp
+   *  instead of floaty, and still clears a one-block step. */
+  gravity: number = 25;
   sensitivity: number = 0.002;
   respawnTimer: number = 0;
   // Set by the Game class in online mode so the server stays authoritative
@@ -31,9 +40,13 @@ export class Player {
    *  This is the jeep hitbox, wrecks included, so vehicle bodywork is solid to
    *  the local player in every mode. */
   vehicleBlocked?: (x: number, z: number, y: number) => boolean;
-  targetInfo: string = '';
   team: 'red' | 'blue' = 'blue';
   onRespawn?: () => void;
+  onJump?: () => void;
+  /** Counts down after leaving the ground so a late press still jumps. */
+  private coyoteTimer: number = 0;
+  /** A jump press in the air is remembered this long for landing. */
+  private jumpBufferTimer: number = 0;
   
   // CTF flag system
   carryingFlag: boolean = false;
@@ -42,6 +55,9 @@ export class Player {
   // Smooth gameplay features
   headBobTime: number = 0;
   headBobIntensity: number = 0;
+  /** Smoothed eye height above the feet, eased toward `currentHeight * EYE_HEIGHT_FACTOR`
+   *  so crouching and standing move the view instead of snapping it. */
+  private cameraHeight: number = 1.7 * EYE_HEIGHT_FACTOR;
   weaponSwayX: number = 0;
   weaponSwayY: number = 0;
   cameraShake: number = 0;
@@ -81,9 +97,10 @@ export class Player {
     return dir.normalize();
   }
 
-  handleKeyDown(code: string): void {
+  handleKeyDown(code: string, repeat: boolean = false): void {
     this.keys.add(code.toLowerCase());
-    if (code === 'Space') this.jump();
+    // Held Space repeats must not queue extra jumps.
+    if (code === 'Space' && !repeat) this.jump();
     if (code === 'ShiftLeft' || code === 'ShiftRight') this.isSprinting = true;
     if ((code === 'ControlLeft' || code === 'ControlRight' || code === 'KeyC') && !this.crouchKeyPressed) {
       this.crouchKeyPressed = true;
@@ -107,6 +124,7 @@ export class Player {
     this.keys.clear();
     this.isSprinting = false;
     this.crouchKeyPressed = false;
+    this.resetJumpBuffers();
   }
 
   handleMouseMove(dx: number, dy: number): void {
@@ -124,10 +142,25 @@ export class Player {
 
   jump(): void {
     if (this.isDead) return;
-    if (this.isGrounded) {
-      this.velocity.y = this.jumpForce;
-      this.isGrounded = false;
+    if (this.isGrounded || this.coyoteTimer > 0) {
+      this.launchJump();
+      return;
     }
+    // Remember a press just before landing so the jump still fires.
+    this.jumpBufferTimer = JUMP_BUFFER_TIME;
+  }
+
+  private launchJump(): void {
+    this.velocity.y = this.jumpForce;
+    this.isGrounded = false;
+    this.coyoteTimer = 0;
+    this.jumpBufferTimer = 0;
+    if (this.onJump) this.onJump();
+  }
+
+  private resetJumpBuffers(): void {
+    this.coyoteTimer = 0;
+    this.jumpBufferTimer = 0;
   }
 
   takeDamage(amount: number): void {
@@ -141,6 +174,7 @@ export class Player {
 
   die(): void {
     this.isDead = true;
+    this.resetJumpBuffers();
     // Offline countdown; online the server owns the clock and its RESPAWN_SECONDS
     // reaches the client in `init`, which overwrites this per death.
     this.respawnTimer = DEFAULT_RESPAWN_SECONDS;
@@ -149,6 +183,7 @@ export class Player {
   respawn(team: 'red' | 'blue' = 'blue', customPos?: THREE.Vector3): void {
     this.isDead = false;
     this.hp = this.maxHp;
+    this.resetJumpBuffers();
     
     if (customPos) {
       this.position.copy(customPos);
@@ -176,6 +211,7 @@ export class Player {
       }
       this.position.set(spawnX, groundY, spawnZ);
     }
+    this.cameraHeight = this.currentHeight * EYE_HEIGHT_FACTOR;
     this.velocity.set(0, 0, 0);
     
     // Face toward enemy team (Blue at -Z faces +Z; Red at +Z faces -Z)
@@ -323,7 +359,7 @@ export class Player {
       // playerRespawned, respawning twice and making players appear to
       // "die immediately" right after each respawn.
       if (this.serverAuthoritativeRespawn) {
-        this.updateCamera();
+        this.updateCamera(dt);
         return;
       }
       this.respawnTimer -= dt;
@@ -334,7 +370,7 @@ export class Player {
           this.respawn(this.team);
         }
       }
-      this.updateCamera();
+      this.updateCamera(dt);
       return;
     }
 
@@ -372,16 +408,31 @@ export class Player {
     if (this.isSprinting && !this.isCrouching) speed *= this.sprintMultiplier;
     if (this.isCrouching) speed *= this.crouchMultiplier;
 
-    // Smooth acceleration for better movement feel
+    // Smooth acceleration for better movement feel. Exponential blending is
+    // frame-rate independent: the old acceleration * dt factor changed feel
+    // between 30, 60 and 144 fps.
     const targetVelX = moveDir.x * speed;
     const targetVelZ = moveDir.z * speed;
-    const acceleration = this.isGrounded ? 15 : 8; // Faster acceleration on ground
-    
-    this.velocity.x += (targetVelX - this.velocity.x) * Math.min(acceleration * dt, 1);
-    this.velocity.z += (targetVelZ - this.velocity.z) * Math.min(acceleration * dt, 1);
+    const acceleration = this.isGrounded ? 20 : 10; // Snappier on the ground, light control in the air
+    const accelBlend = 1 - Math.exp(-acceleration * dt);
+    this.velocity.x += (targetVelX - this.velocity.x) * accelBlend;
+    this.velocity.z += (targetVelZ - this.velocity.z) * accelBlend;
 
-    // Check if on ground BEFORE applying gravity
-    this.isGrounded = this.isOnGround(this.position);
+    // Check if on ground BEFORE applying gravity. Positive vertical velocity
+    // means a jump is still rising, so do not ground the body on that frame.
+    // Keep a short coyote window after leaving a ledge so a late press jumps.
+    const wasGrounded = this.isGrounded;
+    const onGround = this.velocity.y <= 0 && this.isOnGround(this.position);
+    if (onGround || wasGrounded) {
+      this.coyoteTimer = COYOTE_TIME;
+    } else {
+      this.coyoteTimer = Math.max(0, this.coyoteTimer - dt);
+    }
+    this.isGrounded = onGround;
+    this.jumpBufferTimer = Math.max(0, this.jumpBufferTimer - dt);
+    if (this.jumpBufferTimer > 0 && (this.isGrounded || this.coyoteTimer > 0)) {
+      this.launchJump();
+    }
 
     // Only apply gravity if not grounded AND not jumping up
     if (!this.isGrounded) {
@@ -428,6 +479,7 @@ export class Player {
       if (this.velocity.y < 0) {
         // Falling and hit something - snap to ground
         this.isGrounded = true;
+        this.coyoteTimer = COYOTE_TIME;
         const groundY = this.findGroundBelow(newPos.x, newPos.z);
         newPos.y = groundY;
       } else {
@@ -464,34 +516,44 @@ export class Player {
     this.lastVelocityY = this.velocity.y;
 
     this.position.copy(newPos);
+    // A jump pressed just before touchdown fires on the landing frame.
+    if (this.jumpBufferTimer > 0 && this.isGrounded) this.launchJump();
     this.updateCamera(dt);
   }
 
   updateCamera(dt: number = 0.016): void {
+    // Decays are per second, not per frame, so feel is the same at 30, 60 or
+    // 144 fps (the old fixed multipliers ran twice as fast at 120 fps).
+    const decay90 = Math.pow(0.9, dt * 60);
     // Calculate head bobbing
     const horizontalSpeed = Math.sqrt(this.velocity.x * this.velocity.x + this.velocity.z * this.velocity.z);
     if (this.isGrounded && horizontalSpeed > 0.5) {
-      const bobSpeed = this.isSprinting ? 12 : 8;
-      const bobAmount = this.isSprinting ? 0.06 : 0.04;
+      const bobSpeed = this.isSprinting ? 12 : this.isCrouching ? 6 : 8;
+      const bobAmount = this.isSprinting ? 0.06 : this.isCrouching ? 0.025 : 0.04;
       this.headBobTime += dt * bobSpeed;
       this.headBobIntensity = Math.sin(this.headBobTime) * bobAmount;
     } else {
-      this.headBobIntensity *= 0.9; // Smooth fade out
+      this.headBobIntensity *= decay90; // Smooth fade out
     }
 
     // Calculate weapon sway based on mouse movement
-    const swayDecay = 0.85;
+    const swayDecay = Math.pow(0.85, dt * 60);
     this.weaponSwayX *= swayDecay;
     this.weaponSwayY *= swayDecay;
 
     // Apply landing impact decay
-    this.landingImpact *= 0.9;
+    this.landingImpact *= decay90;
 
     // Apply camera shake decay
-    this.cameraShake *= 0.9;
+    this.cameraShake *= decay90;
 
+    // Ease the eye height so crouching and standing are smooth, not a snap.
+    const targetEyeHeight = this.currentHeight * EYE_HEIGHT_FACTOR;
+    if (Math.abs(this.cameraHeight - targetEyeHeight) > 0.0005) {
+      this.cameraHeight += (targetEyeHeight - this.cameraHeight) * (1 - Math.exp(-18 * dt));
+    }
     this.camera.position.copy(this.position);
-    this.camera.position.y += this.currentHeight * 0.85;
+    this.camera.position.y += this.cameraHeight;
     
     // Apply head bobbing
     this.camera.position.y += this.headBobIntensity;
@@ -521,9 +583,11 @@ export class Player {
   }
 
   getEyePosition(): THREE.Vector3 {
+    // Use the eased eye height so the aim ray matches the view during a crouch
+    // or stand transition instead of jumping ahead of the camera.
     return new THREE.Vector3(
       this.position.x,
-      this.position.y + this.currentHeight * 0.85,
+      this.position.y + this.cameraHeight,
       this.position.z
     );
   }

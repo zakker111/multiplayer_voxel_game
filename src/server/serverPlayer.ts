@@ -9,7 +9,6 @@ import {
   PLAYER_MAX_FALL_SPEED,
   WORLD_SIZE,
   WORLD_FLOOR_Y,
-  GROUND_LEVEL,
   MAX_RESERVE_MAGAZINES,
   WEAPONS,
   gunStats,
@@ -17,6 +16,7 @@ import {
   type EquipmentId,
 } from '../shared/types';
 import { ServerWorld } from './serverWorld';
+import { footstepProfile } from '../shared/footsteps';
 
 /**
  * Client positions are validated by default. Only an operator can turn it off
@@ -54,7 +54,6 @@ export class ServerPlayer {
   
   // Footstep sound tracking
   lastFootstepTime: number = 0;
-  footstepInterval: number = 0.5; // Base interval between footsteps in seconds
   
   /** Spawn invulnerability flag, refreshed by ServerGame on every spawn so
    *  `getState()` can tell the HUD (and remote clients) about the shield. */
@@ -148,7 +147,9 @@ export class ServerPlayer {
     this.rotation.yaw = this.input.yaw;
     this.rotation.pitch = this.input.pitch;
     this.isCrouching = !!this.input.crouch;
-    this.isSprinting = !!this.input.sprint;
+    // Sending Shift while crouched is a slow crouch-walk, not a sprint; the
+    // offline player gives crouch priority and the server must agree.
+    this.isSprinting = !!this.input.sprint && !this.isCrouching;
     // Whitelist the item id: equipment is client-supplied, and an unknown
     // string would otherwise land in `equipment`, break every HUD lookup and
     // silently disable shooting for that player.
@@ -208,7 +209,7 @@ export class ServerPlayer {
     return !this.isDead && !this.isSpectating;
   }
 
-  update(_dt: number, _world: ServerWorld): void {
+  update(_dt: number, world: ServerWorld): void {
     if (this.isDead) return;
 
     // Skip physics and movement for spectators
@@ -220,8 +221,11 @@ export class ServerPlayer {
     this.updateReload();
 
     // The client is authoritative on position (sent via playerInput), so derive
-    // "grounded" from the player's Y level instead of running full physics here.
-    this.isGrounded = Math.abs(this.position.y - GROUND_LEVEL) < 0.6;
+    // "grounded" from the actual floor under the body instead of the fixed base
+    // height. Comparing to GROUND_LEVEL meant every hill or hollow silenced the
+    // player's footsteps; server spawns sit 0.5 m above the client's exact top.
+    const floorY = world.getGroundHeightBelow(this.position.x, this.position.y, this.position.z) - 0.5;
+    this.isGrounded = Math.abs(this.position.y - floorY) < 0.8;
 
     // Footsteps are emitted by getFootstepData(), which owns the throttle. It
     // used to be throttled here as well, and because the game loop calls this
@@ -230,30 +234,21 @@ export class ServerPlayer {
   }
 
   getFootstepData(world: ServerWorld): { volume: number; pitch: number } | null {
+    // A dead body or spectator keeps its last held input; that is not a walk.
+    if (this.isDead || this.isSpectating) return null;
     if (!this.isGrounded) return null;
     
     const moveSpeed = Math.sqrt(this.input.moveX * this.input.moveX + this.input.moveZ * this.input.moveZ);
     if (moveSpeed < 0.1) return null;
 
     // Throttle: only emit a footstep once the interval has elapsed, otherwise
-    // every tick (20Hz) would broadcast a sound event (footstep spam).
-    let stepInterval = this.footstepInterval;
-    if (this.isSprinting) {
-      stepInterval *= 0.6;
-    } else if (this.isCrouching) {
-      stepInterval *= 1.5;
-    }
-    if (world.serverTime - this.lastFootstepTime < stepInterval) return null;
+    // every tick (20Hz) would broadcast a sound event (footstep spam). The
+    // cadence and volume come from the shared stance table so the offline
+    // client and the server cannot drift apart.
+    const { interval, volume } = footstepProfile(this.isCrouching, this.isSprinting);
+    if (world.serverTime - this.lastFootstepTime < interval) return null;
     this.lastFootstepTime = world.serverTime;
-    
-    // Volume based on movement speed and stance
-    let volume = 0.3; // Base volume
-    if (this.isSprinting) {
-      volume = 0.8; // Louder when sprinting
-    } else if (this.isCrouching) {
-      volume = 0.15; // Quieter when crouching
-    }
-    
+
     // Add some randomness to pitch
     const pitch = 0.9 + Math.random() * 0.2; // 0.9 to 1.1
     

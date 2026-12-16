@@ -63,7 +63,7 @@ function partialOnlineGame(serverUrl) {
     respawnTimer: 0,
     updateCamera() {},
   };
-  const mesh = () => ({ position: { set() {} }, visible: true, add() {} });
+  const mesh = () => ({ position: { set() {} }, rotation: { y: 0 }, visible: true, add() {} });
   const game = Object.create(Game.prototype);
   Object.assign(game, {
     gameMode: 'online',

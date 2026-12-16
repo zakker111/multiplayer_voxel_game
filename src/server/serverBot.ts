@@ -31,7 +31,7 @@ import {
 import { INBOUND_DODGE_SECONDS, INBOUND_SUPPRESS_SECONDS } from '../shared/incoming';
 import { chooseHeading, nextFlankLeg, pitEscape, stepWallCell } from '../shared/botTactics';
 import { BOT_STEP_UP } from '../shared/tunnel';
-import { ledShellPoint } from '../shared/ballistics';
+import { ledShellPoint, measuredVelocity } from '../shared/ballistics';
 
 import {
   Position,
@@ -402,6 +402,10 @@ export class ServerBot extends ServerPlayer {
   private dodgeZ: number = 0;
   /** Last second in which a movement sample showed no progress (pacing, not travel). */
   private lastStuckAt: number = -100;
+  /** Previous server-time position sample for the measured footstep speed. */
+  private footstepSampleX: number | null = null;
+  private footstepSampleZ: number = 0;
+  private footstepSampleAt: number = 0;
 
   // Personality weights (per bot, slightly randomized)
   private aggroBias: number;
@@ -454,6 +458,25 @@ export class ServerBot extends ServerPlayer {
 
   get stateName(): BotState {
     return this.botState;
+  }
+
+  /** Real ground speed since the last tick, measured from where the body
+   *  actually stood. Stationary jobs (mining, building, manning a gun) and
+   *  seats leave it at 0 even when a movement command set `velocity`, and
+   *  measuredVelocity drops a respawn or jeep teleport faster than a sprint. */
+  measureFootstepSpeed(serverTime: number): number {
+    const previousX = this.footstepSampleX;
+    const measured = previousX === null
+      ? { x: 0, z: 0 }
+      : measuredVelocity(
+        { x: previousX, z: this.footstepSampleZ },
+        this.position,
+        serverTime - this.footstepSampleAt,
+      );
+    this.footstepSampleX = this.position.x;
+    this.footstepSampleZ = this.position.z;
+    this.footstepSampleAt = serverTime;
+    return Math.hypot(measured.x, measured.z);
   }
 
   /** Forget the standoff clock; the next fight with a gun starts its own 6s. */

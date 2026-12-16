@@ -680,7 +680,7 @@ function App() {
     shellPacks: 0, shellGunNearby: false, grenades: 0, grenadeCooldown: 0,
     jeepNearby: false, jeepDriving: false, jeepRiding: false, jeepHp: 0, jeepSpeed: 0,
     vehicleKind: null, vehicleRole: null, cannonRounds: null, mgRounds: null, mgClips: null,
-    isDead: false, respawnTimer: 0, hitMarker: false, targetInfo: '',
+    isDead: false, respawnTimer: 0, hitMarker: false,
     message: '', buildMode: false, buildValid: true,
     blueKills: 0, redKills: 0, blueCaptures: 0, redCaptures: 0, isAiming: false,
     currentAmmo: 10, magazineSize: 10, ammoReserve: 0, ammoCost: 3, isReloading: false,
@@ -2357,7 +2357,7 @@ function App() {
                   </div>
                   {(gameState.equipment === 'rifle' || gameState.equipment === 'smg') && (
                     <div className="text-xs text-gray-500 mt-2 pt-1 border-t border-gray-700">
-                      {gameState.isAiming ? '🎯 Iron Sights' : 'Right-click to aim'}
+                      {gameState.isAiming ? 'Iron Sights — right-click to lower' : 'Right-click: iron sights'}
                     </div>
                   )}
                   {gameMode === 'dev' && (
@@ -2748,42 +2748,16 @@ function App() {
                 </div>
               )}
 
-              {/* Dynamic Tactical Crosshair & Iron Sight Reticle */}
-              <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 pointer-events-none z-20">
-                {gameState.isAiming ? (
-                  /* High-precision ADS reticle */
-                  <div className="relative w-12 h-12">
-                    <div className="absolute inset-0 rounded-full border border-white/40"></div>
-                    <div className="absolute inset-2 rounded-full border border-dashed border-white/20"></div>
-                    <div className={`absolute top-1/2 left-0 w-4 h-0.5 -translate-y-1/2 ${gameState.targetInfo ? 'bg-red-400' : 'bg-emerald-400'}`}></div>
-                    <div className={`absolute top-1/2 right-0 w-4 h-0.5 -translate-y-1/2 ${gameState.targetInfo ? 'bg-red-400' : 'bg-emerald-400'}`}></div>
-                    <div className={`absolute left-1/2 top-0 w-0.5 h-4 -translate-x-1/2 ${gameState.targetInfo ? 'bg-red-400' : 'bg-emerald-400'}`}></div>
-                    <div className={`absolute left-1/2 bottom-0 w-0.5 h-4 -translate-x-1/2 ${gameState.targetInfo ? 'bg-red-400' : 'bg-emerald-400'}`}></div>
-                    <div className={`absolute top-1/2 left-1/2 w-1.5 h-1.5 rounded-full -translate-x-1/2 -translate-y-1/2 shadow-sm ${
-                      gameState.targetInfo ? 'bg-red-500 shadow-red-500/80 scale-125' : 'bg-emerald-400 shadow-emerald-400/80'
-                    }`}></div>
-                  </div>
-                ) : (
-                  /* Hipfire crosshair */
+              {/* Hipfire crosshair only. When aiming, the gun's real 3D iron
+                  sights are the reticle; it never turns red on an enemy. */}
+              {!gameState.isAiming && (
+                <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 pointer-events-none z-20">
                   <div className="relative w-8 h-8">
-                    <div className={`absolute top-1/2 left-0 w-3 h-0.5 -translate-y-1/2 ${gameState.targetInfo ? 'bg-red-400' : 'bg-white'}`}></div>
-                    <div className={`absolute top-1/2 right-0 w-3 h-0.5 -translate-y-1/2 ${gameState.targetInfo ? 'bg-red-400' : 'bg-white'}`}></div>
-                    <div className={`absolute left-1/2 top-0 w-0.5 h-3 -translate-x-1/2 ${gameState.targetInfo ? 'bg-red-400' : 'bg-white'}`}></div>
-                    <div className={`absolute left-1/2 bottom-0 w-0.5 h-3 -translate-x-1/2 ${gameState.targetInfo ? 'bg-red-400' : 'bg-white'}`}></div>
-                    <div className={`absolute top-1/2 left-1/2 w-1 h-1 rounded-full -translate-x-1/2 -translate-y-1/2 ${
-                      gameState.targetInfo ? 'bg-red-500 ring-2 ring-red-400/50' : 'bg-white'
-                    }`}></div>
-                  </div>
-                )}
-              </div>
-
-              {/* Dynamic Target Range & Headshot HUD Info */}
-              {gameState.targetInfo && (
-                <div className="absolute top-[56%] left-1/2 -translate-x-1/2 z-20 pointer-events-none">
-                  <div className="bg-black/85 backdrop-blur-md rounded-full px-3.5 py-1 border border-red-500/60 shadow-xl flex items-center gap-1.5 animate-pulse">
-                    <span className="text-[11px] font-mono font-semibold tracking-wide text-red-200">
-                      {gameState.targetInfo}
-                    </span>
+                    <div className="absolute top-1/2 left-0 w-3 h-0.5 -translate-y-1/2 bg-white"></div>
+                    <div className="absolute top-1/2 right-0 w-3 h-0.5 -translate-y-1/2 bg-white"></div>
+                    <div className="absolute left-1/2 top-0 w-0.5 h-3 -translate-x-1/2 bg-white"></div>
+                    <div className="absolute left-1/2 bottom-0 w-0.5 h-3 -translate-x-1/2 bg-white"></div>
+                    <div className="absolute top-1/2 left-1/2 w-1 h-1 rounded-full -translate-x-1/2 -translate-y-1/2 bg-white"></div>
                   </div>
                 </div>
               )}
