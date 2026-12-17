@@ -1288,6 +1288,9 @@ export class Game {
      *  and its last state stay so a per-frame visibility pass cannot draw a
      *  frozen ghost. Only a fresh stream (a full state) clears it. */
     hiddenByInterest: boolean;
+    /** This death already threw its corpse. The server's dead `playerUpdated`
+     *  can arrive before `playerDied`, so `state.isDead` cannot be the guard. */
+    corpseSpawned: boolean;
   }> = new Map();
   /** Every body in the server's match, by id, whether or not interest streaming
    *  currently draws it. The Tab scoreboard and the "Live" count read this:
@@ -6786,6 +6789,7 @@ export class Game {
           remote.nameTag = nameTag;
         }
         remote.state = nextState;
+        if (!nextState.isDead) remote.corpseSpawned = false;
         remote.mesh.visible = !remote.hiddenByInterest && !nextState.isDead
           && !this.remoteBodySeated(msg.playerId);
         remote.targetPosition.set(nextState.position.x, nextState.position.y, nextState.position.z);
@@ -6891,9 +6895,17 @@ export class Game {
         }
       } else {
         const remote = this.remotePlayers.get(msg.playerId);
-        // A resent or replayed death event must not throw a second corpse.
-        if (remote && !remote.state.isDead) {
-          this.ragdolls.spawn(remote.mesh, remote.mesh.position, remote.mesh.rotation.y);
+        // The server broadcasts the dead `playerUpdated` state BEFORE
+        // `playerDied`, so `remote.state.isDead` is already true here. Guard on
+        // our own per-death flag instead, or the corpse is never thrown and the
+        // body just disappears. A replayed or resent death still throws once.
+        if (remote && !remote.corpseSpawned) {
+          if (!remote.hiddenByInterest) {
+            this.ragdolls.spawn(remote.mesh, remote.mesh.position, remote.mesh.rotation.y);
+          }
+          remote.corpseSpawned = true;
+        }
+        if (remote) {
           remote.mesh.visible = false;
           remote.state.isDead = true;
           remote.state.hp = 0;
@@ -6942,6 +6954,7 @@ export class Game {
         const remote = this.remotePlayers.get(msg.playerId);
         if (remote) {
           remote.state.isDead = false;
+          remote.corpseSpawned = false;
           // The hp comes with the next state message: a bot's maximum is 130, so
           // writing the player's 100 here was a wrong number on every bot.
           // A body outside the interest radius stays hidden until its next full
@@ -7666,6 +7679,7 @@ export class Game {
       existing.targetPosition.set(state.position.x, state.position.y, state.position.z);
       existing.targetRotation.set(0, state.rotation.yaw, 0, 'YXZ');
       existing.hiddenByInterest = this.remoteBodyOutOfRange(state.position);
+      if (!state.isDead) existing.corpseSpawned = false;
       return;
     }
     const { group: mesh } = this.createBotMesh(state.team as Team);
@@ -7690,6 +7704,7 @@ export class Game {
       damageFlashTimer: 0,
       lastViewerDistance: null,
       hiddenByInterest: this.remoteBodyOutOfRange(state.position),
+      corpseSpawned: false,
     });
     this.showMessage(`🎮 ${this.remoteBodyName(state, id)} (${state.team.toUpperCase()}) joined!`);
   }

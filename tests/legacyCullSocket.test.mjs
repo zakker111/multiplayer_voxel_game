@@ -307,3 +307,37 @@ test('a legacy cull after the viewer moved out of range keeps the row', async ()
     assert.equal(boardRow(game, 'Walker')?.kills, 4, 'the culled body keeps its row and tally');
   });
 });
+
+test('a dead state before playerDied still throws one corpse and respawn re-arms it', async () => {
+  const init = SESSION_INIT({
+    playerHidden: true,
+    players: [{ id: 'victim', state: PLAYER_STATE({ name: 'Victim', position: { x: 20, y: 8.5, z: 0 } }) }],
+    stats: { victim: { kills: 0, deaths: 0, captures: 0 } },
+  });
+
+  await socketSession(init, async ({ game, send }) => {
+    let corpses = 0;
+    game.ragdolls = { spawn() { corpses += 1; } };
+
+    // The server sends the dead state first, then the death event.
+    send({ type: 'playerUpdated', playerId: 'victim', state: { isDead: true, hp: 0 } });
+    await waitFor(() => game.remotePlayers.get('victim')?.state.isDead === true,
+      'the dead state hid the living body');
+    assert.equal(corpses, 0, 'no corpse before the death event');
+
+    send({ type: 'playerDied', playerId: 'victim', killerId: 'local', weapon: 'rifle', isHeadshot: false });
+    await waitFor(() => corpses === 1, 'playerDied threw the corpse even though the state was already dead');
+    assert.equal(game.remotePlayers.get('victim').mesh.visible, false, 'the living mesh stays hidden');
+
+    // A replayed death event must not throw a second corpse.
+    send({ type: 'playerDied', playerId: 'victim', killerId: 'local', weapon: 'rifle', isHeadshot: false });
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    assert.equal(corpses, 1, 'a resent death event does not duplicate the corpse');
+
+    // After respawn, the next death throws its own corpse again.
+    send({ type: 'playerRespawned', playerId: 'victim', position: { x: 20, y: 8.5, z: 0 } });
+    await waitFor(() => game.remotePlayers.get('victim')?.state.isDead === false, 'respawn re-armed the body');
+    send({ type: 'playerDied', playerId: 'victim', killerId: 'local', weapon: 'rifle', isHeadshot: false });
+    await waitFor(() => corpses === 2, 'the next death throws a new corpse');
+  });
+});
