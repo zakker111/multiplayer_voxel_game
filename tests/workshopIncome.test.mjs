@@ -72,7 +72,7 @@ test('a capture pays the scoring team blocks', () => {
   player.carryingFlag = true;
   game.redFlagCarrier = id;
   game.redFlagAtBase = false;
-  player.position = { x: 0, y: 0, z: BLUE_FLAG_POS.z }; // the home stand
+  player.position = { x: 0, y: game.world.getGroundHeight(0, BLUE_FLAG_POS.z), z: BLUE_FLAG_POS.z }; // the home stand
 
   game.handleMessage(id, { type: 'captureFlag', team: 'blue' });
 
