@@ -270,3 +270,27 @@ test('a body underground cannot pick up a dropped flag', () => {
   assert.equal(player.carryingFlag, true, 'the flag is picked up on the ground');
   assert.equal(game.redFlagCarrier, id);
 });
+
+test('a body on ground higher than the base flag can pick up a dropped flag', () => {
+  const game = new ServerGame();
+  const id = game.addPlayer(conn(), '127.0.0.1');
+  game.handleMessage(id, { type: 'join', team: 'blue', name: 'Climber' });
+  const player = game.players.get(id);
+  const baseGroundY = game.world.getGroundHeight(RED_FLAG_POS.x, RED_FLAG_POS.z);
+  const x = 10;
+  const z = 10;
+  for (let y = game.world.getGroundHeight(x, z); y < baseGroundY + 3; y++) {
+    game.world.setVoxel(x, y, z, VOXEL_BUILT, VOXEL_MAX_DURABILITY);
+  }
+  const groundY = game.world.getGroundHeight(x, z);
+  assert.ok(groundY > baseGroundY + 2, `the test needs ground above the base flag ground, got ${groundY} vs ${baseGroundY}`);
+  game.droppedFlags.push({ team: 'red', position: { x, y: groundY + 0.5, z }, respawnTimer: 60 });
+  game.redFlagAtBase = false;
+
+  player.position = { x, y: groundY, z };
+  game.handleFlagPickup(id);
+
+  assert.equal(game.droppedFlags.length, 0, 'the dropped flag is picked up on the higher ground');
+  assert.equal(player.carryingFlag, true, 'the flag is carried');
+  assert.equal(game.redFlagCarrier, id, 'the server tracks the new carrier');
+});
