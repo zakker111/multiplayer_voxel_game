@@ -29,10 +29,11 @@ test('both guns are defined in the shared table with complete stats', () => {
   for (const id of ['rifle', 'smg']) {
     const w = WEAPONS[id];
     assert.ok(w, `${id} missing from WEAPONS`);
-    for (const field of ['fireRate', 'spread', 'magazineSize', 'reloadTime', 'fullRange', 'falloffRange', 'minMultiplier']) {
+    for (const field of ['fireRate', 'spread', 'aimedSpread', 'magazineSize', 'reloadTime', 'fullRange', 'falloffRange', 'minMultiplier']) {
       assert.strictEqual(typeof w[field], 'number', `${id}.${field} must be a number`);
     }
     assert.ok(w.damage.body > 0 && w.damage.head >= w.damage.body, `${id} damage must be sane`);
+    assert.ok(w.spread > w.aimedSpread, `${id} hip fire must be less accurate than aiming`);
   }
 });
 

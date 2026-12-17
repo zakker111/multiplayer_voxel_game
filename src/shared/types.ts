@@ -1085,8 +1085,11 @@ export interface WeaponStats {
   /** Seconds between shots (semi-auto weapons are also click-gated). */
   fireRate: number;
   damage: { head: number; body: number };
-  /** Hip-fire cone in radians; 0 would be pinpoint. */
+  /** Hip-fire cone in radians; 0 would be pinpoint. Must be larger than
+   *  `aimedSpread` so hip fire is less accurate than aiming down sights. */
   spread: number;
+  /** Aiming-down-sights cone in radians; tighter than the hip-fire `spread`. */
+  aimedSpread: number;
   magazineSize: number;
   reloadTime: number;
   /** Workshop blocks one magazine costs at the bench (ammo crafting). */
@@ -1108,7 +1111,8 @@ export const WEAPONS: Record<WeaponId, WeaponStats> = {
     name: 'Rifle',
     fireRate: 0.7,
     damage: { head: 100, body: 65 },
-    spread: 0.0006,
+    spread: 0.03,
+    aimedSpread: 0.0006,
     magazineSize: 10,
     reloadTime: 2.0,
     // 3 blocks a magazine: rifle rounds are the expensive ones (10 a mag).
@@ -1124,7 +1128,8 @@ export const WEAPONS: Record<WeaponId, WeaponStats> = {
     name: 'SMG',
     fireRate: 0.1,
     damage: { head: 34, body: 20 },
-    spread: 0.012,
+    spread: 0.024,
+    aimedSpread: 0.004,
     magazineSize: 30,
     reloadTime: 1.5,
     // Spray ammo is cheaper per round: 2 blocks for 30.

@@ -518,8 +518,8 @@ test('an 88m burst still kills a 130 HP bot inside the 200-round belt', () => {
   const belt = emplacementSpec('mgNest').ammo;
   assert.equal(belt, 200, 'a nest belt holds 200 rounds');
   assert.ok(
-    emplacementMgSpread(88) > WEAPONS.rifle.spread * 5,
-    'the belt still sprays much wider than a rifle',
+    emplacementMgSpread(88) > WEAPONS.rifle.aimedSpread * 5,
+    'the belt still sprays much wider than an aimed rifle',
   );
 
   gun.yaw = lane.yaw;

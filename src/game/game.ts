@@ -1358,14 +1358,14 @@ export class Game {
     // entries exist only for the ammo/reload UI, so the range fields are
     // neutral.
     spade: {
-      fireRate: 0.5, lastFired: 0, damage: { head: 40, body: 25 }, spread: 0,
+      fireRate: 0.5, lastFired: 0, damage: { head: 40, body: 25 }, spread: 0, aimedSpread: 0,
       name: 'Spade', magazineSize: 0, currentAmmo: 0, reloadTime: 0,
       ammoCost: 0, reserveMagazines: 0,
       fullRange: 0, falloffRange: 0, minMultiplier: 1,
       isReloading: false, reloadStartTime: 0
     },
     pickaxe: {
-      fireRate: 0.5, lastFired: 0, damage: { head: 40, body: 25 }, spread: 0,
+      fireRate: 0.5, lastFired: 0, damage: { head: 40, body: 25 }, spread: 0, aimedSpread: 0,
       name: 'Pickaxe', magazineSize: 0, currentAmmo: 0, reloadTime: 0,
       ammoCost: 0, reserveMagazines: 0,
       fullRange: 0, falloffRange: 0, minMultiplier: 1,
@@ -9419,22 +9419,12 @@ export class Game {
     // Viewmodel kick: the rifle punches harder than one SMG round.
     this.weaponKick = Math.min(1, this.weaponKick + (this.equipment === 'rifle' ? 0.85 : 0.4));
 
-    // High accuracy aiming direction (pinpoint when ADS, virtually zero rifle hip spread)
+    // Shot direction: hip fire uses the weapon's wider hip cone; aiming down
+    // sights uses the tighter aimed cone. Both values live in the shared weapon
+    // table (WEAPONS in src/shared/types.ts).
     let dir = this.player.getAimDirection();
-    if (!this.isAiming) {
-      // Pinpoint accurate rifle (near-zero spread), tighter and controlled SMG spread
-      // Hip fire cone comes straight from the shared weapon table.
-      const spreadAmount = weapon.spread;
-      const spreadX = (Math.random() - 0.5) * spreadAmount;
-      const spreadY = (Math.random() - 0.5) * spreadAmount;
-      const right = this.player.getRight();
-      const up = new THREE.Vector3(0, 1, 0);
-      dir.addScaledVector(right, spreadX).addScaledVector(up, spreadY).normalize();
-    } else if (this.equipment === 'smg') {
-      // ADS tightens the SMG cone to ~1/6 of its hip fire; the rifle's ADS is
-      // pinpoint. Derived from the shared value so tuning the SMG cone in one
-      // place still tightens it here.
-      const spreadAmount = weapon.spread * 0.17;
+    const spreadAmount = this.isAiming ? weapon.aimedSpread : weapon.spread;
+    if (spreadAmount > 0) {
       const spreadX = (Math.random() - 0.5) * spreadAmount;
       const spreadY = (Math.random() - 0.5) * spreadAmount;
       const right = this.player.getRight();
