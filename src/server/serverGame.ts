@@ -5831,6 +5831,12 @@ export class ServerGame {
     });
   }
 
+  /** True when a body stands on the floor of a flag stand, not under or over it. */
+  private isOnFlagGround(player: ServerPlayer, stand: { x: number; z: number }): boolean {
+    const groundY = this.world.getGroundHeight(stand.x, stand.z);
+    return Math.abs(player.position.y - groundY) <= 2.0;
+  }
+
   private handleFlagPickup(playerId: string): void {
     if (this.roundPhase !== 'live') return; // no objective play between rounds
     const player = this.players.get(playerId);
@@ -5841,17 +5847,13 @@ export class ServerGame {
       return;
     }
 
-    // Check if player is near enemy flag at base
+    // Check if player is near enemy flag at base. The flag stands on the base
+    // floor: a body far above or below it cannot reach it. This must not block
+    // dropped flags, which can lie on ground of any height.
     const enemyFlagPos = player.team === 'blue' ? this.RED_FLAG_POS : this.BLUE_FLAG_POS;
-    const dx = player.position.x - enemyFlagPos.x;
-    const dz = player.position.z - enemyFlagPos.z;
-    const distance = Math.sqrt(dx * dx + dz * dz);
-    // The flag stands on the base floor: a body far above or below it cannot
-    // reach it. Without this, a modified client could pick up from underground.
-    const flagGroundY = this.world.getGroundHeight(enemyFlagPos.x, enemyFlagPos.z);
-    if (Math.abs(player.position.y - flagGroundY) > 2.0) return;
-
-    if (distance < this.CAPTURE_DISTANCE) {
+    const atBaseFlag = Math.hypot(player.position.x - enemyFlagPos.x, player.position.z - enemyFlagPos.z) < this.CAPTURE_DISTANCE
+      && this.isOnFlagGround(player, enemyFlagPos);
+    if (atBaseFlag) {
       // Check if flag is at base
       if (player.team === 'blue' && this.redFlagAtBase) {
         this.redFlagAtBase = false;
@@ -5896,8 +5898,9 @@ export class ServerGame {
       const dx = player.position.x - droppedFlag.position.x;
       const dz = player.position.z - droppedFlag.position.z;
       const distance = Math.sqrt(dx * dx + dz * dz);
+      const inReach = Math.abs(player.position.y - droppedFlag.position.y) <= 2.5;
 
-      if (distance < this.CAPTURE_DISTANCE) {
+      if (inReach && distance < this.CAPTURE_DISTANCE) {
         if (droppedFlag.team === enemyFlagTeam) {
           // Pick up dropped enemy flag. A recovered enemy flag is still a steal:
           // it counts toward the touch tiebreak even though it was not at base.
@@ -5951,8 +5954,8 @@ export class ServerGame {
     if (!carryingEnemyFlag) return;
 
     const homeBase = player.team === 'blue' ? this.BLUE_FLAG_POS : this.RED_FLAG_POS;
-    const distance = Math.hypot(player.position.x - homeBase.x, player.position.z - homeBase.z);
-    if (distance > this.CAPTURE_SCORE_RADIUS) return; // matches the client radius
+    if (Math.hypot(player.position.x - homeBase.x, player.position.z - homeBase.z) > this.CAPTURE_SCORE_RADIUS) return; // matches the client radius
+    if (!this.isOnFlagGround(player, homeBase)) return;
 
     this.awardCapture(playerId, player);
   }
@@ -6344,16 +6347,8 @@ export class ServerGame {
         // Auto-check flag pickup
         this.handleFlagPickup(playerId);
       } else {
-        // Carrying flag: check if reached home base to score
-        const homeBase = player.team === 'blue' ? this.BLUE_FLAG_POS : this.RED_FLAG_POS;
-        const dx = player.position.x - homeBase.x;
-        const dz = player.position.z - homeBase.z;
-        const distance = Math.hypot(dx, dz);
-
-        if (distance < this.CAPTURE_SCORE_RADIUS) {
-          const homeGroundY = this.world.getGroundHeight(homeBase.x, homeBase.z);
-          if (Math.abs(player.position.y - homeGroundY) <= 2.0) this.awardCapture(playerId, player);
-        }
+        // Same validation as the client-driven captureFlag message.
+        this.handleFlagCapture(playerId);
       }
 
       // Check if player walks over friendly dropped flag to return it

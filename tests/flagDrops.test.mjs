@@ -236,3 +236,37 @@ test('an unjoined lobby body cannot return a dropped flag', () => {
   assert.equal(game.droppedFlags.length, 1, 'the flag is still dropped');
   assert.equal(game.blueFlagAtBase, false, 'an unjoined body does not return it');
 });
+
+test('a client captureFlag message from underground is rejected', () => {
+  const { game, id, player } = carrierHoldingEnemyFlag();
+  player.position = { x: BLUE_FLAG_POS.x, y: WORLD_FLOOR_Y, z: BLUE_FLAG_POS.z };
+  const before = { ...game.captures };
+
+  game.handleFlagCapture(id);
+
+  assert.deepEqual(game.captures, before, 'no score from an underground captureFlag message');
+  assert.equal(player.carryingFlag, true, 'the carrier keeps the flag');
+  assert.equal(game.redFlagCarrier, id, 'the server still tracks the carrier');
+});
+
+test('a body underground cannot pick up a dropped flag', () => {
+  const game = new ServerGame();
+  const id = game.addPlayer(conn(), '127.0.0.1');
+  game.handleMessage(id, { type: 'join', team: 'blue', name: 'Digger' });
+  const player = game.players.get(id);
+  const groundY = game.world.getGroundHeight(10, 10);
+  const dropped = { team: 'red', position: { x: 10, y: groundY + 0.5, z: 10 }, respawnTimer: 60 };
+  game.droppedFlags.push(dropped);
+  game.redFlagAtBase = false;
+
+  player.position = { x: 10, y: WORLD_FLOOR_Y, z: 10 };
+  game.handleFlagPickup(id);
+  assert.equal(game.droppedFlags.length, 1, 'the dropped flag stays on the ground');
+  assert.equal(player.carryingFlag, false, 'no pickup from underground');
+
+  player.position = { x: 10, y: groundY, z: 10 };
+  game.handleFlagPickup(id);
+  assert.equal(game.droppedFlags.length, 0, 'the same reach check allows a ground pickup');
+  assert.equal(player.carryingFlag, true, 'the flag is picked up on the ground');
+  assert.equal(game.redFlagCarrier, id);
+});
