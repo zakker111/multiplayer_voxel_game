@@ -1,24 +1,28 @@
-# Changing Gun, Vehicle and Structure Models
+# Changing Gun, Vehicle, Structure and Body Models
 
-Gun, vehicle and structure models are data tables in this folder. You change
+Gun, vehicle, structure and body models are data tables in this folder. You change
 numbers in a table; the builders in the same file turn the table into meshes.
 Gameplay stats and physics stay in `src/shared/types.ts` and do not change when
 you edit these files.
 
 | What you want to change | File | Table |
 | :--- | :--- | :--- |
+| Blue and red player bodies (torso, head, eyes, helmet, arms, legs) | `body.ts` | `BODY_MODEL` |
+| Blue and red team body paint | `body.ts` | `TEAM_COLORS` |
+| Body colours that are the same for both teams (skin, eyes) | `body.ts` | `BODY_COLORS` |
 | First-person rifle, SMG, spade, pickaxe | `guns.ts` | `FIRST_PERSON_MODELS` |
 | Iron-sight line and ADS distance | `guns.ts` | `IRON_SIGHTS` |
 | Guns and tools held by bots and other players | `guns.ts` | `BOT_GUN_MODELS`, `BOT_TOOL_MODELS` |
 | Gun/tool colours and finishes | `guns.ts` | `GUN_MATERIALS` |
 | Jeep and tank body, turret, guns, wheels, crew | `vehicles.ts` | `VEHICLE_MODELS`, `CREW_MODEL` |
-| Vehicle team colours | `vehicles.ts` | `VEHICLE_COLORS` |
+| Vehicle team paint and seated crew colours | `vehicles.ts` | `VEHICLE_TEAM_COLORS` |
+| Vehicle colours that are the same for both teams | `vehicles.ts` | `VEHICLE_COLORS` |
 | Vehicle roughness / flat shading | `vehicles.ts` | `VEHICLE_MATERIALS` |
 | Placeable structures (emplacements) | `structures.ts` | `STRUCTURE_MODELS` |
 | Structure team paint, gun tint and finishes | `structures.ts` | `STRUCTURE_COLORS`, `STRUCTURE_MATERIALS` |
 | Team workshop and blueprint bench props | `structures.ts` | `WORKSHOP_MODEL`, `WORKSHOP_COLORS` |
 
-The shapes and helpers shared by all three files are in `kit.ts`.
+The shapes and helpers shared by all four files are in `kit.ts`.
 
 ## How a part works
 
@@ -44,8 +48,45 @@ Colours:
 
 - Guns and tools use material keys such as `'gunMetal'`, `'wood'`, `'brass'`.
   Add a key to `GUN_MATERIALS` to make a new paint or finish.
-- Vehicles and structures use colour slots (`color: 'team'`, `role: 'gun'`, ...)
-  so team blue/red paint and the dark gun metal tint stay automatic.
+- Bodies, vehicles and structures use colour slots (`color: 'accent'`,
+  `color: 'team'`, `role: 'gun'`, ...) so team blue/red paint and the dark gun
+  metal tint stay automatic. Add a key to the colour table to make a new slot.
+
+## Bodies (blue and red players)
+
+Edit `BODY_MODEL` in `body.ts`. The same table draws bots, remote players,
+your own body and corpses, so blue and red always match.
+
+```ts
+{ name: 'helmet', kind: 'helmet-${team}', shape: 'box', size: [0.46, 0.2, 0.46], at: [0, 2.05, 0], color: 'accent' },
+```
+
+- `at` is the centre in the parent part's local space. `+Y` is up, `-Z` is
+  forward.
+- `color` is a slot name:
+  - Team slots: `'body'` (torso and arms), `'accent'` (helmet and brim),
+    `'legs'`. Edit `TEAM_COLORS` to change the blue or red paint.
+  - Fixed slots: `'skin'` (head) and `'eye'`. Edit `BODY_COLORS` for these.
+  - To add a colour, put a new key with a hex number in both teams of
+    `TEAM_COLORS` (team colour) or in `BODY_COLORS` (same for both teams), then
+    use that key as `color`.
+- `attach: '<name>'` makes a part move with another named part. Eyes attach to
+  `head`; the brim attaches to `helmet`. A part without `attach` sits on the
+  body root.
+- Keep the six names the game animates: `head`, `helmet`, `leftArm`,
+  `rightArm`, `leftLeg`, `rightLeg`.
+- `kind` picks the shared draw batch. Parts with the same kind share one shape
+  and colour, so give each new shape or colour its own kind. Use `${team}` in
+  a kind to keep blue and red in separate batches.
+- The body has 10 parts by default. If you add or remove parts on purpose,
+  update `PARTS_PER_BODY` in `tests/botParts.test.mjs`.
+
+Example: give both teams a small backpack:
+```ts
+{ kind: 'pack-${team}', shape: 'box', size: [0.34, 0.4, 0.16], at: [0, 1.15, 0.27], color: 'legs' },
+```
+
+This adds one part per body, so also change `PARTS_PER_BODY` from 17 to 18.
 
 ## Guns
 
@@ -87,7 +128,11 @@ that count on purpose. First-person guns and tools do not affect that count.
 
 ## Vehicles
 
-Edit `VEHICLE_MODELS` in `vehicles.ts`. A vehicle is built from:
+Edit `VEHICLE_MODELS` in `vehicles.ts`. Each vehicle is a small table of parts,
+and `createVehicleModel` turns that table into the jeep or tank. Parts use the
+same shape and placement rules as the rest of this folder.
+
+A vehicle is built from:
 
 - `hull`: body parts in vehicle space.
 - `turret`, `gun`, `mgMount`: optional groups, each with an `at` offset and
@@ -97,21 +142,39 @@ Edit `VEHICLE_MODELS` in `vehicles.ts`. A vehicle is built from:
   the shared parts placed at each pivot.
 - `seats`: `driver` and `passenger` positions `[x, baseY, z]` for the seated
   crew stand-in figures (`CREW_MODEL`).
-- `color`: a slot from `VEHICLE_COLORS` (edit `team` there to change team
-  paint, `crewTorso`/`crewHelmet` for crew colours).
+
+Each part line has:
+
+- `shape` and `size` (or radius/height) as described under "How a part works".
+- `at`: the centre in the parent group's space. `+Y` is up, `-Z` is the front.
+- `color`: a slot name:
+  - Team slots: `'team'` (hull and turret paint), `'crewTorso'` and
+    `'crewHelmet'`. Edit `VEHICLE_TEAM_COLORS` to change the blue or red paint.
+  - Shared slots: `'glass'`, `'light'`, `'darkMetal'`, `'midMetal'`,
+    `'gunMetal'`, `'mgBarrel'` and `'crewSkin'`. Edit `VEHICLE_COLORS` for
+    these.
+  - To add a colour, put a new key with a hex number in both teams of
+    `VEHICLE_TEAM_COLORS` (team colour) or in `VEHICLE_COLORS` (same for both
+    teams), then use that key as `color`.
 - `material`: a slot from `VEHICLE_MATERIALS` (default `'paint'`). Omit it for
-  normal painted parts; use `'tire'`/`'hub'` for the wheels.
+  normal painted parts; use `'tire'` and `'hub'` for the wheels. Add a key to
+  `VEHICLE_MATERIALS` to make a new finish.
+- `repeat: { count, step }` (optional): make `count` copies, each moved by
+  `step` `[dx, dy, dz]` from the line's `at`. Use it for pairs (headlights) and
+  evenly spaced rows (tank road shoes).
 
 Examples:
 
 - Add a box to the jeep hood:
   `{ shape: 'box', size: [1.2, 0.12, 0.8], at: [0, 1.7, -1], color: 'team' }`
+- Add two roof lights on the jeep:
+  `{ shape: 'box', size: [0.2, 0.12, 0.2], at: [-0.5, 2.2, 0.2], color: 'light', repeat: { count: 2, step: [1, 0, 0] } }`
 - Move the tank cannon: change `gun.at` (`[0, 0.9, -0.85]`); parts inside
   `gun.parts` move with it.
 - Move the tank crew: change the two entries in `tank.seats`.
-- Change wheel size: edit `wheel.tire.size` and keep
-  `JEEP_WHEEL_RADIUS` equal to half the tire's height (Y size), because the
-  animate loop uses that radius to roll the wheels at the jeep's speed.
+- Change wheel size: edit `wheel.tire.size` and keep `JEEP_WHEEL_RADIUS` equal
+  to half the tire's height (Y size), because the animate loop uses that radius
+  to roll the wheels at the jeep's speed.
 
 Keep four jeep `wheels` and both `seats`; otherwise the animate loop has no
 wheels to spin or seats to show.

@@ -1,15 +1,10 @@
 import * as THREE from 'three';
 import { BOT_GUN_MODELS, BOT_TOOL_MODELS } from './models/guns';
 import { geometryOf, place } from './models/kit';
+import { BODY_MODEL, TEAM_COLORS, bodyColor, type Team } from './models/body';
 
-/** The two sides a body can belong to ("red" | "blue" in shared/types). */
-export type Team = 'red' | 'blue';
-
-/** Team palette for a body: torso/arms, helmet/brim, legs. */
-export const TEAM_COLORS: Record<Team, { body: number; accent: number; legs: number; label: string }> = {
-  red: { body: 0xcc2222, accent: 0xff4444, legs: 0x661111, label: 'RED' },
-  blue: { body: 0x2244cc, accent: 0x4488ff, legs: 0x112266, label: 'BLUE' },
-};
+export { TEAM_COLORS };
+export type { Team };
 
 /** Builds one part placeholder. The game hands in `botPart`, which allocates a
  *  layer-1 mesh the batches draw; the instancing test hands in a plain mesh.
@@ -20,12 +15,28 @@ export type BotPartFactory = (
   material: () => THREE.Material,
 ) => THREE.Object3D;
 
+/** Named parts the game animates. The table lives in models/body.ts. */
+const ATTACHED_PARTS = ['head', 'helmet', 'leftArm', 'rightArm', 'leftLeg', 'rightLeg'] as const;
+
+export interface BotRigParts {
+  head: THREE.Object3D;
+  helmet: THREE.Object3D;
+  leftArm: THREE.Object3D;
+  rightArm: THREE.Object3D;
+  leftLeg: THREE.Object3D;
+  rightLeg: THREE.Object3D;
+  weaponGroup: THREE.Group;
+  spadeGroup: THREE.Group;
+  blockGroup: THREE.Group;
+}
+
 /**
  * One character's body: torso, head, eyes, helmet, brim, arms, legs, the weapon
- * in the hands and the tools on the belt.
+ * in the hands and the tools on the belt. The body parts come from BODY_MODEL
+ * in models/body.ts.
  *
  * Shared by living bots, remote players, the corpse clone and the instancing
- * regression test (`tests/botParts.test.mjs`), so a part added here is counted
+ * regression test (`tests/botParts.test.mjs`), so a part added there is counted
  * by every one of them.
  */
 export function createBotRig(
@@ -33,60 +44,40 @@ export function createBotRig(
   team: Team,
   weaponType: 'rifle' | 'smg' = 'rifle',
 ) {
-  const colors = TEAM_COLORS[team];
   const group = new THREE.Group();
   group.userData.botMeshRoot = true;
 
-  // Body (torso)
-  const body = part(`body-${team}`, () => new THREE.BoxGeometry(0.6, 0.8, 0.4), () => new THREE.MeshLambertMaterial({ color: colors.body }));
-  body.position.y = 1.1;
-  group.add(body);
+  const named = new Map<string, THREE.Object3D>();
+  for (const spec of BODY_MODEL) {
+    const kind = spec.kind.split('${team}').join(team);
+    const color = bodyColor(team, spec.color);
+    const object = part(kind, () => geometryOf(spec), () => new THREE.MeshLambertMaterial({ color }));
+    place(object, spec);
+    const parent = spec.attach ? named.get(spec.attach) : group;
+    if (!parent) {
+      throw new Error(`Body part "${spec.name ?? spec.kind}" attaches to unknown part "${spec.attach}"`);
+    }
+    parent.add(object);
+    if (spec.name) named.set(spec.name, object);
+  }
 
-  // Head
-  const head = part('head', () => new THREE.BoxGeometry(0.4, 0.4, 0.4), () => new THREE.MeshLambertMaterial({ color: 0xffdbac }));
-  head.position.y = 1.8;
-  group.add(head);
-
-  // Tactical Eyes / Goggles facing forward along -Z
-  const eye = () => part('eye', () => new THREE.BoxGeometry(0.08, 0.05, 0.03), () => new THREE.MeshLambertMaterial({ color: 0x111111 }));
-  const leftEye = eye();
-  leftEye.position.set(-0.09, 0.03, -0.205);
-  head.add(leftEye);
-  const rightEye = eye();
-  rightEye.position.set(0.09, 0.03, -0.205);
-  head.add(rightEye);
-
-  // Helmet with forward visor brim extending along -Z
-  const helmet = part(`helmet-${team}`, () => new THREE.BoxGeometry(0.46, 0.2, 0.46), () => new THREE.MeshLambertMaterial({ color: colors.accent }));
-  helmet.position.y = 2.05;
-  group.add(helmet);
-
-  const brim = part(`brim-${team}`, () => new THREE.BoxGeometry(0.46, 0.04, 0.1), () => new THREE.MeshLambertMaterial({ color: colors.accent }));
-  brim.position.set(0, -0.07, -0.26);
-  helmet.add(brim);
-
-  // Left arm
-  const leftArm = part(`arm-${team}`, () => new THREE.BoxGeometry(0.18, 0.6, 0.2), () => new THREE.MeshLambertMaterial({ color: colors.body }));
-  leftArm.position.set(-0.4, 1.1, 0);
-  group.add(leftArm);
-
-  // Right arm
-  const rightArm = part(`arm-${team}`, () => new THREE.BoxGeometry(0.18, 0.6, 0.2), () => new THREE.MeshLambertMaterial({ color: colors.body }));
-  rightArm.position.set(0.4, 1.1, 0);
-  group.add(rightArm);
-
-  // Left leg
-  const leftLeg = part(`leg-${team}`, () => new THREE.BoxGeometry(0.2, 0.6, 0.25), () => new THREE.MeshLambertMaterial({ color: colors.legs }));
-  leftLeg.position.set(-0.15, 0.3, 0);
-  group.add(leftLeg);
-
-  // Right leg
-  const rightLeg = part(`leg-${team}`, () => new THREE.BoxGeometry(0.2, 0.6, 0.25), () => new THREE.MeshLambertMaterial({ color: colors.legs }));
-  rightLeg.position.set(0.15, 0.3, 0);
-  group.add(rightLeg);
+  const parts: BotRigParts = {
+    head: named.get('head')!,
+    helmet: named.get('helmet')!,
+    leftArm: named.get('leftArm')!,
+    rightArm: named.get('rightArm')!,
+    leftLeg: named.get('leftLeg')!,
+    rightLeg: named.get('rightLeg')!,
+    weaponGroup: new THREE.Group(),
+    spadeGroup: new THREE.Group(),
+    blockGroup: new THREE.Group(),
+  };
+  for (const name of ATTACHED_PARTS) {
+    if (!named.has(name)) throw new Error(`BODY_MODEL needs a part named "${name}"`);
+  }
 
   // Weapon group (Rifle or SMG). The part tables live in models/guns.ts.
-  const weaponGroup = new THREE.Group();
+  const weaponGroup = parts.weaponGroup;
   const gun = BOT_GUN_MODELS[weaponType];
   for (const spec of gun.parts) {
     const mesh = part(spec.kind, () => geometryOf(spec), () => new THREE.MeshLambertMaterial({ color: spec.color }));
@@ -104,7 +95,7 @@ export function createBotRig(
   group.add(weaponGroup);
 
   // Spade tool (shown during trench digging)
-  const spadeGroup = new THREE.Group();
+  const spadeGroup = parts.spadeGroup;
   for (const spec of BOT_TOOL_MODELS.spade) {
     const mesh = part(spec.kind, () => geometryOf(spec), () => new THREE.MeshLambertMaterial({ color: spec.color }));
     place(mesh, spec);
@@ -115,7 +106,7 @@ export function createBotRig(
   group.add(spadeGroup);
 
   // Block mesh (shown during cover building)
-  const blockGroup = new THREE.Group();
+  const blockGroup = parts.blockGroup;
   for (const spec of BOT_TOOL_MODELS.buildBlock) {
     const mesh = part(spec.kind, () => geometryOf(spec), () => new THREE.MeshLambertMaterial({ color: spec.color }));
     place(mesh, spec);
@@ -124,18 +115,6 @@ export function createBotRig(
   blockGroup.position.set(0.4, 1.1, -0.1);
   blockGroup.visible = false;
   group.add(blockGroup);
-
-  const parts = {
-    head,
-    helmet,
-    leftArm,
-    rightArm,
-    leftLeg,
-    rightLeg,
-    weaponGroup,
-    spadeGroup,
-    blockGroup,
-  };
 
   return { group, parts };
 }

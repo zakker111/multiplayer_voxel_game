@@ -6,7 +6,8 @@ import { geometryKey, geometryOf, place, type GeometrySpec, type Placement, type
  * VEHICLE MODELS
  * ==============
  * Edit VEHICLE_MODELS to change how the jeep and tank look. Part colours come
- * from VEHICLE_COLORS (team paint, glass, lights, metal, crew); materials
+ * from VEHICLE_TEAM_COLORS (team paint and seated crew) and VEHICLE_COLORS
+ * (colours shared by both teams: glass, lights, metal, crew skin). Materials
  * (roughness, flat shading) come from VEHICLE_MATERIALS.
  *
  * All distances are metres; `at` is the centre of the part in its parent's
@@ -15,6 +16,10 @@ import { geometryKey, geometryOf, place, type GeometrySpec, type Placement, type
  * group, and mgMount parts inside the MG group, so their coordinates are
  * relative to that group's `at`.
  *
+ * Every part may set `repeat: { count, step }` to make several copies shifted
+ * by `step` [dx, dy, dz]. Use it for pairs (headlights) and evenly spaced rows
+ * (tank road shoes).
+ *
  * Keep the game-required structure when you edit:
  * - A jeep needs its four `wheels` pivots (so the animate loop can roll them)
  *   and two `seats` (crew stand-in figures).
@@ -22,6 +27,8 @@ import { geometryKey, geometryOf, place, type GeometrySpec, type Placement, type
  *   animate loop aim them).
  * - If you change the tire size, also update JEEP_WHEEL_RADIUS so the wheels
  *   roll at the right speed.
+ *
+ * The vehicle has no fixed part count. Adding or removing parts is data-only.
  */
 
 /** The two sides a vehicle or crew figure can belong to. */
@@ -30,31 +37,19 @@ export type Team = 'red' | 'blue';
 /** Tire radius in metres. The animate loop rolls wheels at speed / radius. */
 export const JEEP_WHEEL_RADIUS = 0.45;
 
-export interface VehicleColors {
-  /** Team body paint. */
-  team: number;
-  /** Windshield glass. */
-  glass: number;
-  /** Headlight lenses. */
-  light: number;
-  /** Tires, treads and MG mount. */
-  darkMetal: number;
-  /** Wheel hubs and tread shoes. */
-  midMetal: number;
-  /** Tank cannon barrel. */
-  gunMetal: number;
-  /** Tank MG barrel. */
-  mgBarrel: number;
-  /** Seated crew torso. */
-  crewTorso: number;
-  /** Seated crew face/head. */
-  crewSkin: number;
-  /** Seated crew helmet. */
-  crewHelmet: number;
-}
+/**
+ * Team palette for vehicle paint and seated crew. Add a key to both teams to
+ * make a new team colour slot; `color` in VEHICLE_MODELS picks it up.
+ */
+export const VEHICLE_TEAM_COLORS = {
+  blue: { team: 0x335ec4, crewTorso: 0x5b8ae8, crewHelmet: 0x1d3f86 },
+  red: { team: 0xb83535, crewTorso: 0xd9635f, crewHelmet: 0x7d2424 },
+} as const satisfies Record<Team, Record<string, number>>;
 
-/** Colours shared by both teams (same for blue and red). */
-const SHARED_VEHICLE_COLORS: Omit<VehicleColors, 'team' | 'crewTorso' | 'crewHelmet'> = {
+export type VehicleTeamColorSlot = keyof (typeof VEHICLE_TEAM_COLORS)[Team];
+
+/** Colours that are the same for both teams. Add a key to make a new fixed slot. */
+export const VEHICLE_COLORS = {
   glass: 0xaad8ee,
   light: 0xffdf77,
   darkMetal: 0x252930,
@@ -62,46 +57,54 @@ const SHARED_VEHICLE_COLORS: Omit<VehicleColors, 'team' | 'crewTorso' | 'crewHel
   gunMetal: 0x66707d,
   mgBarrel: 0x3d434c,
   crewSkin: 0xe0b48c,
-};
+} as const;
 
-/** Team palette for vehicle paint and seated crew. */
-export const VEHICLE_COLORS: Record<Team, VehicleColors> = {
-  blue: {
-    ...SHARED_VEHICLE_COLORS,
-    team: 0x335ec4,
-    crewTorso: 0x5b8ae8,
-    crewHelmet: 0x1d3f86,
-  },
-  red: {
-    ...SHARED_VEHICLE_COLORS,
-    team: 0xb83535,
-    crewTorso: 0xd9635f,
-    crewHelmet: 0x7d2424,
-  },
-};
+export type VehicleColorSlot = VehicleTeamColorSlot | keyof typeof VEHICLE_COLORS;
 
-export type VehicleMaterialKey = 'paint' | 'tire' | 'hub' | 'crewBody' | 'crewHead' | 'crewHelmet';
+/** Resolve a colour slot for one team to a hex colour. */
+export function vehicleColor(team: Team, slot: VehicleColorSlot): number {
+  const teamColors = VEHICLE_TEAM_COLORS[team] as unknown as Record<string, unknown>;
+  const teamValue = teamColors[slot];
+  if (typeof teamValue === 'number') return teamValue;
+  const shared = VEHICLE_COLORS[slot as keyof typeof VEHICLE_COLORS] as unknown;
+  if (typeof shared === 'number') return shared;
+  throw new Error(`Unknown vehicle colour slot "${slot}"`);
+}
 
-interface VehicleMaterialDef {
+export interface VehicleMaterialDef {
   roughness: number;
   flatShading?: boolean;
 }
 
-/** Roughness / shading per material slot. Colour always comes from the part's tint. */
-export const VEHICLE_MATERIALS: Record<VehicleMaterialKey, VehicleMaterialDef> = {
+/**
+ * Roughness / shading per material slot. Colour always comes from the part's
+ * colour slot. Add a key to make a new material slot.
+ */
+export const VEHICLE_MATERIALS = {
   paint: { roughness: 0.8 },
   tire: { roughness: 0.95, flatShading: true },
   hub: { roughness: 0.7 },
   crewBody: { roughness: 0.85 },
   crewHead: { roughness: 0.9 },
   crewHelmet: { roughness: 0.75 },
-};
+} as const satisfies Record<string, VehicleMaterialDef>;
+
+export type VehicleMaterialKey = keyof typeof VEHICLE_MATERIALS;
+
+/** Resolve a material slot; throw on an unknown slot. */
+export function vehicleMaterial(slot: VehicleMaterialKey): VehicleMaterialDef {
+  const finish = VEHICLE_MATERIALS[slot] as unknown as VehicleMaterialDef | undefined;
+  if (!finish) throw new Error(`Unknown vehicle material slot "${slot}"`);
+  return finish;
+}
 
 export type VehiclePart = GeometrySpec & Placement & {
-  /** Colour slot from VEHICLE_COLORS. */
-  color: keyof VehicleColors;
+  /** Colour slot from VEHICLE_TEAM_COLORS or VEHICLE_COLORS. */
+  color: VehicleColorSlot;
   /** Material slot from VEHICLE_MATERIALS. Default 'paint'. */
   material?: VehicleMaterialKey;
+  /** Repeat this part: each copy adds `step` to `at`. Omit for one part. */
+  repeat?: { count: number; step: Vec3 };
 };
 
 export interface VehicleModel {
@@ -141,8 +144,8 @@ export const VEHICLE_MODELS: Record<VehicleKind, VehicleModel> = {
       { shape: 'box', size: [1.8, 0.45, 1.15], at: [0, 1.42, -1], color: 'team' }, // hood
       { shape: 'box', size: [1.8, 0.4, 0.7], at: [0, 1.45, 1], color: 'team' }, // rear deck
       { shape: 'box', size: [1.65, 0.65, 0.12], at: [0, 1.8, -0.35], color: 'glass' }, // windshield
-      { shape: 'box', size: [0.45, 0.25, 0.12], at: [-0.65, 1, -1.76], color: 'light' },
-      { shape: 'box', size: [0.45, 0.25, 0.12], at: [0.65, 1, -1.76], color: 'light' },
+      // Headlights: left and right copies.
+      { shape: 'box', size: [0.45, 0.25, 0.12], at: [-0.65, 1, -1.76], color: 'light', repeat: { count: 2, step: [1.3, 0, 0] } },
     ],
     // Four wheel pivots so the animate loop can roll them at the jeep's real
     // speed. The tire is a chunky box, matching the blocky voxel world rather
@@ -181,22 +184,13 @@ export const VEHICLE_MODELS: Record<VehicleKind, VehicleModel> = {
       { shape: 'box', size: [3.6, 1.0, 5.4], at: [0, 1.1, 0], color: 'team' },
       { shape: 'box', size: [3.2, 0.5, 1.6], at: [0, 1.78, -1.45], color: 'team' },
       { shape: 'box', size: [3.0, 0.4, 1.3], at: [0, 1.78, 1.5], color: 'team' },
-      // Side treads and road shoes.
-      { shape: 'box', size: [0.72, 0.9, 5.2], at: [-2.02, 0.72, 0], color: 'darkMetal' },
-      { shape: 'box', size: [0.72, 0.9, 5.2], at: [2.02, 0.72, 0], color: 'darkMetal' },
-      { shape: 'box', size: [0.76, 0.18, 0.34], at: [-2.04, 0.38, -1.9], color: 'midMetal' },
-      { shape: 'box', size: [0.76, 0.18, 0.34], at: [2.04, 0.38, -1.9], color: 'midMetal' },
-      { shape: 'box', size: [0.76, 0.18, 0.34], at: [-2.04, 0.38, -0.95], color: 'midMetal' },
-      { shape: 'box', size: [0.76, 0.18, 0.34], at: [2.04, 0.38, -0.95], color: 'midMetal' },
-      { shape: 'box', size: [0.76, 0.18, 0.34], at: [-2.04, 0.38, 0], color: 'midMetal' },
-      { shape: 'box', size: [0.76, 0.18, 0.34], at: [2.04, 0.38, 0], color: 'midMetal' },
-      { shape: 'box', size: [0.76, 0.18, 0.34], at: [-2.04, 0.38, 0.95], color: 'midMetal' },
-      { shape: 'box', size: [0.76, 0.18, 0.34], at: [2.04, 0.38, 0.95], color: 'midMetal' },
-      { shape: 'box', size: [0.76, 0.18, 0.34], at: [-2.04, 0.38, 1.9], color: 'midMetal' },
-      { shape: 'box', size: [0.76, 0.18, 0.34], at: [2.04, 0.38, 1.9], color: 'midMetal' },
-      // Headlights.
-      { shape: 'box', size: [0.45, 0.22, 0.12], at: [-1.1, 1.55, -2.73], color: 'light' },
-      { shape: 'box', size: [0.45, 0.22, 0.12], at: [1.1, 1.55, -2.73], color: 'light' },
+      // Side treads: left and right copies.
+      { shape: 'box', size: [0.72, 0.9, 5.2], at: [-2.02, 0.72, 0], color: 'darkMetal', repeat: { count: 2, step: [4.04, 0, 0] } },
+      // Road shoes: five per side, 0.95 m apart along the tread.
+      { shape: 'box', size: [0.76, 0.18, 0.34], at: [-2.04, 0.38, -1.9], color: 'midMetal', repeat: { count: 5, step: [0, 0, 0.95] } },
+      { shape: 'box', size: [0.76, 0.18, 0.34], at: [2.04, 0.38, -1.9], color: 'midMetal', repeat: { count: 5, step: [0, 0, 0.95] } },
+      // Headlights: left and right copies.
+      { shape: 'box', size: [0.45, 0.22, 0.12], at: [-1.1, 1.55, -2.73], color: 'light', repeat: { count: 2, step: [2.2, 0, 0] } },
     ],
     // Turret, cannon and AA machine gun, all from the same instanced batches.
     turret: {
@@ -257,27 +251,33 @@ export function createVehicleModel(
 ): VehicleModelResult {
   // Unknown runtime kinds fall back to the jeep, like the old inline builder.
   const model = VEHICLE_MODELS[kind] ?? VEHICLE_MODELS.jeep;
-  const colors = VEHICLE_COLORS[team];
   const mesh = new THREE.Group();
 
-  const addPart = (parent: THREE.Object3D, prefix: string, spec: VehiclePart): THREE.Object3D => {
+  const addPart = (parent: THREE.Object3D, prefix: string, spec: VehiclePart): void => {
     const materialKey = spec.material ?? 'paint';
-    const finish = VEHICLE_MATERIALS[materialKey];
+    const finish = vehicleMaterial(materialKey);
     const key = geometryKey(spec);
     const partKind = materialKey === 'paint' ? `${prefix}-${key}` : `${prefix}-${materialKey}-${key}`;
-    const part = partFactory(
-      partKind,
-      () => geometryOf(spec),
-      () => new THREE.MeshStandardMaterial({
-        color: 0xffffff,
-        roughness: finish.roughness,
-        flatShading: finish.flatShading === true,
-      }),
-      colors[spec.color],
-    );
-    place(part, spec);
-    parent.add(part);
-    return part;
+    const tint = vehicleColor(team, spec.color);
+    const count = spec.repeat?.count ?? 1;
+    const step: Vec3 = spec.repeat?.step ?? [0, 0, 0];
+    for (let i = 0; i < count; i++) {
+      const part = partFactory(
+        partKind,
+        () => geometryOf(spec),
+        () => new THREE.MeshStandardMaterial({
+          color: 0xffffff,
+          roughness: finish.roughness,
+          flatShading: finish.flatShading === true,
+        }),
+        tint,
+      );
+      place(part, {
+        ...spec,
+        at: [spec.at[0] + step[0] * i, spec.at[1] + step[1] * i, spec.at[2] + step[2] * i],
+      });
+      parent.add(part);
+    }
   };
 
   for (const spec of model.hull) addPart(mesh, 'vehicle', spec);
