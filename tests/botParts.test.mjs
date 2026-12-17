@@ -3,10 +3,11 @@
 // The scene check that would catch it is a screenshot somebody has to remember to
 // take, so these tests count the real rig against the real bake instead:
 //
-//   - a living body is 17 parts, and 30 of them (a dev-mode match) are 510
+//   - a living body is 56 parts (36 body voxels + 10 voxel rifle + 9 voxel
+//     spade + 1 build block), and 30 of them (a dev-mode match) are 1680
 //     instances in the batches,
-//   - the death path (hide the body, hand its parts to a corpse clone) moves those
-//     17 instances to the corpse instead of losing them,
+//   - the death path (hide the body, hand its parts to a corpse clone) moves
+//     those 56 instances to the corpse instead of losing them,
 //   - a body that leaves the scene is pruned, and
 //   - the batch cap still covers a full match plus every corpse the pool allows,
 //     so a "silently skipped" body fails here rather than in a screenshot.
@@ -27,9 +28,13 @@ const {
   INSTANCE_EMISSIVE_KEY,
 } = require('../dist/tests/bodyParts.cjs');
 
-/** Parts in one body (createBotRig): torso, head, 2 eyes, helmet, brim, 2 arms,
- *  2 legs, 4 weapon boxes, spade handle + blade, build block. */
-const PARTS_PER_BODY = 17;
+/** Parts in one rifle body (createBotRig): 36 body voxels (12 torso, 8 head,
+ *  2 eyes, 4 helmet, 2 brim, 4 arm, 4 leg), 10 voxel rifle parts, 9 voxel
+ *  spade parts and 1 build block. */
+const PARTS_PER_BODY = 56;
+const TORSO_VOXELS = 12;
+const HEAD_VOXELS = 8;
+const ARM_VOXELS = 4;
 /** `MAX_RAGDOLLS` in src/game/ragdoll.ts is 14. */
 const MAX_CORPSES = 14;
 
@@ -75,6 +80,92 @@ function harness() {
   return { scene, batches, sources, addBody, bake, baked, kindCount };
 }
 
+function localBounds(holder) {
+  holder.updateWorldMatrix(true, true);
+  const inverse = holder.matrixWorld.clone().invert();
+  const bounds = new THREE.Box3();
+  const box = new THREE.Box3();
+  holder.traverse((child) => {
+    if (!child.isMesh) return;
+    child.geometry.computeBoundingBox();
+    box.copy(child.geometry.boundingBox).applyMatrix4(child.matrixWorld).applyMatrix4(inverse);
+    bounds.union(box);
+  });
+  return bounds;
+}
+
+function closeTo(actual, expected, label) {
+  assert.ok(
+    actual.every((value, index) => Math.abs(value - expected[index]) < 1e-4),
+    `${label}: got ${JSON.stringify(actual)}, expected ${JSON.stringify(expected)}`,
+  );
+}
+
+test('body voxels keep the original body size and animation joints', () => {
+  const part = (kind, geometry, material) => {
+    const mesh = new THREE.Mesh(geometry(), material());
+    mesh.layers.set(1);
+    mesh.userData.botPartKind = kind;
+    return mesh;
+  };
+  const rig = createBotRig(part, 'blue', 'rifle');
+  rig.group.updateMatrixWorld(true);
+
+  // Original body pivots: torso, head, helmet, arms and legs.
+  const pivots = {
+    body: [0, 1.1, 0],
+    head: [0, 1.8, 0],
+    helmet: [0, 2.05, 0],
+    leftArm: [-0.4, 1.1, 0],
+    rightArm: [0.4, 1.1, 0],
+    leftLeg: [-0.15, 0.3, 0],
+    rightLeg: [0.15, 0.3, 0],
+  };
+  const localSizes = {
+    body: [[-0.3, -0.4, -0.2], [0.3, 0.4, 0.2]],
+    head: [[-0.2, -0.2, -0.22], [0.2, 0.2, 0.2]],
+    helmet: [[-0.23, -0.1, -0.31], [0.23, 0.1, 0.23]],
+    leftArm: [[-0.09, -0.3, -0.1], [0.09, 0.3, 0.1]],
+    rightArm: [[-0.09, -0.3, -0.1], [0.09, 0.3, 0.1]],
+    leftLeg: [[-0.1, -0.3, -0.125], [0.1, 0.3, 0.125]],
+    rightLeg: [[-0.1, -0.3, -0.125], [0.1, 0.3, 0.125]],
+  };
+  const whole = new THREE.Box3();
+  for (const [name, pivot] of Object.entries(pivots)) {
+    const holder = rig.group.getObjectByName(name);
+    assert.ok(holder, `${name} holder exists`);
+    closeTo(holder.position.toArray(), pivot, `${name} pivot`);
+    assert.deepEqual(rig.parts[name] ?? holder, holder, `${name} is the animated part`);
+    const box = localBounds(holder);
+    closeTo(box.min.toArray(), localSizes[name][0], `${name} min bounds`);
+    closeTo(box.max.toArray(), localSizes[name][1], `${name} max bounds`);
+    const worldBox = box.clone();
+    worldBox.min.add(holder.position);
+    worldBox.max.add(holder.position);
+    whole.union(worldBox);
+  }
+  closeTo(whole.min.toArray(), [-0.49, 0, -0.31], 'full body min bounds');
+  closeTo(whole.max.toArray(), [0.49, 2.15, 0.23], 'full body max bounds');
+
+  // The eyes and brim are voxels under the head and helmet holders, so they
+  // turn around the same joints as the original parts.
+  const eye = rig.parts.head.children.find((child) => child.userData.botPartKind === 'eye');
+  const brim = rig.parts.helmet.children.find((child) => child.userData.botPartKind === 'brim-blue');
+  assert.ok(eye, 'eyes are under the head holder');
+  assert.ok(brim, 'brim is under the helmet holder');
+  closeTo(eye.position.toArray(), [-0.09, 0.03, -0.205], 'eye local position');
+  closeTo(brim.position.toArray(), [-0.115, -0.07, -0.26], 'brim local position');
+
+  rig.parts.head.rotation.x = 0.5;
+  rig.parts.helmet.rotation.x = 0.5;
+  rig.parts.leftArm.rotation.x = -0.5;
+  rig.group.updateMatrixWorld(true);
+  const turnedEye = new THREE.Vector3();
+  eye.getWorldPosition(turnedEye);
+  assert.ok(Math.abs(turnedEye.z + 0.166) < 0.002, 'eye turns with the head');
+  assert.ok(Math.abs(turnedEye.y - 1.925) < 0.002, 'eye keeps the head pivot');
+});
+
 test('every part of every living body is in an instanced batch', () => {
   const h = harness();
   const rigs = [];
@@ -84,9 +175,9 @@ test('every part of every living body is in an instanced batch', () => {
   for (const [index, rig] of rigs.entries()) {
     assert.equal(collectPartEntries(rig.group).length, PARTS_PER_BODY, `body ${index} parts`);
   }
-  assert.equal(h.baked(), 30 * PARTS_PER_BODY, '30 bodies are 510 instances');
-  assert.equal(h.kindCount('head'), 30, 'one head per body');
-  assert.equal(h.kindCount('body-blue') + h.kindCount('body-red'), 30, 'one torso per body');
+  assert.equal(h.baked(), 30 * PARTS_PER_BODY, '30 bodies are 1680 instances');
+  assert.equal(h.kindCount('head'), 30 * HEAD_VOXELS, 'eight head voxels per body');
+  assert.equal(h.kindCount('body-blue') + h.kindCount('body-red'), 30 * TORSO_VOXELS, 'twelve torso voxels per body');
   for (const [kind, batch] of h.batches) {
     assert.ok(batch.mesh.count > 0, `${kind} batch was never written`);
   }
@@ -108,14 +199,14 @@ test('the death path moves a body to its corpse instead of losing it', () => {
   h.bake();
 
   assert.equal(h.baked(), 30 * PARTS_PER_BODY, '29 living bodies + 1 corpse');
-  assert.equal(h.kindCount('head'), 30, 'the corpse head took the dead head\'s slot');
-  assert.equal(h.kindCount('body-blue') + h.kindCount('body-red'), 30);
+  assert.equal(h.kindCount('head'), 30 * HEAD_VOXELS, 'the corpse head took the dead head\'s slot');
+  assert.equal(h.kindCount('body-blue') + h.kindCount('body-red'), 30 * TORSO_VOXELS);
 
   // Without its corpse the dead body leaves the batches entirely.
   h.scene.remove(corpse);
   h.bake();
   assert.equal(h.baked(), 29 * PARTS_PER_BODY, 'a dead body is not baked');
-  assert.equal(h.kindCount('head'), 29);
+  assert.equal(h.kindCount('head'), 29 * HEAD_VOXELS);
 });
 
 test('a body that leaves the scene is pruned from the bake', () => {
@@ -171,23 +262,24 @@ test('the batch cap covers the largest server match plus every corpse allowed', 
 
   const bodies = 40 + corpses.length;
   assert.equal(h.baked(), bodies * PARTS_PER_BODY, `${bodies} bodies all baked`);
-  assert.equal(h.kindCount('head'), bodies);
+  assert.equal(h.kindCount('head'), bodies * HEAD_VOXELS);
   assert.equal(h.kindCount('eye'), bodies * 2);
-  assert.equal(h.kindCount('arm-blue') + h.kindCount('arm-red'), bodies * 2);
+  assert.equal(h.kindCount('arm-blue') + h.kindCount('arm-red'), bodies * ARM_VOXELS);
+  assert.equal(h.kindCount('body-blue') + h.kindCount('body-red'), bodies * TORSO_VOXELS);
   for (const [kind, batch] of h.batches) {
     assert.ok(batch.mesh.count < MAX_BOT_PART_INSTANCES, `${kind} still under the cap`);
   }
-  // The two-instance kinds are the ones that ran out at 40 bodies: keep the
+  // The torso kind has twelve voxels per body and is the largest kind: keep the
   // cap above what the biggest match plus the whole corpse pool needs.
   assert.ok(
-    MAX_BOT_PART_INSTANCES > (40 + MAX_CORPSES) * 2,
-    `the cap must clear ${(40 + MAX_CORPSES) * 2} instances of a two-per-body kind`,
+    MAX_BOT_PART_INSTANCES > (40 + MAX_CORPSES) * TORSO_VOXELS,
+    `the cap must clear ${(40 + MAX_CORPSES) * TORSO_VOXELS} torso voxels`,
   );
 });
 
-// Prop batches are built for 256 instances while bodies get 96. The bake used to
-// clamp every batch to the body default, so a scene past 96 of one prop kind
-// silently lost the rest; the batch's own allocation is the only limit now.
+// Prop batches have their own capacity above the body cap. The bake used to
+// clamp every batch to the body default, so a scene past the body cap of one
+// prop kind silently lost the rest; the batch's own allocation is the only limit.
 test('a prop batch bakes past the body cap', () => {
   const scene = new THREE.Group();
   const batches = new Map();
@@ -195,7 +287,7 @@ test('a prop batch bakes past the body cap', () => {
     batches, 'jeep-tire',
     () => new THREE.BoxGeometry(1, 1, 1),
     () => new THREE.MeshLambertMaterial(),
-    256,
+    MAX_BOT_PART_INSTANCES + 64,
   );
   scene.add(batch.mesh);
 

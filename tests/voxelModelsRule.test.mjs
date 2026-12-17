@@ -1,0 +1,109 @@
+// RULE: every visual model is voxel based. Every part of every game model and
+// every editor model must be a box voxel with a valid size and position.
+// Add new models through the voxel helper in src/game/models/voxel.ts.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+
+const require = createRequire(import.meta.url);
+const {
+  BODY_MODEL,
+  FIRST_PERSON_MODELS,
+  BOT_GUN_MODELS,
+  BOT_TOOL_MODELS,
+  STRUCTURE_MODELS,
+  WORKSHOP_MODEL,
+  VEHICLE_MODELS,
+  CREW_MODEL,
+  EDITOR_MODELS,
+  normalizeVoxelParts,
+  setModelParts,
+  getModelParts,
+  clearAllModelParts,
+} = require('../dist/tests/bodyParts.cjs');
+
+function assertVoxelPart(part, label) {
+  assert.ok(part && typeof part === 'object', `${label}: part exists`);
+  assert.equal(part.shape, 'box', `${label}: shape is a box voxel`);
+  assert.ok(
+    Array.isArray(part.size) && part.size.length === 3
+      && part.size.every((n) => typeof n === 'number' && Number.isFinite(n) && n > 0),
+    `${label}: voxel has a positive 3D size`,
+  );
+  assert.ok(
+    Array.isArray(part.at) && part.at.length === 3
+      && part.at.every((n) => typeof n === 'number' && Number.isFinite(n)),
+    `${label}: voxel has a 3D position`,
+  );
+  for (const key of ['radius', 'height', 'tube', 'repeat']) {
+    assert.equal(part[key], undefined, `${label}: voxel has no ${key} field`);
+  }
+}
+
+function assertVoxelParts(parts, label) {
+  assert.ok(Array.isArray(parts) && parts.length > 0, `${label}: has voxels`);
+  parts.forEach((part, index) => assertVoxelPart(part, `${label}[${index}]`));
+}
+
+test('every game model is voxel based', () => {
+  assertVoxelParts(BODY_MODEL, 'BODY_MODEL');
+  for (const [type, model] of Object.entries(FIRST_PERSON_MODELS)) {
+    assertVoxelParts(model.parts, `FIRST_PERSON_MODELS.${type}`);
+  }
+  for (const [type, model] of Object.entries(BOT_GUN_MODELS)) {
+    assertVoxelParts(model.parts, `BOT_GUN_MODELS.${type}`);
+  }
+  for (const [type, parts] of Object.entries(BOT_TOOL_MODELS)) {
+    assertVoxelParts(parts, `BOT_TOOL_MODELS.${type}`);
+  }
+  for (const [kind, model] of Object.entries(STRUCTURE_MODELS)) {
+    assertVoxelParts(model.parts, `STRUCTURE_MODELS.${kind}`);
+  }
+  assertVoxelParts(WORKSHOP_MODEL, 'WORKSHOP_MODEL');
+  for (const [kind, model] of Object.entries(VEHICLE_MODELS)) {
+    assertVoxelParts(model.hull, `VEHICLE_MODELS.${kind}.hull`);
+    if (model.turret) assertVoxelParts(model.turret.parts, `VEHICLE_MODELS.${kind}.turret`);
+    if (model.gun) assertVoxelParts(model.gun.parts, `VEHICLE_MODELS.${kind}.gun`);
+    if (model.mgMount) assertVoxelParts(model.mgMount.parts, `VEHICLE_MODELS.${kind}.mgMount`);
+    if (model.wheel) {
+      assertVoxelParts(model.wheel.tire, `VEHICLE_MODELS.${kind}.wheel.tire`);
+      assertVoxelParts(model.wheel.hub, `VEHICLE_MODELS.${kind}.wheel.hub`);
+    }
+  }
+  assertVoxelParts(CREW_MODEL, 'CREW_MODEL');
+});
+
+test('every editor model is voxel based and lists every model family', () => {
+  const categories = new Set(EDITOR_MODELS.map((model) => model.category));
+  for (const category of ['structures', 'guns', 'vehicles', 'characters']) {
+    assert.ok(categories.has(category), `editor has the ${category} category`);
+  }
+  for (const model of EDITOR_MODELS) {
+    for (const group of model.groups) {
+      assertVoxelParts(group.defaults, `editor ${model.label} / ${group.label}`);
+      assertVoxelPart(group.makePart(), `editor ${model.label} / ${group.label} add voxel`);
+    }
+  }
+});
+
+test('legacy non-box and repeated parts become box voxels', () => {
+  const normalized = normalizeVoxelParts([
+    { shape: 'cylinder', radius: 0.1, height: 0.4, at: [0, 0, 0] },
+    { shape: 'torus', radius: 0.2, tube: 0.05, at: [0, 1, 0] },
+    { shape: 'box', size: [0.2, 0.2, 0.2], at: [0, 2, 0], repeat: { count: 2, step: [0.5, 0, 0] } },
+  ]);
+  assert.equal(normalized.length, 4, 'repeat copies are expanded');
+  normalized.forEach((part, index) => assertVoxelPart(part, `normalized[${index}]`));
+  assert.deepEqual(normalized[0].size, [0.2, 0.4, 0.2], 'cylinder keeps its outer size');
+  assert.deepEqual(normalized[1].size, [0.5, 0.5, 0.1], 'torus keeps its outer size');
+  assert.deepEqual(normalized[2].at, [0, 2, 0], 'first repeat copy stays in place');
+  assert.deepEqual(normalized[3].at, [0.5, 2, 0], 'second repeat copy is shifted');
+
+  clearAllModelParts();
+  setModelParts('test:legacy', [{ shape: 'cylinder', radius: 0.1, height: 0.4, at: [0, 0, 0] }]);
+  const saved = getModelParts('test:legacy', []);
+  assert.equal(saved.length, 1, 'saved override is kept');
+  assertVoxelPart(saved[0], 'saved legacy override');
+  assert.equal(saved[0].shape, 'box', 'saved override is a box voxel');
+  clearAllModelParts();
+});

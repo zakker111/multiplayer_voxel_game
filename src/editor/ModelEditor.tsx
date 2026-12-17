@@ -1,0 +1,730 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  EDITOR_CATEGORIES,
+  EDITOR_MODELS,
+  cloneParts,
+  findEditorModel,
+  fromHex,
+  resolvePartColor,
+  teamPalette,
+  toHex,
+  type EditorGroup,
+  type EditorPart,
+  type EditorTeam,
+} from './modelCatalog';
+import ModelPreview from './ModelPreview';
+import { attachOffset, placeNewVoxel, round4, snapRootPosition, type Vec3 } from './snap';
+import {
+  clearAllModelParts,
+  clearModelParts,
+  getAllModelParts,
+  setModelParts,
+} from '../game/modelOverrides';
+import { GUN_MATERIALS, type GunMaterialKey } from '../game/models/guns';
+import { WORKSHOP_COLORS, type WorkshopColors } from '../game/models/structures';
+
+const inputCls = 'w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-slate-100 outline-none focus:border-sky-400';
+const smallBtn = 'rounded border border-slate-700 bg-slate-800 px-2 py-1 text-xs font-medium text-slate-200 hover:border-sky-400 hover:text-white disabled:cursor-not-allowed disabled:opacity-40';
+
+function fmtNum(value: number): string {
+  return String(Math.round(value * 1000) / 1000);
+}
+
+function NumField({
+  label, value, step = 0.05, min, max, onChange,
+}: {
+  label: string;
+  value: number;
+  step?: number;
+  min?: number;
+  max?: number;
+  onChange: (value: number) => void;
+}) {
+  const [text, setText] = useState(fmtNum(value));
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (document.activeElement !== inputRef.current) setText(fmtNum(value));
+  }, [value]);
+
+  return (
+    <label className="block min-w-0">
+      <span className="mb-0.5 block text-[10px] uppercase tracking-wide text-slate-400">{label}</span>
+      <input
+        ref={inputRef}
+        type="number"
+        step={step}
+        min={min}
+        max={max}
+        value={text}
+        onChange={event => {
+          setText(event.target.value);
+          const parsed = Number(event.target.value);
+          if (event.target.value.trim() === '' || !Number.isFinite(parsed)) return;
+          let next = parsed;
+          if (min !== undefined) next = Math.max(min, next);
+          if (max !== undefined) next = Math.min(max, next);
+          onChange(next);
+        }}
+        onBlur={() => setText(fmtNum(value))}
+        className={inputCls}
+      />
+    </label>
+  );
+}
+
+function setField(part: EditorPart, key: string, value: unknown): EditorPart {
+  const next = { ...part };
+  if (value === undefined) delete next[key];
+  else next[key] = value;
+  return next;
+}
+
+function partLabel(part: EditorPart, index: number): string {
+  if (typeof part.name === 'string' && part.name) return part.name;
+  if (typeof part.kind === 'string' && part.kind) return part.kind;
+  return `${part.shape ?? 'voxel'} ${index + 1}`;
+}
+
+function partDetail(part: EditorPart): string {
+  const pieces: string[] = [];
+  if (typeof part.role === 'string' && part.role === 'gun') pieces.push('gun');
+  if (part.pivot) pieces.push('pivot');
+  if (typeof part.attach === 'string') pieces.push(`on ${part.attach}`);
+  if (part.repeat?.count > 1) pieces.push(`x${part.repeat.count}`);
+  return pieces.join(' · ');
+}
+
+function VectorRow({
+  label, values, step, min, onChange,
+}: {
+  label: string;
+  values: [number, number, number];
+  step?: number;
+  min?: number;
+  onChange: (axis: number, value: number) => void;
+}) {
+  return (
+    <div>
+      <div className="mb-0.5 text-[10px] uppercase tracking-wide text-slate-400">{label}</div>
+      <div className="grid grid-cols-3 gap-1">
+        {(['X', 'Y', 'Z'] as const).map((axisLabel, axis) => (
+          <NumField
+            key={axisLabel}
+            label={axisLabel}
+            value={values[axis]}
+            step={step ?? 0.05}
+            min={min}
+            onChange={value => onChange(axis, value)}
+          />
+        ))}
+      </div>
+    </div>
+  );
+}
+
+export default function ModelEditor({ onClose }: { onClose: () => void }) {
+  const [modelId, setModelId] = useState<string>(EDITOR_MODELS[0].id);
+  const model = findEditorModel(modelId);
+  const [groupKey, setGroupKey] = useState<string>(model.groups[0].key);
+  const group: EditorGroup = model.groups.find(item => item.key === groupKey) ?? model.groups[0];
+  const [team, setTeam] = useState<EditorTeam>('blue');
+  const [snapEnabled, setSnapEnabled] = useState(true);
+  const [snapStep, setSnapStep] = useState(0.05);
+  const [reloadKey, setReloadKey] = useState(0);
+  const [parts, setParts] = useState<EditorPart[]>(() => cloneParts(group.defaults));
+  const [selected, setSelected] = useState<number | null>(null);
+  const [status, setStatus] = useState('Edits save automatically in this browser.');
+
+  const palette = useMemo(() => Array.from(new Set(teamPalette(team))), [team]);
+  const allSaved = getAllModelParts();
+  const savedCount = Object.keys(allSaved).length;
+
+  useEffect(() => {
+    const saved = getAllModelParts()[group.overrideKey];
+    const next = Array.isArray(saved)
+      ? cloneParts(saved as EditorPart[])
+      : cloneParts(group.defaults);
+    setParts(next);
+    setSelected(next.length > 0 ? 0 : null);
+  }, [modelId, groupKey, group.overrideKey, group.defaults, reloadKey]);
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
+
+  const selectedPart = selected !== null ? parts[selected] : undefined;
+
+  const applyParts = (next: EditorPart[]) => {
+    setParts(next);
+    setModelParts(group.overrideKey, next);
+    setStatus('Saved. The game will use this edit in the next model build.');
+  };
+
+  const editSelected = (change: (part: EditorPart) => EditorPart) => {
+    if (selected === null) return;
+    const current = parts[selected];
+    if (!current) return;
+    const next = parts.slice();
+    next[selected] = change(current);
+    applyParts(next);
+  };
+
+  const loadPartsFor = (targetGroup: EditorGroup): EditorPart[] => {
+    const saved = getAllModelParts()[targetGroup.overrideKey];
+    return Array.isArray(saved)
+      ? cloneParts(saved as EditorPart[])
+      : cloneParts(targetGroup.defaults);
+  };
+
+  const chooseModel = (id: string) => {
+    const next = findEditorModel(id);
+    const nextGroup = next.groups[0];
+    const nextParts = loadPartsFor(nextGroup);
+    setModelId(id);
+    setGroupKey(nextGroup.key);
+    setParts(nextParts);
+    setSelected(nextParts.length > 0 ? 0 : null);
+    setStatus('Edits save automatically in this browser.');
+  };
+
+  const chooseGroup = (key: string) => {
+    const targetGroup = model.groups.find(item => item.key === key) ?? model.groups[0];
+    const nextParts = loadPartsFor(targetGroup);
+    setGroupKey(key);
+    setParts(nextParts);
+    setSelected(nextParts.length > 0 ? 0 : null);
+    setStatus('Edits save automatically in this browser.');
+  };
+
+  const addPart = () => {
+    const base = group.makePart();
+    const nextPart = setField(base, 'at', placeNewVoxel(parts, selected, base));
+    // A voxel added on an animated body part joins that part's joint group.
+    if (selectedPart && typeof selectedPart.group === 'string' && typeof nextPart.group !== 'string') {
+      nextPart.group = selectedPart.group;
+      if (Array.isArray(selectedPart.pivot)) nextPart.pivot = [...selectedPart.pivot];
+    }
+    const next = [...parts, nextPart];
+    applyParts(next);
+    setSelected(next.length - 1);
+    setStatus('Added a voxel on top of the selected voxel. Drag it to move it.');
+  };
+
+  const movePartTo = (index: number, localAt: [number, number, number]) => {
+    const part = parts[index];
+    if (!part) return;
+    const offset = attachOffset(parts, index);
+    const rootTarget: Vec3 = [
+      localAt[0] + offset[0],
+      localAt[1] + offset[1],
+      localAt[2] + offset[2],
+    ];
+    const rootSnapped = snapEnabled
+      ? snapRootPosition(parts, index, rootTarget, snapStep)
+      : rootTarget.map(round4) as Vec3;
+    const local: Vec3 = [
+      round4(rootSnapped[0] - offset[0]),
+      round4(rootSnapped[1] - offset[1]),
+      round4(rootSnapped[2] - offset[2]),
+    ];
+    const currentAt = Array.isArray(part.at) ? part.at : [0, 0, 0];
+    if (
+      Math.abs(local[0] - (Number(currentAt[0]) || 0)) < 0.0001
+      && Math.abs(local[1] - (Number(currentAt[1]) || 0)) < 0.0001
+      && Math.abs(local[2] - (Number(currentAt[2]) || 0)) < 0.0001
+    ) return;
+    const next = parts.slice();
+    next[index] = setField(part, 'at', local);
+    applyParts(next);
+  };
+
+  const nudgeSelected = (axis: number, delta: number) => {
+    if (selected === null || !selectedPart) return;
+    editSelected(part => {
+      const at = Array.isArray(part.at) ? [...part.at] : [0, 0, 0];
+      at[axis] = round4((Number(at[axis]) || 0) + delta);
+      return setField(part, 'at', at);
+    });
+    setStatus('Moved the selected voxel.');
+  };
+
+  const deletePartAt = (index: number) => {
+    const part = parts[index];
+    if (!part || !group.canDelete(part)) return;
+    const next = parts.filter((_, itemIndex) => itemIndex !== index);
+    applyParts(next);
+    setSelected(next.length > 0 ? Math.min(index, next.length - 1) : null);
+  };
+
+  const resetModel = () => {
+    if (!window.confirm(`Reset ${model.label} to the original game graphics?`)) return;
+    model.groups.forEach(item => clearModelParts(item.overrideKey));
+    setReloadKey(value => value + 1);
+    setStatus('Model reset to the original graphics.');
+  };
+
+  const resetAll = () => {
+    if (!window.confirm('Reset every edited model to the original game graphics?')) return;
+    clearAllModelParts();
+    setReloadKey(value => value + 1);
+    setStatus('All models reset to the original graphics.');
+  };
+
+  const downloadModel = () => {
+    const saved = getAllModelParts();
+    const exportedGroups = model.groups.map(item => {
+      const edited = saved[item.overrideKey];
+      const itemParts = item.overrideKey === group.overrideKey
+        ? parts
+        : (Array.isArray(edited) ? edited : cloneParts(item.defaults));
+      return {
+        key: item.key,
+        label: item.label,
+        overrideKey: item.overrideKey,
+        parts: itemParts,
+      };
+    });
+    const payload = {
+      format: 'voxel-model-edit-v1',
+      exportedAt: new Date().toISOString(),
+      model: { id: model.id, category: model.category, label: model.label },
+      overrides: { [group.overrideKey]: parts },
+      groups: exportedGroups,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = `${model.id}.json`;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setStatus(`Downloaded ${model.id}.json`);
+  };
+
+  const sizeValues: [number, number, number] = Array.isArray(selectedPart?.size)
+    ? [Number(selectedPart.size[0]) || 0, Number(selectedPart.size[1]) || 0, Number(selectedPart.size[2]) || 0]
+    : [0.4, 0.4, 0.4];
+  const atValues: [number, number, number] = Array.isArray(selectedPart?.at)
+    ? [Number(selectedPart.at[0]) || 0, Number(selectedPart.at[1]) || 0, Number(selectedPart.at[2]) || 0]
+    : [0, 0, 0];
+  const rotValues: [number, number, number] = Array.isArray(selectedPart?.rot)
+    ? [
+      Math.round((Number(selectedPart.rot[0]) || 0) * 180 / Math.PI * 10) / 10,
+      Math.round((Number(selectedPart.rot[1]) || 0) * 180 / Math.PI * 10) / 10,
+      Math.round((Number(selectedPart.rot[2]) || 0) * 180 / Math.PI * 10) / 10,
+    ]
+    : [0, 0, 0];
+
+  return (
+    <div className="fixed inset-0 z-[200] overflow-y-auto bg-slate-950/95 text-slate-100 backdrop-blur-sm">
+      <div className="mx-auto flex h-full w-full max-w-7xl flex-col gap-2 p-2 sm:gap-3 sm:p-4">
+        <header className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h1 className="text-lg font-bold sm:text-xl">Voxel Model Editor</h1>
+            <p className="text-[11px] text-slate-400">
+              Pick a model in the list. Click or drag a voxel in the view. Edits save in this browser and apply in the game.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button type="button" onClick={downloadModel} className="rounded-md bg-sky-500 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-400">
+              Download JSON
+            </button>
+            <button type="button" onClick={resetModel} className={smallBtn}>Reset model</button>
+            <button type="button" onClick={onClose} className="rounded-md border border-slate-600 bg-slate-800 px-3 py-1.5 text-xs font-semibold text-white hover:border-slate-400">
+              Close
+            </button>
+          </div>
+        </header>
+
+        <main className="grid min-h-0 flex-1 grid-cols-1 gap-2 overflow-y-auto sm:gap-3 lg:grid-cols-[220px_minmax(0,1fr)_340px] lg:overflow-hidden">
+          <aside className="flex min-h-0 flex-col overflow-hidden rounded-lg border border-slate-800 bg-slate-900/60">
+            <div className="flex items-center justify-between border-b border-slate-800 px-3 py-2">
+              <span className="text-xs font-semibold">All models</span>
+              <span className="text-[10px] text-slate-400">{EDITOR_MODELS.length} models</span>
+            </div>
+            <div className="max-h-56 space-y-3 overflow-y-auto p-2 lg:max-h-none lg:flex-1">
+              {EDITOR_CATEGORIES.map(cat => (
+                <div key={cat.id}>
+                  <div className="mb-1 px-1 text-[10px] font-semibold uppercase tracking-wide text-slate-500">{cat.label}</div>
+                  <div className="grid grid-cols-2 gap-1 lg:grid-cols-1">
+                    {EDITOR_MODELS.filter(item => item.category === cat.id).map(item => {
+                      const active = item.id === modelId;
+                      const edited = item.groups.some(g => Array.isArray(allSaved[g.overrideKey]));
+                      const count = item.groups[0].defaults.length;
+                      const meta = item.groups.length > 1 ? `${item.groups.length} groups` : `${count} ${count === 1 ? 'voxel' : 'voxels'}`;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => chooseModel(item.id)}
+                          title={item.label}
+                          className={`flex w-full items-center gap-2 rounded border px-2 py-1.5 text-left transition ${
+                            active
+                              ? 'border-sky-400 bg-sky-500/20 text-white'
+                              : 'border-slate-800 bg-slate-950/40 text-slate-200 hover:border-slate-600 hover:bg-slate-800/70'
+                          }`}
+                        >
+                          <span className={`h-6 w-1 shrink-0 rounded-full ${active ? 'bg-sky-400' : 'bg-slate-700'}`} />
+                          <span className="min-w-0 flex-1">
+                            <span className="block truncate text-xs font-medium">{item.label}</span>
+                            <span className="block text-[10px] text-slate-400">{meta}</span>
+                          </span>
+                          {edited && <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-400" title="Edited" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </aside>
+
+          <section className="flex min-h-[280px] min-w-0 flex-col overflow-hidden rounded-lg border border-slate-800 bg-[#0b1220] lg:min-h-0">
+            {model.groups.length > 1 && (
+              <div className="flex flex-wrap items-center gap-1 border-b border-slate-800 bg-slate-900/70 p-1.5">
+                <span className="px-1 text-[10px] uppercase tracking-wide text-slate-500">Part group:</span>
+                {model.groups.map(item => (
+                  <button
+                    key={item.key}
+                    type="button"
+                    onClick={() => chooseGroup(item.key)}
+                    className={`rounded px-2 py-0.5 text-xs ${
+                      item.key === group.key
+                        ? 'bg-emerald-500/25 text-emerald-100 ring-1 ring-emerald-400'
+                        : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+            )}
+            <div className="relative min-h-0 flex-1">
+              <div className="h-[42vh] min-h-[280px] w-full lg:h-full">
+                <ModelPreview
+                  modelId={model.id}
+                  group={group}
+                  parts={parts}
+                  team={team}
+                  selectedIndex={selected}
+                  snapStep={snapStep}
+                  onSelect={index => setSelected(index)}
+                  onMove={movePartTo}
+                />
+              </div>
+              <div className="pointer-events-none absolute left-2 top-2 max-w-[calc(100%-7rem)] rounded bg-slate-950/75 px-2 py-1 text-[10px] text-slate-300">
+                <span className="font-semibold text-slate-100">
+                  {model.label}{model.groups.length > 1 ? ` · ${group.label}` : ''}
+                </span>
+                <span className="block">Drag a voxel to move it · Hold Shift to move up/down · Drag empty space to turn</span>
+              </div>
+              <div className="absolute right-2 top-2 flex gap-1 rounded bg-slate-950/70 p-1">
+                {(['blue', 'red'] as const).map(side => (
+                  <button
+                    key={side}
+                    type="button"
+                    onClick={() => setTeam(side)}
+                    className={`rounded px-2 py-0.5 text-[11px] font-semibold capitalize ${
+                      team === side
+                        ? side === 'blue' ? 'bg-blue-500 text-white' : 'bg-red-500 text-white'
+                        : 'text-slate-300 hover:bg-slate-700'
+                    }`}
+                  >
+                    {side}
+                  </button>
+                ))}
+              </div>
+              <div className="absolute bottom-2 left-2 flex items-center gap-2 rounded-lg bg-slate-950/85 px-2 py-1.5 text-[11px] text-slate-200">
+                <label className="flex cursor-pointer select-none items-center gap-1" title="Voxels snap to the grid and to nearby voxel faces">
+                  <input
+                    type="checkbox"
+                    checked={snapEnabled}
+                    onChange={event => setSnapEnabled(event.target.checked)}
+                    className="h-3.5 w-3.5 accent-sky-500"
+                  />
+                  Snap
+                </label>
+                <select
+                  aria-label="Snap step"
+                  value={snapStep}
+                  disabled={!snapEnabled}
+                  onChange={event => setSnapStep(Number(event.target.value))}
+                  className="rounded border border-slate-700 bg-slate-900 px-1 py-0.5 text-[11px] disabled:opacity-40"
+                >
+                  {[0.05, 0.1, 0.25, 0.5].map(step => (
+                    <option key={step} value={step}>{step} m</option>
+                  ))}
+                </select>
+              </div>
+            </div>
+          </section>
+
+          <aside className="flex min-h-0 flex-col gap-2 lg:overflow-y-auto lg:pr-1">
+            <section className="rounded-lg border border-slate-800 bg-slate-900/60 p-2">
+              <div className="mb-1 flex items-center justify-between gap-2">
+                <div className="text-xs font-semibold">Parts ({parts.length})</div>
+                <button type="button" onClick={addPart} className="rounded bg-emerald-500 px-2 py-1 text-xs font-semibold text-white hover:bg-emerald-400">
+                  + Add voxel
+                </button>
+              </div>
+              <p className="mb-1 text-[10px] text-slate-400">Add voxel stacks a new voxel on the selected one.</p>
+              {group.hint && <p className="mb-1 text-[10px] text-slate-400">{group.hint}</p>}
+              <div className="max-h-52 space-y-1 overflow-y-auto pr-1">
+                {parts.length === 0 && (
+                  <div className="rounded border border-dashed border-slate-700 p-2 text-center text-xs text-slate-400">
+                    No voxels. Use Add voxel.
+                  </div>
+                )}
+                {parts.map((part, index) => {
+                  const color = resolvePartColor(part, team, group);
+                  const detail = partDetail(part);
+                  return (
+                    <div
+                      key={index}
+                      className={`flex items-center gap-1 rounded border ${
+                        selected === index
+                          ? 'border-sky-400 bg-sky-500/15'
+                          : 'border-slate-800 bg-slate-950/40 hover:border-slate-600'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setSelected(index)}
+                        className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1 text-left"
+                      >
+                        <span
+                          className="h-4 w-4 shrink-0 rounded border border-white/20"
+                          style={{ backgroundColor: toHex(color) }}
+                        />
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate text-xs text-slate-100">{partLabel(part, index)}</span>
+                          {detail && <span className="block truncate text-[10px] text-slate-400">{detail}</span>}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => deletePartAt(index)}
+                        disabled={!group.canDelete(part)}
+                        title={group.canDelete(part) ? 'Delete voxel' : 'This part is required by the game'}
+                        className="px-2 py-1 text-xs text-slate-400 hover:text-red-400 disabled:cursor-not-allowed disabled:opacity-25"
+                      >
+                        ✕
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+
+            <section className="rounded-lg border border-slate-800 bg-slate-900/60 p-2">
+              {!selectedPart ? (
+                <div className="py-3 text-center text-xs text-slate-400">
+                  Select a voxel in the list or in the preview.
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="truncate text-xs font-semibold">{partLabel(selectedPart, selected ?? 0)}</div>
+                      <div className="text-[10px] text-slate-400">Voxel {String((selected ?? 0) + 1).padStart(2, '0')}</div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => { if (selected !== null) deletePartAt(selected); }}
+                      disabled={!group.canDelete(selectedPart)}
+                      title={group.canDelete(selectedPart) ? 'Delete selected voxel' : 'This part is required by the game'}
+                      className="rounded border border-red-500/40 bg-red-500/10 px-2 py-1 text-xs font-medium text-red-300 hover:bg-red-500/20 disabled:cursor-not-allowed disabled:opacity-30"
+                    >
+                      Delete
+                    </button>
+                  </div>
+
+                  <div className="rounded border border-slate-800 bg-slate-950/40 p-2">
+                    <div className="mb-1 flex items-center justify-between">
+                      <span className="text-[10px] uppercase tracking-wide text-slate-400">Move voxel</span>
+                      <span className="text-[10px] text-slate-500">Step {snapStep} m</span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-1">
+                      {([
+                        ['X −', 0, -1, 'Move on X minus'],
+                        ['X +', 0, 1, 'Move on X plus'],
+                        ['Y −', 1, -1, 'Move down'],
+                        ['Y +', 1, 1, 'Move up'],
+                        ['Z −', 2, -1, 'Move on Z minus'],
+                        ['Z +', 2, 1, 'Move on Z plus'],
+                      ] as const).map(([label, axis, direction, title]) => (
+                        <button
+                          key={label}
+                          type="button"
+                          title={title}
+                          onClick={() => nudgeSelected(axis, direction * snapStep)}
+                          className="rounded border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-100 hover:border-sky-400 hover:bg-slate-700"
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                    <p className="mt-1 text-[10px] text-slate-500">Drag a voxel in the view to snap it to nearby faces. Hold Shift to move it up or down.</p>
+                  </div>
+
+                  <VectorRow
+                    label="Size (m)"
+                    values={sizeValues}
+                    step={0.05}
+                    min={0.01}
+                    onChange={(axis, value) => editSelected(part => {
+                      const size = Array.isArray(part.size) ? [...part.size] : [0.4, 0.4, 0.4];
+                      size[axis] = value;
+                      return setField(part, 'size', size);
+                    })}
+                  />
+
+                  {group.extras === 'structure' && (
+                    <div className="grid grid-cols-2 gap-2 rounded border border-slate-800 bg-slate-950/40 p-2">
+                      <label className="block">
+                        <span className="mb-0.5 block text-[10px] uppercase tracking-wide text-slate-400">Role</span>
+                        <select
+                          value={selectedPart.role === 'gun' ? 'gun' : 'base'}
+                          onChange={event => editSelected(part => setField(part, 'role', event.target.value))}
+                          className={inputCls}
+                        >
+                          <option value="base">Base (team paint)</option>
+                          <option value="gun">Gun (dark metal)</option>
+                        </select>
+                      </label>
+                      <label className="flex items-end gap-2 pb-1 text-xs text-slate-200">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(selectedPart.pivot)}
+                          onChange={event => editSelected(part => setField(part, 'pivot', event.target.checked ? true : undefined))}
+                          className="h-4 w-4 accent-sky-500"
+                        />
+                        Turns with aim
+                      </label>
+                    </div>
+                  )}
+
+                  {group.extras === 'gunMaterial' && (
+                    <label className="block">
+                      <span className="mb-0.5 block text-[10px] uppercase tracking-wide text-slate-400">Material</span>
+                      <select
+                        value={typeof selectedPart.mat === 'string' ? selectedPart.mat : 'gunMetal'}
+                        onChange={event => editSelected(part => setField(part, 'mat', event.target.value))}
+                        className={inputCls}
+                      >
+                        {(Object.keys(GUN_MATERIALS) as GunMaterialKey[]).map(key => (
+                          <option key={key} value={key}>{key} ({toHex(GUN_MATERIALS[key].color)})</option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+
+                  {group.extras === 'workshop' && (
+                    <label className="block">
+                      <span className="mb-0.5 block text-[10px] uppercase tracking-wide text-slate-400">Colour slot</span>
+                      <select
+                        value={typeof selectedPart.color === 'string' ? selectedPart.color : 'team'}
+                        onChange={event => editSelected(part => setField(part, 'color', event.target.value))}
+                        className={inputCls}
+                      >
+                        {(Object.keys(WORKSHOP_COLORS.blue) as (keyof WorkshopColors)[]).map(key => (
+                          <option key={key} value={key}>{key}</option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+
+                  <VectorRow
+                    label="Position (m)"
+                    values={atValues}
+                    step={0.05}
+                    onChange={(axis, value) => editSelected(part => {
+                      const at = Array.isArray(part.at) ? [...part.at] : [0, 0, 0];
+                      at[axis] = value;
+                      return setField(part, 'at', at);
+                    })}
+                  />
+                  <VectorRow
+                    label="Rotation (degrees)"
+                    values={rotValues}
+                    step={5}
+                    onChange={(axis, value) => editSelected(part => {
+                      const degrees = Array.isArray(part.rot)
+                        ? part.rot.map((item: number) => (Number(item) || 0) * 180 / Math.PI)
+                        : [0, 0, 0];
+                      degrees[axis] = value;
+                      if (degrees.every((item: number) => Math.abs(item) < 0.001)) {
+                        return setField(part, 'rot', undefined);
+                      }
+                      const radians = degrees.map((item: number) => Math.round(item * Math.PI / 180 * 10000) / 10000);
+                      return setField(part, 'rot', radians);
+                    })}
+                  />
+
+                  <div className="rounded border border-slate-800 bg-slate-950/40 p-2">
+                    <div className="mb-1 flex items-center justify-between gap-2">
+                      <span className="text-[10px] uppercase tracking-wide text-slate-400">Color wheel</span>
+                      {typeof selectedPart.tint === 'number' && (
+                        <button
+                          type="button"
+                          onClick={() => editSelected(part => setField(part, 'tint', undefined))}
+                          className="text-[10px] text-sky-300 hover:text-sky-200"
+                        >
+                          Use default color
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="color"
+                        aria-label="Part color wheel"
+                        value={toHex(resolvePartColor(selectedPart, team, group))}
+                        onChange={event => editSelected(part => setField(part, 'tint', fromHex(event.target.value)))}
+                        className="h-10 w-14 cursor-pointer rounded border border-slate-600 bg-transparent p-0.5"
+                      />
+                      <div className="min-w-0 text-xs">
+                        <div className="font-mono text-slate-100">{toHex(resolvePartColor(selectedPart, team, group))}</div>
+                        <div className="text-[10px] text-slate-400">
+                          {typeof selectedPart.tint === 'number'
+                            ? 'Custom color'
+                            : `Default: ${toHex(group.colorOf(selectedPart, team))}`}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="mt-2 text-[10px] uppercase tracking-wide text-slate-500">Palette</div>
+                    <div className="mt-1 flex flex-wrap gap-1">
+                      {palette.map(color => (
+                        <button
+                          key={color}
+                          type="button"
+                          title={toHex(color)}
+                          onClick={() => editSelected(part => setField(part, 'tint', color))}
+                          className="h-4 w-4 rounded border border-white/20 hover:scale-110"
+                          style={{ backgroundColor: toHex(color) }}
+                        />
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </section>
+          </aside>
+        </main>
+
+        <footer className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+          <span>{status} Saved edits: {savedCount}</span>
+          <button type="button" onClick={resetAll} className="text-red-300 underline-offset-2 hover:underline">
+            Reset all edits
+          </button>
+        </footer>
+      </div>
+    </div>
+  );
+}

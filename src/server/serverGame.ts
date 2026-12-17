@@ -5,6 +5,7 @@ import { ServerWorld } from './serverWorld';
 import { ServerBot, BotContext, BotTargetInfo, BotGunContext, BotGunSeat } from './serverBot';
 import { createLogger } from './logger';
 import { footstepProfile } from '../shared/footsteps';
+import { SQUAD_BUILD_SHARE_RADIUS } from '../shared/botBrain';
 const log = createLogger('game');
 /** Host-facing record: who joined from where, round changes, admin actions.
  *  Kept under its own scope so a host can grep `[audit]` in the log file. */
@@ -313,6 +314,8 @@ export function botCountFromEnv(env: NodeJS.ProcessEnv = process.env): number {
 
 export class ServerGame {
   private players: Map<string, ServerPlayer> = new Map();
+  /** Scratch list for jeepClear; vehicleClear consumes it synchronously. */
+  private clearancePlayers: ServerPlayer[] = [];
   private world: ServerWorld;
   private connections: Map<string, WebSocket | GameConnection> = new Map();
   private scores = { red: 0, blue: 0 };
@@ -1651,8 +1654,8 @@ export class ServerGame {
    *  throw that clears their own cover, and a frag spent only when it goes. */
   private maybeBotThrowGrenade(bot: ServerBot, ctx: BotContext): void {
     if (this.roundPhase !== 'live' || this.grenades.length >= MAX_LIVE_GRENADES) return;
-    if (this.jeepOf(bot.id) || this.gunnerEmplacement(bot.id)) return;
     if (!botMayThrowGrenade(bot, true)) return;
+    if (this.jeepOf(bot.id) || this.gunnerEmplacement(bot.id)) return;
     for (const aim of this.findBotGrenadeAims(bot, ctx)) {
       if (!this.throwBotGrenade(bot, aim)) continue;
       bot.grenades -= 1;
@@ -1664,16 +1667,41 @@ export class ServerGame {
   /** Enemy bodies a bot can lob at, nearest first: inside the throw band and
    *  either behind cover or part of a cluster. Mirrors Dev Mode's aim picker. */
   private findBotGrenadeAims(bot: ServerBot, ctx: BotContext): Position[] {
-    const candidates = ctx.targets.filter((cand) =>
-      cand.id !== bot.id && !cand.emplacement && !cand.isDead && cand.team !== bot.team,
-    );
+    const targets = ctx.targets;
     const hand = { x: bot.position.x, y: bot.position.y + 1.5, z: bot.position.z };
     const landed = (x: number, z: number) => this.world.getGroundHeight(x, z) + 0.35;
     const aims: Array<{ aim: Position; distance: number }> = [];
-    for (const candidate of candidates) {
-      const flat = Math.hypot(candidate.position.x - bot.position.x, candidate.position.z - bot.position.z);
+    const bx = bot.position.x, bz = bot.position.z;
+    const team = bot.team;
+    const min2 = GRENADE_BOT_MIN_RANGE * GRENADE_BOT_MIN_RANGE;
+    const max2 = GRENADE_BOT_MAX_RANGE * GRENADE_BOT_MAX_RANGE;
+    const cluster2 = GRENADE_BOT_CLUSTER_RADIUS * GRENADE_BOT_CLUSTER_RADIUS;
+    for (const candidate of targets) {
+      if (candidate.id === bot.id || candidate.emplacement || candidate.isDead || candidate.team === team) continue;
+      const dx = candidate.position.x - bx, dz = candidate.position.z - bz;
+      const d2 = dx * dx + dz * dz;
+      if (d2 > max2 * (1 + 1e-12) + 1e-9) continue;
+      if (d2 < min2 * (1 - 1e-12) - 1e-9) continue;
+      const flat = Math.hypot(dx, dz);
       if (flat < GRENADE_BOT_MIN_RANGE || flat > GRENADE_BOT_MAX_RANGE) continue;
-      const chest = { x: candidate.position.x, y: candidate.position.y + 1.1, z: candidate.position.z };
+      const cx = candidate.position.x, cz = candidate.position.z;
+      const chest = { x: cx, y: candidate.position.y + 1.1, z: cz };
+      const behindCover = !this.hasLineOfSight(hand, chest);
+      if (!behindCover) {
+        // A target in the open only earns a frag when it stands in a cluster:
+        // at least one other candidate within the cluster radius.
+        let cluster = 0;
+        for (const other of targets) {
+          if (other.id === bot.id || other.emplacement || other.isDead || other.team === team) continue;
+          const ox = other.position.x - cx, oz = other.position.z - cz;
+          if (ox * ox + oz * oz <= cluster2 * (1 + 1e-12) + 1e-9 &&
+            Math.hypot(ox, oz) <= GRENADE_BOT_CLUSTER_RADIUS) {
+            cluster++;
+            if (cluster >= 2) break;
+          }
+        }
+        if (cluster < 2) continue;
+      }
       const velocity = candidate.velocity ?? { x: 0, y: 0, z: 0 };
       const aimPoint = leadPoint(
         chest,
@@ -1683,16 +1711,13 @@ export class ServerGame {
         GRENADE_GRAVITY,
         landed,
       );
-      const behindCover = !this.hasLineOfSight(hand, chest);
-      const cluster = candidates.filter((other) => Math.hypot(
-        other.position.x - candidate.position.x,
-        other.position.z - candidate.position.z,
-      ) <= GRENADE_BOT_CLUSTER_RADIUS).length;
-      if (!behindCover && cluster < 2) continue;
       aims.push({ aim: aimPoint, distance: flat });
     }
     aims.sort((a, b) => a.distance - b.distance);
-    return aims.slice(0, BOT_GRENADE_AIM_CANDIDATES).map((entry) => entry.aim);
+    const limit = Math.min(aims.length, BOT_GRENADE_AIM_CANDIDATES);
+    const result: Position[] = [];
+    for (let i = 0; i < limit; i++) result.push(aims[i].aim);
+    return result;
   }
 
   /** Solve and trace one bot frag; false when the arc cannot clear its cover. */
@@ -1926,10 +1951,13 @@ export class ServerGame {
     if (prepared) return vehicleClear(this.world, position, yaw, spec, prepared);
     // Both seats sit inside the footprint, so both bodies must be ignored or
     // the jeep collides with its own passengers and refuses to move.
-    const ignored = new Set<string>(ignorePlayerIds);
-    if (ignorePlayerId) ignored.add(ignorePlayerId);
-    const players = [...this.players.values()]
-      .filter((p) => !ignored.has(p.id) && this.isRosterBody(p.id, p));
+    const players = this.clearancePlayers;
+    players.length = 0;
+    for (const p of this.players.values()) {
+      if (p.id === ignorePlayerId || !this.isRosterBody(p.id, p)) continue;
+      if (ignorePlayerIds.length > 0 && ignorePlayerIds.includes(p.id)) continue;
+      players.push(p);
+    }
     return vehicleClear(this.world, position, yaw, spec, {
       vehicles: this.jeeps.values(),
       structures: this.emplacements.values(),
@@ -2784,8 +2812,19 @@ export class ServerGame {
         history = [];
         this.positionHistory.set(id, history);
       }
-      history.push({ t: now, x: player.position.x, y: player.position.y, z: player.position.z });
+      // An expired sample is moved to the tail and overwritten with the new
+      // one: the ring stays sorted and a steady tick allocates nothing.
+      let sample = history.length > 2 && history[0].t < cutoff ? history.shift()! : null;
       while (history.length > 2 && history[0].t < cutoff) history.shift();
+      if (sample) {
+        sample.t = now;
+        sample.x = player.position.x;
+        sample.y = player.position.y;
+        sample.z = player.position.z;
+      } else {
+        sample = { t: now, x: player.position.x, y: player.position.y, z: player.position.z };
+      }
+      history.push(sample);
     }
   }
 
@@ -2924,6 +2963,13 @@ export class ServerGame {
     // from a defend post, and a team with two assault engineers went whole
     // matches without a forward emplacement (measured: bimodal, 0 or 6+ builds
     // in five minutes).
+    // Three bots to a squad: the first of each trio leads, the other two
+    // follow and help with its builds.
+    const squadSlot = teamBots.length;
+    const squadId = Math.floor(squadSlot / 3);
+    const squadLeaderId = squadSlot % 3 === 0
+      ? null
+      : (teamBots[squadId * 3]?.id ?? null);
     const bot = new ServerBot(
       botId, spawnPos, team, name,
       engineerCount < 2,
@@ -2933,6 +2979,8 @@ export class ServerGame {
       // before it moves out. The second keeps the forward/defend job, so every
       // team has both a garrison and a wave.
       engineerCount === 0,
+      squadId,
+      squadLeaderId,
     );
     this.players.set(botId, bot);
     this.inventories.set(botId, 0);
@@ -3093,6 +3141,10 @@ export class ServerGame {
     const targets: BotTargetInfo[] = [];
     for (const [id, p] of this.players) {
       if (!this.isRosterBody(id, p)) continue;
+      const bot = p instanceof ServerBot ? p : null;
+      // Every target carries the same keys in the same order: perception reads
+      // them for every bot every tick, and one hidden class keeps those reads
+      // monomorphic.
       targets.push({
         id,
         position: { ...p.position },
@@ -3101,6 +3153,9 @@ export class ServerGame {
         carryingFlag: p.carryingFlag,
         // A shell gunner leads a running body by its own speed.
         velocity: { ...p.velocity },
+        emplacement: undefined,
+        squadId: bot ? bot.squadId : undefined,
+        squadLeaderId: bot ? bot.squadLeaderId : undefined,
       });
     }
     // Emplacements are valid targets and obstacles for bots; a manned nest in
@@ -3114,19 +3169,44 @@ export class ServerGame {
         team: e.team,
         isDead: false,
         carryingFlag: false,
+        velocity: undefined,
         emplacement: {
           id: e.id,
           kind: e.kind,
           manned: e.gunnerId !== null,
         },
+        squadId: undefined,
+        squadLeaderId: undefined,
       });
     }
     const ctx: BotContext = {
       world: this.world,
       serverTime: this.world.serverTime,
       targets,
+      teamStock: (bot) => this.workshopStock[bot.team],
       friendlyDroppedFlagPos: null, // filled per-bot below via closure default
       enemyFlagDropPos: null, // filled per-bot in updateBots
+      squadAssist: (leader, cells, center, t) => {
+        if (cells.length < 4) return null;
+        const withinShare = (p: { position: { x: number; z: number } }, at: { x: number; z: number }) =>
+          Math.hypot(p.position.x - at.x, p.position.z - at.z) <= SQUAD_BUILD_SHARE_RADIUS;
+        if (!withinShare(leader, center)) return null;
+        const helper = [...this.players.values()].find((p): p is ServerBot =>
+          p instanceof ServerBot && p !== leader && p.team === leader.team
+          && p.squadId === leader.squadId && p.squadLeaderId === leader.id
+          && p.canAssistSquadBuild()
+          && withinShare(p, center) && withinShare(p, leader.position));
+        if (!helper) return null;
+        // Split on a column boundary so a helper never gets the top of a
+        // column without its base.
+        let split = Math.floor(cells.length / 2);
+        while (split < cells.length - 1
+          && cells[split].x === cells[split - 1].x && cells[split].z === cells[split - 1].z) split++;
+        if (split <= 0 || split >= cells.length) return null;
+        const share = cells.slice(split);
+        helper.assistSquadBuild(share, { x: share[0].x, z: share[0].z }, t);
+        return cells.slice(0, split);
+      },
       availableEmplacements: (bot) => this.botEmplacementOptions(bot.team),
       wantedEmplacements: (bot) => this.botEmplacementOptions(bot.team, true),
       emplacementSlotFree: (bot, kind) => this.botEmplacementSlotFree(bot.team, kind),
@@ -3834,16 +3914,24 @@ export class ServerGame {
     // vehicle spec, a Set and a filtered player list on every step. Build the
     // bodies once; neither the world nor the passengers move inside this plan.
     const spec = vehicleSpec(jeep.kind);
-    const ignored = new Set<string>();
-    if (jeep.driverId) ignored.add(jeep.driverId);
-    if (jeep.passengerId) ignored.add(jeep.passengerId);
+    const ignoreDriver = jeep.driverId;
+    const ignorePassenger = jeep.passengerId;
+    const jx = jeep.position.x, jz = jeep.position.z;
+    // A plan moves at most 40 steps x 0.05 s x max(|speed|, 12 m/s) = 2x that
+    // speed. Bodies farther than that plus both reaches cannot meet any arc.
+    const keepRadius = 2 * Math.max(Math.abs(jeep.speed), 12) + Math.hypot(spec.halfLength, spec.halfWidth) + 12;
     const bodies: ClearanceBodies = {
-      vehicles: [...this.jeeps.values()],
-      structures: [...this.emplacements.values()],
-      players: [...this.players.values()].filter((p) => !ignored.has(p.id) && this.isRosterBody(p.id, p)),
+      vehicles: [...this.jeeps.values()].filter((v) =>
+        v.id === jeep.id || (Math.abs(v.position.x - jx) <= keepRadius && Math.abs(v.position.z - jz) <= keepRadius)),
+      structures: [...this.emplacements.values()].filter((e) =>
+        Math.abs(e.position.x - jx) <= keepRadius && Math.abs(e.position.z - jz) <= keepRadius),
+      players: [...this.players.values()].filter((p) =>
+        p.id !== ignoreDriver && p.id !== ignorePassenger && this.isRosterBody(p.id, p) &&
+        Math.abs(p.position.x - jx) <= keepRadius && Math.abs(p.position.z - jz) <= keepRadius),
       ignoreVehicleId: jeep.id,
       ignorePlayerId: null,
     };
+    const probe: Position = { x: 0, y: 0, z: 0 };
     for (const steering of [0, -0.5, 0.5, -1, 1]) {
       for (const throttle of [1, 0.45]) {
         let { x, y, z } = jeep.position;
@@ -3855,8 +3943,11 @@ export class ServerGame {
           yaw += steering * Math.min(Math.abs(speed) / 4, 1) * (speed < 0 ? -1 : 1) * 1.4 * 0.05;
           const nx = x - Math.sin(yaw) * speed * 0.05;
           const nz = z - Math.cos(yaw) * speed * 0.05;
-          const ground = this.jeepGround({ x: nx, y, z: nz }, yaw, spec);
-          if (ground === null || !this.jeepClear({ x: nx, y: ground, z: nz }, yaw, spec, jeep.id, undefined, [], bodies)) { blocked = true; break; }
+          probe.x = nx; probe.y = y; probe.z = nz;
+          const ground = this.jeepGround(probe, yaw, spec);
+          if (ground === null) { blocked = true; break; }
+          probe.y = ground;
+          if (!this.jeepClear(probe, yaw, spec, jeep.id, undefined, [], bodies)) { blocked = true; break; }
           travelled += Math.hypot(nx - x, nz - z);
           x = nx; y = ground; z = nz;
         }
@@ -4300,8 +4391,13 @@ export class ServerGame {
     const stock = this.workshopStock[bot.team];
     const carried = this.depositableBlocks.get(bot.id) ?? 0;
     const workshop = this.getWorkshops()[bot.team].position;
-    const enemies = ctx.targets.filter(target => !target.isDead && target.team !== bot.team);
-    const threat = enemies.some(enemy => Math.hypot(enemy.position.x - bot.position.x, enemy.position.z - bot.position.z) < 18);
+    let threat = false;
+    for (const enemy of ctx.targets) {
+      if (enemy.isDead || enemy.team === bot.team) continue;
+      const ex = enemy.position.x - bot.position.x;
+      const ez = enemy.position.z - bot.position.z;
+      if (ex * ex + ez * ez < 324 * (1 + 1e-12) && Math.hypot(ex, ez) < 18) { threat = true; break; }
+    }
     if (this.roundPhase !== 'live' || bot.carryingFlag || threat) {
       this.endBotLogisticsTask(bot);
       return false;
@@ -4327,10 +4423,11 @@ export class ServerGame {
     if (!task.target) {
       const bx = Math.round(bot.position.x), bz = Math.round(bot.position.z);
       let best: Position | null = null, bestDistance = Infinity;
+      const mineRadius2 = BOT_LOGISTICS_MINE_RADIUS * BOT_LOGISTICS_MINE_RADIUS;
       for (let dx = -BOT_LOGISTICS_MINE_RADIUS; dx <= BOT_LOGISTICS_MINE_RADIUS; dx++) {
         for (let dz = -BOT_LOGISTICS_MINE_RADIUS; dz <= BOT_LOGISTICS_MINE_RADIUS; dz++) {
           const x = bx + dx, z = bz + dz;
-          if (Math.hypot(dx, dz) > BOT_LOGISTICS_MINE_RADIUS || isWorkshopProtectedCell(x, z)) continue;
+          if (dx * dx + dz * dz > mineRadius2 || isWorkshopProtectedCell(x, z)) continue;
           // Never the column the miner stands on, and never one already skimmed:
           // one layer off the top of each column, so no shaft to fall into.
           if (dx === 0 && dz === 0) continue;
@@ -4434,18 +4531,21 @@ export class ServerGame {
         continue;
       }
       // A bot in a gun is run by the seat, not by the jeep/logistics tasks.
+      let inJeep = false;
       if (this.gunnerEmplacement(id)) {
         this.botJeepTasks.delete(id);
         this.botLogisticsTasks.delete(id);
         this.botTankTasks.delete(id);
         this.botTankGunners.delete(id);
+        inJeep = !!this.jeepOf(id);
       } else {
         if (this.updateBotTankGunner(player, ctx)) continue;
         if (this.updateBotTankTask(player, ctx)) continue;
         if (this.updateBotJeepTask(player, ctx)) continue;
         if (this.updateBotLogisticsTask(player, ctx)) continue;
         // A passenger's body belongs to the jeep: updateJeeps positions it.
-        if (this.jeepOf(player.id)) continue;
+        inJeep = !!this.jeepOf(player.id);
+        if (inJeep) continue;
         if (this.maybeBoardBotPassenger(player)) continue;
         const ride = this.botRideTasks.get(id);
         if (ride && this.jeeps.get(ride.jeepId)?.passengerId !== id) this.botRideTasks.delete(id);
@@ -4457,14 +4557,13 @@ export class ServerGame {
       const enemyTeam = player.team === 'blue' ? 'red' : 'blue';
       const enemyDrop = this.droppedFlags.find((f) => f.team === enemyTeam);
       ctx.enemyFlagDropPos = enemyDrop ? enemyDrop.position : null;
-      // Per-bot stock view: a base engineer checks whether the bench can pay
-      // for its next gun before it asks for a mining trip.
-      ctx.teamStock = () => this.workshopStock[player.team];
       player.botUpdate(this.tickDt, ctx);
       this.maybeBotThrowGrenade(player, ctx);
       // Direct movements (strafe, break-contact) bypass the probe list; keep a
-      // walking bot from ending a tick inside a vehicle's body.
-      if (!this.jeepOf(player.id)) this.pushBotOutOfVehicles(player);
+      // walking bot from ending a tick inside a vehicle's body. botUpdate and
+      // the grenade throw cannot board or leave a jeep, so the earlier answer
+      // still holds.
+      if (!inJeep) this.pushBotOutOfVehicles(player);
       ctx.friendlyDroppedFlagPos = null;
       ctx.enemyFlagDropPos = null;
     }

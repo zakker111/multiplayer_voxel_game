@@ -1,4 +1,5 @@
-import type { GeometrySpec, Placement } from './kit';
+import type { GeometrySpec, Placement, Vec3 } from './kit';
+import { voxelizePart } from './voxel';
 
 /**
  * BODY MODELS
@@ -26,8 +27,11 @@ import type { GeometrySpec, Placement } from './kit';
  * shape and colour, so give each new shape or colour its own kind. Use
  * `${team}` in a kind to keep blue and red in separate batches.
  *
- * The body has 10 parts by default. `tests/botParts.test.mjs` counts the body
- * parts, so update PARTS_PER_BODY there if you add or remove parts on purpose.
+ * The body is built from box voxels (0.25 m grid). Voxels of one animated part
+ * share `group` and `pivot`; the rig groups them so the head, helmet, arms and
+ * legs still turn around the same joint. The body has 36 voxels by default.
+ * `tests/botParts.test.mjs` counts the body parts, so update PARTS_PER_BODY
+ * there if you add or remove parts on purpose.
  */
 
 /** The two sides a body can belong to ("red" | "blue" in shared/types). */
@@ -68,13 +72,21 @@ export type BodyPart = GeometrySpec & Placement & {
   color: BodyColorSlot;
   /** Name of the parent part this part moves with. Omit for the body root. */
   attach?: string;
+  /** Animated part group: all voxels of one named part share this group. */
+  group?: string;
+  /** Joint position of the group in body space. */
+  pivot?: Vec3;
+  /** Editor colour override in hex. Omit to use the colour slot. */
+  tint?: number;
 };
 
 /**
  * Shared body for blue and red players, bots, remote players and corpses.
  * Copy a line to add a part; delete a line to remove one.
  */
-export const BODY_MODEL: BodyPart[] = [
+const BODY_VOXEL_SIZE = 0.25;
+
+const BODY_DESIGN: BodyPart[] = [
   // Torso
   { name: 'body', kind: 'body-${team}', shape: 'box', size: [0.6, 0.8, 0.4], at: [0, 1.1, 0], color: 'body' },
 
@@ -95,3 +107,47 @@ export const BODY_MODEL: BodyPart[] = [
   { name: 'leftLeg', kind: 'leg-${team}', shape: 'box', size: [0.2, 0.6, 0.25], at: [-0.15, 0.3, 0], color: 'legs' },
   { name: 'rightLeg', kind: 'leg-${team}', shape: 'box', size: [0.2, 0.6, 0.25], at: [0.15, 0.3, 0], color: 'legs' },
 ];
+
+function round6(value: number): number {
+  return Math.round(value * 1000000) / 1000000;
+}
+
+/**
+ * Convert the body design into box voxels. Root voxels stay in body space.
+ * Attached parts (eyes, brim) are flattened to body space so the editor and
+ * preview draw every voxel directly; the rig groups them by `group` and moves
+ * them with the joint at `pivot`.
+ */
+function voxelizeBody(design: BodyPart[]): BodyPart[] {
+  const pivots = new Map<string, Vec3>();
+  for (const part of design) {
+    if (part.name) pivots.set(part.name, part.at);
+  }
+  const out: BodyPart[] = [];
+  for (const part of design) {
+    const groupName = part.name ?? part.attach;
+    const pivot = groupName ? pivots.get(groupName) : undefined;
+    for (const voxel of voxelizePart(part, BODY_VOXEL_SIZE)) {
+      const next = { ...voxel } as BodyPart;
+      if (groupName && pivot) {
+        next.group = groupName;
+        next.pivot = pivot;
+      }
+      if (part.name) {
+        next.name = part.name;
+      } else if (pivot) {
+        next.at = [
+          round6(voxel.at[0] + pivot[0]),
+          round6(voxel.at[1] + pivot[1]),
+          round6(voxel.at[2] + pivot[2]),
+        ];
+        delete next.attach;
+      }
+      out.push(next);
+    }
+  }
+  return out;
+}
+
+/** Shared voxel body for blue and red players, bots, remote players and corpses. */
+export const BODY_MODEL: BodyPart[] = voxelizeBody(BODY_DESIGN);

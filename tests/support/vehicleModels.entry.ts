@@ -8,3 +8,9 @@ export {
   JEEP_WHEEL_RADIUS,
   createVehicleModel,
 } from '../../src/game/models/vehicles';
+export {
+  MAX_PROP_PART_INSTANCES,
+  createPartBatch,
+  bakePartSources,
+  collectPartEntries,
+} from '../../src/game/bodyParts';

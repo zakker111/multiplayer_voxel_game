@@ -11,16 +11,16 @@ import * as THREE from 'three';
  * the scene.
  */
 
-/** Slots for one part kind of the shared body batches. A body spends two
- *  instances on `arm-<team>` and two on `leg-<team>` (see botRig), so the old
- *  96 ran out at 40 living bodies plus the first corpses of a 20v20 server: the
- *  bake skipped the overflow and the last bodies lost limbs. 160 covers 46
- *  bodies plus 34 corpses. */
-export const MAX_BOT_PART_INSTANCES = 160;
+/** Slots for one part kind of the shared body batches. A voxel body spends 12
+ *  instances on `body-<team>`, 8 on `head` and 4 on `arm-<team>`/`leg-<team>`;
+ *  the voxel spade has five handle voxels per body. 768 covers 54 bodies (40
+ *  living plus the whole corpse pool) even when all are on one team. */
+export const MAX_BOT_PART_INSTANCES = 768;
 
 /** Props (jeeps, emplacements, zone markers) share the same batches but are
- *  spawned far more often per kind: seven jeeps put 28 wheels in one batch. */
-export const MAX_PROP_PART_INSTANCES = 256;
+ *  spawned far more often per kind: 30 jeeps (15 per team) put 28 hull voxels
+ *  each in one batch (840), plus wrecks. 2048 covers 73 jeeps. */
+export const MAX_PROP_PART_INSTANCES = 2048;
 
 /** A batch cannot skip one instance, so a hidden part is written with this
  *  zero-scale matrix instead. */
@@ -115,6 +115,18 @@ export function createPartBatch(
 }
 
 const COLOR_SCRATCH = new THREE.Color();
+const COLOR_CACHE = new Map<number, [number, number, number]>();
+
+/** Linear RGB for a hex tint, cached so the bake does not convert every frame. */
+function colorComponents(hex: number): [number, number, number] {
+  let cached = COLOR_CACHE.get(hex);
+  if (!cached) {
+    COLOR_SCRATCH.setHex(hex);
+    cached = [COLOR_SCRATCH.r, COLOR_SCRATCH.g, COLOR_SCRATCH.b];
+    if (COLOR_CACHE.size < 4096) COLOR_CACHE.set(hex, cached);
+  }
+  return cached;
+}
 
 /** Every part placeholder under `group`, in rig order. */
 export function collectPartEntries(group: THREE.Group): Array<{ object: THREE.Object3D; kind: string }> {
@@ -140,11 +152,10 @@ export function partVisible(object: THREE.Object3D): boolean {
 /**
  * Bake every body's parts into the shared instanced batches.
  *
- * Measured in game.ts at 30 bots (dev mode, 527 parts): this bake costs 0.755 ms
- * a frame, of which 0.675 ms is `updateMatrixWorld` — the same transform pass the
- * per-bot path runs inside the renderer — and 0.08 ms the instance writes.
- * Against it, instancing draws that scene in 99 calls / 3.28 ms instead of 323
- * calls / 7.17 ms, so the bake does not eat the gain.
+ * Measured in game.ts at 30 bots (dev mode, 1680 body/weapon parts plus props):
+ * the bake updates the same transforms the per-bot path runs inside the renderer
+ * and writes each part's instance matrix, tint and glow. The tint/glow cache
+ * keeps the per-frame colour conversion out of the hot loop.
  *
  * A body that is hidden (dead, before its corpse clone is built) contributes
  * nothing. A body that has left the scene loses its parent, which is checked
@@ -172,13 +183,21 @@ export function bakePartSources(sources: PartSource[], batches: Map<string, Part
       batch.mesh.setMatrixAt(batch.used, partVisible(object) ? object.matrixWorld : HIDDEN_INSTANCE_MATRIX);
       if (batch.colors) {
         const tint = object.userData[INSTANCE_COLOR_KEY];
-        COLOR_SCRATCH.setHex(typeof tint === 'number' ? tint : 0xffffff);
-        batch.colors.setXYZ(batch.used, COLOR_SCRATCH.r, COLOR_SCRATCH.g, COLOR_SCRATCH.b);
+        if (typeof tint === 'number') {
+          const c = colorComponents(tint);
+          batch.colors.setXYZ(batch.used, c[0], c[1], c[2]);
+        } else {
+          batch.colors.setXYZ(batch.used, 1, 1, 1);
+        }
       }
       if (batch.emissive) {
         const glow = object.userData[INSTANCE_EMISSIVE_KEY];
-        COLOR_SCRATCH.setHex(typeof glow === 'number' ? glow : 0x000000);
-        batch.emissive.setXYZ(batch.used, COLOR_SCRATCH.r, COLOR_SCRATCH.g, COLOR_SCRATCH.b);
+        if (typeof glow === 'number') {
+          const c = colorComponents(glow);
+          batch.emissive.setXYZ(batch.used, c[0], c[1], c[2]);
+        } else {
+          batch.emissive.setXYZ(batch.used, 0, 0, 0);
+        }
       }
       batch.used++;
     }

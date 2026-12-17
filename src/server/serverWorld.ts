@@ -43,6 +43,11 @@ export class ServerWorld {
    *  because these are the same objects `getVoxel` hands out, a caller holding
    *  a block still sees later chip damage on it. */
   private readonly voxelObjects = new Map<number, VoxelData>();
+  /** Highest solid y per map column, or below WORLD_MIN_Y when the column is
+   *  empty. Terrain is a filled column plus a few edits, so this answers the
+   *  ground and vehicle queries without a vertical scan. Kept current by
+   *  generateTerrain and setVoxel (the only writers of `types` that persist). */
+  private readonly columnTop = new Int16Array(WORLD_SIZE * WORLD_SIZE);
   private readonly modifiedVoxels = new Map<number, VoxelChange>();
   private isGeneratingTerrain: boolean = false;
   public serverTime: number = 0;
@@ -100,6 +105,7 @@ export class ServerWorld {
         const height = GROUND_LEVEL + Math.floor(Math.sin(x * 0.1) * Math.cos(z * 0.1) * 2);
         const base = this.indexOf(x, WORLD_FLOOR_Y, z);
         if (base < 0) continue;
+        this.columnTop[(z + half) * WORLD_SIZE + (x + half)] = height;
 
         for (let y = WORLD_FLOOR_Y; y <= height; y++) {
           const type = y === height ? VOXEL_GRASS : y >= height - 2 ? VOXEL_DIRT : VOXEL_STONE;
@@ -147,6 +153,16 @@ export class ServerWorld {
     if (index < 0) return;
 
     this.types[index] = type;
+    const col = (z + WORLD_HALF) * WORLD_SIZE + (x + WORLD_HALF);
+    if (type !== VOXEL_AIR) {
+      if (y > this.columnTop[col]) this.columnTop[col] = y;
+    } else if (y >= this.columnTop[col]) {
+      const stride = WORLD_SIZE * WORLD_SIZE;
+      const row = col;
+      let top = Math.min(y - 1, this.columnTop[col] - 1);
+      while (top >= WORLD_MIN_Y && this.types[(top - WORLD_MIN_Y) * stride + row] === VOXEL_AIR) top--;
+      this.columnTop[col] = top;
+    }
     // Terrain and workshop leveling run before anyone can hold a voxel handle,
     // so they only fill the type array; allocating a record per terrain cell
     // would put the 2.2M objects straight back.
@@ -173,27 +189,68 @@ export class ServerWorld {
   getGroundHeight(x: number, z: number): number {
     const ix = Math.round(x);
     const iz = Math.round(z);
-
-    // Search from high above down to find the topmost solid block
-    for (let y = GROUND_LEVEL + MAX_BUILD_UP + 10; y >= WORLD_FLOOR_Y; y--) {
-      if (this.isSolid(ix, y, iz)) {
-        return y + 1; // Return position ON TOP of the solid block
-      }
+    const cx = ix + WORLD_HALF, cz = iz + WORLD_HALF;
+    if (cx >= 0 && cx < WORLD_SIZE && cz >= 0 && cz < WORLD_SIZE) {
+      const top = this.columnTop[cz * WORLD_SIZE + cx];
+      if (top >= WORLD_FLOOR_Y) return top + 1; // position ON TOP of the solid block
     }
-
     // Fallback to base ground level if nothing found
     return GROUND_LEVEL;
+  }
+
+  /** Highest solid integer y in [minY, maxY] at (x, z), for the shared vehicle
+   *  probe. Matches scanning `isSolid` down from maxY without the vertical walk. */
+  solidTop(x: number, z: number, maxY: number, minY: number): number | null {
+    if ((x | 0) !== x || (z | 0) !== z) return null;
+    const cx = x + WORLD_HALF, cz = z + WORLD_HALF;
+    if (cx < 0 || cx >= WORLD_SIZE || cz < 0 || cz >= WORLD_SIZE) return null;
+    const top = this.columnTop[cz * WORLD_SIZE + cx];
+    const low = Math.max(minY, WORLD_FLOOR_Y);
+    let y = Math.min(top, maxY, WORLD_MAX_Y);
+    if (y < low) return null;
+    if (y === top) return top;
+    const stride = WORLD_SIZE * WORLD_SIZE;
+    const row = cz * WORLD_SIZE + cx;
+    while (y >= low) {
+      if (this.types[(y - WORLD_MIN_Y) * stride + row] !== VOXEL_AIR) return y;
+      y--;
+    }
+    return null;
+  }
+
+  /** True when any solid voxel sits at (x, z) in [minY, maxY]. */
+  solidInRange(x: number, z: number, minY: number, maxY: number): boolean {
+    if ((x | 0) !== x || (z | 0) !== z) return false;
+    const cx = x + WORLD_HALF, cz = z + WORLD_HALF;
+    if (cx < 0 || cx >= WORLD_SIZE || cz < 0 || cz >= WORLD_SIZE) return false;
+    const top = this.columnTop[cz * WORLD_SIZE + cx];
+    const low = Math.max(minY, WORLD_FLOOR_Y);
+    let y = Math.min(top, maxY, WORLD_MAX_Y);
+    if (y < low) return false;
+    if (y === top) return true;
+    const stride = WORLD_SIZE * WORLD_SIZE;
+    const row = cz * WORLD_SIZE + cx;
+    while (y >= low) {
+      if (this.types[(y - WORLD_MIN_Y) * stride + row] !== VOXEL_AIR) return true;
+      y--;
+    }
+    return false;
   }
 
   // Returns ground level at or directly beneath currentY, preventing entities from snapping to overhead structures
   getGroundHeightBelow(x: number, currentY: number, z: number): number {
     const ix = Math.round(x);
     const iz = Math.round(z);
+    const cx = ix + WORLD_HALF, cz = iz + WORLD_HALF;
+    if (cx < 0 || cx >= WORLD_SIZE || cz < 0 || cz >= WORLD_SIZE) return GROUND_LEVEL;
+    const top = this.columnTop[cz * WORLD_SIZE + cx];
+    if (top < WORLD_FLOOR_Y) return GROUND_LEVEL;
     const startY = Math.min(GROUND_LEVEL + MAX_BUILD_UP + 10, Math.max(WORLD_FLOOR_Y, Math.floor(currentY + 1.25)));
-    for (let y = startY; y >= WORLD_FLOOR_Y; y--) {
-      if (this.isSolid(ix, y, iz)) {
-        return y + 1;
-      }
+    if (top <= startY) return top + 1;
+    const stride = WORLD_SIZE * WORLD_SIZE;
+    const row = cz * WORLD_SIZE + cx;
+    for (let y = Math.min(startY, WORLD_MAX_Y); y >= WORLD_FLOOR_Y; y--) {
+      if (this.types[(y - WORLD_MIN_Y) * stride + row] !== VOXEL_AIR) return y + 1;
     }
     return GROUND_LEVEL;
   }
@@ -277,7 +334,14 @@ export class ServerWorld {
     let voxelY = Math.floor(sy);
     let voxelZ = Math.floor(sz);
 
-    if (this.isSolid(voxelX, voxelY, voxelZ)) {
+    const types = this.types;
+    const solidAt = (x: number, y: number, z: number): boolean => {
+      if (y < WORLD_MIN_Y || y > WORLD_MAX_Y) return false;
+      const ix = x + WORLD_HALF, iz = z + WORLD_HALF;
+      if (ix < 0 || ix >= WORLD_SIZE || iz < 0 || iz >= WORLD_SIZE) return false;
+      return types[((y - WORLD_MIN_Y) * WORLD_SIZE + iz) * WORLD_SIZE + ix] !== VOXEL_AIR;
+    };
+    if (solidAt(voxelX, voxelY, voxelZ)) {
       return {
         voxelPos: { x: voxelX, y: voxelY, z: voxelZ },
         distance: 0,
@@ -323,7 +387,7 @@ export class ServerWorld {
 
       if (distance > maxDist) break;
 
-      if (this.isSolid(voxelX, voxelY, voxelZ)) {
+      if (solidAt(voxelX, voxelY, voxelZ)) {
         return {
           voxelPos: { x: voxelX, y: voxelY, z: voxelZ },
           distance,

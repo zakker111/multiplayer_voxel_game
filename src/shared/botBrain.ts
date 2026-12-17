@@ -66,6 +66,22 @@ export const GUN_IDLE_SECONDS = 12;
 export const GUN_LEAVE_HP = 0.35;
 
 /**
+ * Seconds a bot takes to place one block. Both hosts pace construction by
+ * this beat, so a wall rises at a human speed instead of appearing in a
+ * couple of frames.
+ */
+export const BOT_BUILD_BLOCK_SECONDS = 0.55;
+
+/** Squadmates inside this radius share a build plan, one taking every other
+ *  cell so the position goes up from both ends at the same time. */
+export const SQUAD_BUILD_SHARE_RADIUS = 24;
+
+/** A squad follower closes back onto its leader when it falls this far behind
+ *  (and only while the leader is still within the same fight). */
+export const SQUAD_FOLLOW_GAP = 10;
+export const SQUAD_FOLLOW_RADIUS = 70;
+
+/**
  * A bot perceives a candidate only through a terrain ray from its eyes, with
  * the tolerance above. `raycast` returns the distance of the first voxel hit
  * (or null for a clear line), which is all either world needs to answer.

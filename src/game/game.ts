@@ -102,7 +102,8 @@ import {
 import { SHELL_STEP, stepOfflineShells } from './localShells';
 import { botGrenadeThrow, botMayThrowGrenade, grenadeThrowClears, stepOfflineGrenades, type OfflineGrenade } from './localGrenades';
 import {
-  BOT_BUILD_SIGHT_RANGE, BOT_DEFAULT_MAX_HP, BOT_EYE_HEIGHT, GUN_RECRUIT_RANGE,
+  BOT_BUILD_BLOCK_SECONDS, BOT_BUILD_SIGHT_RANGE, BOT_DEFAULT_MAX_HP, BOT_EYE_HEIGHT,
+  GUN_RECRUIT_RANGE, SQUAD_BUILD_SHARE_RADIUS, SQUAD_FOLLOW_GAP, SQUAD_FOLLOW_RADIUS,
   botCanSee, botShouldAbandonIdleGun, botShouldLeaveGun,
 } from '../shared/botBrain';
 import {
@@ -715,6 +716,11 @@ interface Bot {
   dodgeUntil: number;
   dodgeX: number;
   dodgeZ: number;
+  /** Local clock until which this body breaks away from incoming small-arms
+   *  fire, and the unit heading of that break. */
+  fleeUntil: number;
+  fleeX: number;
+  fleeZ: number;
   lastSeenEnemy: THREE.Vector3 | null;
   memoryPosition: THREE.Vector3 | null;
   memoryTimer: number;
@@ -3279,6 +3285,12 @@ export class Game {
     if (this.playerTeam !== team && !this.player.isDead && !this.isSpectating) {
       consider(this.player.position.x, this.player.position.y, this.player.position.z, this.player.velocity);
     }
+    // Counter-battery: an enemy gun or structure that the gun can see is a
+    // target too, not scenery behind the infantry.
+    for (const build of this.localEmplacements ?? []) {
+      if (build.wreck || build.team === team) continue;
+      consider(build.position.x, build.position.y, build.position.z, undefined);
+    }
     return candidates.length > 0
       ? candidates.reduce((nearest, candidate) => candidate.distance < nearest.distance ? candidate : nearest)
       : null;
@@ -3299,7 +3311,7 @@ export class Game {
       const flat = Math.hypot(x - origin.x, z - origin.z);
       return flat >= Math.max(1, spec.minRange) && flat <= spec.maxRange;
     };
-    const enemies: Array<{ x: number; z: number; vx: number; vz: number }> = [];
+    const enemies: Array<{ x: number; z: number; vx: number; vz: number; priority?: number }> = [];
     for (const other of this.bots) {
       if (other.isDead || other.team === team || !inBand(other.position.x, other.position.z)) continue;
       enemies.push({
@@ -3314,11 +3326,22 @@ export class Game {
         vx: this.player.velocity?.x ?? 0, vz: this.player.velocity?.z ?? 0,
       });
     }
+    // Counter-battery: enemy guns and structures are shell targets too. A
+    // manned gun outranks a standing structure, and a cluster of bodies still
+    // outranks either.
+    for (const build of this.localEmplacements ?? []) {
+      if (build.wreck || build.team === team || !inBand(build.position.x, build.position.z)) continue;
+      enemies.push({
+        x: build.position.x, z: build.position.z, vx: 0, vz: 0,
+        priority: build.gunnerId ? 600 : 300,
+      });
+    }
     // A blast is worth more than one body: the biggest knot first, then the
     // enemy flag stand, which is where the other team keeps walking.
     const scored = enemies.map((enemy) => ({
       enemy,
       score: enemies.filter((other) => Math.hypot(other.x - enemy.x, other.z - enemy.z) <= 6).length * 1000
+        + (enemy.priority ?? 0)
         - Math.hypot(enemy.x - origin.x, enemy.z - origin.z),
     }));
     const flag = team === 'blue' ? this.redFlag : this.blueFlag;
@@ -6129,6 +6152,7 @@ export class Game {
         lastDamageTime: 0, lastAttackerName: null, lastAttackedAt: 0,
         spawnProtectedUntil: Date.now() + SPAWN_PROTECTION_SECONDS * 1000,
         dodgeTimer: 1.5 + Math.random(), coverTimer: 0,
+        fleeUntil: 0, fleeX: 0, fleeZ: 0,
         weapon,
         weaponMesh: parts.weaponGroup,
         ammo: maxAmmo,
@@ -6279,7 +6303,7 @@ export class Game {
     parts: NonNullable<Bot['bodyParts']>;
   } {
     // The rig is shared with the instancing regression test (botRig.ts), which
-    // builds the real 17-part body headlessly and counts it in the batches.
+    // builds the real 56-part voxel body headlessly and counts it in the batches.
     const rig = createBotRig((kind, geometry, material) => this.botPart(kind, geometry, material), team, weaponType);
     this.registerBotPartSource(rig.group);
     return rig;
@@ -11364,6 +11388,115 @@ export class Game {
     }
   }
 
+  /** The squad leader of a follower, while that leader is still alive. */
+  private botSquadLeader(bot: Bot): Bot | null {
+    if (bot.isLeading) return null;
+    return this.bots.find((other) => !other.isDead && other.team === bot.team
+      && other.squadId === bot.squadId && other.isLeading) ?? null;
+  }
+
+  /**
+   * Squad co-building: when a bot queues a multi-block position, the nearest
+   * free squad mates take every other cell from the tail, so the wall goes up
+   * from both ends at the same time. The leader keeps at least the first cell.
+   */
+  private shareBotBuildPlan(leader: Bot, queued: Array<{ x: number; y: number; z: number }>): void {
+    if (queued.length < 2 || leader.carryingFlag || leader.tunnelRat) return;
+    for (const mate of this.bots) {
+      if (queued.length < 2) break;
+      if (mate.isDead || mate.name === leader.name || mate.squadId !== leader.squadId
+        || mate.team !== leader.team) continue;
+      if (mate.isBuilding || mate.isDigging || mate.nestId || mate.carryingFlag
+        || mate.inventoryBlocks <= 0 || mate.buildCooldown > 0) continue;
+      if (mate.tacticalState === 'capturing' || mate.tacticalState === 'flanking'
+        || mate.tacticalState === 'returning') continue;
+      if (Math.hypot(mate.position.x - leader.position.x, mate.position.z - leader.position.z)
+        > SQUAD_BUILD_SHARE_RADIUS) continue;
+      // Keep the leader's first cell; hand the mate alternating cells from the tail.
+      const share: Array<{ x: number; y: number; z: number }> = [];
+      for (let i = queued.length - 1; i > 0 && share.length < 3; i -= 2) {
+        share.push(queued.splice(i, 1)[0]);
+      }
+      if (share.length === 0) continue;
+      mate.isBuilding = true;
+      mate.isCrouching = false;
+      mate.tacticalState = 'building';
+      mate.tacticalStateTimer = 2.4;
+      mate.buildCooldown = 4 + Math.random() * 2;
+      mate.buildTimer = BOT_BUILD_BLOCK_SECONDS;
+      mate.tacticalBlocksQueued = share;
+      if (mate.bodyParts) {
+        mate.bodyParts.blockGroup.visible = true;
+        mate.bodyParts.weaponGroup.visible = false;
+        mate.bodyParts.spadeGroup.visible = false;
+      }
+      this.updateBotNameTag(mate, '🧱 BUILDING TOGETHER', '#00e676');
+    }
+  }
+
+  /**
+   * Small-arms fear response: a body that just took a hit, lost health, and
+   * has a shooter it can place breaks away from that shooter for a moment and
+   * drops into cover afterwards. Shells and frags still own the faster
+   * dodge path in updateBotIncoming; this fills the rifle-fire gap.
+   */
+  private updateBotUnderFire(bot: Bot, dt: number, enemyTarget: BotTarget | null): void {
+    bot.coverTimer = Math.max(0, bot.coverTimer - dt);
+    if (bot.nestId || bot.carryingFlag || bot.isBuilding || bot.isDigging) return;
+    if (Date.now() - bot.lastDamageTime > 500 || bot.coverTimer > 0) return;
+    let threatX: number | null = null;
+    let threatZ = 0;
+    if (bot.lastAttackerName && Date.now() - bot.lastAttackedAt < 1500) {
+      if (bot.lastAttackerName === 'you' && bot.team !== this.playerTeam && !this.player.isDead) {
+        threatX = this.player.position.x;
+        threatZ = this.player.position.z;
+      } else {
+        const attacker = this.bots.find((other) => other.name === bot.lastAttackerName
+          && !other.isDead && other.team !== bot.team);
+        if (attacker) {
+          threatX = attacker.position.x;
+          threatZ = attacker.position.z;
+        }
+      }
+    }
+    if (threatX === null && enemyTarget) {
+      threatX = enemyTarget.pos.x;
+      threatZ = enemyTarget.pos.z;
+    }
+    if (threatX === null) return;
+    const distance = Math.hypot(bot.position.x - threatX, bot.position.z - threatZ);
+    const hpFraction = bot.hp / bot.maxHp;
+    // A scratch at long range does not break a body; a real hit or a hurt
+    // body near the shooter does.
+    if (hpFraction > 0.6 && distance > 48) return;
+    let awayX = bot.position.x - threatX;
+    let awayZ = bot.position.z - threatZ;
+    const awayLen = Math.hypot(awayX, awayZ);
+    if (awayLen < 0.01) {
+      awayX = -Math.sin(bot.mesh.rotation.y);
+      awayZ = -Math.cos(bot.mesh.rotation.y);
+    } else {
+      awayX /= awayLen;
+      awayZ /= awayLen;
+    }
+    const options = [
+      { x: awayX, z: awayZ },
+      { x: -awayZ, z: awayX },
+      { x: awayZ, z: -awayX },
+    ];
+    const free = options.find((option) => !this.checkBotVoxelCollision(
+      bot.position.x + option.x * 1.5, bot.position.y, bot.position.z + option.z * 1.5, bot.name));
+    if (!free) return;
+    bot.fleeX = free.x;
+    bot.fleeZ = free.z;
+    bot.fleeUntil = this.localTime + (hpFraction < BOT_WOUNDED_HP_FRACTION ? 2.2 : 1.4);
+    bot.coverTimer = 3.2;
+    bot.isCrouching = true;
+    bot.crouchTimer = 1.2;
+    this.updateBotNameTag(bot, hpFraction < BOT_WOUNDED_HP_FRACTION
+      ? '🏃 TACTICAL RETREAT' : '💥 TAKING COVER', '#ff6b35');
+  }
+
   /** A body standing in a landing ring breaks sideways and loses its aim for a
    *  moment: a round it can see coming should not be a free hit on a bot that
    *  was only ever walking in a straight line. A gunner cannot leave the seat,
@@ -11522,6 +11655,10 @@ export class Game {
           bot.consecutiveShots = 0;
           bot.suppressionTimer = 0;
           bot.dodgeUntil = 0;
+          bot.fleeUntil = 0;
+          bot.fleeX = 0;
+          bot.fleeZ = 0;
+          bot.coverTimer = 0;
           bot.lastAttackerName = null;
           bot.lastAttackedAt = 0;
           bot.mesh.position.copy(bot.position);
@@ -11665,6 +11802,7 @@ export class Game {
       const enemyTarget = this.findNearestEnemy(bot);
       const distToEnemy = enemyTarget ? bot.position.distanceTo(enemyTarget.pos) : Infinity;
       const wasRecentlyHit = Date.now() - bot.lastDamageTime < 3200;
+      this.updateBotUnderFire(bot, dt, enemyTarget);
 
       // Dev Mode bots carry frags too. A lob is for a body that is behind cover
       // or packed with a squadmate: an exposed lone target is rifle work. The
@@ -11761,7 +11899,7 @@ export class Game {
           const backY = Math.floor(this.world.getGroundHeight(backX, backZ)) + 1;
           if (this.canPlaceBlock(backX, backY, backZ)) {
             bot.isBuilding = true;
-            bot.buildTimer = 0.25;
+            bot.buildTimer = BOT_BUILD_BLOCK_SECONDS;
             bot.tacticalBlocksQueued = [{ x: backX, y: backY, z: backZ }];
             bot.buildCooldown = 4.5;
             if (bot.bodyParts) {
@@ -11835,7 +11973,7 @@ export class Game {
           const isFlagPusher = !engagingGun
             && (bot.role === 'attacker' || bot.carryingFlag || bot.tacticalState === 'capturing');
           const needsCover = isFlagPusher
-            ? (bot.hp < bot.maxHp * BOT_WOUNDED_HP_FRACTION && wasRecentlyHit)
+            ? (bot.hp < bot.maxHp * BOT_COVER_HP_FRACTION && wasRecentlyHit)
             : (wasRecentlyHit || bot.isReloading || bot.hp < bot.maxHp * BOT_COVER_HP_FRACTION);
 
           if (needsCover && bot.inventoryBlocks > 0 && bot.buildCooldown <= 0 && !bot.isBuilding && !bot.isDigging && !bot.carryingFlag) {
@@ -11859,12 +11997,13 @@ export class Game {
               ? parapetCells(bot.position, toEnemy, (x, z) => this.world.getGroundHeightBelow(x, bot.position.y, z))
               : [{ x: frontX, y: frontY, z: frontZ }, { x: wingX, y: wingY, z: wingZ }];
             const queued = this.queueBotBuildPlan(bot, plan);
+            this.shareBotBuildPlan(bot, queued);
 
             if (queued.length > 0) {
               bot.tacticalState = 'building';
               bot.buildCooldown = 4.5 + Math.random() * 2.5;
               bot.isBuilding = true;
-              bot.buildTimer = 0.22;
+              bot.buildTimer = BOT_BUILD_BLOCK_SECONDS;
               bot.tacticalBlocksQueued = queued;
               if (bot.bodyParts) {
                 bot.bodyParts.blockGroup.visible = true;
@@ -11935,13 +12074,14 @@ export class Game {
                 const plan = parapetCells(bot.position, towardFlag,
                   (x, z) => this.world.getGroundHeight(x, z), 3, 2.4);
                 const queued = this.queueBotBuildPlan(bot, plan);
+                this.shareBotBuildPlan(bot, queued);
 
                 if (queued.length > 0) {
                   bot.tacticalState = 'building';
                   bot.tacticalStateTimer = 2.2;
                   bot.buildCooldown = 5.0;
                   bot.isBuilding = true;
-                  bot.buildTimer = 0.25;
+                  bot.buildTimer = BOT_BUILD_BLOCK_SECONDS;
                   bot.tacticalBlocksQueued = queued;
                   if (bot.bodyParts) {
                     bot.bodyParts.blockGroup.visible = true;
@@ -11997,7 +12137,7 @@ export class Game {
                   bot.tacticalStateTimer = 2.0;
                   bot.buildCooldown = 5.0;
                   bot.isBuilding = true;
-                  bot.buildTimer = 0.25;
+                  bot.buildTimer = BOT_BUILD_BLOCK_SECONDS;
                   bot.tacticalBlocksQueued = [{ x: bx, y: by, z: bz }];
                   if (bot.bodyParts) {
                     bot.bodyParts.blockGroup.visible = true;
@@ -12017,6 +12157,27 @@ export class Game {
                 this.updateBotNameTag(bot, '🎯 PATROLLING', '#ff6d00');
               }
             }
+          }
+        }
+      }
+
+      // Squad cohesion: a follower that has dropped behind its leader closes
+      // back onto the leader's flank, so a squad advances as a group instead
+      // of stringing out along the lane. Flag runs and urgent intercepts keep
+      // their own target.
+      if (bot.tacticalState === 'capturing' && !bot.carryingFlag && !bot.isBuilding && !bot.isDigging
+        && !enemyFlagWithinReach && !(fFlag && (fFlag.carrier || fFlag.isDropped))) {
+        const leader = this.botSquadLeader(bot);
+        if (leader) {
+          const dx = leader.position.x - bot.position.x;
+          const dz = leader.position.z - bot.position.z;
+          const gap = Math.hypot(dx, dz);
+          if (gap > SQUAD_FOLLOW_GAP && gap < SQUAD_FOLLOW_RADIUS) {
+            const side = (bot.squadId % 2 === 0 ? 1 : -1) * 3.5;
+            bot.targetPos.set(
+              leader.position.x - (dz / gap) * side, 0,
+              leader.position.z + (dx / gap) * side,
+            );
           }
         }
       }
@@ -12055,7 +12216,7 @@ export class Game {
                 this.networkClient.sendBuild({ x: blk.x, y: blk.y, z: blk.z });
               }
             }
-            bot.buildTimer = 0.28; // Next block in queue
+            bot.buildTimer = BOT_BUILD_BLOCK_SECONDS; // Next block in queue
           } else {
             // Finished building!
             bot.isBuilding = false;
@@ -12115,7 +12276,7 @@ export class Game {
           if (enemyTarget && distToEnemy < 45 && bot.inventoryBlocks > 0) {
             bot.tacticalState = 'building';
             bot.isBuilding = true;
-            bot.buildTimer = 0.22;
+            bot.buildTimer = BOT_BUILD_BLOCK_SECONDS;
             const toEnemy = enemyTarget.pos.clone().sub(bot.position).normalize();
             const bx = Math.floor(bot.position.x + toEnemy.x * 1.4);
             const bz = Math.floor(bot.position.z + toEnemy.z * 1.4);
@@ -12202,10 +12363,20 @@ export class Game {
       if (this.localTime < bot.dodgeUntil) {
         moveDir.set(bot.dodgeX, 0, bot.dodgeZ);
         speed = Math.max(speed, 4.6);
+      } else if (this.localTime < bot.fleeUntil) {
+        // Small-arms break: run away from the shooter before settling into
+        // cover, faster than the ordinary walk.
+        const flee = new THREE.Vector3(bot.fleeX, 0, bot.fleeZ);
+        if (flee.lengthSq() > 0.001) {
+          moveDir.copy(flee.normalize());
+          speed = Math.max(speed, 6.2);
+          facingDir.copy(moveDir);
+        }
       }
 
       // Move bot forward in moveDir
-      if (targetDist > 0.3 || (enemyTarget && distToEnemy < 50) || this.localTime < bot.dodgeUntil) {
+      if (targetDist > 0.3 || (enemyTarget && distToEnemy < 50) || this.localTime < bot.dodgeUntil
+        || this.localTime < bot.fleeUntil) {
         // Multi-directional obstacle avoidance probe
         const probeX = bot.position.x + moveDir.x * 0.85;
         const probeZ = bot.position.z + moveDir.z * 0.85;

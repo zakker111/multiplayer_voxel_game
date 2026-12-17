@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import type { EquipmentId, WeaponId } from '../../shared/types';
 import { geometryOf, place, type GeometrySpec, type Placement, type Vec3 } from './kit';
+import { getModelParts } from '../modelOverrides';
+import { voxelizeParts } from './voxel';
 
 /**
  * GUN MODELS
@@ -82,6 +84,8 @@ export type GunPart = GeometrySpec & Placement & {
   mat: GunMaterialKey;
   /** Name needed by gameplay or tests (sight parts, sockets). */
   name?: string;
+  /** Editor colour override in hex. Omit to use the material colour. */
+  tint?: number;
 };
 
 export interface GunModel {
@@ -96,7 +100,7 @@ export interface GunModel {
  * First-person gun models. Change a part's `size`, `at`, `mat` or `rot`, add a
  * new part to `parts`, or add a socket marker to `sockets`.
  */
-export const FIRST_PERSON_MODELS: Record<EquipmentId, GunModel> = {
+const FIRST_PERSON_DESIGN: Record<EquipmentId, GunModel> = {
   // Rifle (M1 Garand style): the stock drops away below the sight line, the
   // receiver carries a tall rear notch leaf, and the hooded front post tip
   // (with a brass bead) marks the point of aim.
@@ -152,16 +156,26 @@ export const FIRST_PERSON_MODELS: Record<EquipmentId, GunModel> = {
   },
 };
 
-const firstPersonMaterials = new Map<GunMaterialKey, THREE.Material>();
+/** Voxel build of the first-person guns and tools: 0.05 m blocks, same size. */
+export const FIRST_PERSON_MODELS: Record<EquipmentId, GunModel> = Object.fromEntries(
+  (Object.keys(FIRST_PERSON_DESIGN) as EquipmentId[]).map(type => [
+    type,
+    { ...FIRST_PERSON_DESIGN[type], parts: voxelizeParts(FIRST_PERSON_DESIGN[type].parts, 0.05) },
+  ]),
+) as Record<EquipmentId, GunModel>;
 
-function firstPersonMaterial(key: GunMaterialKey): THREE.Material {
-  let material = firstPersonMaterials.get(key);
+const firstPersonMaterials = new Map<string, THREE.Material>();
+
+function firstPersonMaterial(key: GunMaterialKey, tint?: number): THREE.Material {
+  const cacheKey = tint === undefined ? key : `${key}:${tint}`;
+  let material = firstPersonMaterials.get(cacheKey);
   if (!material) {
     const def = GUN_MATERIALS[key];
+    const color = tint ?? def.color;
     material = def.lambert
-      ? new THREE.MeshLambertMaterial({ color: def.color })
-      : new THREE.MeshStandardMaterial({ color: def.color, metalness: def.metalness, roughness: def.roughness });
-    firstPersonMaterials.set(key, material);
+      ? new THREE.MeshLambertMaterial({ color })
+      : new THREE.MeshStandardMaterial({ color, metalness: def.metalness, roughness: def.roughness });
+    firstPersonMaterials.set(cacheKey, material);
   }
   return material;
 }
@@ -204,9 +218,16 @@ function addSmgSights(group: THREE.Group): void {
   sightBox(group, 0.004, 0.058, 0.012, 'darkSteel', -0.015, 0.067, s.frontZ);
   sightBox(group, 0.004, 0.058, 0.012, 'darkSteel', 0.015, 0.067, s.frontZ);
   sightBox(group, 0.024, 0.044, 0.024, 'darkSteel', 0, 0.058, s.rearZ);
-  const ring = new THREE.Mesh(new THREE.TorusGeometry(0.019, 0.0032, 8, 24), firstPersonMaterial('darkSteel'));
+  // Voxel ring: small cubes around the aperture, same outer size as a torus.
+  const ring = new THREE.Group();
   ring.name = 'smgRearSightRing';
   ring.position.set(0, s.sightY, s.rearZ);
+  const ringRadius = 0.019;
+  const cube = 0.0064;
+  for (let i = 0; i < 12; i++) {
+    const angle = (i / 12) * Math.PI * 2;
+    sightBox(ring, cube, cube, cube, 'darkSteel', Math.cos(angle) * ringRadius, Math.sin(angle) * ringRadius, 0);
+  }
   group.add(ring);
 }
 
@@ -214,8 +235,8 @@ function addSmgSights(group: THREE.Group): void {
 export function buildFirstPersonWeapon(type: EquipmentId): THREE.Group {
   const model = FIRST_PERSON_MODELS[type];
   const group = new THREE.Group();
-  for (const spec of model.parts) {
-    const mesh = new THREE.Mesh(geometryOf(spec), firstPersonMaterial(spec.mat));
+  for (const spec of getModelParts(`fp:${type}`, model.parts)) {
+    const mesh = new THREE.Mesh(geometryOf(spec), firstPersonMaterial(spec.mat, spec.tint));
     place(mesh, spec);
     if (spec.name) mesh.name = spec.name;
     group.add(mesh);
@@ -235,6 +256,8 @@ export function buildFirstPersonWeapon(type: EquipmentId): THREE.Group {
 export type BotGunPart = GeometrySpec & Placement & {
   kind: string;
   color: number;
+  /** Editor colour override in hex. Omit to use `color`. */
+  tint?: number;
 };
 
 export interface BotGunModel {
@@ -243,7 +266,7 @@ export interface BotGunModel {
 }
 
 /** Third-person guns held by bots and remote players. */
-export const BOT_GUN_MODELS: Record<WeaponId, BotGunModel> = {
+const BOT_GUN_DESIGN: Record<WeaponId, BotGunModel> = {
   rifle: {
     parts: [
       { kind: 'rifle-stock', shape: 'box', size: [0.07, 0.12, 0.38], at: [0, 0, 0.12], color: 0x7a4b28 },
@@ -270,8 +293,16 @@ export const BOT_GUN_MODELS: Record<WeaponId, BotGunModel> = {
   },
 };
 
+/** Voxel build of the third-person guns: 0.12 m blocks, same size and sockets. */
+export const BOT_GUN_MODELS: Record<WeaponId, BotGunModel> = Object.fromEntries(
+  (Object.keys(BOT_GUN_DESIGN) as WeaponId[]).map(type => [
+    type,
+    { ...BOT_GUN_DESIGN[type], parts: voxelizeParts(BOT_GUN_DESIGN[type].parts, 0.12) },
+  ]),
+) as Record<WeaponId, BotGunModel>;
+
 /** Bot spade and build-block props (shown during trench digging and cover building). */
-export const BOT_TOOL_MODELS: Record<'spade' | 'buildBlock', BotGunPart[]> = {
+const BOT_TOOL_DESIGN: Record<'spade' | 'buildBlock', BotGunPart[]> = {
   spade: [
     { kind: 'spade-handle', shape: 'cylinder', radius: 0.02, height: 0.65, segments: 8, at: [0, 0, 0], rot: [Math.PI / 3, 0, 0], color: 0x8b5a2b },
     { kind: 'spade-blade', shape: 'box', size: [0.18, 0.02, 0.22], at: [0, -0.25, -0.22], color: 0x888888 },
@@ -279,4 +310,10 @@ export const BOT_TOOL_MODELS: Record<'spade' | 'buildBlock', BotGunPart[]> = {
   buildBlock: [
     { kind: 'build-block', shape: 'box', size: [0.24, 0.24, 0.24], at: [0, 0, -0.2], color: 0x4a7c59 },
   ],
+};
+
+/** Voxel build of the bot tools: the spade uses 0.12 m blocks; the block stays one voxel. */
+export const BOT_TOOL_MODELS: Record<'spade' | 'buildBlock', BotGunPart[]> = {
+  spade: voxelizeParts(BOT_TOOL_DESIGN.spade, 0.12),
+  buildBlock: voxelizeParts(BOT_TOOL_DESIGN.buildBlock, 0.24),
 };

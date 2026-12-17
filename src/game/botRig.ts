@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { BOT_GUN_MODELS, BOT_TOOL_MODELS } from './models/guns';
-import { geometryOf, place } from './models/kit';
+import { geometryKey, geometryOf, place } from './models/kit';
+import { getModelParts } from './modelOverrides';
 import { BODY_MODEL, TEAM_COLORS, bodyColor, type Team } from './models/body';
 
 export { TEAM_COLORS };
@@ -48,10 +49,41 @@ export function createBotRig(
   group.userData.botMeshRoot = true;
 
   const named = new Map<string, THREE.Object3D>();
-  for (const spec of BODY_MODEL) {
-    const kind = spec.kind.split('${team}').join(team);
-    const color = bodyColor(team, spec.color);
+  const bodyGroups = new Map<string, THREE.Group>();
+  const bodyParts = getModelParts('body', BODY_MODEL);
+  const bodyEdited = bodyParts !== BODY_MODEL;
+  for (const spec of bodyParts) {
+    const baseKind = spec.kind.split('${team}').join(team);
+    const color = spec.tint ?? bodyColor(team, spec.color);
+    // An edited body can reshape or recolour one of two same-kind parts; give
+    // every part its own batch key so shared batches never mix geometries.
+    const kind = bodyEdited ? `${baseKind}-${geometryKey(spec)}-${color.toString(16)}` : baseKind;
     const object = part(kind, () => geometryOf(spec), () => new THREE.MeshLambertMaterial({ color }));
+    if (typeof spec.group === 'string' && spec.group) {
+      // Voxel group: every voxel of a named part turns around one joint holder.
+      const groupName = spec.group;
+      const pivot = Array.isArray(spec.pivot) ? spec.pivot : [0, 0, 0];
+      let holder = bodyGroups.get(groupName);
+      if (!holder) {
+        holder = new THREE.Group();
+        holder.name = groupName;
+        holder.position.set(Number(pivot[0]) || 0, Number(pivot[1]) || 0, Number(pivot[2]) || 0);
+        group.add(holder);
+        bodyGroups.set(groupName, holder);
+        named.set(groupName, holder);
+      }
+      const at = Array.isArray(spec.at) ? spec.at : [0, 0, 0];
+      object.position.set(
+        (Number(at[0]) || 0) - (Number(pivot[0]) || 0),
+        (Number(at[1]) || 0) - (Number(pivot[1]) || 0),
+        (Number(at[2]) || 0) - (Number(pivot[2]) || 0),
+      );
+      if (Array.isArray(spec.rot)) {
+        object.rotation.set(Number(spec.rot[0]) || 0, Number(spec.rot[1]) || 0, Number(spec.rot[2]) || 0);
+      }
+      holder.add(object);
+      continue;
+    }
     place(object, spec);
     const parent = spec.attach ? named.get(spec.attach) : group;
     if (!parent) {
@@ -79,8 +111,12 @@ export function createBotRig(
   // Weapon group (Rifle or SMG). The part tables live in models/guns.ts.
   const weaponGroup = parts.weaponGroup;
   const gun = BOT_GUN_MODELS[weaponType];
-  for (const spec of gun.parts) {
-    const mesh = part(spec.kind, () => geometryOf(spec), () => new THREE.MeshLambertMaterial({ color: spec.color }));
+  const gunParts = getModelParts(`bot:${weaponType}`, gun.parts);
+  const gunEdited = gunParts !== gun.parts;
+  for (const spec of gunParts) {
+    const color = spec.tint ?? spec.color;
+    const kind = gunEdited ? `${spec.kind}-${geometryKey(spec)}-${color.toString(16)}` : spec.kind;
+    const mesh = part(kind, () => geometryOf(spec), () => new THREE.MeshLambertMaterial({ color }));
     place(mesh, spec);
     weaponGroup.add(mesh);
   }
@@ -96,8 +132,11 @@ export function createBotRig(
 
   // Spade tool (shown during trench digging)
   const spadeGroup = parts.spadeGroup;
-  for (const spec of BOT_TOOL_MODELS.spade) {
-    const mesh = part(spec.kind, () => geometryOf(spec), () => new THREE.MeshLambertMaterial({ color: spec.color }));
+  const spadeParts = getModelParts('botTool:spade', BOT_TOOL_MODELS.spade);
+  for (const spec of spadeParts) {
+    const color = spec.tint ?? spec.color;
+    const kind = spadeParts !== BOT_TOOL_MODELS.spade ? `${spec.kind}-${geometryKey(spec)}-${color.toString(16)}` : spec.kind;
+    const mesh = part(kind, () => geometryOf(spec), () => new THREE.MeshLambertMaterial({ color }));
     place(mesh, spec);
     spadeGroup.add(mesh);
   }
@@ -107,8 +146,11 @@ export function createBotRig(
 
   // Block mesh (shown during cover building)
   const blockGroup = parts.blockGroup;
-  for (const spec of BOT_TOOL_MODELS.buildBlock) {
-    const mesh = part(spec.kind, () => geometryOf(spec), () => new THREE.MeshLambertMaterial({ color: spec.color }));
+  const blockParts = getModelParts('botTool:buildBlock', BOT_TOOL_MODELS.buildBlock);
+  for (const spec of blockParts) {
+    const color = spec.tint ?? spec.color;
+    const kind = blockParts !== BOT_TOOL_MODELS.buildBlock ? `${spec.kind}-${geometryKey(spec)}-${color.toString(16)}` : spec.kind;
+    const mesh = part(kind, () => geometryOf(spec), () => new THREE.MeshLambertMaterial({ color }));
     place(mesh, spec);
     blockGroup.add(mesh);
   }

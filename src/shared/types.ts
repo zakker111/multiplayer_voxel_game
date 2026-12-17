@@ -935,9 +935,11 @@ export const TANK_MG_CLIPS = VEHICLES.tank.mg?.clips ?? 0;
 export const TANK_MG_CLIP_SIZE = VEHICLES.tank.mg?.clipSize ?? 0;
 
 export function isWorkshopProtectedCell(x: number, z: number): boolean {
-  return Object.values(WORKSHOP_CENTERS).some(
-    center => x >= center.x - 5 && x <= center.x + 17 && Math.abs(z - center.z) <= 7,
-  );
+  for (const key in WORKSHOP_CENTERS) {
+    const center = WORKSHOP_CENTERS[key as keyof typeof WORKSHOP_CENTERS];
+    if (x >= center.x - 5 && x <= center.x + 17 && Math.abs(z - center.z) <= 7) return true;
+  }
+  return false;
 }
 
 /** Round length in minutes. The flag stands are already 280m apart and the spawn

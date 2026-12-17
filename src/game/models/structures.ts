@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import { BENCH_OFFSET, type EmplacementKind } from '../../shared/types';
 import { geometryKey, geometryOf, place, type GeometrySpec, type Placement, type Vec3 } from './kit';
+import { getModelParts } from '../modelOverrides';
+import { voxelizeParts } from './voxel';
 
 /**
  * STRUCTURE (EMPLACEMENT) MODELS
@@ -38,6 +40,8 @@ export type StructurePart = GeometrySpec & Placement & {
    *  can stay fixed (for example the MG nest's pintle post). */
   pivot?: boolean;
   name?: string;
+  /** Editor colour override in hex. Omit to use the team/gun tint. */
+  tint?: number;
 };
 
 export interface StructureModel {
@@ -94,7 +98,7 @@ export function structureTints(team: Team): StructureTints {
   return { team: STRUCTURE_COLORS.team[team], gun: STRUCTURE_COLORS.gun };
 }
 
-export const STRUCTURE_MODELS: Record<EmplacementKind, StructureModel> = {
+const STRUCTURE_DESIGN: Record<EmplacementKind, StructureModel> = {
   // Low sandbag parapet with a pintle-mounted MG in the middle: receiver,
   // jacket and a long barrel have to read as a machine gun from 10 m out.
   mgNest: {
@@ -182,6 +186,14 @@ export const STRUCTURE_MODELS: Record<EmplacementKind, StructureModel> = {
   },
 };
 
+/** Voxel build of every placeable structure: same outer size, 0.4 m blocks. */
+export const STRUCTURE_MODELS: Record<EmplacementKind, StructureModel> = Object.fromEntries(
+  (Object.keys(STRUCTURE_DESIGN) as EmplacementKind[]).map(kind => [
+    kind,
+    { ...STRUCTURE_DESIGN[kind], parts: voxelizeParts(STRUCTURE_DESIGN[kind].parts, 0.4) },
+  ]),
+) as Record<EmplacementKind, StructureModel>;
+
 /** Batched builds get a shared instanced part; ghosts get a plain mesh. */
 export type StructurePartFactory = (
   partKind: string,
@@ -196,16 +208,18 @@ export function buildStructureModel(
   batched?: StructurePartFactory,
   tints: StructureTints = DEFAULT_STRUCTURE_TINTS,
 ): THREE.Group {
-  const model = STRUCTURE_MODELS[kind] ?? STRUCTURE_MODELS.spottingPost;
+  const baseKind: EmplacementKind = STRUCTURE_MODELS[kind] ? kind : 'spottingPost';
+  const baseModel = STRUCTURE_MODELS[baseKind];
+  const parts = getModelParts(`structure:${baseKind}`, baseModel.parts);
   const group = new THREE.Group();
   // The gun swings inside the build's arc; the base it stands on does not.
   const pivot = new THREE.Group();
   pivot.name = 'gunPivot';
   group.add(pivot);
 
-  for (const spec of model.parts) {
+  for (const spec of parts) {
     const weapon = spec.role === 'gun';
-    const tint = weapon ? tints.gun : tints.team;
+    const tint = spec.tint ?? (weapon ? tints.gun : tints.team);
     const geometry = geometryOf(spec);
     const mesh = batched
       ? batched(
@@ -221,10 +235,10 @@ export function buildStructureModel(
     (spec.pivot ? pivot : group).add(mesh);
   }
 
-  if (model.muzzle) {
+  if (baseModel.muzzle) {
     const marker = new THREE.Object3D();
     marker.name = 'emplacementMuzzle';
-    marker.position.set(model.muzzle[0], model.muzzle[1], model.muzzle[2]);
+    marker.position.set(baseModel.muzzle[0], baseModel.muzzle[1], baseModel.muzzle[2]);
     pivot.add(marker);
   }
   return group;
@@ -257,9 +271,11 @@ export const WORKSHOP_COLORS: Record<Team, WorkshopColors> = {
 export type WorkshopPart = GeometrySpec & Placement & {
   /** Colour slot from WORKSHOP_COLORS. */
   color: keyof WorkshopColors;
+  /** Editor colour override in hex. Omit to use the colour slot. */
+  tint?: number;
 };
 
-export const WORKSHOP_MODEL: WorkshopPart[] = [
+const WORKSHOP_DESIGN: WorkshopPart[] = [
   { shape: 'box', size: [8, 0.35, 8], at: [0, 0, 0], color: 'floor' },
   { shape: 'box', size: [8, 3.4, 0.7], at: [0, 1.8, -3.7], color: 'team' }, // back wall
   { shape: 'box', size: [0.7, 3.4, 8], at: [-3.7, 1.8, 0], color: 'team' }, // left wall
@@ -273,6 +289,9 @@ export const WORKSHOP_MODEL: WorkshopPart[] = [
   { shape: 'box', size: [2.3, 1.1, 1.3], at: [BENCH_OFFSET.x, 0.7, BENCH_OFFSET.z], color: 'bench' },
 ];
 
+/** Voxel build of the workshop and blueprint bench: 1.5 m blocks, same size. */
+export const WORKSHOP_MODEL: WorkshopPart[] = voxelizeParts(WORKSHOP_DESIGN, 1.5) as unknown as WorkshopPart[];
+
 /** Build one team's workshop and bench prop from WORKSHOP_MODEL. */
 export function buildWorkshopModel(
   team: Team,
@@ -282,8 +301,8 @@ export function buildWorkshopModel(
   const colors = WORKSHOP_COLORS[team];
   const group = new THREE.Group();
   group.position.set(position[0], position[1], position[2]);
-  for (const spec of WORKSHOP_MODEL) {
-    const tint = colors[spec.color];
+  for (const spec of getModelParts('workshop', WORKSHOP_MODEL)) {
+    const tint = spec.tint ?? colors[spec.color] ?? 0xffffff;
     const geometry = geometryOf(spec);
     const mesh = partFactory(`workshop-${geometryKey(spec)}`, geometry, tint);
     place(mesh, spec);

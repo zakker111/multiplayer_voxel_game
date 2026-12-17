@@ -17,16 +17,21 @@ export function cannonModelHeights(): { markerY: number; barrelCenterY: number }
   if (!marker) throw new Error('cannon model has no muzzle marker');
   const markerY = marker.getWorldPosition(new THREE.Vector3()).y;
 
-  let barrelCenterY: number | null = null;
+  // The barrel is a row of 0.28 m wide voxels along the gun line.
+  let minY = Infinity;
+  let maxY = -Infinity;
+  let barrelVoxels = 0;
   group.traverse((object) => {
     const mesh = object as THREE.Mesh;
     if (!mesh.isMesh) return;
     const parameters = (mesh.geometry as THREE.BoxGeometry).parameters;
-    if (parameters?.width === 0.28 && parameters.height === 0.28 && parameters.depth === 2.2) {
+    if (parameters?.width === 0.28 && parameters.height === 0.28) {
       const bounds = new THREE.Box3().setFromObject(mesh);
-      barrelCenterY = (bounds.min.y + bounds.max.y) / 2;
+      minY = Math.min(minY, bounds.min.y);
+      maxY = Math.max(maxY, bounds.max.y);
+      barrelVoxels += 1;
     }
   });
-  if (barrelCenterY === null) throw new Error('cannon model has no barrel');
-  return { markerY, barrelCenterY };
+  if (barrelVoxels === 0) throw new Error('cannon model has no barrel');
+  return { markerY, barrelCenterY: (minY + maxY) / 2 };
 }

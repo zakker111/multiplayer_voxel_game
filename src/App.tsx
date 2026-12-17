@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 // Types only: the engine (three.js plus the whole game module) is a separate
 // bundle, fetched when a mode is actually deployed, so the lobby paints before
 // a megabyte of WebGL code has downloaded.
@@ -7,6 +7,8 @@ import { GAME_VERSION, WORKSHOP_REACH, WORKSHOP_TRICKLE_PER_SECOND, JEEP_COST, J
 import { Globe, Shield, ArrowLeft, Play, Check, Crosshair, Copy, Link2, Volume2, VolumeX, RadioTower, RefreshCw, Lock, Settings, HelpCircle, Trash2 } from 'lucide-react';
 import { SAVED_SERVER_HIDE_AFTER, addSavedServer, isSavedServerHidden, normalizeSavedServerList, parseSavedServerFailures, pruneSavedServerFailures, recordSavedServerProbe, removeSavedServers, type SavedServerFailures } from './shared/savedServers';
 import { httpAddressBlockReason } from './game/networkClient';
+
+const ModelEditor = lazy(() => import('./editor/ModelEditor'));
 
 /** What each bench build is for, so the menu explains itself. */
 const BLUEPRINT_HINTS: Record<EmplacementKind, string> = {
@@ -741,6 +743,7 @@ function App() {
   const [selectedTeam, setSelectedTeam] = useState<'red' | 'blue'>('blue');
   const [isPointerLocked, setIsPointerLocked] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [editorOpen, setEditorOpen] = useState(false);
   const [showFps, setShowFps] = useState(() => {
     try {
       return localStorage.getItem(FPS_SETTING_KEY) === '1';
@@ -1333,6 +1336,13 @@ function App() {
               >
                 <span>🧪</span> <span>Dev Mode — 15v15 bots</span>
               </button>
+              <button
+                onClick={() => setEditorOpen(true)}
+                className="px-5 py-3.5 bg-gradient-to-r from-fuchsia-600 to-pink-600 text-white font-bold rounded-xl hover:from-fuchsia-500 hover:to-pink-500 transition-all shadow-lg shadow-fuchsia-600/30 cursor-pointer flex items-center gap-2 text-base"
+                title="Edit voxel graphics for structures, guns, vehicles and characters"
+              >
+                <span>🎨</span> <span>Model Editor</span>
+              </button>
             </div>
             
             <p className="text-xs text-emerald-300/80 mb-2">
@@ -1375,6 +1385,12 @@ function App() {
             </div>
           </div>
         </div>
+      )}
+
+      {editorOpen && (
+        <Suspense fallback={<div className="fixed inset-0 z-[200] flex items-center justify-center bg-slate-950/95 text-sm text-slate-300">Loading Model Editor…</div>}>
+          <ModelEditor onClose={() => setEditorOpen(false)} />
+        </Suspense>
       )}
 
       {!started && gameMode && (

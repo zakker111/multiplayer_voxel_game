@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import type { VehicleKind } from '../../shared/types';
 import { geometryKey, geometryOf, place, type GeometrySpec, type Placement, type Vec3 } from './kit';
+import { getModelParts } from '../modelOverrides';
+import { voxelizeParts } from './voxel';
 
 /**
  * VEHICLE MODELS
@@ -105,6 +107,8 @@ export type VehiclePart = GeometrySpec & Placement & {
   material?: VehicleMaterialKey;
   /** Repeat this part: each copy adds `step` to `at`. Omit for one part. */
   repeat?: { count: number; step: Vec3 };
+  /** Editor colour override in hex. Omit to use the colour slot. */
+  tint?: number;
 };
 
 export interface VehicleModel {
@@ -118,8 +122,8 @@ export interface VehicleModel {
   mgMount?: { at: Vec3; parts: VehiclePart[] };
   /** Wheel pivots [x, y, z] in vehicle space. */
   wheels?: Vec3[];
-  /** Shared wheel part, repeated at each pivot in `wheels`. */
-  wheel?: { tire: VehiclePart; hub: VehiclePart };
+  /** Shared wheel voxel parts, repeated at each pivot in `wheels`. */
+  wheel?: { tire: VehiclePart[]; hub: VehiclePart[] };
   /** Seat positions [x, baseY, z] in vehicle space. */
   seats: { driver: Vec3; passenger: Vec3 };
 }
@@ -128,7 +132,7 @@ export interface VehicleModel {
  * Seated crew figure, built at the origin of each seat group. Both vehicles
  * share it. Sizes and positions are in seat space, measured from the seat base.
  */
-export const CREW_MODEL: VehiclePart[] = [
+const CREW_DESIGN: VehiclePart[] = [
   // Raised so the shoulders clear the tub and the rear deck: a crew reads as
   // two bodies, not two helmets behind the bodywork. Lighter than the body
   // paint so a seated crew reads against it.
@@ -137,7 +141,10 @@ export const CREW_MODEL: VehiclePart[] = [
   { shape: 'box', size: [0.4, 0.16, 0.4], at: [0, 2.56, 0], color: 'crewHelmet', material: 'crewHelmet' },
 ];
 
-export const VEHICLE_MODELS: Record<VehicleKind, VehicleModel> = {
+/** Voxel build of the seated crew, shared by jeep and tank. */
+export const CREW_MODEL: VehiclePart[] = voxelizeParts(CREW_DESIGN, 0.5) as unknown as VehiclePart[];
+
+const VEHICLE_DESIGN: Record<VehicleKind, VehicleModel> = {
   jeep: {
     hull: [
       { shape: 'box', size: [2, 0.65, 3.4], at: [0, 0.9, 0], color: 'team' },
@@ -158,20 +165,20 @@ export const VEHICLE_MODELS: Record<VehicleKind, VehicleModel> = {
       [1.15, 0.5, 1.1],
     ],
     wheel: {
-      tire: {
+      tire: [{
         shape: 'box',
         size: [0.62, JEEP_WHEEL_RADIUS * 2, JEEP_WHEEL_RADIUS * 2],
         at: [0, 0, 0],
         color: 'darkMetal',
         material: 'tire',
-      },
-      hub: {
+      }],
+      hub: [{
         shape: 'box',
         size: [0.7, 0.22, 0.5],
         at: [0, 0, 0],
         color: 'midMetal',
         material: 'hub',
-      },
+      }],
     },
     // Side by side inside the cockpit: behind the windshield (z = -0.35) and
     // in front of the rear deck (z = 0.65), not out on the hood.
@@ -226,6 +233,35 @@ export const VEHICLE_MODELS: Record<VehicleKind, VehicleModel> = {
   },
 };
 
+function voxelizeVehicleModel(model: VehicleModel, voxel: number): VehicleModel {
+  return {
+    ...model,
+    hull: voxelizeParts(model.hull, voxel) as unknown as VehiclePart[],
+    turret: model.turret && {
+      ...model.turret,
+      parts: voxelizeParts(model.turret.parts, voxel) as unknown as VehiclePart[],
+    },
+    gun: model.gun && {
+      ...model.gun,
+      parts: voxelizeParts(model.gun.parts, voxel) as unknown as VehiclePart[],
+    },
+    mgMount: model.mgMount && {
+      ...model.mgMount,
+      parts: voxelizeParts(model.mgMount.parts, voxel) as unknown as VehiclePart[],
+    },
+    wheel: model.wheel && {
+      tire: voxelizeParts(model.wheel.tire, 0.45) as unknown as VehiclePart[],
+      hub: voxelizeParts(model.wheel.hub, 0.45) as unknown as VehiclePart[],
+    },
+  };
+}
+
+/** Voxel build of the jeep (0.5 m blocks) and tank (0.75 m blocks), same size. */
+export const VEHICLE_MODELS: Record<VehicleKind, VehicleModel> = {
+  jeep: voxelizeVehicleModel(VEHICLE_DESIGN.jeep, 0.5),
+  tank: voxelizeVehicleModel(VEHICLE_DESIGN.tank, 0.75),
+};
+
 /** Batched vehicles get a shared instanced part per kind. */
 export type VehiclePartFactory = (
   partKind: string,
@@ -250,7 +286,25 @@ export function createVehicleModel(
   partFactory: VehiclePartFactory,
 ): VehicleModelResult {
   // Unknown runtime kinds fall back to the jeep, like the old inline builder.
-  const model = VEHICLE_MODELS[kind] ?? VEHICLE_MODELS.jeep;
+  const baseKind: VehicleKind = VEHICLE_MODELS[kind] ? kind : 'jeep';
+  const baseModel = VEHICLE_MODELS[baseKind];
+  const model: VehicleModel = {
+    ...baseModel,
+    hull: getModelParts(`vehicle:${baseKind}:hull`, baseModel.hull),
+    turret: baseModel.turret && {
+      ...baseModel.turret,
+      parts: getModelParts(`vehicle:${baseKind}:turret`, baseModel.turret.parts),
+    },
+    gun: baseModel.gun && {
+      ...baseModel.gun,
+      parts: getModelParts(`vehicle:${baseKind}:gun`, baseModel.gun.parts),
+    },
+    mgMount: baseModel.mgMount && {
+      ...baseModel.mgMount,
+      parts: getModelParts(`vehicle:${baseKind}:mgMount`, baseModel.mgMount.parts),
+    },
+  };
+  const crewParts = getModelParts('crew', CREW_MODEL);
   const mesh = new THREE.Group();
 
   const addPart = (parent: THREE.Object3D, prefix: string, spec: VehiclePart): void => {
@@ -258,7 +312,7 @@ export function createVehicleModel(
     const finish = vehicleMaterial(materialKey);
     const key = geometryKey(spec);
     const partKind = materialKey === 'paint' ? `${prefix}-${key}` : `${prefix}-${materialKey}-${key}`;
-    const tint = vehicleColor(team, spec.color);
+    const tint = spec.tint ?? vehicleColor(team, spec.color);
     const count = spec.repeat?.count ?? 1;
     const step: Vec3 = spec.repeat?.step ?? [0, 0, 0];
     for (let i = 0; i < count; i++) {
@@ -284,7 +338,7 @@ export function createVehicleModel(
 
   const seatFigure = (pos: Vec3): THREE.Group => {
     const seat = new THREE.Group();
-    for (const spec of CREW_MODEL) addPart(seat, 'crew', spec);
+    for (const spec of crewParts) addPart(seat, 'crew', spec);
     seat.position.set(pos[0], pos[1], pos[2]);
     seat.visible = false;
     mesh.add(seat);
@@ -316,11 +370,13 @@ export function createVehicleModel(
 
   const wheels: THREE.Object3D[] = [];
   if (model.wheels && model.wheel) {
+    const tireParts = getModelParts(`vehicle:${baseKind}:wheelTire`, model.wheel.tire);
+    const hubParts = getModelParts(`vehicle:${baseKind}:wheelHub`, model.wheel.hub);
     for (const at of model.wheels) {
       const pivot = new THREE.Group();
       pivot.position.set(at[0], at[1], at[2]);
-      addPart(pivot, 'vehicle-tire', model.wheel.tire);
-      addPart(pivot, 'vehicle-hub', model.wheel.hub);
+      for (const tire of tireParts) addPart(pivot, 'vehicle-tire', tire);
+      for (const hub of hubParts) addPart(pivot, 'vehicle-hub', hub);
       mesh.add(pivot);
       wheels.push(pivot);
     }

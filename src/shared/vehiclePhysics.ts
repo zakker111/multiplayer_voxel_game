@@ -7,9 +7,15 @@ import { WORLD_FLOOR_Y, WORLD_HALF, vehicleSpec, emplacementSpec, type Footprint
  * cannot drift apart.
  */
 
-/** What the vehicle helpers may ask of a world: one solid-voxel query. */
+/** What the vehicle helpers may ask of a world: one solid-voxel query, plus
+ *  two optional column queries for worlds that index their voxels per column.
+ *  When absent the helpers fall back to `isSolid` scans with the same result. */
 export interface SolidSampler {
   isSolid(x: number, y: number, z: number): boolean;
+  /** Highest solid integer y in [minY, maxY] at (x, z), or null when none. */
+  solidTop?(x: number, z: number, maxY: number, minY: number): number | null;
+  /** True when any solid voxel sits at (x, z) in [minY, maxY]. */
+  solidInRange?(x: number, z: number, minY: number, maxY: number): boolean;
 }
 
 /** A vehicle body taking part in a clearance test. */
@@ -160,9 +166,6 @@ const SCRATCH_B: VehicleProjection = projectVehicle(0, 0, 0, CELL);
  *  and never starts a second probe, which is what makes one pair per probe safe. */
 const SELF: VehicleProjection = projectVehicle(0, 0, 0, CELL);
 const OTHER: VehicleProjection = projectVehicle(0, 0, 0, CELL);
-/** A voxel cell's basis never changes (yaw 0, unit footprint); the scan below
- *  only moves its centre, so one projection serves every cell in the grid. */
-const CELL_PROJECTION: VehicleProjection = projectVehicle(0, 0, 0, CELL);
 
 /** Cells under a footprint, as x/z pairs in `cellXZ`, and how many there are.
  *  Ground and clearance walk the same list, so they cannot disagree about a step
@@ -175,20 +178,51 @@ let cellCount = 0;
 /** Extents `footprintCells` measured for the footprint it last scanned. */
 let cellExtentX = 0;
 let cellExtentZ = 0;
+/** Pose key of the grid in `cellXZ`. Ground and clearance probe the same
+ *  candidate one after the other, so the second scan reuses the first. */
+let cellCacheX = NaN;
+let cellCacheZ = NaN;
+let cellCacheYaw = NaN;
+let cellCacheHalfLength = NaN;
+let cellCacheHalfWidth = NaN;
 
 /** Fill `cellXZ` with the voxel cells a projected footprint overlaps. */
 function footprintCells(self: VehicleProjection): void {
   const spec = self.spec;
-  cellExtentX = spec.halfLength * Math.abs(self.fx) + spec.halfWidth * Math.abs(self.sx);
-  cellExtentZ = spec.halfLength * Math.abs(self.fz) + spec.halfWidth * Math.abs(self.sz);
+  const hl = spec.halfLength, hw = spec.halfWidth;
+  if (self.x === cellCacheX && self.z === cellCacheZ && self.yaw === cellCacheYaw
+    && hl === cellCacheHalfLength && hw === cellCacheHalfWidth) return;
+  cellCacheX = self.x;
+  cellCacheZ = self.z;
+  cellCacheYaw = self.yaw;
+  cellCacheHalfLength = hl;
+  cellCacheHalfWidth = hw;
+  const fx = self.fx, fz = self.fz, sx = self.sx, sz = self.sz;
+  const absFx = Math.abs(fx), absFz = Math.abs(fz), absSx = Math.abs(sx), absSz = Math.abs(sz);
+  // The cell's own x/z axes (a yaw-0 unit cell) are the world-axis reach test.
+  const extentX = hl * absFx + hw * absSx;
+  const extentZ = hl * absFz + hw * absSz;
+  cellExtentX = extentX;
+  cellExtentZ = extentZ;
   cellCount = 0;
-  const minX = Math.floor(self.x - cellExtentX - 0.5), maxX = Math.ceil(self.x + cellExtentX + 0.5);
-  const minZ = Math.floor(self.z - cellExtentZ - 0.5), maxZ = Math.ceil(self.z + cellExtentZ + 0.5);
+  const reachX = extentX + 0.5, reachZ = extentZ + 0.5;
+  // Touching edges are clear (>=), so only cells strictly inside the reach can
+  // overlap; these bounds skip the outer row the old grid only rejected.
+  const minX = Math.floor(self.x - reachX) + 1, maxX = Math.ceil(self.x + reachX) - 1;
+  const minZ = Math.floor(self.z - reachZ) + 1, maxZ = Math.ceil(self.z + reachZ) - 1;
+  // The self axes: same products and sums as projectedRectsOverlap(self, cell),
+  // with the self-side terms hoisted out of the cell loop.
+  const paF = self.x * fx + self.z * fz;
+  const paS = self.x * sx + self.z * sz;
+  const totalF = hl * self.ff + hw * self.sf + (0.5 * absFz + 0.5 * absFx);
+  const totalS = hl * self.fs + hw * self.ss + (0.5 * absSz + 0.5 * absSx);
+  const cx = self.x, cz = self.z;
   for (let x = minX; x <= maxX; x++) {
+    if (Math.abs(cx - x) >= reachX) continue;
     for (let z = minZ; z <= maxZ; z++) {
-      CELL_PROJECTION.x = x;
-      CELL_PROJECTION.z = z;
-      if (!projectedRectsOverlap(self, CELL_PROJECTION)) continue;
+      if (Math.abs(cz - z) >= reachZ) continue;
+      if (Math.abs(paF - (x * fx + z * fz)) >= totalF) continue;
+      if (Math.abs(paS - (x * sx + z * sz)) >= totalS) continue;
       if (cellCount * 2 + 1 >= cellXZ.length) {
         const grown = new Int32Array(Math.max(64, cellXZ.length * 2));
         grown.set(cellXZ);
@@ -317,8 +351,15 @@ export function vehicleGround(sampler: SolidSampler, position: Position, yaw: nu
     // before the body touches the step, or the body clips the step and the move
     // is refused. Then search all the way down to the world floor: the drop
     // that follows is the vehicle's fall, not a refusal.
-    for (let y = Math.floor(position.y + climb + 0.5); y >= WORLD_FLOOR_Y; y--) {
-      if (sampler.isSolid(x, y, z)) { top = y + 0.5; break; }
+    const startY = Math.floor(position.y + climb + 0.5);
+    const solidTop = sampler.solidTop;
+    if (solidTop) {
+      const found = solidTop.call(sampler, x, z, startY, WORLD_FLOOR_Y);
+      if (found !== null) top = found + 0.5;
+    } else {
+      for (let y = startY; y >= WORLD_FLOOR_Y; y--) {
+        if (sampler.isSolid(x, y, z)) { top = y + 0.5; break; }
+      }
     }
     if (top === null) return null;
     high = Math.max(high, top);
@@ -358,16 +399,31 @@ export function vehicleClear(
   fillProjection(SELF, position.x, position.z, yaw, spec);
   footprintCells(SELF);
   if (Math.abs(position.x) + cellExtentX >= WORLD_HALF || Math.abs(position.z) + cellExtentZ >= WORLD_HALF) return false;
-  for (let i = 0; i < cellCount; i++) {
-    const x = cellXZ[i * 2], z = cellXZ[i * 2 + 1];
-    for (let y = Math.floor(position.y + 0.5); y <= Math.ceil(position.y + spec.height - 0.5); y++) {
-      if (sampler.isSolid(x, y, z)) return false;
+  const yLow = Math.floor(position.y + 0.5), yHigh = Math.ceil(position.y + spec.height - 0.5);
+  const solidInRange = sampler.solidInRange;
+  if (solidInRange) {
+    for (let i = 0; i < cellCount; i++) {
+      if (solidInRange.call(sampler, cellXZ[i * 2], cellXZ[i * 2 + 1], yLow, yHigh)) return false;
+    }
+  } else {
+    for (let i = 0; i < cellCount; i++) {
+      const x = cellXZ[i * 2], z = cellXZ[i * 2 + 1];
+      for (let y = yLow; y <= yHigh; y++) {
+        if (sampler.isSolid(x, y, z)) return false;
+      }
     }
   }
+  // A rotated rectangle is inside its circumscribed circle: when the boxes are
+  // apart on either world axis by more than the two radii, the exact test below
+  // cannot overlap. The margin covers rounding of Math.hypot.
+  const selfRadius = Math.hypot(spec.halfLength, spec.halfWidth) + 1e-6;
   for (const other of bodies.vehicles ?? []) {
-    const otherSpec = vehicleSpec(other.kind);
     if (other.id === bodies.ignoreVehicleId) continue;
+    const otherSpec = vehicleSpec(other.kind);
     if (Math.abs(other.position.y - position.y) >= (spec.height + otherSpec.height) / 2) continue;
+    const dx = other.position.x - position.x, dz = other.position.z - position.z;
+    const reach = selfRadius + Math.hypot(otherSpec.halfLength, otherSpec.halfWidth);
+    if (Math.abs(dx) > reach || Math.abs(dz) > reach) continue;
     fillProjection(OTHER, other.position.x, other.position.z, other.yaw, otherSpec);
     if (projectedRectsOverlap(SELF, OTHER)) return false;
   }
@@ -376,19 +432,26 @@ export function vehicleClear(
     const structureSpec = emplacementSpec(structure.kind);
     if (!structureSpec) continue;
     if (Math.abs(structure.position.y - position.y) >= (spec.height + structureSpec.height) / 2) continue;
+    const dx = structure.position.x - position.x, dz = structure.position.z - position.z;
+    const reach = selfRadius + Math.hypot(structureSpec.halfLength, structureSpec.halfWidth);
+    if (Math.abs(dx) > reach || Math.abs(dz) > reach) continue;
     fillProjection(OTHER, structure.position.x, structure.position.z, structure.yaw, structureSpec);
     if (projectedRectsOverlap(SELF, OTHER)) return false;
   }
+  const playerReach = selfRadius + 0.5;
   for (const body of bodies.players ?? []) {
     if (body.id === bodies.ignorePlayerId || body.isDead || body.isSpectating) continue;
     if (Math.abs(body.position.y - position.y) >= spec.height) continue;
-    // Infantry capsule (0.5m radius) against the vehicle rectangle.
     const dx = body.position.x - position.x, dz = body.position.z - position.z;
+    if (Math.abs(dx) > playerReach || Math.abs(dz) > playerReach) continue;
+    // Infantry capsule (0.5m radius) against the vehicle rectangle.
     const localForward = dx * SELF.fx + dz * SELF.fz;
     const localSide = dx * SELF.sx + dz * SELF.sz;
     const clampedForward = Math.max(-spec.halfLength, Math.min(spec.halfLength, localForward));
     const clampedSide = Math.max(-spec.halfWidth, Math.min(spec.halfWidth, localSide));
-    if (Math.hypot(localForward - clampedForward, localSide - clampedSide) < 0.5) return false;
+    const gapForward = localForward - clampedForward, gapSide = localSide - clampedSide;
+    if (gapForward >= 0.5 || gapSide >= 0.5) continue;
+    if (Math.hypot(gapForward, gapSide) < 0.5) return false;
   }
   return true;
 }

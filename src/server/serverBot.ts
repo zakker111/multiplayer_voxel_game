@@ -22,7 +22,8 @@
 import { ServerPlayer } from './serverPlayer';
 import type { ServerWorld } from './serverWorld';
 import {
-  BOT_BUILD_SIGHT_RANGE, BOT_DEFAULT_MAX_HP, BOT_EYE_HEIGHT, GUN_RECRUIT_RANGE,
+  BOT_BUILD_BLOCK_SECONDS, BOT_BUILD_SIGHT_RANGE, BOT_DEFAULT_MAX_HP, BOT_EYE_HEIGHT,
+  GUN_RECRUIT_RANGE, SQUAD_FOLLOW_GAP, SQUAD_FOLLOW_RADIUS,
   botShouldAbandonIdleGun, botShouldLeaveGun,
 } from '../shared/botBrain';
 import {
@@ -86,6 +87,10 @@ export interface BotTargetInfo {
     /** True when a gunner is seated in it (the gun is live). */
     manned: boolean;
   };
+  /** Bot roster grouping, used for squad cohesion. Omitted for humans. */
+  squadId?: number;
+  /** The leader this bot follows, or null when it leads its own squad. */
+  squadLeaderId?: string | null;
 }
 
 /** The part of a placed gun the AI needs to work it. */
@@ -148,7 +153,7 @@ export interface BotContext {
   /** The team's current workshop stock. A base engineer compares it with the
    *  price of its next gun and mines the difference instead of standing at an
    *  unarmed position. */
-  teamStock?: () => number;
+  teamStock?: (bot: ServerBot) => number;
   canSee: (from: Position, to: Position) => boolean; // LOS check (terrain raycast)
   fireWeapon: (bot: ServerBot, target: BotTargetInfo, aimDir: Position, eyeY: number) => void;
   /** Fire the bot's weapon at an emplacement (used when the target is a build). */
@@ -166,6 +171,11 @@ export interface BotContext {
   requestAmmo?: (bot: ServerBot) => boolean;
   /** Optional: guns left behind by engineers can be worked by nearby bots. */
   guns?: BotGunContext;
+  /** Give a nearby squad follower the far half of a new structure. Returns the
+   *  cells left for the leader, or null when nobody could join. */
+  squadAssist?: (
+    leader: ServerBot, cells: TrenchCell[], center: { x: number; z: number }, t: number,
+  ) => TrenchCell[] | null;
 }
 
 const AIM_TOLERANCE_RAD = 0.14; // ~8 degrees
@@ -173,9 +183,9 @@ const AIM_TOLERANCE_RAD = 0.14; // ~8 degrees
 const TARGET_ACQUISITION_MIN = 0.25;
 const TARGET_ACQUISITION_VARIANCE = 0.3;
 const VISIBLE_RANGE = 75;
-// How many ticks a single placed block "costs" in trench pace. Lowering this
-// makes bots wall their trench faster (one block every other tick by default).
-const TRENCH_BUILD_INTERVAL = 2;
+// How many seconds a single placed block "costs" in trench pace. Shared with
+// the offline host so both raise a wall at the same human beat.
+const TRENCH_BUILD_INTERVAL = BOT_BUILD_BLOCK_SECONDS;
 // How often an engineer will try to emplace a gun at its firebase. A refusal
 // (no stock, rough ground) is retried on the next window, not every tick.
 const GUN_BUILD_COOLDOWN = 20;
@@ -362,6 +372,9 @@ export class ServerBot extends ServerPlayer {
   private gunCooldownUntil: number = -100;
   /** Next tick this bot is willing to run a shell pack out to a dry gun. */
   private gunSupplyCooldownUntil: number = -100;
+  /** Squad roster slot and the leader this bot follows (null when leading). */
+  public readonly squadId: number;
+  public readonly squadLeaderId: string | null;
 
   /** True after the server's AI loop has updated this bot at least once. */
   hasTicked: boolean = false;
@@ -425,8 +438,12 @@ export class ServerBot extends ServerPlayer {
     roleOverride?: 'assault' | 'support',
     /** Pin the base job instead of hashing it (see addBot). */
     baseEngineer?: boolean,
+    squadId: number = -1,
+    squadLeaderId: string | null = null,
   ) {
     super(id, position, team);
+    this.squadId = squadId;
+    this.squadLeaderId = squadLeaderId;
     this.name = name;
     this.isBotFlag = true; // scoreboard: mark AI combatants as bots
     // Take the pick through the shared swap path, so magazine, reload time and
@@ -634,14 +651,21 @@ export class ServerBot extends ServerPlayer {
     let nearestEmplacement: BotTargetInfo | null = null;
     let nearestEmplacementDist = Infinity;
     const revengeActive = t - this.lastAttackedAt < 8;
+    // Own flag carrier: first living teammate (or self) carrying, in list order.
+    let friendlyCarrier: BotTargetInfo | null = null;
+    const selfX = this.position.x, selfY = this.position.y, selfZ = this.position.z;
     for (const cand of ctx.targets) {
+      if (friendlyCarrier === null && !cand.isDead && cand.team === this.team && cand.carryingFlag) {
+        friendlyCarrier = cand;
+      }
       if (cand.id === this.id || cand.isDead || cand.team === this.team) continue;
-      const d = Math.hypot(
-        cand.position.x - this.position.x,
-        cand.position.y - this.position.y,
-        cand.position.z - this.position.z,
-      );
-      if (d > (cand.emplacement ? BOT_BUILD_SIGHT_RANGE : VISIBLE_RANGE)) continue;
+      const dx = cand.position.x - selfX, dy = cand.position.y - selfY, dz = cand.position.z - selfZ;
+      const reach = cand.emplacement ? BOT_BUILD_SIGHT_RANGE : VISIBLE_RANGE;
+      // Squared precheck skips Math.hypot for targets well outside sight; the
+      // margin keeps every target the exact test would accept.
+      if (dx * dx + dy * dy + dz * dz > reach * reach * (1 + 1e-12) + 1e-9) continue;
+      const d = Math.hypot(dx, dy, dz);
+      if (d > reach) continue;
       if (!ctx.canSee(this.eyePos(), cand.position)) continue;
       // Smart targeting: flag carriers are priority; recent attackers get a
       // distance discount so bots "hunt back" toward whoever hurt them.
@@ -669,9 +693,6 @@ export class ServerBot extends ServerPlayer {
     // Our flag is on the move: support bots screen the carrier home. This is
     // what turns a lucky pickup into an actual capture — a lone carrier dies
     // to the first chaser (measured: 1 pickup, 0 captures before escorts).
-    const friendlyCarrier = ctx.targets.find(
-      (cand) => !cand.isDead && cand.team === this.team && cand.carryingFlag,
-    ) ?? null;
     this.escortCarrierPos = friendlyCarrier
       ? { x: friendlyCarrier.position.x, y: friendlyCarrier.position.y, z: friendlyCarrier.position.z }
       : null;
@@ -729,7 +750,7 @@ export class ServerBot extends ServerPlayer {
       enemyFlag.z - this.position.z,
     );
     const onObjectiveRun = this.botState === 'GRABFLAG' || this.botState === 'RETURN';
-    if (this.needsRetreat(nearestDist, onObjectiveRun)) {
+    if (this.needsRetreat(nearestDist, onObjectiveRun, t)) {
       // Only START a withdrawal; re-transitioning every tick kept resetting
       // the retreat deadline, so the bot never finished falling back.
       if (this.botState !== 'RETREAT' && t >= this.retreatCooldownUntil) {
@@ -925,14 +946,17 @@ export class ServerBot extends ServerPlayer {
     this.stateUntil = now + duration;
   }
 
-  private needsRetreat(nearestDist: number, objectiveRun: boolean = false): boolean {
+  private needsRetreat(nearestDist: number, objectiveRun: boolean = false, now: number = 0): boolean {
     const lowHp = this.hp <= (objectiveRun ? OBJECTIVE_RETREAT_HP : 0.25) * this.maxHp;
     // An empty magazine is NOT a reason to retreat: it used to send a runner
     // 300m home every time a mag ran dry (measured: 5-7 of 20 bots permanently
     // withdrawing). Reloading is handled in botUpdate, so only real danger
     // (low HP or a close-range beating) triggers a fallback.
     const closeContact = nearestDist < 9 && this.hp <= 0.55 * this.maxHp;
-    return lowHp || closeContact;
+    // A body taking fire with its health down does not stand in the open and
+    // trade: it breaks contact, gets behind a dropped column, and comes back.
+    const hurtUnderFire = now < this.pinnedDownUntil && this.hp <= 0.6 * this.maxHp;
+    return lowHp || closeContact || hurtUnderFire;
   }
 
   private combatReaction(enemy: BotTargetInfo, dist: number, ctx: BotContext, t: number): void {
@@ -1018,7 +1042,7 @@ export class ServerBot extends ServerPlayer {
       }
       if (!this.hasNearbyEnemy(ctx, 26)) {
         // Someone already topped the stock up: no trip needed after all.
-        if (this.benchSupplyDue && ctx.teamStock && ctx.teamStock() >= this.benchSupplyNeed) {
+        if (this.benchSupplyDue && ctx.teamStock && ctx.teamStock(this) >= this.benchSupplyNeed) {
           this.benchSupplyDue = false;
           this.benchSupplyNeed = 0;
         }
@@ -1311,6 +1335,25 @@ export class ServerBot extends ServerPlayer {
       return;
     }
 
+    // Squad cohesion: a follower that has dropped behind its leader closes
+    // onto the leader's flank instead of wandering off on its own lane.
+    const leader = this.squadLeader(ctx);
+    if (leader) {
+      const dx = leader.position.x - this.position.x;
+      const dz = leader.position.z - this.position.z;
+      const gap = Math.hypot(dx, dz);
+      if (gap > SQUAD_FOLLOW_GAP && gap < SQUAD_FOLLOW_RADIUS) {
+        const side = (this.squadId % 2 === 0 ? 1 : -1) * 3.5;
+        this.waypoint = {
+          x: leader.position.x - (dz / gap) * side,
+          y: GROUND_LEVEL,
+          z: leader.position.z + (dx / gap) * side,
+        };
+        this.wanderUntil = ctx.serverTime + 0.5;
+        this.moveTo(this.waypoint, dtOf(ctx), ctx, true);
+        return;
+      }
+    }
     if (!this.waypoint || ctx.serverTime >= this.wanderUntil) {
       // Head somewhere between midfield and the enemy flag with jitter, and on
       // this bot's own lane: a squad that walks one straight line gets mown
@@ -1712,14 +1755,18 @@ export class ServerBot extends ServerPlayer {
       const flat = Math.hypot(x - origin.x, z - origin.z);
       return flat >= Math.max(1, seat.minRange) && flat <= seat.maxRange;
     };
+    // Bodies and enemy builds are both worth a round. A manned gun gets a
+    // counter-battery bonus, and a standing structure a smaller one, so a shell
+    // gun answers the enemy's guns instead of only farming infantry.
     const candidates = ctx.targets.filter((target) =>
-      !target.isDead && !target.emplacement && target.team !== this.team
+      !target.isDead && target.team !== this.team
       && inBand(target.position.x, target.position.z));
     const scored = candidates.map((target) => ({
       point: { x: target.position.x, y: target.position.y, z: target.position.z },
-      score: candidates.filter((other) => Math.hypot(
+      score: candidates.filter((other) => !other.emplacement && Math.hypot(
         other.position.x - target.position.x, other.position.z - target.position.z,
       ) <= 6).length * 1000
+        + (target.emplacement ? (target.emplacement.manned ? 400 : 250) : 0)
         - Math.hypot(target.position.x - origin.x, target.position.z - origin.z),
     }));
     if (flag && inBand(flag.x, flag.z)) {
@@ -1804,10 +1851,10 @@ export class ServerBot extends ServerPlayer {
       this.moveTo(near, dtOf(ctx), ctx, true);
       return;
     }
-    // Pace: one placed block every TRENCH_BUILD_INTERVAL ticks
-    this.trenchPaceTick++;
+    // Pace: one placed block every TRENCH_BUILD_INTERVAL seconds
+    this.trenchPaceTick += dtOf(ctx);
     if (this.trenchPaceTick >= TRENCH_BUILD_INTERVAL && this.remainingBlocks > 0) {
-      this.trenchPaceTick = 0;
+      this.trenchPaceTick -= TRENCH_BUILD_INTERVAL;
       let attempts = 0;
       while (this.buildPlan.length > 0 && attempts < 8) {
         const cell = this.buildPlan.shift()!;
@@ -1835,6 +1882,13 @@ export class ServerBot extends ServerPlayer {
 
   private doRetreat(ctx: BotContext, homeBase: { x: number; z: number }, t: number): void {
     const step = dtOf(ctx);
+    // Dropping a short column between the body and its last shooter gives the
+    // withdrawal real cover, not just distance. buildPanicCover throttles
+    // itself and refuses to wall off the body's own lane.
+    if (this.lastAttackedAt > 0 && t - this.lastAttackedAt < 2.5) {
+      const attacker = ctx.targets.find((target) => target.id === this.lastAttackerId);
+      if (attacker) this.buildPanicCover(attacker.position, ctx, t);
+    }
     const wp: Position = { x: homeBase.x, y: GROUND_LEVEL, z: homeBase.z + (this.team === 'blue' ? -18 : 18) };
     this.moveTo(wp, step, ctx, true);
     // The withdrawal is time-boxed rather than waiting for health: a bot under
@@ -1892,6 +1946,10 @@ export class ServerBot extends ServerPlayer {
       this.transition('ADVANCE', ctx.serverTime, 3);
       return;
     }
+    // Co-work: a nearby free squad follower takes the far half of the plan,
+    // so the position rises from both ends at the same paced beat.
+    const shared = ctx.squadAssist?.(this, plan.cells, center, ctx.serverTime) ?? null;
+    if (shared && shared.length > 0) plan.cells = shared;
     this.lastStructureKind = plan.kind;
     this.structuresStarted[plan.kind]++;
     this.structureBlocksPlaced = 0;
@@ -2048,7 +2106,7 @@ export class ServerBot extends ServerPlayer {
         const wanted = this.chooseWantedKind(ctx, purpose);
         const cost = wanted ? (EMPLACEMENTS[wanted as keyof typeof EMPLACEMENTS]?.cost ?? 0) : 0;
         this.benchSupplyNeed = cost;
-        this.benchSupplyDue = cost > 0 && ctx.teamStock() < cost;
+        this.benchSupplyDue = cost > 0 && ctx.teamStock(this) < cost;
       }
       return false;
     }
@@ -2104,7 +2162,7 @@ export class ServerBot extends ServerPlayer {
     // supply crates at the stand and never armed it).
     if (purpose === 'base') {
       if (options.some((option) => option.kind === 'mgNest')) return 'mgNest';
-      if (ctx.teamStock && ctx.teamStock() < EMPLACEMENTS.mgNest.cost) return null;
+      if (ctx.teamStock && ctx.teamStock(this) < EMPLACEMENTS.mgNest.cost) return null;
     }
     const weights = this.emplacementWeights(purpose);
     let total = 0;
@@ -2165,6 +2223,35 @@ export class ServerBot extends ServerPlayer {
     const drop = ctx.enemyFlagDropPos;
     if (!drop) return null;
     return Math.hypot(drop.x - this.position.x, drop.z - this.position.z) <= radius ? drop : null;
+  }
+
+  /** True when this squad follower is free to help a leader's build. */
+  canAssistSquadBuild(): boolean {
+    if (this.isDead || this.carryingFlag || this.squadLeaderId === null) return false;
+    if (this.remainingBlocks < 3) return false;
+    return this.botState !== 'RETREAT' && this.botState !== 'MAN_GUN'
+      && this.botState !== 'GRABFLAG' && this.botState !== 'RETURN'
+      && this.botState !== 'ESCORT' && this.botState !== 'TRENCH';
+  }
+
+  /** Join a squad leader's structure, building the cells assigned to this bot. */
+  assistSquadBuild(cells: TrenchCell[], center: { x: number; z: number }, t: number): void {
+    if (cells.length === 0) return;
+    this.trenchPlan = cells;
+    this.digPlan = null;
+    this.lastTrenchCell = 0;
+    this.trenchPaceTick = 0;
+    this.trenchDoneAt = null;
+    this.trenchCenter = { x: center.x, y: GROUND_LEVEL, z: center.z };
+    this.lastTrenchAt = t;
+    this.transition('TRENCH', t, 14);
+  }
+
+  /** The squad leader's current target entry, when it is alive. */
+  private squadLeader(ctx: BotContext): BotTargetInfo | null {
+    if (this.squadLeaderId === null) return null;
+    return ctx.targets.find((target) => target.id === this.squadLeaderId
+      && target.team === this.team && !target.isDead && target.squadId === this.squadId) ?? null;
   }
 
   /** Random valid structure for this ground and block budget (null = none). */
@@ -2598,9 +2685,9 @@ export class ServerBot extends ServerPlayer {
     // Dig before building: the position is a foxhole, and the soil pays for the
     // parapet (the server credits a dug block back to the bot's budget).
     if (this.digPlan && this.digPlan.length > 0 && ctx.digBlock) {
-      this.trenchPaceTick++;
+      this.trenchPaceTick += step;
       if (this.trenchPaceTick >= TRENCH_BUILD_INTERVAL) {
-        this.trenchPaceTick = 0;
+        this.trenchPaceTick -= TRENCH_BUILD_INTERVAL;
         const cell = this.digPlan.shift()!;
         if (ctx.world.isSolid(cell.x, cell.y, cell.z)) {
           ctx.digBlock(this, { x: cell.x, y: cell.y, z: cell.z });
@@ -2617,11 +2704,11 @@ export class ServerBot extends ServerPlayer {
       this.isCrouching = true;
       return;
     }
-    // Pace construction: one placed block every TRENCH_BUILD_INTERVAL ticks,
+    // Pace construction: one placed block every TRENCH_BUILD_INTERVAL seconds,
     // skipping cells we can't legally build on (occupied / unsupported / OOB).
-    this.trenchPaceTick++;
+    this.trenchPaceTick += step;
     if (this.trenchPaceTick >= TRENCH_BUILD_INTERVAL) {
-      this.trenchPaceTick = 0;
+      this.trenchPaceTick -= TRENCH_BUILD_INTERVAL;
       let attempts = 0;
       while (this.lastTrenchCell < this.trenchPlan.length && attempts < 8) {
         const cell = this.trenchPlan[this.lastTrenchCell];

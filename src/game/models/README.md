@@ -5,22 +5,31 @@ numbers in a table; the builders in the same file turn the table into meshes.
 Gameplay stats and physics stay in `src/shared/types.ts` and do not change when
 you edit these files.
 
+## Voxel rule
+
+**Every visual model is voxel based.** Every exported part of every game model
+and every editor model must be a box voxel: `shape: 'box'` with a positive 3D
+`size` and a 3D `at` position. Do not export cylinder or torus parts. Keep the
+design tables, but pass them through `voxelizePart` / `voxelizeParts` in
+`voxel.ts` before export. `tests/voxelModelsRule.test.mjs` enforces this rule for
+all models and for the editor catalog.
+
 | What you want to change | File | Table |
 | :--- | :--- | :--- |
-| Blue and red player bodies (torso, head, eyes, helmet, arms, legs) | `body.ts` | `BODY_MODEL` |
+| Blue and red player bodies (torso, head, eyes, helmet, arms, legs) | `body.ts` | `BODY_DESIGN` -> `BODY_MODEL` (0.25 m voxels) |
 | Blue and red team body paint | `body.ts` | `TEAM_COLORS` |
 | Body colours that are the same for both teams (skin, eyes) | `body.ts` | `BODY_COLORS` |
-| First-person rifle, SMG, spade, pickaxe | `guns.ts` | `FIRST_PERSON_MODELS` |
+| First-person rifle, SMG, spade, pickaxe | `guns.ts` | `FIRST_PERSON_DESIGN` -> `FIRST_PERSON_MODELS` (0.05 m voxels) |
 | Iron-sight line and ADS distance | `guns.ts` | `IRON_SIGHTS` |
-| Guns and tools held by bots and other players | `guns.ts` | `BOT_GUN_MODELS`, `BOT_TOOL_MODELS` |
+| Guns and tools held by bots and other players | `guns.ts` | `BOT_GUN_DESIGN` -> `BOT_GUN_MODELS` (0.12 m voxels), `BOT_TOOL_DESIGN` -> `BOT_TOOL_MODELS` |
 | Gun/tool colours and finishes | `guns.ts` | `GUN_MATERIALS` |
-| Jeep and tank body, turret, guns, wheels, crew | `vehicles.ts` | `VEHICLE_MODELS`, `CREW_MODEL` |
+| Jeep and tank body, turret, guns, wheels, crew | `vehicles.ts` | `VEHICLE_DESIGN` -> `VEHICLE_MODELS` (0.5 m / 0.75 m voxels), `CREW_DESIGN` -> `CREW_MODEL` (0.5 m voxels) |
 | Vehicle team paint and seated crew colours | `vehicles.ts` | `VEHICLE_TEAM_COLORS` |
 | Vehicle colours that are the same for both teams | `vehicles.ts` | `VEHICLE_COLORS` |
 | Vehicle roughness / flat shading | `vehicles.ts` | `VEHICLE_MATERIALS` |
-| Placeable structures (emplacements) | `structures.ts` | `STRUCTURE_MODELS` |
+| Placeable structures (emplacements) | `structures.ts` | `STRUCTURE_DESIGN` -> `STRUCTURE_MODELS` (0.4 m voxels) |
 | Structure team paint, gun tint and finishes | `structures.ts` | `STRUCTURE_COLORS`, `STRUCTURE_MATERIALS` |
-| Team workshop and blueprint bench props | `structures.ts` | `WORKSHOP_MODEL`, `WORKSHOP_COLORS` |
+| Team workshop and blueprint bench props | `structures.ts` | `WORKSHOP_DESIGN` -> `WORKSHOP_MODEL` (1.5 m voxels), `WORKSHOP_COLORS` |
 
 The shapes and helpers shared by all four files are in `kit.ts`.
 
@@ -37,11 +46,14 @@ Every part is one line with a shape and a placement:
   local space.
 - `+Y` is up, `-Z` is forward (gun muzzles and vehicle fronts point to `-Z`).
 - `rot` is optional Euler rotation in radians, `[x, y, z]`.
-- Shapes:
+- Design shapes:
   - `{ shape: 'box', size: [width, height, depth] }`
   - `{ shape: 'cylinder', radius, height, segments? }` (cylinder axis is Y
     before rotation; add `rot: [Math.PI / 2, 0, 0]` to point it along Z)
   - `{ shape: 'torus', radius, tube, radialSegments?, tubularSegments? }`
+- **Exported models are boxes only (voxel rule).** A cylinder or torus may be
+  used in a design table, but run it through `voxelizePart` / `voxelizeParts`
+  before export. Never export a non-box part.
 - To add a part, copy a line and change it. To remove one, delete the line.
 
 Colours:
@@ -54,15 +66,19 @@ Colours:
 
 ## Bodies (blue and red players)
 
-Edit `BODY_MODEL` in `body.ts`. The same table draws bots, remote players,
-your own body and corpses, so blue and red always match.
+Edit `BODY_DESIGN` in `body.ts`; it is voxelized on a 0.25 m grid into
+`BODY_MODEL`. The same exported voxels draw bots, remote players, your own body
+and corpses, so blue and red always match.
 
 ```ts
 { name: 'helmet', kind: 'helmet-${team}', shape: 'box', size: [0.46, 0.2, 0.46], at: [0, 2.05, 0], color: 'accent' },
 ```
 
-- `at` is the centre in the parent part's local space. `+Y` is up, `-Z` is
-  forward.
+- `at` is the centre in body space. `+Y` is up, `-Z` is forward.
+- `BODY_MODEL` contains only box voxels. Voxels of one animated part share
+  `group` and `pivot`; the rig puts them under one joint holder so the part
+  still turns as one piece. Attached parts (eyes, brim) are flattened to body
+  space in the exported voxels and keep the parent's group.
 - `color` is a slot name:
   - Team slots: `'body'` (torso and arms), `'accent'` (helmet and brim),
     `'legs'`. Edit `TEAM_COLORS` to change the blue or red paint.
@@ -70,28 +86,31 @@ your own body and corpses, so blue and red always match.
   - To add a colour, put a new key with a hex number in both teams of
     `TEAM_COLORS` (team colour) or in `BODY_COLORS` (same for both teams), then
     use that key as `color`.
-- `attach: '<name>'` makes a part move with another named part. Eyes attach to
-  `head`; the brim attaches to `helmet`. A part without `attach` sits on the
-  body root.
-- Keep the six names the game animates: `head`, `helmet`, `leftArm`,
+- In `BODY_DESIGN`, `attach: '<name>'` makes a part move with another named
+  part. Eyes attach to `head`; the brim attaches to `helmet`. A part without
+  `attach` sits on the body root. The voxel export turns these into `group`
+  voxels; do not leave `attach` on exported voxels.
+- Keep the seven names the game needs: `body`, `head`, `helmet`, `leftArm`,
   `rightArm`, `leftLeg`, `rightLeg`.
 - `kind` picks the shared draw batch. Parts with the same kind share one shape
   and colour, so give each new shape or colour its own kind. Use `${team}` in
   a kind to keep blue and red in separate batches.
-- The body has 10 parts by default. If you add or remove parts on purpose,
-  update `PARTS_PER_BODY` in `tests/botParts.test.mjs`.
+- `BODY_MODEL` has 36 voxels by default. If you add or remove voxels on
+  purpose, update `PARTS_PER_BODY` in `tests/botParts.test.mjs`.
 
 Example: give both teams a small backpack:
 ```ts
 { kind: 'pack-${team}', shape: 'box', size: [0.34, 0.4, 0.16], at: [0, 1.15, 0.27], color: 'legs' },
 ```
 
-This adds one part per body, so also change `PARTS_PER_BODY` from 17 to 18.
+This is voxelized into two voxels per body, so also change `PARTS_PER_BODY`
+from 56 to 58.
 
 ## Guns
 
-Edit `FIRST_PERSON_MODELS` in `guns.ts` for the gun you see in your hands.
-Example: make the SMG receiver wider and add a top rail:
+Edit `FIRST_PERSON_DESIGN` in `guns.ts` (exported as `FIRST_PERSON_MODELS`)
+for the gun you see in your hands. Example: make the SMG receiver wider and add
+a top rail:
 
 ```ts
 { shape: 'box', size: [0.08, 0.072, 0.36], at: [0, 0, -0.1], mat: 'gunMetal' },
@@ -118,19 +137,20 @@ The game and tests look up these names, so keep them spelled the same:
 - Rifle: `rifleFrontPost`, `rifleRearSightLeft`, `rifleRearSightRight`.
 - SMG: `smgFrontPost`, `smgRearSightRing`.
 
-`BOT_GUN_MODELS` holds the third-person rifle and SMG in bots' hands, and
-`BOT_TOOL_MODELS` holds the spade and build-block props shown during digging
-and cover building. Each entry has a `kind` (its batch name; keep kinds unique
-per look) and a flat `color`. Adding or removing a bot gun or tool part changes
-the body part count: `tests/botParts.test.mjs` expects 17 parts per body (10
-body + 4 gun + 2 spade + 1 block). Update `PARTS_PER_BODY` there if you change
-that count on purpose. First-person guns and tools do not affect that count.
+`BOT_GUN_MODELS` (from `BOT_GUN_DESIGN`) holds the third-person rifle and SMG
+in bots' hands, and `BOT_TOOL_MODELS` (from `BOT_TOOL_DESIGN`) holds the spade
+and build-block props shown during digging and cover building. Each entry has a
+`kind` (its batch name; keep kinds unique per look) and a flat `color`. Adding
+or removing a bot gun or tool voxel changes the body part count:
+`tests/botParts.test.mjs` expects 56 parts per body (36 body + 10 rifle + 9
+spade + 1 block). Update `PARTS_PER_BODY` there if you change that count on
+purpose. First-person guns and tools do not affect that count.
 
 ## Vehicles
 
-Edit `VEHICLE_MODELS` in `vehicles.ts`. Each vehicle is a small table of parts,
-and `createVehicleModel` turns that table into the jeep or tank. Parts use the
-same shape and placement rules as the rest of this folder.
+Edit `VEHICLE_DESIGN` in `vehicles.ts` (exported as `VEHICLE_MODELS` on a
+0.5 m jeep grid and 0.75 m tank grid). `createVehicleModel` turns that table
+into the jeep or tank. Every exported part is a box voxel.
 
 A vehicle is built from:
 
@@ -139,7 +159,7 @@ A vehicle is built from:
   `parts` relative to that offset. The tank uses all three; the animate loop
   aims those groups.
 - `wheels`: wheel pivot positions `[x, y, z]`; `wheel.tire` and `wheel.hub` are
-  the shared parts placed at each pivot.
+  arrays of shared voxel parts placed at each pivot.
 - `seats`: `driver` and `passenger` positions `[x, baseY, z]` for the seated
   crew stand-in figures (`CREW_MODEL`).
 
@@ -161,7 +181,8 @@ Each part line has:
   `VEHICLE_MATERIALS` to make a new finish.
 - `repeat: { count, step }` (optional): make `count` copies, each moved by
   `step` `[dx, dy, dz]` from the line's `at`. Use it for pairs (headlights) and
-  evenly spaced rows (tank road shoes).
+  evenly spaced rows (tank road shoes). The voxel export expands each copy into
+  its own voxels, so exported models have no `repeat` field.
 
 Examples:
 
@@ -172,18 +193,19 @@ Examples:
 - Move the tank cannon: change `gun.at` (`[0, 0.9, -0.85]`); parts inside
   `gun.parts` move with it.
 - Move the tank crew: change the two entries in `tank.seats`.
-- Change wheel size: edit `wheel.tire.size` and keep `JEEP_WHEEL_RADIUS` equal
-  to half the tire's height (Y size), because the animate loop uses that radius
-  to roll the wheels at the jeep's speed.
+- Change wheel size: edit the tire/hub part sizes in `wheel.tire` and
+  `wheel.hub`, and keep `JEEP_WHEEL_RADIUS` equal to half the tire's height (Y
+  size), because the animate loop uses that radius to roll the wheels at the
+  jeep's speed.
 
 Keep four jeep `wheels` and both `seats`; otherwise the animate loop has no
 wheels to spin or seats to show.
 
 ## Structures (emplacements)
 
-Edit `STRUCTURE_MODELS` in `structures.ts`. The keys are the six placeable
-builds: `mgNest`, `cannon`, `mortar`, `supplyCrate`, `ammoCache`,
-`spottingPost`.
+Edit `STRUCTURE_DESIGN` in `structures.ts` (exported as `STRUCTURE_MODELS` on
+a 0.4 m voxel grid). The keys are the six placeable builds: `mgNest`,
+`cannon`, `mortar`, `supplyCrate`, `ammoCache`, `spottingPost`.
 
 - Parts default to `role: 'base'` (team paint tint). Use `role: 'gun'` for
   metal gun parts and dark trim.
@@ -214,11 +236,12 @@ tip at `[0, 2.109898, -0.696553]`; move it with the tube.
 
 ## Workshop and blueprint bench
 
-`WORKSHOP_MODEL` and `WORKSHOP_COLORS` in `structures.ts` draw each team's
-workshop walls, roof, sign, bench pad and blueprint crate. Parts use colour
-slots from `WORKSHOP_COLORS` (`team`, `floor`, `roof`, `sign`, `pad`,
-`bench`). Keep the bench crate near `BENCH_OFFSET` (from `src/shared/types.ts`)
-so the spot you stand on to press B still matches where the crate is drawn.
+`WORKSHOP_DESIGN` (exported as `WORKSHOP_MODEL` on a 1.5 m voxel grid) and
+`WORKSHOP_COLORS` in `structures.ts` draw each team's workshop walls, roof,
+sign, bench pad and blueprint crate. Parts use colour slots from
+`WORKSHOP_COLORS` (`team`, `floor`, `roof`, `sign`, `pad`, `bench`). Keep the
+bench crate near `BENCH_OFFSET` (from `src/shared/types.ts`) so the spot you
+stand on to press B still matches where the crate is drawn.
 
 ## What changes in gameplay (and what does not)
 
@@ -250,7 +273,7 @@ Run from the project root:
 ```bash
 npm run typecheck
 npm run pretest
-node --test tests/gameFeel.test.mjs tests/botParts.test.mjs tests/emplacementModel.test.mjs tests/tank.test.mjs tests/clientPerf.test.mjs
+node --test tests/voxelModelsRule.test.mjs tests/gameFeel.test.mjs tests/botParts.test.mjs tests/emplacementModel.test.mjs tests/tank.test.mjs tests/clientPerf.test.mjs
 npm run measure:client -- --check
 ```
 
