@@ -4,7 +4,8 @@ import { useEffect, useRef, useState } from 'react';
 // a megabyte of WebGL code has downloaded.
 import type { Game, GameState } from './game/game';
 import { GAME_VERSION, WORKSHOP_REACH, WORKSHOP_TRICKLE_PER_SECOND, JEEP_COST, JEEP_MAX_HP, JEEP_TEAM_LIMIT, TANK_COST, TANK_MAX_HP, TANK_TEAM_LIMIT, TANK_CANNON_ROUNDS, TANK_MG_CLIPS, TANK_MG_CLIP_SIZE, SUPPLY_CRATE_CAPACITY, SUPPLY_CRATE_DRAW, SHELL_PACK_COST, SHELL_PACK_LIMIT, EMPLACEMENT_DISMANTLE_SECONDS, EMPLACEMENT_LABELS, emplacementSpec, emplacementTeamLimit, type EmplacementKind } from './shared/types';
-import { Globe, Shield, ArrowLeft, Play, Check, Crosshair, Copy, Link2, Volume2, VolumeX, RadioTower, RefreshCw, Lock, Settings, HelpCircle } from 'lucide-react';
+import { Globe, Shield, ArrowLeft, Play, Check, Crosshair, Copy, Link2, Volume2, VolumeX, RadioTower, RefreshCw, Lock, Settings, HelpCircle, Trash2 } from 'lucide-react';
+import { SAVED_SERVER_HIDE_AFTER, addSavedServer, isSavedServerHidden, normalizeSavedServerList, parseSavedServerFailures, pruneSavedServerFailures, recordSavedServerProbe, removeSavedServers, type SavedServerFailures } from './shared/savedServers';
 import { httpAddressBlockReason } from './game/networkClient';
 
 /** What each bench build is for, so the menu explains itself. */
@@ -83,7 +84,7 @@ function devServerOrigin(): string {
 }
 
 const CUSTOM_SERVERS_KEY = 'voxel-fps.custom-servers';
-const MAX_SAVED_SERVERS = 5;
+const SAVED_SERVER_FAILURES_KEY = 'voxel-fps.saved-server-failures';
 /** Display preference: the FPS counter is off until a player asks for it. */
 const FPS_SETTING_KEY = 'voxel-fps.show-fps';
 /** Display preference: the latency chip is on by default in server matches,
@@ -318,14 +319,9 @@ function HelpPanel({ onClose }: { onClose: () => void }) {
 function readSavedServers(): string[] {
   try {
     const parsed = JSON.parse(localStorage.getItem(CUSTOM_SERVERS_KEY) ?? '[]');
-    if (!Array.isArray(parsed)) return [];
     // Older entries may be whatever was typed (ws://, bare host:port), so they
     // are normalised here: every caller compares origins, never raw input.
-    const origins = parsed
-      .filter((entry): entry is string => typeof entry === 'string')
-      .map(httpOriginOf)
-      .filter(Boolean);
-    return origins.filter((origin, index) => origins.indexOf(origin) === index);
+    return normalizeSavedServerList(parsed, httpOriginOf);
   } catch {
     return [];
   }
@@ -335,10 +331,36 @@ function rememberServer(address: string): void {
   const origin = httpOriginOf(address);
   if (!origin) return;
   try {
-    const next = [origin, ...readSavedServers().filter((entry) => entry !== origin)].slice(0, MAX_SAVED_SERVERS);
+    const next = addSavedServer(readSavedServers(), origin);
     localStorage.setItem(CUSTOM_SERVERS_KEY, JSON.stringify(next));
   } catch {
     // Private browsing: remembering servers is a convenience, not a requirement.
+  }
+}
+
+function readSavedServerFailures(): SavedServerFailures {
+  try {
+    return parseSavedServerFailures(JSON.parse(localStorage.getItem(SAVED_SERVER_FAILURES_KEY) ?? '{}'));
+  } catch {
+    return {};
+  }
+}
+
+function writeSavedServerFailures(failures: SavedServerFailures): void {
+  try {
+    localStorage.setItem(SAVED_SERVER_FAILURES_KEY, JSON.stringify(failures));
+  } catch {
+    // Private browsing: hiding dead rows is a convenience, not a requirement.
+  }
+}
+
+function forgetSavedServersInStorage(origins: readonly string[]): void {
+  try {
+    const next = removeSavedServers(readSavedServers(), origins);
+    localStorage.setItem(CUSTOM_SERVERS_KEY, JSON.stringify(next));
+    writeSavedServerFailures(pruneSavedServerFailures(readSavedServerFailures(), next));
+  } catch {
+    // Ignore storage failures; the in-memory list still updates.
   }
 }
 
@@ -357,6 +379,8 @@ type ServerProbe = {
   mapSize?: number;
   /** Version the server reported on /api/status; absent on servers too old to send it. */
   version?: string;
+  /** True only for a row that came from this browser's saved-server list. */
+  saved?: boolean;
 };
 
 /** Ask one server's /api/status what it is: state, live socket count and the
@@ -749,6 +773,8 @@ function App() {
   const [copiedInvite, setCopiedInvite] = useState(false);
   const [copiedServer, setCopiedServer] = useState('');
   const [serverProbes, setServerProbes] = useState<ServerProbe[]>([]);
+  const [savedFailures, setSavedFailures] = useState<SavedServerFailures>(() => readSavedServerFailures());
+  const [showHiddenSaved, setShowHiddenSaved] = useState(false);
   /** The typed address when it is not one of the listed rows; asked directly so
    *  a pasted server shows its build (and player count) before Deploy. It has no
    *  row name: the address is the only label this probe needs. */
@@ -775,6 +801,15 @@ function App() {
   const versionProbe = chosenProbe ?? (typedProbe?.origin === chosenOrigin ? typedProbe : undefined);
   const chosenVersionMismatch = versionProbe?.state === 'online'
     && !!versionProbe.version && versionProbe.version !== GAME_VERSION;
+  const hiddenSavedProbes = serverProbes.filter((probe) =>
+    probe.saved && probe.state === 'offline' && isSavedServerHidden(savedFailures, probe.origin));
+  const hiddenSavedOrigins = new Set(hiddenSavedProbes.map((probe) => probe.origin));
+  const visibleServerProbes = showHiddenSaved
+    ? serverProbes
+    : serverProbes.filter((probe) => !hiddenSavedOrigins.has(probe.origin));
+  const offlineSavedOrigins = serverProbes
+    .filter((probe) => probe.saved && probe.state === 'offline')
+    .map((probe) => probe.origin);
   /** A server owns this match: Online always dials one, Beta only when an
    *  address was given. The boot path waits for that connection and the
    *  scoreboard's rows are then the server's session tally, so both read this
@@ -817,6 +852,14 @@ function App() {
       // Ignore URL parsing errors in restricted sandbox environments
     }
   }, []);
+
+  // The saved list can change in another tab or after a join; refresh it when
+  // the lobby opens and start with dead rows shown again until they fail again.
+  useEffect(() => {
+    if (!showMultiplayerModal) return;
+    setSavedFailures(readSavedServerFailures());
+    setShowHiddenSaved(false);
+  }, [showMultiplayerModal]);
 
   // The lobby is a dialog, so Escape closes it like the settings panel does.
   useEffect(() => {
@@ -879,11 +922,11 @@ function App() {
       // are indistinguishable when both rows point at the same host. A page
       // served by the dev server itself is that private server, not a public one.
       const hereIsDev = devOrigin !== '' && devOrigin === here;
-      const candidates = [
+      const candidates: Array<{ name: string; origin: string; saved?: boolean }> = [
         { name: hereIsDev ? `Private dev server (${portOf(here)})` : `Public server (${portOf(here)})`, origin: here },
         ...(devOrigin && !hereIsDev ? [{ name: `Private dev server (${DEV_SERVER_PORT})`, origin: devOrigin }] : []),
         ...(await listed()),
-        ...readSavedServers().map((origin) => ({ name: `Saved server (${portOf(origin)})`, origin })),
+        ...readSavedServers().map((origin) => ({ name: `Saved server (${portOf(origin)})`, origin, saved: true })),
       ];
       const seen = new Set<string>();
       const unique = candidates.filter((candidate) => {
@@ -894,7 +937,16 @@ function App() {
       if (cancelled) return;
       setServerProbes(unique.map((candidate) => ({ ...candidate, state: 'checking' })));
       const probed = await Promise.all(unique.map(async (candidate) => ({ ...candidate, ...(await probeServer(candidate.origin)) })));
-      if (!cancelled) setServerProbes(probed);
+      if (cancelled) return;
+      const saved = readSavedServers();
+      let failures = readSavedServerFailures();
+      for (const probe of probed) {
+        if (probe.saved) failures = recordSavedServerProbe(failures, probe.origin, probe.state);
+      }
+      failures = pruneSavedServerFailures(failures, saved);
+      writeSavedServerFailures(failures);
+      setSavedFailures(failures);
+      setServerProbes(probed);
     };
 
     void discover();
@@ -1093,6 +1145,18 @@ function App() {
     setServerPassword(serverPassword.trim());
     setGameMode('online');
     setShowMultiplayerModal(false);
+  };
+
+  const forgetSavedServers = (origins: readonly string[]) => {
+    if (origins.length === 0) return;
+    forgetSavedServersInStorage(origins);
+    const drop = new Set(origins);
+    setSavedFailures((current) => {
+      const next = { ...current };
+      for (const origin of origins) delete next[origin];
+      return next;
+    });
+    setServerProbes((current) => current.filter((probe) => !(probe.saved && drop.has(probe.origin))));
   };
 
   const retryLoad = () => setBootAttempt((attempt) => attempt + 1);
@@ -1443,16 +1507,28 @@ function App() {
                 </span>
                 <span className="ml-1 font-normal normal-case tracking-normal text-gray-600">— your client is v{GAME_VERSION}</span>
               </span>
-              <button
-                type="button"
-                onClick={() => setProbeRound((round) => round + 1)}
-                className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-gray-400 transition-colors hover:bg-gray-800 hover:text-white cursor-pointer"
-              >
-                <RefreshCw className="h-3 w-3" /> Refresh
-              </button>
+              <div className="flex items-center gap-1">
+                {offlineSavedOrigins.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => forgetSavedServers(offlineSavedOrigins)}
+                    title="Remove saved servers that are offline"
+                    className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-red-300/80 transition-colors hover:bg-red-950/60 hover:text-red-200 cursor-pointer"
+                  >
+                    <Trash2 className="h-3 w-3" /> Forget offline ({offlineSavedOrigins.length})
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setProbeRound((round) => round + 1)}
+                  className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-gray-400 transition-colors hover:bg-gray-800 hover:text-white cursor-pointer"
+                >
+                  <RefreshCw className="h-3 w-3" /> Refresh
+                </button>
+              </div>
             </div>
             <div className="mb-2 max-h-44 space-y-1 overflow-y-auto">
-              {serverProbes.map((probe) => {
+              {visibleServerProbes.map((probe) => {
                 const selected = probe.origin === chosenOrigin;
                 const blocked = probe.state === 'blocked';
                 return (
@@ -1518,9 +1594,34 @@ function App() {
                         {copiedServer === probe.origin ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
                       </button>
                     )}
+                    {probe.saved && (
+                      <button
+                        type="button"
+                        onClick={() => forgetSavedServers([probe.origin])}
+                        title={`Remove saved server ${probe.origin}`}
+                        aria-label={`Remove saved server ${probe.origin}`}
+                        className="shrink-0 rounded-md p-1 text-gray-500 transition-colors hover:bg-red-950/60 hover:text-red-300 cursor-pointer"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    )}
                   </div>
                 );
               })}
+              {hiddenSavedProbes.length > 0 && (
+                <p className="mt-1 flex items-center justify-between gap-2 px-1 text-[11px] text-gray-500">
+                  <span>
+                    {hiddenSavedProbes.length} dead saved server{hiddenSavedProbes.length === 1 ? '' : 's'} after {SAVED_SERVER_HIDE_AFTER} failed checks.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowHiddenSaved((show) => !show)}
+                    className="shrink-0 rounded px-1.5 py-0.5 text-gray-400 transition-colors hover:bg-gray-800 hover:text-white cursor-pointer"
+                  >
+                    {showHiddenSaved ? 'Hide' : 'Show'}
+                  </button>
+                </p>
+              )}
               {serverProbes.length === 0 && <p className="px-1 py-2 text-[11px] text-gray-500">Looking for servers…</p>}
             </div>
             <div className="mb-4">
