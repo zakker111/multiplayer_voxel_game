@@ -388,7 +388,9 @@ export class ServerGame {
   /** Public servers can keep the spectator camera for admins: a player flying
    *  it sees the whole map and every enemy position, which is a cheat when the
    *  server is open to strangers. SERVER_ADMIN_ONLY_SPECTATE=1 turns it off. */
-  private readonly spectatorsAllowed = process.env.SERVER_ADMIN_ONLY_SPECTATE !== '1';
+  /** The spectator camera is available on every server; the old admin-only
+   *  env switch is ignored so no deployment can lock players out of it. */
+  private readonly spectatorsAllowed = true;
 
   /** Dev Mode's server-side sandbox flag (`SERVER_DEV_MODE=1`): like the
    *  offline Dev Mode match, a player may bank the spawn block stack at the
@@ -5156,11 +5158,6 @@ export class ServerGame {
         break;
 
       case 'toggleSpectator':
-        if (!this.spectatorsAllowed) {
-          this.sendToPlayer(playerId, { type: 'announcement', message: 'Spectating is admin-only on this server' });
-          log.info(`spectate refused for ${playerId} (admin-only server)`);
-          break;
-        }
         // A dead body must wait for its respawn timer. Entering spectator mode
         // and leaving again used to respawn it immediately, skipping the clock.
         if (player.isDead && !player.isSpectating) break;

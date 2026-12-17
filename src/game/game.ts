@@ -1083,8 +1083,8 @@ export class Game {
   blueCaptures: number = 0;
   redCaptures: number = 0;
   isSpectating: boolean = false;
-  /** Whether this server lets players use the spectator camera. A public server
-   *  sets it false (init.canSpectate): flying the camera reveals the whole map. */
+  /** The spectator camera is available on every server. Kept true even when an
+   *  old server sends `canSpectate: false`, so no deployment can lock it out. */
   canSpectate: boolean = true;
   spectatorPos: THREE.Vector3 = new THREE.Vector3(0, 22, -40);
   spectatorTarget: THREE.Vector3 = new THREE.Vector3(0, 5, 0);
@@ -6538,7 +6538,7 @@ export class Game {
       if (typeof msg.respawnSeconds === 'number' && msg.respawnSeconds >= 0) {
         this.respawnSeconds = msg.respawnSeconds;
       }
-      this.canSpectate = msg.canSpectate !== false;
+      this.canSpectate = true;
       // Fresh session: drop any feedback left over from a previous server.
       this.killfeed = [];
       this.damageSources = [];
@@ -9235,10 +9235,6 @@ export class Game {
   }
 
   toggleSpectator(): void {
-    if (!this.isSpectating && !this.canSpectate) {
-      this.showMessage('🎥 Spectating is admin-only on this server');
-      return;
-    }
     this.isSpectating = !this.isSpectating;
     if (this.isSpectating) {
       this.spectatorFlyUp = false;
@@ -9256,6 +9252,31 @@ export class Game {
       this.isLeftDown = false;
       this.isRightDown = false;
       this.spectatorMode = 'action';
+      // Offline matches have no server to kill the body into spectator mode:
+      // drop any carry and take the local body out of the round here, so bots
+      // stop shooting it and the camera is free to watch the fight. Online the
+      // server does this in killBodyIntoSpectator.
+      if (this.gameMode !== 'online') {
+        if (this.player.carryingFlag) {
+          const enemyF = this.playerTeam === 'blue' ? this.redFlag : this.blueFlag;
+          if (enemyF) {
+            enemyF.carrier = null;
+            enemyF.isDropped = true;
+            enemyF.dropTimer = 30;
+            const dropY = this.world.getGroundHeight(this.player.position.x, this.player.position.z);
+            enemyF.currentPos.set(this.player.position.x, dropY, this.player.position.z);
+            enemyF.mesh.position.copy(enemyF.currentPos);
+            enemyF.mesh.visible = true;
+          }
+          this.player.carryingFlag = false;
+        }
+        // Not a death: mark the frame's death edge as already seen so the
+        // offline tally does not count entering spectator mode.
+        this.playerWasDead = true;
+        this.player.isDead = true;
+        this.player.hp = 0;
+        this.player.respawnTimer = Infinity;
+      }
       // `player.isAiming` scales the look sensitivity, so leaving it set made
       // the view feel slow after spectating while aiming.
       this.setAiming(false);
@@ -9306,6 +9327,11 @@ export class Game {
       this.isRightDown = false;
       this.player.clearKeys();
 
+      if (this.gameMode !== 'online') {
+        // Offline twin of returnFromSpectator: hand the body back at base.
+        this.player.respawnTimer = 0;
+        this.handlePlayerRespawn();
+      }
       if (this.weaponContainer) this.weaponContainer.visible = true;
       if (this.localPlayerMesh) this.localPlayerMesh.visible = false;
       this.player.updateCamera();
