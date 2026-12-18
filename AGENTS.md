@@ -85,6 +85,7 @@ Every change belongs to **this** repository, `github.com/zakker111/multiplayer_v
     │   └── README.md         # Server-component reference (files, env vars, simulation model)
     └── shared/
                 ├── types.ts              # Shared network payloads, game state interfaces, protocols, GAME_VERSION
+                ├── tuning.ts             # Gameplay tuning: bot role mix, accuracy, sorties, gun weights
                 └── support.ts            # The one support/collapse rule both worlds run (SUPPORT_REACH, hasSupport, collectUnsupported)
 ```
 
@@ -539,6 +540,34 @@ rate-limited to one action per 2.5s and capped at four attempts:
   bots get the same gun-crew squad (slots 6–8, support), any free non-building
   bot can run a shell pack, and the crew holds near the nearest friendly manned
   emplacement within 90 m.
+- **Quality pass (2.12.0)**: **Bot fixes found by audit.** A rolled bot miss now
+  really misses: the aim vector is pushed 2-3 m beside the target and
+  `botShoot` checks the shot ray (`shotRayMissDistance`) before applying damage,
+  so accuracy, falloff and cover matter. Duel strafing obeys `stepBlocked` and
+  the one-voxel step rule instead of sliding through walls. The synced
+  `isShooting` flag clears after the 100 ms pulse and on respawn. The tank
+  detail refreshes its progress clock during the gunner hold and only waits
+  while a live gunner errand exists; an empty tank with no driver errand ends
+  the gunner errand instead of walking to it forever. Dead unreachable code at
+  the end of `chooseObjective` was removed. **Editor:** Escape in a text field
+  blurs the field instead of closing the editor, Delete/Backspace removes the
+  selected voxel, arrow/button nudges use one step and snap to the grid, undo
+  coalesces nudge/number/colour edits, Reset model keeps shared `crew` parts,
+  the preview has a Reset view button, pinch zoom, cached drag objects and
+  rotated occupancy ghosts. **Visuals and performance:** sky dome and clouds
+  now run through the same filmic tone map as fogged terrain (no horizon seam),
+  contact shadows look down from the feet (`getGroundHeightBelow`) and are
+  memoised per frame, shell meshes share one geometry/material per gun kind,
+  name tags write UVs in place, `broadcastState` skips snapshot work when no
+  clients are connected, and `markFullRange` (`src/game/updateRange.ts`)
+  rewrites one buffer-range object instead of allocating one per batch
+  attribute per frame (the part-bake p99 probe dropped from ~4.3 ms to
+  ~1.9-3.1 ms over three runs). **Modding:** `src/shared/tuning.ts` holds the
+  most-tuned bot numbers (role mix, accuracy, sorties, gun weights);
+  `public/model-overrides.json` lets voxel model edits
+  be shared with every player (browser edits win); the editor banner points to
+  both routes and warns that the body table takes design parts, not exported
+  voxels.
 - **Bot, pathfinding and map pass (2.11.0)**: **Fixed hole escape on the server.**
   `ServerWorld.getGroundHeight` answers the top solid cell + 1, but the shared
   geometry in `botTactics.ts` is written for the client `VoxelWorld` answer

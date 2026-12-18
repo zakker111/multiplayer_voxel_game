@@ -1008,6 +1008,10 @@ export class Game {
   private onlineGrenades: Array<OfflineGrenade & { mesh: THREE.Mesh }> = [];
   /** One shared sphere for every thrown grenade; meshes are removed on burst. */
   private grenadeGeometry: THREE.BoxGeometry | null = null;
+  /** Cannon and mortar rounds share one box and material each instead of
+   *  allocating and disposing them on every shot. */
+  private shellGeometry: { cannon: THREE.BoxGeometry; mortar: THREE.BoxGeometry } | null = null;
+  private shellMaterial: { cannon: THREE.MeshBasicMaterial; mortar: THREE.MeshBasicMaterial } | null = null;
   private grenadeMaterial: THREE.MeshLambertMaterial | null = null;
   /** Bot vehicle errands, keyed by bot name, plus a per-team cooldown between them. */
   private botJeepMissions = new Map<string, BotJeepMission>();
@@ -1253,6 +1257,8 @@ export class Game {
   /** Ground height under a point, shared by the cosmetic systems (debris that
    *  is thrown sideways, ragdolls that land where they fell). */
   private readonly groundAt: (x: number, z: number) => number;
+  /** Per-frame memo for contact-shadow ground probes (cleared each frame). */
+  private readonly shadowGroundCache = new Map<number, number>();
   /** How removals being applied right now are drawn: combat damage and blasts
    *  fall, tools draw nothing at all. Set around the removal and put back to
    *  'fall' immediately after. */
@@ -2356,10 +2362,7 @@ export class Game {
         Math.sin(pitch) * CANNON_SHELL_SPEED,
         forward.z * CANNON_SHELL_SPEED * cosPitch,
       );
-      const mesh = new THREE.Mesh(
-        new THREE.BoxGeometry(0.36, 0.36, 0.36),
-        new THREE.MeshBasicMaterial({ color: 0x3a3a3a }),
-      );
+      const mesh = this.createShellMesh('cannon');
       mesh.position.copy(position);
       this.scene.add(mesh);
       this.localShells.push({
@@ -4377,11 +4380,7 @@ export class Game {
         Math.sin(launchPitch) * speed,
         forward.z * speed * cosPitch,
       );
-    const shellSize = isMortar ? 0.48 : 0.36;
-    const mesh = new THREE.Mesh(
-      new THREE.BoxGeometry(shellSize, shellSize, shellSize),
-      new THREE.MeshBasicMaterial({ color: isMortar ? 0x2b2b2b : 0x3a3a3a }),
-    );
+    const mesh = this.createShellMesh(isMortar ? 'mortar' : 'cannon');
     mesh.position.copy(position);
     this.scene.add(mesh);
     this.localShells.push({
@@ -4400,6 +4399,20 @@ export class Game {
     });
     this.sounds.collapse();
     this.createMuzzleFlash(position, velocity.clone().normalize());
+  }
+
+  /** A flight mesh for one cannon or mortar round, from the shared box and
+   *  material for its kind. Only the mesh object itself is new per shot. */
+  private createShellMesh(kind: 'cannon' | 'mortar'): THREE.Mesh {
+    this.shellGeometry ??= {
+      cannon: new THREE.BoxGeometry(0.36, 0.36, 0.36),
+      mortar: new THREE.BoxGeometry(0.48, 0.48, 0.48),
+    };
+    this.shellMaterial ??= {
+      cannon: new THREE.MeshBasicMaterial({ color: 0x3a3a3a }),
+      mortar: new THREE.MeshBasicMaterial({ color: 0x2b2b2b }),
+    };
+    return new THREE.Mesh(this.shellGeometry[kind], this.shellMaterial[kind]);
   }
 
   /** Step the offline shells; damage is resolved in one pass by the module. */
@@ -4429,8 +4442,6 @@ export class Game {
         onExplode: (shell, impact, radius) => {
           this.explodeLocalShell(shell, impact, radius);
           this.scene.remove(shell.mesh);
-          shell.mesh.geometry.dispose();
-          (shell.mesh.material as THREE.Material).dispose();
         },
       },
     );
@@ -4778,8 +4789,6 @@ export class Game {
     if (!this.shells) return;
     for (const shell of this.shells.values()) {
       this.scene?.remove(shell.mesh);
-      shell.mesh.geometry.dispose();
-      (shell.mesh.material as THREE.Material).dispose();
     }
     this.shells.clear();
   }
@@ -6426,25 +6435,41 @@ export class Game {
    * under every visible body, vehicle and live supply crate. The batch is one
    * draw call no matter how many there are, and a frame with none hides it.
    */
+  /** Ground height under a body's feet for its contact shadow. Looks down from
+   *  the feet (not from the sky), so a body in a tunnel, under a bunker or on
+   *  a bridge puts its blob on the surface it stands on, not on the roof. */
+  private shadowGroundAt(x: number, feetY: number, z: number): number {
+    const ix = Math.round(x);
+    const iz = Math.round(z);
+    const iy = Math.floor(feetY + 0.25);
+    const key = ((ix + 2048) * 8192 + (iz + 2048)) * 1024 + ((iy + 256) & 1023);
+    const cached = this.shadowGroundCache.get(key);
+    if (cached !== undefined) return cached;
+    const ground = this.world.getGroundHeightBelow(x, feetY + 0.25, z);
+    this.shadowGroundCache.set(key, ground);
+    return ground;
+  }
+
   private updateContactShadows(): void {
     const batch = this.contactShadows;
     batch.reset();
-    const groundAt = this.groundAt;
+    this.shadowGroundCache.clear();
+    const groundAt = (x: number, feetY: number, z: number) => this.shadowGroundAt(x, feetY, z);
     // Bodies are about 0.6 m across; the blob is slightly wider than the feet
     // so it reads as a soft shadow rather than a disc bolted to the boots.
     for (const bot of this.bots) {
       if (bot.isDead || !bot.mesh.visible || !bot.mesh.parent) continue;
       const p = bot.position;
-      batch.add(p.x, groundAt(p.x, p.z), p.z, 1.15, 1.15, 0);
+      batch.add(p.x, groundAt(p.x, p.y, p.z), p.z, 1.15, 1.15, 0);
     }
     for (const remote of this.remotePlayers.values()) {
       if (!remote.mesh.visible || !remote.mesh.parent) continue;
       const p = remote.mesh.position;
-      batch.add(p.x, groundAt(p.x, p.z), p.z, 1.15, 1.15, 0);
+      batch.add(p.x, groundAt(p.x, p.y, p.z), p.z, 1.15, 1.15, 0);
     }
     if (this.localPlayerMesh && this.localPlayerMesh.visible && this.localPlayerMesh.parent) {
       const p = this.localPlayerMesh.position;
-      batch.add(p.x, groundAt(p.x, p.z), p.z, 1.15, 1.15, 0);
+      batch.add(p.x, groundAt(p.x, p.y, p.z), p.z, 1.15, 1.15, 0);
     }
     // Vehicles use their smoothed mesh pose and footprint, so the shadow turns
     // and slides with the bodywork instead of stepping with the snapshot.
@@ -6453,7 +6478,7 @@ export class Game {
       const spec = vehicleSpec(state.kind);
       const p = mesh.position;
       batch.add(
-        p.x, groundAt(p.x, p.z), p.z,
+        p.x, groundAt(p.x, p.y, p.z), p.z,
         spec.halfWidth * 2 + 0.7, spec.halfLength * 2 + 0.7, mesh.rotation.y,
       );
     }
@@ -6466,7 +6491,7 @@ export class Game {
         if (!mesh.parent || !mesh.visible) continue;
         const p = mesh.position;
         batch.add(
-          p.x, groundAt(p.x, p.z), p.z,
+          p.x, groundAt(p.x, p.y, p.z), p.z,
           crate.halfWidth * 2 + 0.6, crate.halfLength * 2 + 0.6, mesh.rotation.y,
         );
       }
@@ -7394,11 +7419,7 @@ export class Game {
     });
     this.networkClient.onMessage('shellFired', (msg: any) => {
       if (!msg.position || !msg.velocity) return;
-      const shellSize = msg.kind === 'mortar' ? 0.48 : 0.36;
-      const mesh = new THREE.Mesh(
-        new THREE.BoxGeometry(shellSize, shellSize, shellSize),
-        new THREE.MeshBasicMaterial({ color: msg.kind === 'mortar' ? 0x2b2b2b : 0x3a3a3a }),
-      );
+      const mesh = this.createShellMesh(msg.kind === 'mortar' ? 'mortar' : 'cannon');
       this.scene.add(mesh);
       this.shells.set(msg.id, {
         mesh,
@@ -7411,8 +7432,6 @@ export class Game {
       const shell = this.shells.get(msg.id);
       if (shell) {
         this.scene.remove(shell.mesh);
-        shell.mesh.geometry.dispose();
-        (shell.mesh.material as THREE.Material).dispose();
         this.shells.delete(msg.id);
       }
       if (!msg.position) return;
@@ -13893,6 +13912,16 @@ export class Game {
     }
     for (const texture of textures) texture.dispose();
     for (const geometry of geometries) geometry.dispose();
+    if (this.shellGeometry) {
+      this.shellGeometry.cannon.dispose();
+      this.shellGeometry.mortar.dispose();
+      this.shellGeometry = null;
+    }
+    if (this.shellMaterial) {
+      this.shellMaterial.cannon.dispose();
+      this.shellMaterial.mortar.dispose();
+      this.shellMaterial = null;
+    }
     this.scene.clear();
     this.weaponScene.clear();
   }

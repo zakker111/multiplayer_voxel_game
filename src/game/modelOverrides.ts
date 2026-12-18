@@ -16,26 +16,43 @@
 import { normalizeVoxelParts } from './models/voxel';
 
 export const MODEL_OVERRIDE_STORAGE_KEY = 'voxelModelOverridesV1';
+/** Shared edits every player gets (public/model-overrides.json). */
+export const MODEL_OVERRIDE_SEED_URL = 'model-overrides.json';
 
 let memory: Record<string, unknown[]> | null = null;
+/** Keys saved in this browser (what localStorage holds). */
+let localKeys = new Set<string>();
+/** Shared edits from MODEL_OVERRIDE_SEED_URL; local edits win over them. */
+let shared: Record<string, unknown[]> = {};
+
+function normalizeOverrideMap(raw: unknown): Record<string, unknown[]> {
+  const out: Record<string, unknown[]> = {};
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    for (const [key, value] of Object.entries(raw)) {
+      if (Array.isArray(value)) out[key] = normalizeVoxelParts(value as Record<string, any>[]) as unknown[];
+    }
+  }
+  return out;
+}
 
 function readStore(): Record<string, unknown[]> {
   if (memory) return memory;
   memory = {};
+  localKeys = new Set();
   try {
     const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(MODEL_OVERRIDE_STORAGE_KEY) : null;
     if (raw) {
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        for (const [key, value] of Object.entries(parsed)) {
-          if (Array.isArray(value)) {
-            memory[key] = normalizeVoxelParts(value as Record<string, any>[]) as unknown[];
-          }
-        }
+      const parsed = normalizeOverrideMap(JSON.parse(raw));
+      for (const [key, value] of Object.entries(parsed)) {
+        memory[key] = value;
+        localKeys.add(key);
       }
     }
   } catch {
     // Private browsing or corrupt data: keep the source models.
+  }
+  for (const [key, value] of Object.entries(shared)) {
+    if (!(key in memory)) memory[key] = value;
   }
   return memory;
 }
@@ -43,7 +60,11 @@ function readStore(): Record<string, unknown[]> {
 function writeStoreNow(): void {
   try {
     if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(MODEL_OVERRIDE_STORAGE_KEY, JSON.stringify(memory ?? {}));
+      const local: Record<string, unknown[]> = {};
+      for (const key of localKeys) {
+        if (memory && key in memory) local[key] = memory[key];
+      }
+      localStorage.setItem(MODEL_OVERRIDE_STORAGE_KEY, JSON.stringify(local));
     }
   } catch {
     // Private browsing or full storage: the in-memory override stays active.
@@ -89,20 +110,50 @@ export function getModelParts<T>(key: string, fallback: T[]): T[] {
 /** Save one model group's parts. The game uses them from the next build on. */
 export function setModelParts(key: string, parts: unknown[]): void {
   readStore()[key] = JSON.parse(JSON.stringify(normalizeVoxelParts(parts as Record<string, any>[])));
+  localKeys.add(key);
   writeStore();
 }
 
-/** Remove the saved edit for one model group. */
+/** Remove the saved edit for one model group. A shared edit (if any) returns. */
 export function clearModelParts(key: string): void {
   const store = readStore();
-  delete store[key];
+  localKeys.delete(key);
+  if (key in shared) store[key] = shared[key];
+  else delete store[key];
   writeStore();
 }
 
-/** Remove every saved model edit. */
+/** Remove every saved model edit in this browser. Shared edits stay. */
 export function clearAllModelParts(): void {
-  memory = {};
+  const store = readStore();
+  for (const key of localKeys) {
+    if (key in shared) store[key] = shared[key];
+    else delete store[key];
+  }
+  localKeys.clear();
   writeStore();
+}
+
+/** Load shared model edits before the first model is built. Put a JSON object
+ *  keyed by override key (as exported by the model editor) in
+ *  `public/model-overrides.json` to share edits with every player; an edit
+ *  saved in a browser still wins over the shared one. A missing file keeps the
+ *  source models, so this never blocks the game. */
+export async function loadSharedModelOverrides(url: string = MODEL_OVERRIDE_SEED_URL): Promise<number> {
+  try {
+    if (typeof fetch !== 'function') return 0;
+    const response = await fetch(url, { cache: 'no-cache' });
+    if (!response.ok) return 0;
+    shared = normalizeOverrideMap(JSON.parse(await response.text()));
+    if (memory) {
+      for (const [key, value] of Object.entries(shared)) {
+        if (!localKeys.has(key)) memory[key] = value;
+      }
+    }
+    return Object.keys(shared).length;
+  } catch {
+    return 0;
+  }
 }
 
 /** Copy of every saved model edit, for downloads and diagnostics. */

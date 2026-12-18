@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { markFullRange } from './updateRange';
 
 /**
  * The overhead labels of a match — bot names, the player's own tag, flag names —
@@ -52,6 +53,7 @@ export class NameTagBatch {
   private readonly positions: Float32Array;
   private readonly uv: Float32Array;
   private readonly positionAttribute: THREE.BufferAttribute;
+  private readonly uvAttribute: THREE.BufferAttribute;
   private readonly mesh: THREE.Mesh;
   private readonly handles: NameTagHandle[] = [];
   private readonly freeCells: number[] = [];
@@ -84,7 +86,9 @@ export class NameTagBatch {
     this.positionAttribute = new THREE.BufferAttribute(this.positions, 3);
     this.positionAttribute.setUsage(THREE.DynamicDrawUsage);
     this.geometry.setAttribute('position', this.positionAttribute);
-    this.geometry.setAttribute('uv', new THREE.BufferAttribute(this.uv, 2));
+    this.uvAttribute = new THREE.BufferAttribute(this.uv, 2);
+    this.uvAttribute.setUsage(THREE.DynamicDrawUsage);
+    this.geometry.setAttribute('uv', this.uvAttribute);
     this.geometry.setIndex(new THREE.BufferAttribute(indices, 1));
     this.geometry.setDrawRange(0, 0);
 
@@ -181,11 +185,10 @@ export class NameTagBatch {
       count++;
     }
     this.geometry.setDrawRange(0, count * 6);
-    this.positionAttribute.addUpdateRange(0, count * 12);
-    this.positionAttribute.needsUpdate = true;
-    const uvAttribute = this.geometry.getAttribute('uv') as THREE.BufferAttribute;
-    uvAttribute.addUpdateRange(0, count * 8);
-    uvAttribute.needsUpdate = true;
+    if (count > 0) {
+      markFullRange(this.positionAttribute, count * 12);
+      markFullRange(this.uvAttribute, count * 8);
+    }
   }
 
   dispose(): void {
@@ -222,6 +225,12 @@ export class NameTagBatch {
     const u1 = (x0 + TAG_CELL_WIDTH) / ATLAS_WIDTH;
     const v1 = 1 - y0 / ATLAS_HEIGHT;
     const v0 = 1 - (y0 + texHeight) / ATLAS_HEIGHT;
-    this.uv.set([u0, v0, u1, v0, u1, v1, u0, v1], index * 8);
+    // Write straight into the buffer: the old this.uv.set([...]) built a new
+    // 8-element array for every label on every frame.
+    const o = index * 8;
+    this.uv[o] = u0; this.uv[o + 1] = v0;
+    this.uv[o + 2] = u1; this.uv[o + 3] = v0;
+    this.uv[o + 4] = u1; this.uv[o + 5] = v1;
+    this.uv[o + 6] = u0; this.uv[o + 7] = v1;
   }
 }

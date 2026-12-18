@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { markFullRange } from './updateRange';
 import { applyCloudShadow } from './sky';
 
 /**
@@ -174,7 +175,10 @@ export function partVisible(object: THREE.Object3D): boolean {
 export function bakePartSources(sources: PartSource[], batches: Map<string, PartBatch>): void {
   for (const batch of batches.values()) {
     batch.used = 0;
-    batch.mesh.instanceMatrix.clearUpdateRanges();
+    // Keep one range object for markFullRange to rewrite in place below;
+    // clearUpdateRanges() would drop it and addUpdateRange() would allocate.
+    const ranges = batch.mesh.instanceMatrix.updateRanges;
+    ranges.length = Math.min(ranges.length, 1);
   }
   for (let i = sources.length - 1; i >= 0; i--) {
     const source = sources[i];
@@ -214,16 +218,10 @@ export function bakePartSources(sources: PartSource[], batches: Map<string, Part
   }
   for (const batch of batches.values()) {
     batch.mesh.count = batch.used;
+    if (batch.used === 0) continue;
     // Upload only the slots this frame wrote; the tail holds stale matrices.
-    batch.mesh.instanceMatrix.addUpdateRange(0, batch.used * 16);
-    batch.mesh.instanceMatrix.needsUpdate = true;
-    if (batch.colors) {
-      batch.colors.addUpdateRange(0, batch.used * 3);
-      batch.colors.needsUpdate = true;
-    }
-    if (batch.emissive) {
-      batch.emissive.addUpdateRange(0, batch.used * 3);
-      batch.emissive.needsUpdate = true;
-    }
+    markFullRange(batch.mesh.instanceMatrix, batch.used * 16);
+    if (batch.colors) markFullRange(batch.colors, batch.used * 3);
+    if (batch.emissive) markFullRange(batch.emissive, batch.used * 3);
   }
 }

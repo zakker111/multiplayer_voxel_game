@@ -142,5 +142,6 @@ console.log(JSON.stringify({
   shellPacksLoaded,
   shellPacksByKind,
   botJeeps: { ...game.botJeepStats, driverSeconds: Number((jeepDriverTicks / 20).toFixed(1)), distanceMeters: Number(jeepDrivingDistance.toFixed(1)) },
+  botTanks: { ...game.botTankStats },
   simSeconds: Number(elapsed),
 }, null, 2));

@@ -316,13 +316,13 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
     setStatus('Saved. The game will use this edit in the next model build.');
   };
 
-  const editSelected = (change: (part: EditorPart) => EditorPart) => {
+  const editSelected = (change: (part: EditorPart) => EditorPart, coalesceKey?: string) => {
     if (selected === null) return;
     const current = parts[selected];
     if (!current) return;
     const next = parts.slice();
     next[selected] = change(current);
-    applyParts(next);
+    applyParts(next, coalesceKey);
   };
 
   const loadPartsFor = (targetGroup: EditorGroup): EditorPart[] => {
@@ -396,13 +396,17 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
     applyParts(next, `drag:${group.overrideKey}:${index}`);
   };
 
+  const moveStep = () => (snapEnabled ? snapStep : 0.05);
+
   const nudgeSelected = (axis: number, delta: number) => {
     if (selected === null || !selectedPart) return;
     editSelected(part => {
       const at = Array.isArray(part.at) ? [...part.at] : [0, 0, 0];
-      at[axis] = round4((Number(at[axis]) || 0) + delta);
+      const moved = (Number(at[axis]) || 0) + delta;
+      // With Snap on, every nudge lands on the grid, the same as a drag.
+      at[axis] = round4(snapEnabled ? Math.round(moved / snapStep) * snapStep : moved);
       return setField(part, 'at', at);
-    });
+    }, `nudge:${group.overrideKey}:${selected}:${axis}`);
     setStatus('Moved the selected voxel.');
   };
 
@@ -432,17 +436,32 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (target) {
+        const tag = target.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable) {
+          // Escape leaves the field instead of closing the whole editor.
+          if (event.key === 'Escape') {
+            event.preventDefault();
+            target.blur();
+          }
+          return;
+        }
+      }
       if (event.key === 'Escape') {
         onClose();
         return;
       }
-      const target = event.target as HTMLElement | null;
-      if (target) {
-        const tag = target.tagName;
-        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable) return;
-      }
       if (!(event.ctrlKey || event.metaKey) && !event.altKey) {
-        const step = snapEnabled ? snapStep : 0.05;
+        if (
+          (event.key === 'Delete' || event.key === 'Backspace')
+          && selected !== null && selectedPart && group.canDelete(selectedPart)
+        ) {
+          event.preventDefault();
+          deletePartAt(selected);
+          return;
+        }
+        const step = moveStep();
         let axis = -1;
         let delta = 0;
         if (event.key === 'ArrowLeft') { axis = 0; delta = -step; }
@@ -473,14 +492,27 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onClose, undoEdit, redoEdit, duplicateSelected, nudgeSelected]);
+  }, [onClose, undoEdit, redoEdit, duplicateSelected, nudgeSelected, selected, selectedPart, group, snapEnabled, snapStep]);
 
   const resetModel = () => {
     if (!window.confirm(`Reset ${model.label} to the original game graphics?`)) return;
     recordHistory();
-    model.groups.forEach(item => clearModelParts(item.overrideKey));
+    // Some groups are shared between models (the jeep and tank both use the
+    // `crew` override key). Keep a shared key so resetting one model never
+    // wipes the other model's edits.
+    const otherKeys = new Set(
+      EDITOR_MODELS.filter(other => other.id !== model.id)
+        .flatMap(other => other.groups.map(item => item.overrideKey)),
+    );
+    const kept: string[] = [];
+    model.groups.forEach(item => {
+      if (otherKeys.has(item.overrideKey)) kept.push(item.overrideKey);
+      else clearModelParts(item.overrideKey);
+    });
     setReloadKey(value => value + 1);
-    setStatus('Model reset to the original graphics.');
+    setStatus(kept.length > 0
+      ? `${model.label} reset. Shared parts (${kept.join(', ')}) are kept because another model uses them.`
+      : 'Model reset to the original graphics.');
   };
 
   const resetAll = () => {
@@ -658,16 +690,23 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
         </header>
 
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-sky-900/70 bg-sky-950/30 px-3 py-1.5 text-[11px] text-slate-300">
-          <span className="font-semibold text-sky-200">Paste in source for all players:</span>
-          <span className="whitespace-nowrap">
-            File{' '}
-            <code className="rounded bg-slate-950/70 px-1.5 py-0.5 font-mono text-slate-100">{group.sourceFile}</code>
+          <span className="font-semibold text-sky-200">Share with all players:</span>
+          <span>
+            <strong>Download JSON</strong>, then save the file as{' '}
+            <code className="rounded bg-slate-950/70 px-1.5 py-0.5 font-mono text-slate-100">public/model-overrides.json</code>{' '}
+            (a JSON object keyed by model group). Every player loads it at start; your own browser edits still win.
           </span>
           <span className="whitespace-nowrap">
-            Table{' '}
+            Source edit route:{' '}
+            <code className="rounded bg-slate-950/70 px-1.5 py-0.5 font-mono text-slate-100">{group.sourceFile}</code>
+            {' → '}
             <code className="rounded bg-slate-950/70 px-1.5 py-0.5 font-mono text-slate-100">{group.sourceTable}</code>
           </span>
-          <span className="text-slate-400">Paste the exported parts list into this table.</span>
+          {modelId === 'body' && (
+            <span className="text-amber-200">
+              The body table takes design parts, not already-voxel parts: use the shared JSON file for body edits.
+            </span>
+          )}
         </div>
 
         <main className="grid min-h-0 flex-1 grid-cols-1 gap-2 overflow-y-auto sm:gap-3 lg:grid-cols-[220px_minmax(0,1fr)_340px] lg:overflow-hidden">
@@ -929,7 +968,7 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
                   <div className="rounded border border-slate-800 bg-slate-950/40 p-2">
                     <div className="mb-1 flex items-center justify-between">
                       <span className="text-[10px] uppercase tracking-wide text-slate-400">Move voxel</span>
-                      <span className="text-[10px] text-slate-500">Step {snapStep} m</span>
+                      <span className="text-[10px] text-slate-500">Step {moveStep()} m</span>
                     </div>
                     <div className="grid grid-cols-2 gap-1">
                       {([
@@ -944,14 +983,14 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
                           key={label}
                           type="button"
                           title={title}
-                          onClick={() => nudgeSelected(axis, direction * snapStep)}
+                          onClick={() => nudgeSelected(axis, direction * moveStep())}
                           className="rounded border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-100 hover:border-sky-400 hover:bg-slate-700"
                         >
                           {label}
                         </button>
                       ))}
                     </div>
-                    <p className="mt-1 text-[10px] text-slate-500">Drag a voxel in the view to snap it to nearby faces. Hold Shift to move it up or down.</p>
+                    <p className="mt-1 text-[10px] text-slate-500">Drag a voxel in the view to snap it to nearby faces (hold Shift to move it up or down). Arrow keys nudge, Delete removes.</p>
                   </div>
 
                   <VectorRow
@@ -963,7 +1002,7 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
                       const size = Array.isArray(part.size) ? [...part.size] : [0.4, 0.4, 0.4];
                       size[axis] = value;
                       return setField(part, 'size', size);
-                    })}
+                    }, `size:${group.overrideKey}:${selected}:${axis}`)}
                   />
 
                   {group.extras === 'structure' && (
@@ -1029,7 +1068,7 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
                       const at = Array.isArray(part.at) ? [...part.at] : [0, 0, 0];
                       at[axis] = value;
                       return setField(part, 'at', at);
-                    })}
+                    }, `pos:${group.overrideKey}:${selected}:${axis}`)}
                   />
                   <VectorRow
                     label="Rotation (degrees)"
@@ -1045,7 +1084,7 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
                       }
                       const radians = degrees.map((item: number) => Math.round(item * Math.PI / 180 * 10000) / 10000);
                       return setField(part, 'rot', radians);
-                    })}
+                    }, `rot:${group.overrideKey}:${selected}:${axis}`)}
                   />
 
                   <div className="rounded border border-slate-800 bg-slate-950/40 p-2">
@@ -1066,7 +1105,7 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
                         type="color"
                         aria-label="Part color wheel"
                         value={toHex(resolvePartColor(selectedPart, team, group))}
-                        onChange={event => editSelected(part => setField(part, 'tint', fromHex(event.target.value)))}
+                        onChange={event => editSelected(part => setField(part, 'tint', fromHex(event.target.value)), `tint:${group.overrideKey}:${selected}`)}
                         className="h-10 w-14 cursor-pointer rounded border border-slate-600 bg-transparent p-0.5"
                       />
                       <div className="min-w-0 text-xs">

@@ -6,6 +6,7 @@ import { ServerBot, BotContext, BotTargetInfo, BotGunContext, BotGunSeat } from 
 import { createLogger } from './logger';
 import { footstepProfile } from '../shared/footsteps';
 import { SQUAD_BUILD_SHARE_RADIUS } from '../shared/botBrain';
+import { BOT_ACCURACY } from '../shared/tuning';
 const log = createLogger('game');
 /** Host-facing record: who joined from where, round changes, admin actions.
  *  Kept under its own scope so a host can grep `[audit]` in the log file. */
@@ -3277,6 +3278,18 @@ export class ServerGame {
     return !hit || hit.distance >= dist - LOS_TOLERANCE;
   }
 
+  /** Shortest distance from a shot ray to a point. A bot's accuracy roll aims
+   *  its misses beside the target, so the round must really pass the body to
+   *  count as a hit instead of applying damage from the target id alone. */
+  private shotRayMissDistance(origin: Position, direction: Position, point: Position): number {
+    const len = Math.hypot(direction.x, direction.y, direction.z) || 1;
+    const dx = point.x - origin.x;
+    const dy = point.y - origin.y;
+    const dz = point.z - origin.z;
+    const along = Math.max(0, (dx * direction.x + dy * direction.y + dz * direction.z) / (len * len));
+    return Math.hypot(dx - direction.x * along, dy - direction.y * along, dz - direction.z * along);
+  }
+
   /** Bot fired at a validated target: apply weapon damage through the same
    *  authoritative pipeline used for humans (no client-reported hits). The target
    *  may be a player or an emplacement; an emplacement blocks shots aimed through
@@ -3311,6 +3324,11 @@ export class ServerGame {
         if (hit && hit.voxelPos) this.damageAndBroadcastVoxel(hit.voxelPos);
         return;
       }
+      if (this.shotRayMissDistance(origin, direction, aimPoint) > BOT_ACCURACY.hitRadiusEmplacement) {
+        const hit = this.world.raycast(origin, direction, 350);
+        if (hit && hit.voxelPos) this.damageAndBroadcastVoxel(hit.voxelPos);
+        return;
+      }
       const dist = Math.hypot(aimPoint.x - origin.x, aimPoint.y - origin.y, aimPoint.z - origin.z);
       const vehicleHit = this.hitJeep(origin, direction, dist, bot.team);
       const structureHit = this.hitEmplacement(origin, direction, dist, bot.team);
@@ -3329,20 +3347,24 @@ export class ServerGame {
     if (targetPlayer.team === bot.team) return;
 
     // Terrain must not block the bullet
-    if (!this.hasLineOfSight(origin, { x: targetPlayer.position.x, y: targetPlayer.position.y + 1.1, z: targetPlayer.position.z })) {
+    const aimPoint = { x: targetPlayer.position.x, y: targetPlayer.position.y + 1.1, z: targetPlayer.position.z };
+    if (!this.hasLineOfSight(origin, aimPoint)) {
       // Hit wall instead — damage voxel along the ray
       const hit = this.world.raycast(origin, direction, 350);
       if (hit && hit.voxelPos) this.damageAndBroadcastVoxel(hit.voxelPos);
       return;
     }
+    // A rolled miss flies beside the body; the round may still chip the wall
+    // behind the target but does not hurt the player.
+    if (this.shotRayMissDistance(origin, direction, aimPoint) > BOT_ACCURACY.hitRadiusPlayer) {
+      const hit = this.world.raycast(origin, direction, 350);
+      if (hit && hit.voxelPos) this.damageAndBroadcastVoxel(hit.voxelPos);
+      return;
+    }
 
-    const dist = Math.hypot(
-      targetPlayer.position.x - origin.x,
-      targetPlayer.position.y + 1.1 - origin.y,
-      targetPlayer.position.z - origin.z,
-    );
+    const dist = Math.hypot(aimPoint.x - origin.x, aimPoint.y - origin.y, aimPoint.z - origin.z);
     // Headshot chance scales with accuracy distance
-    const isHeadshot = dist < 25 && Math.random() < 0.18;
+    const isHeadshot = dist < BOT_ACCURACY.headshotRange && Math.random() < BOT_ACCURACY.headshotChance;
     const damage = weaponDamage(weapon, isHeadshot, dist);
 
     // Enemy bodywork or a structure lined up in front of the target takes the round.
@@ -4214,8 +4236,18 @@ export class ServerGame {
     }
     this.botTankCrewFire(bot, tank, 'driver');
     // Hold at the pad until the gunner has climbed in, so the MG seat is not
-    // left at the start line.
-    if (!tank.passengerId && now - task.boardWaitAt < BOT_TANK_WAIT_FOR_GUNNER_SECONDS) {
+    // left at the start line. Only wait while a live gunner errand for this
+    // hull exists, and keep the progress clock fresh during the wait: the old
+    // hold returned before the clock refresh, so leaving the pad after 12 s
+    // looked like a stuck tank and abandoned the run.
+    const gunnerComing = [...this.botTankGunners.entries()].some(([id, errand]) => {
+      const crew = this.players.get(id);
+      return crew instanceof ServerBot && crew.team === bot.team && !crew.isDead
+        && (errand.tankId === tank.id || !errand.tankId);
+    });
+    if (!tank.passengerId && gunnerComing && now - task.boardWaitAt < BOT_TANK_WAIT_FOR_GUNNER_SECONDS) {
+      task.lastProgressAt = now;
+      task.lastPosition = { ...tank.position };
       tank.throttle = 0; tank.steering = 0; tank.brake = true; tank.lastInput = now;
       return true;
     }
@@ -4277,11 +4309,20 @@ export class ServerGame {
       return true;
     }
     if (tank.passengerId && tank.passengerId !== bot.id) return drop();
+    if (this.world.serverTime - errand.startedAt > BOT_TANK_GUNNER_APPROACH_SECONDS) return drop();
     if (!tank.driverId) {
+      // Wait by the hull only while a living driver errand is still coming for
+      // it. If the driver died or left, the errand ends instead of walking the
+      // gunner to an empty tank forever.
+      const driverComing = [...this.botTankTasks.entries()].some(([id, task]) => {
+        const driver = this.players.get(id);
+        return driver instanceof ServerBot && driver.team === bot.team && !driver.isDead
+          && (task.tankId === tank.id || !task.tankId);
+      });
+      if (!driverComing) return drop();
       bot.approachJeep(tank.position, ctx, this.tickDt);
       return true;
     }
-    if (this.world.serverTime - errand.startedAt > BOT_TANK_GUNNER_APPROACH_SECONDS) return drop();
     const distance = Math.hypot(bot.position.x - tank.position.x, bot.position.y - tank.position.y, bot.position.z - tank.position.z);
     if (distance > vehicleSpec('tank').enterReach - 0.4) {
       bot.approachJeep(tank.position, ctx, this.tickDt);
@@ -6291,7 +6332,11 @@ export class ServerGame {
       this.emplacementSync += dt;
       if (this.emplacementSync >= 0.1) {
         this.emplacementSync = 0;
-        if ([...this.emplacements.values()].some(e => e.gunnerId)) this.broadcastEmplacements();
+        let manned = false;
+        for (const emplacement of this.emplacements.values()) {
+          if (emplacement.gunnerId) { manned = true; break; }
+        }
+        if (manned) this.broadcastEmplacements();
       }
     }
     // Spotting posts are HUD hints: four reports a second are enough to track
@@ -6602,6 +6647,9 @@ export class ServerGame {
 
   broadcastState(): void {
     this.stateTick++;
+    // A bot-only server (the common case, and the headless measurement runs)
+    // has nobody to send to: skip building 40 state snapshots every tick.
+    if (this.connections.size === 0) return;
     const keyframe = this.stateTick % ServerGame.KEYFRAME_EVERY === 0;
     const states = this.rosterStates();
     for (const [recipientId, conn] of this.connections) {

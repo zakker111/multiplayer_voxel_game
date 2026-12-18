@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { markFullRange } from './updateRange';
 
 /**
  * CONTACT SHADOWS
@@ -114,8 +115,7 @@ export class ContactShadowBatch {
     this.mesh.count = this.used;
     this.mesh.visible = this.used > 0;
     if (this.used === 0) return;
-    this.mesh.instanceMatrix.addUpdateRange(0, this.used * 16);
-    this.mesh.instanceMatrix.needsUpdate = true;
+    markFullRange(this.mesh.instanceMatrix, this.used * 16);
   }
 
   dispose(): void {

@@ -33,6 +33,7 @@ import { INBOUND_DODGE_SECONDS, INBOUND_SUPPRESS_SECONDS } from '../shared/incom
 import { chooseHeading, nextFlankLeg, pitEscape, stepWallCell } from '../shared/botTactics';
 import { BOT_STEP_UP } from '../shared/tunnel';
 import { ledShellPoint, measuredVelocity } from '../shared/ballistics';
+import { BOT_ACCURACY, BOT_GUNS, BOT_ROLE_MIX, BOT_SORTIE } from '../shared/tuning';
 
 import {
   Position,
@@ -192,7 +193,7 @@ const VISIBLE_RANGE = 75;
 const TRENCH_BUILD_INTERVAL = BOT_BUILD_BLOCK_SECONDS;
 // How often an engineer will try to emplace a gun at its firebase. A refusal
 // (no stock, rough ground) is retried on the next window, not every tick.
-const GUN_BUILD_COOLDOWN = 20;
+const GUN_BUILD_COOLDOWN = BOT_GUNS.buildCooldownSeconds;
 // A base engineer walks back to the stand from further than this before it
 // starts fortifying, so the position is built where it belongs.
 const BASE_ENGINEER_HOME_RANGE = 34;
@@ -461,9 +462,9 @@ export class ServerBot extends ServerPlayer {
     this.botBlockBudget = spawnBlocks();
     this.botBlocks = this.botBlockBudget;
     // Smarter default personalities (higher aggression/building than before)
-    this.aggroBias = 0.45 + Math.random() * 0.35;
-    this.campBias = 0.1 + Math.random() * 0.2;
-    this.buildBias = 0.3 + Math.random() * 0.35;
+    this.aggroBias = BOT_ROLE_MIX.aggroMin + Math.random() * BOT_ROLE_MIX.aggroSpread;
+    this.campBias = BOT_ROLE_MIX.campMin + Math.random() * BOT_ROLE_MIX.campSpread;
+    this.buildBias = BOT_ROLE_MIX.buildMin + Math.random() * BOT_ROLE_MIX.buildSpread;
     let hash = 0;
     for (const ch of id) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
     this.skill = 0.65 + ((hash % 31) / 30) * 0.3;
@@ -471,8 +472,8 @@ export class ServerBot extends ServerPlayer {
     // 20v20 roster and the 768 m arena, a 60/40 split left too few runners to
     // pass the defensive line: measured 4 pickups and 1 capture in 10 simulated
     // minutes at 20v20. 70% restored the attack wave while the garrison, the
-    // engineers and the gun-crew squad still hold the base.
-    this.role = roleOverride ?? (hash % 100 < 70 ? 'assault' : 'support');
+    // engineers and the gun-crew squad still hold the base. Tune in tuning.ts.
+    this.role = roleOverride ?? (hash % 100 < BOT_ROLE_MIX.assaultPercent ? 'assault' : 'support');
     // The server normally assigns a guaranteed two engineers per team; the
     // hash is the fallback for standalone/test bots. Engineers build the
     // firebase while the rest of the squad fights and screens it.
@@ -641,6 +642,10 @@ export class ServerBot extends ServerPlayer {
    */
   botUpdate(_dt: number, ctx: BotContext): void {
     if (this.isDead) return;
+    // The synced shoot flag is a 100 ms pulse, the same as a human's. Clear it
+    // once the last shot is old so clients and the action cam do not see a bot
+    // as firing forever after its first bullet.
+    if (this.isShooting && ctx.serverTime - this.lastShotAt > 0.1) this.isShooting = false;
     this.updateReload();
     // Keep the gun fed wherever we are: a dry magazine mid-run should cost a
     // reload, not the objective. With the pouch empty there is nothing to
@@ -1078,16 +1083,21 @@ export class ServerBot extends ServerPlayer {
       const homeThreatened = ctx.targets.some((p) =>
         !p.isDead &&
         p.team !== this.team &&
-        Math.hypot(p.position.x - home.x, p.position.z - home.z) < 110,
+        Math.hypot(p.position.x - home.x, p.position.z - home.z) < BOT_SORTIE.homeThreatRadius,
       );
-      if (!homeThreatened && this.hp > this.maxHp * 0.55 && !this.carryingFlag && t - this.lastSortieAt > 14) {
+      if (
+        !homeThreatened &&
+        this.hp > this.maxHp * BOT_SORTIE.minHpFraction &&
+        !this.carryingFlag &&
+        t - this.lastSortieAt > BOT_SORTIE.cooldownSeconds
+      ) {
         this.lastSortieAt = t;
         // A sortie that can see someone flanking them rather than walking
         // straight at them: defenders were the one group that never flanked.
         const prey = ctx.targets.find((p) =>
           !p.isDead &&
           p.team !== this.team &&
-          Math.hypot(p.position.x - this.position.x, p.position.z - this.position.z) < 70 &&
+          Math.hypot(p.position.x - this.position.x, p.position.z - this.position.z) < BOT_SORTIE.preyRadius &&
           ctx.canSee(this.eyePos(), p.position),
         );
         if (prey) {
@@ -1097,7 +1107,7 @@ export class ServerBot extends ServerPlayer {
           this.transition('FLANK', t, 6);
           return;
         }
-        this.transition('ADVANCE', t, 12);
+        this.transition('ADVANCE', t, BOT_SORTIE.windowSeconds);
         return;
       }
       this.transition('DEFEND', t, 10);
@@ -1139,62 +1149,7 @@ export class ServerBot extends ServerPlayer {
       return;
     }
 
-    // Priority 2: grab the enemy flag when reasonably free. Radius scales
-    // with the map (flags are 280m apart, so midfield is ~140m out;
-    // was a fixed 120 which made bots ignore the objective on the big map).
-    const GRABFLAG_RADIUS = WORLD_SIZE / 2;
-    if (distToEnemyFlag < GRABFLAG_RADIUS && Math.random() < 0.55) {
-      this.transition('GRABFLAG', t, 12);
-      return;
-    }
-
-    // Priority 3: engineer work near the enemy base (bastion + ramp). Only
-    // start fresh blueprints; a bot already mid-build keeps building via the
-    // TRENCH/BUILD lock in transition(). The Math.random() roll must happen
-    // *after* all cheap gates — early rolls desync the deterministic RNG
-    // sequences used by the trench regression test.
-    if (distToEnemyFlag < 45 && this.remainingBlocks > 10 && !this.buildPlan) {
-      if (Math.random() < this.buildBias) {
-        this.transition('BUILD', t, 6);
-        return;
-      }
-    }
-
-    // Priority 3b: dig a fighting trench. Triggers are contextual now:
-    //  - pinned down recently (someone just shot at us): dig almost anywhere
-    //    on our side of midfield — engineers under fire earn their keep
-    //  - otherwise: midfield lane hold, when most of the block budget is left
-    const midZ = (BLUE_FLAG_POS.z + RED_FLAG_POS.z) / 2;
-    const towardEnemy = enemyFlag.z > this.position.z ? 1 : -1;
-    const signedMid = (this.position.z - midZ) * towardEnemy; // <0 = own half
-    const pinned = t < this.pinnedDownUntil;
-    const dugRecently = t - this.lastTrenchAt > 25;
-    const midfieldTrigger =
-      Math.abs(signedMid) < 40 && this.remainingBlocks >= this.botBlockBudget * 0.5 && dugRecently;
-    const reactiveTrigger =
-      pinned && signedMid < 5 && distToEnemyFlag > 55 && this.remainingBlocks >= 8 && dugRecently;
-    if ((midfieldTrigger || reactiveTrigger) && !this.trenchPlan) {
-      if (Math.random() < this.buildBias * (pinned ? 1.6 : 0.8)) {
-        this.startStructure(ctx);
-      }
-      return;
-    }
-
-    // Priority 4: opportunistic camping behind our forward line
-    if (Math.random() < this.campBias * 0.6) {
-      const campMidZ = (this.position.z + enemyFlag.z) / 2;
-      const spot = this.findCampSpot(ctx, { x: enemyFlag.x, y: GROUND_LEVEL, z: enemyFlag.z });
-      if (spot) {
-        this.campSpot = spot;
-        this.waypoint = { ...spot };
-        this.transition('CAMP', t, 5 + Math.random() * 5);
-        return;
-      }
-      void campMidZ;
-    }
-
-    // Default: advance toward the objective
-    this.transition('ADVANCE', t, 6 + Math.random() * 4);
+    // Both roles returned above; there is no fall-through path.
   }
 
   // ---------------- Behaviors ----------------
@@ -2225,10 +2180,10 @@ export class ServerBot extends ServerPlayer {
    *  affordable pick and the supply trip's target. */
   private emplacementWeights(purpose: 'front' | 'base'): Record<string, number> {
     return purpose === 'base'
-      ? { mgNest: 2.2, spottingPost: 1.2, cannon: 1.6, mortar: 1.5, supplyCrate: 0.6 }
+      ? BOT_GUNS.weights.base
       : this.role === 'support'
-        ? { mgNest: 2.4, cannon: 1.2, mortar: 1.1, spottingPost: 1.1, supplyCrate: 0.9 }
-        : { mgNest: 1.2, cannon: 1.5, mortar: 1.4, spottingPost: 0.7, supplyCrate: 0.8 };
+        ? BOT_GUNS.weights.support
+        : BOT_GUNS.weights.assault;
   }
 
   /**
@@ -3043,22 +2998,39 @@ export class ServerBot extends ServerPlayer {
     const dx = enemyPos.x - this.position.x;
     const dz = enemyPos.z - this.position.z;
     const len = Math.hypot(dx, dz) || 1;
-    // Tangent direction (perpendicular to enemy vector)
-    let mx = (-dz / len) * this.strafeSign;
-    let mz = (dx / len) * this.strafeSign;
     // Weapon-aware spacing: the rifle holds a marksman band and kites away from
     // SMG range; the SMG closes to knife range instead of duelling at 30m.
     const preferred = this.equipment === 'rifle' ? 34 : 9;
     const band = this.equipment === 'rifle' ? 14 : 5;
-    if (dist < preferred - band) { mx -= (dx / len) * 0.9; mz -= (dz / len) * 0.9; }
-    else if (dist > preferred + band) { mx += (dx / len) * 0.6; mz += (dz / len) * 0.6; }
-    const mlen = Math.hypot(mx, mz) || 1;
     const speed = PLAYER_SPEED * 0.9;
-    this.velocity.x = (mx / mlen) * speed;
-    this.velocity.z = (mz / mlen) * speed;
-    this.position.x += this.velocity.x * dt;
-    this.position.z += this.velocity.z * dt;
-    this.snapToGround(ctx);
+    const probe = Math.max(0.2, speed * dt);
+    let moved = false;
+    for (let attempt = 0; attempt < 2 && !moved; attempt++) {
+      // Tangent direction (perpendicular to enemy vector)
+      let mx = (-dz / len) * this.strafeSign;
+      let mz = (dx / len) * this.strafeSign;
+      if (dist < preferred - band) { mx -= (dx / len) * 0.9; mz -= (dz / len) * 0.9; }
+      else if (dist > preferred + band) { mx += (dx / len) * 0.6; mz += (dz / len) * 0.6; }
+      const mlen = Math.hypot(mx, mz) || 1;
+      const dir: [number, number] = [mx / mlen, mz / mlen];
+      // A duel step obeys the same walls, builds and vehicles as the walk.
+      // Without this check a strafing bot slid straight through solid voxels.
+      if (this.stepBlocked(ctx, dir, probe)) { this.strafeSign *= -1; continue; }
+      const nextX = this.position.x + dir[0] * speed * dt;
+      const nextZ = this.position.z + dir[1] * speed * dt;
+      // One voxel is a step; a wall is not. Do not climb onto a build or bank.
+      if (this.groundProbe(ctx, nextX, nextZ) - this.position.y > 1.05) { this.strafeSign *= -1; continue; }
+      this.velocity.x = dir[0] * speed;
+      this.velocity.z = dir[1] * speed;
+      this.position.x = nextX;
+      this.position.z = nextZ;
+      this.snapToGround(ctx);
+      moved = true;
+    }
+    if (!moved) {
+      this.velocity.x = 0;
+      this.velocity.z = 0;
+    }
     this.faceToward(enemyPos.x, enemyPos.z);
     // Occasionally swap strafe direction to look unpredictable
     if (Math.random() < 0.02) this.strafeSign *= -1;
@@ -3199,24 +3171,28 @@ export class ServerBot extends ServerPlayer {
     if (!ctx.canSee(eye, aimPoint)) return;
     if (acquiring) return; // still reacting; do not fire until the beat elapses
 
-    // Accuracy: hit chance falls off with distance; rifles are more accurate
-    const baseAcc = this.equipment === 'rifle' ? 0.92 : 0.8;
-    const acc = baseAcc - Math.max(0, (dist - 20) / 120);
-    const aimDir = { x: dx / dist, y: dy / dist, z: dz / dist };
+    // Accuracy: hit chance falls off with distance; rifles are more accurate.
+    // A rolled miss must really miss: the aim vector is pushed sideways by
+    // 2-3 m at the target plane, so the server's shot ray passes beside the
+    // body. (Before, both branches fired the same straight aim vector and the
+    // server always applied damage, so the accuracy roll did nothing.)
+    const baseAcc = this.equipment === 'rifle' ? BOT_ACCURACY.rifleHitChance : BOT_ACCURACY.smgHitChance;
+    const acc = baseAcc - Math.max(0,
+      (dist - BOT_ACCURACY.distanceFalloffStart) / BOT_ACCURACY.distanceFalloffRange);
+    let aimDir = { x: dx / dist, y: dy / dist, z: dz / dist };
     if (Math.random() > acc) {
-      // Missed deliberately: still consume ammo and broadcast the shot
-      if (this.useAmmo()) {
-        this.lastShotAt = t;
-        this.isShooting = true;
-        if (enemy.emplacement && ctx.fireAtEmplacement) {
-          ctx.fireAtEmplacement(this, enemy.id, aimDir, BOT_EYE_HEIGHT);
-        } else {
-          ctx.fireWeapon(this, enemy, aimDir, BOT_EYE_HEIGHT);
-        }
-      } else {
-        this.startReloadIfNeeded();
-      }
-      return;
+      const side = Math.random() * Math.PI * 2;
+      const off = (BOT_ACCURACY.missOffsetMin + Math.random() * BOT_ACCURACY.missOffsetSpread) / dist;
+      const rx = -dz / dist;
+      const rz = dx / dist;
+      const rl = Math.hypot(rx, rz) || 1;
+      aimDir = {
+        x: aimDir.x + (rx / rl) * Math.cos(side) * off,
+        y: aimDir.y + Math.sin(side) * off * 0.6,
+        z: aimDir.z + (rz / rl) * Math.cos(side) * off,
+      };
+      const l = Math.hypot(aimDir.x, aimDir.y, aimDir.z) || 1;
+      aimDir = { x: aimDir.x / l, y: aimDir.y / l, z: aimDir.z / l };
     }
 
     if (this.useAmmo()) {
@@ -3345,6 +3321,7 @@ export class ServerBot extends ServerPlayer {
     this.botBlockBudget = spawnBlocks();
     this.botBlocks = this.botBlockBudget;
     this.aimTargetId = null;
+    this.isShooting = false;
     this.trenchPlan = null; // drop any half-built trench on death/respawn
     this.buildPlan = null; // ...and any unfinished bastion blueprint
     this.structureBlocksPlaced = 0;

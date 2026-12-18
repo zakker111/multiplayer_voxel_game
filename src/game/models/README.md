@@ -273,6 +273,37 @@ Keep `npm run measure:client -- --check` inside budget (limits: 120 draw calls,
 80 materials, 4 ms part bake p99; the probe currently uses about 71 draw calls
 and 58 materials). It runs the real model builders.
 
+## Share voxel edits with every player
+
+The in-game Voxel Model Editor saves edits in your browser. To share them:
+
+1. Click **Download JSON** in the editor. The file is a JSON object keyed by
+   model group (`body`, `structure:mgNest`, `vehicle:tank:hull`, ...).
+2. Save it as `public/model-overrides.json` in the project. Keep `{}` when there
+   are no shared edits.
+3. Rebuild or restart the server. Every player loads this file before the first
+   model is built; a player's own browser edits still win over the shared file.
+   **Reset model** in the editor brings the shared edit back for that group.
+
+The source tables below still work and remain the defaults when no override
+file or browser edit exists.
+
+## Gameplay numbers (not visuals)
+
+Tune bot and match behaviour in one file: `src/shared/tuning.ts`.
+
+| What you want to change | Constant |
+| :--- | :--- |
+| Attacking vs defending bot split, personality spread | `BOT_ROLE_MIX` |
+| Bot hit chance, distance falloff, headshot chance, hit radius | `BOT_ACCURACY` |
+| Defender sortie cooldown, window and trigger radius | `BOT_SORTIE` |
+| Gun build retry pace and gun-kind weights | `BOT_GUNS` |
+
+Weapon damage, build costs, vehicle physics, emplacement limits and map layout
+are in `src/shared/types.ts`. Bot roster size, HP and block budget are the
+`SERVER_BOT_COUNT`, `SERVER_BOT_HP` and `SERVER_BOT_BLOCKS` env settings.
+Round length and other server options are in `server-settings.json`.
+
 ## Check your edit
 
 Run from the project root:

@@ -299,6 +299,9 @@ function buildOccupancy(overlay: THREE.Group, occupants: EditorOccupant[], team:
       const at = Array.isArray(part.at) ? part.at : [0, 0, 0];
       const mesh = new THREE.Mesh(GHOST_BOX, material);
       mesh.position.set(Number(at[0]) || 0, Number(at[1]) || 0, Number(at[2]) || 0);
+      if (Array.isArray(part.rot)) {
+        mesh.rotation.set(Number(part.rot[0]) || 0, Number(part.rot[1]) || 0, Number(part.rot[2]) || 0);
+      }
       mesh.scale.set(
         Math.max(0.01, Math.abs(Number(size[0]) || 0.25)),
         Math.max(0.01, Math.abs(Number(size[1]) || 0.25)),
@@ -339,6 +342,9 @@ export default function ModelPreview({
   const moveFrameRef = useRef(0);
   const contextCacheRef = useRef<{ context: PreviewContextGroup[]; signature: string } | null>(null);
   const viewRef = useRef<ViewState>({ yaw: 0.7, pitch: 0.35, radius: 5, target: new THREE.Vector3(0, 1, 0) });
+  /** Starting camera distance and target of the current model, used by Reset view. */
+  const fitViewRef = useRef<{ radius: number; target: THREE.Vector3 } | null>(null);
+  const resetViewRef = useRef<(() => void) | null>(null);
   const dragRef = useRef({ active: false, moved: false, x: 0, y: 0 });
 
   onSelectRef.current = onSelect;
@@ -437,7 +443,32 @@ export default function ModelPreview({
       });
     };
 
+    // Touch pinch: two fingers zoom instead of orbiting or dragging a voxel.
+    const pointers = new Map<number, { x: number; y: number }>();
+    let pinchDistance = 0;
+    resetViewRef.current = () => {
+      const view = viewRef.current;
+      const fit = fitViewRef.current;
+      view.yaw = 0.7;
+      view.pitch = 0.35;
+      view.radius = fit?.radius ?? 5;
+      if (fit) view.target.copy(fit.target);
+      else view.target.set(0, 1, 0);
+      needsRenderRef.current = true;
+    };
+
     const onPointerDown = (event: PointerEvent) => {
+      pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+      if (pointers.size === 2) {
+        // Second finger down: cancel any one-finger drag and start a pinch.
+        dragRef.current.active = false;
+        moveRef.current = null;
+        const [a, b] = [...pointers.values()];
+        pinchDistance = Math.hypot(a.x - b.x, a.y - b.y);
+        try { renderer.domElement.setPointerCapture(event.pointerId); } catch { /* ignore */ }
+        return;
+      }
+      if (pointers.size > 2) return;
       if (event.button !== 0) return;
       const hit = raycastPart(event.clientX, event.clientY);
       renderer.domElement.setPointerCapture(event.pointerId);
@@ -491,18 +522,35 @@ export default function ModelPreview({
       dragRef.current = { active: true, moved: false, x: event.clientX, y: event.clientY };
       renderer.domElement.style.cursor = 'grabbing';
     };
+    const moveRaycaster = new THREE.Raycaster();
+    const moveHit = new THREE.Vector3();
+    const moveDelta = new THREE.Vector3();
+    const moveWorld = new THREE.Vector3();
+    const moveLocal = new THREE.Vector3();
+
     const onPointerMove = (event: PointerEvent) => {
+      const tracked = pointers.get(event.pointerId);
+      if (tracked) { tracked.x = event.clientX; tracked.y = event.clientY; }
+      if (pointers.size === 2) {
+        const [a, b] = [...pointers.values()];
+        const distance = Math.hypot(a.x - b.x, a.y - b.y);
+        if (pinchDistance > 0 && distance > 0) {
+          const view = viewRef.current;
+          view.radius = Math.max(0.25, Math.min(40, view.radius * (pinchDistance / distance)));
+          needsRenderRef.current = true;
+        }
+        pinchDistance = distance;
+        return;
+      }
       const move = moveRef.current;
       if (move && event.pointerId === move.pointerId) {
         if (Math.abs(event.clientX - move.startX) + Math.abs(event.clientY - move.startY) > 1) {
-          const moveRaycaster = new THREE.Raycaster();
           moveRaycaster.setFromCamera(pointerFromEvent(event.clientX, event.clientY), camera);
-          const currentHit = new THREE.Vector3();
-          if (moveRaycaster.ray.intersectPlane(move.plane, currentHit)) {
-            const delta = currentHit.clone().sub(move.startHit);
-            const desiredWorld = move.startWorld.clone().add(delta);
+          if (moveRaycaster.ray.intersectPlane(move.plane, moveHit)) {
+            moveDelta.copy(moveHit).sub(move.startHit);
+            moveWorld.copy(move.startWorld).add(moveDelta);
             move.parent.updateWorldMatrix(true, false);
-            const local = move.parent.worldToLocal(desiredWorld.clone());
+            const local = move.parent.worldToLocal(moveLocal.copy(moveWorld));
             const next: [number, number, number] = [
               Math.round(local.x * 10000) / 10000,
               Math.round(local.y * 10000) / 10000,
@@ -532,6 +580,22 @@ export default function ModelPreview({
       needsRenderRef.current = true;
     };
     const onPointerUp = (event: PointerEvent) => {
+      if (pointers.delete(event.pointerId)) {
+        if (pointers.size === 2) {
+          const [a, b] = [...pointers.values()];
+          pinchDistance = Math.hypot(a.x - b.x, a.y - b.y);
+          return;
+        }
+        pinchDistance = 0;
+        if (pointers.size > 0) {
+          // One finger lifted from a pinch: stay idle until the next touch.
+          dragRef.current.active = false;
+          moveRef.current = null;
+          try { renderer.domElement.releasePointerCapture(event.pointerId); } catch { /* already released */ }
+          renderer.domElement.style.cursor = 'grab';
+          return;
+        }
+      }
       const move = moveRef.current;
       if (move && event.pointerId === move.pointerId) {
         flushPendingMove();
@@ -589,6 +653,7 @@ export default function ModelPreview({
       while (content.children.length > 0) content.remove(content.children[0]);
       renderer.dispose();
       renderer.domElement.remove();
+      resetViewRef.current = null;
       contentRef.current = null;
       sceneRef.current = null;
       builtRef.current = null;
@@ -660,9 +725,11 @@ export default function ModelPreview({
         const extent = Math.max(size.x, size.y, size.z, 0.35);
         viewRef.current.target.copy(center);
         viewRef.current.radius = extent * 2.15;
+        fitViewRef.current = { radius: viewRef.current.radius, target: center.clone() };
       } else {
         viewRef.current.target.set(0, 0, 0);
         viewRef.current.radius = 3;
+        fitViewRef.current = { radius: 3, target: new THREE.Vector3(0, 0, 0) };
       }
     }
     needsRenderRef.current = true;
@@ -685,5 +752,20 @@ export default function ModelPreview({
     needsRenderRef.current = true;
   }, [showOccupancy, occupants, team]);
 
-  return <div ref={containerRef} className="h-full w-full min-h-[220px] rounded-lg overflow-hidden bg-[#0b1220]" />;
+  return (
+    <div className="relative h-full w-full min-h-[220px]">
+      <div ref={containerRef} className="h-full w-full overflow-hidden rounded-lg bg-[#0b1220]" />
+      <button
+        type="button"
+        onClick={() => resetViewRef.current?.()}
+        title="Put the camera back to the starting angle and distance"
+        className="absolute bottom-8 right-2 rounded border border-slate-700 bg-slate-950/80 px-2 py-1 text-[10px] font-medium text-slate-200 hover:border-sky-400 hover:text-white"
+      >
+        Reset view
+      </button>
+      <span className="pointer-events-none absolute bottom-2 right-2 rounded bg-slate-950/70 px-1.5 py-0.5 text-[10px] text-slate-400">
+        Drag to orbit · Scroll or pinch to zoom
+      </span>
+    </div>
+  );
 }

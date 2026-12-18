@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { markFullRange } from './updateRange';
 
 /**
  * Instanced effect batches: one geometry and one material per effect family.
@@ -259,12 +260,9 @@ export class EffectWriter {
     mesh.visible = this.used > 0;
     if (this.used === 0) return;
     // Upload only the slots this frame wrote; the tail holds stale transforms.
-    mesh.instanceMatrix.addUpdateRange(0, this.used * 16);
-    mesh.instanceMatrix.needsUpdate = true;
-    colors.addUpdateRange(0, this.used * 3);
-    colors.needsUpdate = true;
-    opacity.addUpdateRange(0, this.used);
-    opacity.needsUpdate = true;
+    markFullRange(mesh.instanceMatrix, this.used * 16);
+    markFullRange(colors, this.used * 3);
+    markFullRange(opacity, this.used);
   }
 
   get count(): number {

@@ -127,9 +127,9 @@ export function createSkyDome(radius = 560): THREE.Mesh {
     // clouds already wrote depth, so the sky shader skips every covered pixel.
     depthTest: true,
     fog: false,
-    // The gradient is display-ready art, not lit geometry: keep its authored
-    // colours exact instead of running them through the filmic tone curve.
-    toneMapped: false,
+    // Same filmic tone curve and colour-space output as the terrain: the
+    // horizon band is then identical to fogged terrain instead of showing a
+    // brighter seam where the two meet.
   });
   const mesh = new THREE.Mesh(geometry, material);
   mesh.name = 'skyDome';
@@ -377,9 +377,8 @@ export function createVoxelClouds(halfExtent = 320): THREE.InstancedMesh {
     vertexColors: true,
     // Far clouds blend into the horizon haze instead of staying bright white.
     fog: true,
-    // Baked face tones match the sky palette; tone mapping would grey the
-    // white tops, so the clouds stay outside the filmic curve.
-    toneMapped: false,
+    // Tone mapped with the rest of the scene so the far haze and the clouds
+    // fade through the same curve.
   });
   // Drift and wrap in the vertex shader: a cloud's anchor moves by the shared
   // wind drift and wraps inside the field span, so the CPU writes one uniform
