@@ -174,7 +174,7 @@ The application supports direct URL launch parameters:
 - `?mode=multiplayer`: Alias kept for old links — same as `?mode=bots`.
 - `?mode=online`: Automatically connects to the local WebSocket multiplayer server.
 - `?mode=beta`: Standard game (online server or offline bot match) with the Beta (development) HUD badge.
-- `?mode=dev`: Offline Dev Mode — 20 bots a side (`bot2…bot40`, plus blue's first body, the named guest `eppo`), same game as the dev server, no network.
+- `?mode=dev`: Offline Dev Mode — 20 bots a side (`bot2…bot40`, plus blue's first body, the named guest `seppo`), same game as the dev server, no network.
 - `?mode=sandbox`: Starts free sandbox mode.
 - `?mode=singleplayer`: Alias kept for old links — same as `?mode=sandbox`.
 - `?spectate=1`: Starts the chosen mode on the spectator camera (`toggleSpectator` after boot), so a harness with no pointer lock watches the AI-tracked firefight — combine with `?mode=online&server=…` to capture an online one.

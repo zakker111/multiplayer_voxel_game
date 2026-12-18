@@ -257,7 +257,7 @@ const LOCAL_EMPLACEMENT_PREVIEW_INTERVAL = 120;
 /** Dev Mode's named guest: blue's first body answers to this, so an offline
  *  match always has one bot a viewer can pick out and follow by name. Every
  *  other body keeps the dev server's `bot1…botN` numbering. */
-const DEV_MODE_SPECIAL_BOT_NAME = 'eppo';
+const DEV_MODE_SPECIAL_BOT_NAME = 'seppo';
 
 /** Separating-axis test for two oriented footprints on the XZ plane, the same
  *  rectangle test the server uses, so different build sizes compare correctly. */
@@ -685,7 +685,7 @@ interface Bot {
   footstepTimer: number;
   team: Team;
   name: string;
-  /** Dev Mode's named guest (`eppo`): its tag wears gold instead of the team
+  /** Dev Mode's named guest (`seppo`): its tag wears gold instead of the team
    *  colour, so the one bot with a name of its own reads apart. */
   isDevGuest: boolean;
   role: 'attacker' | 'defender' | 'flanker' | 'support';

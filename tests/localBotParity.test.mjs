@@ -238,11 +238,11 @@ test('offline bots run the server\u2019s mining logistics and forward crates', (
   assert.match(game, /logistics: count >= 6 \? i >= count - 2 : i === 1/,
     'the roster tags dedicated miners, separate from the firebase engineers');
 
-  // Dev Mode's named guest: blue's first body is `eppo`, everyone else keeps
+  // Dev Mode's named guest: blue's first body is `seppo`, everyone else keeps
   // the dev server's numbering, so the roster is still one name per body.
   const spawn = methodBody(game, 'private spawnTeamBots(');
-  assert.match(game, /const DEV_MODE_SPECIAL_BOT_NAME = 'eppo'/,
-    'the special bot is named eppo');
+  assert.match(game, /const DEV_MODE_SPECIAL_BOT_NAME = 'seppo'/,
+    'the special bot is named seppo');
   assert.match(spawn, /devGuest = this\.devMode && team === 'blue' && i === 0/,
     'the guest takes blue\u2019s first body, not a slot from another team');
   assert.match(spawn, /botName = DEV_MODE_SPECIAL_BOT_NAME;/,
