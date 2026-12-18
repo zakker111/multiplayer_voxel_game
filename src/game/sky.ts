@@ -11,9 +11,15 @@ import * as THREE from 'three';
  *   scene with depth test on, so it only shades pixels that no wall, terrain
  *   or cloud covers. Cost: one draw call and no overdraw.
  * - Voxel clouds: one InstancedMesh of unit boxes, spaced across the map at
- *   high altitude. They match the blocky world style, are static (no per-frame
- *   matrix writes), use baked face colours instead of per-pixel lighting, and
- *   cost one draw call.
+ *   high altitude. They match the blocky world style, use baked face colours
+ *   instead of per-pixel lighting, and cost one draw call. They drift with the
+ *   wind and wrap around the map edge in the vertex shader, so motion costs no
+ *   per-frame matrix writes and no draw calls.
+ * - Cloud shadows: a small baked coverage texture (one red channel) made from
+ *   the same cloud layout and projected onto the ground along the sun
+ *   direction. The terrain material samples it once per pixel, shifted by the
+ *   same drift, and darkens its diffuse colour. This gives soft moving cloud
+ *   shadows without a shadow map pass and without touching draw calls.
  */
 
 /** Direction from the world toward the sun; the key light uses the same one. */
@@ -21,6 +27,46 @@ export const SUN_DIRECTION = new THREE.Vector3(30, 50, 20).normalize();
 
 /** Horizon haze colour, shared with the scene fog so far terrain melts into it. */
 export const SKY_HORIZON_COLOR = 0xcfe4f2;
+
+/** Wind speed of the clouds and their shadows, in metres per second. */
+export const CLOUD_DRIFT_SPEED = 2.2;
+
+/** Unit wind direction on the ground plane (mostly +X, a little +Z). */
+export const CLOUD_DRIFT_DIR = new THREE.Vector2(0.93, 0.37).normalize();
+
+/** Texels per side of the baked cloud-shadow coverage map. */
+export const CLOUD_SHADOW_RESOLUTION = 384;
+
+/** Soft edge width of a cloud shadow on the ground, in metres. */
+const CLOUD_SHADOW_SOFT = 10;
+
+/**
+ * Uniforms shared by every cloud-related shader (clouds and terrain), so one
+ * write per frame moves the clouds and their shadows together. All of them are
+ * plain object cells: three updates them on the GPU without a material rebuild.
+ */
+const driftUniform = { value: new THREE.Vector2() };
+const halfUniform = { value: 440 };
+const invSpanUniform = { value: 1 / 880 };
+const shadowMapUniform: { value: THREE.Texture } = { value: createFlatShadowTexture() };
+
+/** 1x1 black texture: no shadow until the real cloud map is baked. */
+function createFlatShadowTexture(): THREE.DataTexture {
+  const texture = new THREE.DataTexture(new Uint8Array([0]), 1, 1, THREE.RedFormat);
+  texture.needsUpdate = true;
+  return texture;
+}
+
+/**
+ * Move the clouds and their shadows to `timeSeconds` of wind. Wrapping the
+ * travel by one field span is exact: every shader wraps by the same span, so
+ * the jump at the wrap is invisible and the float stays small.
+ */
+export function updateCloudDrift(timeSeconds: number): void {
+  const span = halfUniform.value * 2;
+  const travelled = (timeSeconds * CLOUD_DRIFT_SPEED) % span;
+  driftUniform.value.set(travelled * CLOUD_DRIFT_DIR.x, travelled * CLOUD_DRIFT_DIR.y);
+}
 
 export function createSkyDome(radius = 560): THREE.Mesh {
   // The gradient is computed per pixel, so a coarse sphere is enough.
@@ -89,6 +135,55 @@ export function createSkyDome(radius = 560): THREE.Mesh {
   return mesh;
 }
 
+/**
+ * Add the drifting cloud shadow to a lit material. The vertex stage passes the
+ * world XZ of the pixel; the fragment stage does one texture fetch and tints
+ * the diffuse colour a little darker and cooler. Call once per material.
+ */
+export function applyCloudShadow(material: THREE.Material): void {
+  material.onBeforeCompile = (shader) => {
+    shader.uniforms.uCloudShadowMap = shadowMapUniform;
+    shader.uniforms.uCloudDrift = driftUniform;
+    shader.uniforms.uCloudHalf = halfUniform;
+    shader.uniforms.uCloudInvSpan = invSpanUniform;
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+        varying vec2 vCloudShadowXZ;`,
+      )
+      .replace(
+        '#include <project_vertex>',
+        `#include <project_vertex>
+        vec4 cloudGround = vec4( transformed, 1.0 );
+        #ifdef USE_INSTANCING
+          cloudGround = instanceMatrix * cloudGround;
+        #endif
+        cloudGround = modelMatrix * cloudGround;
+        vCloudShadowXZ = cloudGround.xz;`,
+      );
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+        varying vec2 vCloudShadowXZ;
+        uniform sampler2D uCloudShadowMap;
+        uniform vec2 uCloudDrift;
+        uniform float uCloudHalf;
+        uniform float uCloudInvSpan;`,
+      )
+      .replace(
+        '#include <color_fragment>',
+        `#include <color_fragment>
+        {
+          vec2 cloudUv = (vCloudShadowXZ - uCloudDrift + uCloudHalf) * uCloudInvSpan;
+          float cloudCover = texture2D(uCloudShadowMap, cloudUv).r;
+          diffuseColor.rgb *= mix(vec3(1.0), vec3(0.72, 0.77, 0.87), cloudCover);
+        }`,
+      );
+  };
+}
+
 /** Small deterministic generator so every match gets the same clouds. */
 function seededRandom(seed: number): () => number {
   let state = seed >>> 0;
@@ -98,18 +193,89 @@ function seededRandom(seed: number): () => number {
   };
 }
 
+/** One cloud box in the static layout, used to bake its ground shadow. */
+interface CloudShadowBox {
+  x: number;
+  y: number;
+  z: number;
+  w: number;
+  h: number;
+  d: number;
+}
+
+/**
+ * Bake the cloud layout into a ground coverage map over [-half, half] on both
+ * axes. Each box paints its footprint where the sun would throw it, with a
+ * soft rounded edge. Runs once at startup, on the CPU, in well under a
+ * millisecond for the whole cloud field.
+ */
+export function buildCloudShadowTexture(boxes: CloudShadowBox[], half: number): THREE.DataTexture {
+  const res = CLOUD_SHADOW_RESOLUTION;
+  const span = half * 2;
+  const texel = span / res;
+  const coverage = new Float32Array(res * res);
+  // A point at height y throws its shadow to (x - y * sunX / sunY, ...).
+  const slopeX = SUN_DIRECTION.x / SUN_DIRECTION.y;
+  const slopeZ = SUN_DIRECTION.z / SUN_DIRECTION.y;
+  for (const box of boxes) {
+    const cx = box.x - box.y * slopeX;
+    const cz = box.z - box.y * slopeZ;
+    // The box has height, so its top edge throws a slightly larger footprint.
+    const coreW = box.w / 2 + box.h * 0.25;
+    const coreD = box.d / 2 + box.h * 0.25;
+    const reachW = coreW + CLOUD_SHADOW_SOFT;
+    const reachD = coreD + CLOUD_SHADOW_SOFT;
+    const minU = Math.max(0, Math.floor((cx - reachW + half) / texel));
+    const maxU = Math.min(res - 1, Math.ceil((cx + reachW + half) / texel));
+    const minV = Math.max(0, Math.floor((cz - reachD + half) / texel));
+    const maxV = Math.min(res - 1, Math.ceil((cz + reachD + half) / texel));
+    for (let iv = minV; iv <= maxV; iv++) {
+      const wz = -half + (iv + 0.5) * texel;
+      const dz = Math.max(Math.abs(wz - cz) - coreD, 0);
+      for (let iu = minU; iu <= maxU; iu++) {
+        const wx = -half + (iu + 0.5) * texel;
+        const dx = Math.max(Math.abs(wx - cx) - coreW, 0);
+        const dist = Math.hypot(dx, dz);
+        if (dist >= CLOUD_SHADOW_SOFT) continue;
+        const t = dist / CLOUD_SHADOW_SOFT;
+        const soft = 1 - t * t * (3 - 2 * t);
+        const index = iv * res + iu;
+        if (soft > coverage[index]) coverage[index] = soft;
+      }
+    }
+  }
+  const data = new Uint8Array(res * res);
+  for (let i = 0; i < data.length; i++) data[i] = Math.round(coverage[i] * 255);
+  const texture = new THREE.DataTexture(data, res, res, THREE.RedFormat);
+  texture.wrapS = THREE.RepeatWrapping;
+  texture.wrapT = THREE.RepeatWrapping;
+  texture.minFilter = THREE.LinearFilter;
+  texture.magFilter = THREE.LinearFilter;
+  texture.generateMipmaps = false;
+  texture.needsUpdate = true;
+  return texture;
+}
+
 export function createVoxelClouds(halfExtent = 320): THREE.InstancedMesh {
   const random = seededRandom(0x51c0d5);
   const matrices: THREE.Matrix4[] = [];
+  const anchors: number[] = [];
+  const shadowBoxes: CloudShadowBox[] = [];
   const position = new THREE.Vector3();
   const quaternion = new THREE.Quaternion();
   const scale = new THREE.Vector3();
   const matrix = new THREE.Matrix4();
+  // Centre of the cloud whose boxes are being added. Every box of one cloud
+  // shares this anchor, so the whole cloud wraps at the map edge together.
+  let anchorX = 0;
+  let anchorZ = 0;
   const addBox = (x: number, y: number, z: number, sx: number, sy: number, sz: number) => {
     position.set(x, y, z);
     scale.set(sx, sy, sz);
     matrix.compose(position, quaternion, scale);
     matrices.push(matrix.clone());
+    anchors.push(anchorX, anchorZ);
+    shadowBoxes.push({ x, y, z, w: sx, h: sy, d: sz });
   };
 
   // Keep the same cloud density on every map size, so a small arena is not
@@ -118,16 +284,19 @@ export function createVoxelClouds(halfExtent = 320): THREE.InstancedMesh {
   // extends past the playable edge so the horizon still has clouds when you
   // stand at a corner and look outward.
   const half = Math.max(160, halfExtent) + 120;
-  const grid = Math.max(4, Math.min(12, Math.round(Math.sqrt((half * 2 * half * 2) / 16000))));
+  const span = half * 2;
+  const grid = Math.max(4, Math.min(14, Math.round(Math.sqrt((half * 2 * half * 2) / 6500))));
   const cell = (half * 2) / grid;
   for (let gz = 0; gz < grid; gz++) {
     for (let gx = 0; gx < grid; gx++) {
       const cx = -half + (gx + 0.5) * cell + (random() - 0.5) * cell * 0.6;
       const cz = -half + (gz + 0.5) * cell + (random() - 0.5) * cell * 0.6;
       const cy = 80 + random() * 28;
-      const width = 11 + random() * 6;
-      const depth = 8 + random() * 4;
-      const height = 4 + random() * 1.6;
+      const width = 21 + random() * 12;
+      const depth = 14 + random() * 8;
+      const height = 5 + random() * 2;
+      anchorX = cx;
+      anchorZ = cz;
       // Overlapping chunky boxes in two tiers make a block cloud with a ragged
       // top instead of a flat slab. All clouds share one box geometry and
       // material, so the whole sky layer is a single instanced draw call.
@@ -146,20 +315,25 @@ export function createVoxelClouds(halfExtent = 320): THREE.InstancedMesh {
           depth * (0.46 + random() * 0.26),
         );
       }
-      const puffs = 2 + Math.floor(random() * 3);
-      for (let p = 0; p < puffs; p++) {
-        const px = cx + (random() - 0.5) * width * 0.85;
-        const pz = cz + (random() - 0.5) * depth * 0.55;
-        const py = cy + height * 0.62 + random() * 1.4;
-        addBox(
-          px, py, pz,
-          width * (0.34 + random() * 0.2),
-          height * (0.6 + random() * 0.35),
-          depth * (0.42 + random() * 0.24),
-        );
-      }
+      addBox(
+        cx + (random() - 0.5) * width * 0.3,
+        cy + height * 0.42,
+        cz + (random() - 0.5) * depth * 0.3,
+        width * (0.34 + random() * 0.2),
+        height * (0.6 + random() * 0.35),
+        depth * (0.42 + random() * 0.24),
+      );
     }
   }
+
+  // Publish the field size and its baked shadow map to the shared uniforms,
+  // then let the terrain material sample them.
+  halfUniform.value = half;
+  invSpanUniform.value = 1 / span;
+  // Free the previous map (the 1x1 placeholder on first call, or an older
+  // layout when a new world is built in the same page).
+  shadowMapUniform.value.dispose();
+  shadowMapUniform.value = buildCloudShadowTexture(shadowBoxes, half);
 
   const geometry = new THREE.BoxGeometry(1, 1, 1);
   // Bake the face tones into vertex colours: top bright white, sides pale
@@ -178,12 +352,45 @@ export function createVoxelClouds(halfExtent = 320): THREE.InstancedMesh {
     }
   }
   geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  geometry.setAttribute(
+    'aCloudAnchor',
+    new THREE.InstancedBufferAttribute(new Float32Array(anchors), 2),
+  );
   const material = new THREE.MeshBasicMaterial({
     color: 0xffffff,
     vertexColors: true,
     // Far clouds blend into the horizon haze instead of staying bright white.
     fog: true,
   });
+  // Drift and wrap in the vertex shader: a cloud's anchor moves by the shared
+  // wind drift and wraps inside the field span, so the CPU writes one uniform
+  // per frame and never touches an instance matrix.
+  material.onBeforeCompile = (shader) => {
+    shader.uniforms.uCloudDrift = driftUniform;
+    shader.uniforms.uCloudHalf = halfUniform;
+    shader.uniforms.uCloudSpan = { value: span };
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+        attribute vec2 aCloudAnchor;
+        uniform vec2 uCloudDrift;
+        uniform float uCloudHalf;
+        uniform float uCloudSpan;`,
+      )
+      .replace(
+        '#include <project_vertex>',
+        `vec4 mvPosition = vec4( transformed, 1.0 );
+        #ifdef USE_INSTANCING
+          mvPosition = instanceMatrix * mvPosition;
+          vec2 cloudWrapped = mod( aCloudAnchor + uCloudDrift + uCloudHalf, uCloudSpan ) - uCloudHalf;
+          mvPosition.x += cloudWrapped.x - aCloudAnchor.x;
+          mvPosition.z += cloudWrapped.y - aCloudAnchor.y;
+        #endif
+        mvPosition = modelViewMatrix * mvPosition;
+        gl_Position = projectionMatrix * mvPosition;`,
+      );
+  };
   const mesh = new THREE.InstancedMesh(geometry, material, matrices.length);
   for (let i = 0; i < matrices.length; i++) mesh.setMatrixAt(i, matrices[i]);
   mesh.instanceMatrix.needsUpdate = true;

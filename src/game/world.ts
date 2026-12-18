@@ -20,6 +20,7 @@ import {
   VOXEL_DURABILITY_EPSILON,
 } from '../shared/types';
 import { cellKeyString, collectUnsupported, hasSupport, type CellTypeAt } from '../shared/support';
+import { applyCloudShadow } from './sky';
 
 export { WORLD_SIZE, WORLD_HALF, DEFAULT_WORLD_SIZE, MIN_WORLD_SIZE, MAX_WORLD_SIZE, applyWorldSize, GROUND_LEVEL, WORLD_FLOOR_Y, MAX_BUILD_UP, MAX_DIG_DOWN, CHUNK_SIZE, VOXEL_AIR, VOXEL_DIRT, VOXEL_STONE, VOXEL_GRASS, VOXEL_BUILT };
 
@@ -219,6 +220,8 @@ export class VoxelWorld {
     if (!VoxelWorld.sharedMaterial) {
       // Use white material color so instance colors show through correctly
       VoxelWorld.sharedMaterial = new THREE.MeshLambertMaterial({ color: 0xffffff });
+      // Drifting cloud shadows: one baked texture fetch per terrain pixel.
+      applyCloudShadow(VoxelWorld.sharedMaterial);
     }
     
     this.initializeChunks();
@@ -989,8 +992,8 @@ export class VoxelWorld {
     mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     mesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(capacity * 3).fill(1), 3);
     mesh.instanceColor.setUsage(THREE.DynamicDrawUsage);
-    // The arena has no shadow casters, so its materials do not sample a shadow
-    // map either (renderer.shadowMap is off in game.ts).
+    // No shadow map pass (renderer.shadowMap is off in game.ts): cloud shadows
+    // come from the baked coverage map sampled in the material shader.
     mesh.castShadow = false;
     mesh.receiveShadow = false;
     // Chunks never move, so the mesh's own matrix is built once and the

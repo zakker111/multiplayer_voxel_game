@@ -18,7 +18,7 @@ import {
 import { INSTANCE_COLOR_KEY, INSTANCE_EMISSIVE_KEY, MAX_BOT_PART_INSTANCES, MAX_PROP_PART_INSTANCES, bakePartSources, collectPartEntries, createPartBatch, type PartBatch, type PartSource } from './bodyParts';
 import { NameTagBatch, type NameTagHandle } from './nameTags';
 import { frameProfile } from './frameProfile';
-import { createSkyDome, createVoxelClouds, SKY_HORIZON_COLOR, SUN_DIRECTION } from './sky';
+import { createSkyDome, createVoxelClouds, updateCloudDrift, SKY_HORIZON_COLOR, SUN_DIRECTION } from './sky';
 import { EFFECT_FAMILIES, EFFECT_FORWARD, EFFECT_NO_ROTATION, EFFECT_ONE, EFFECT_X_AXIS, EffectWriter, MAX_LIVE_TRACERS, createEffectBatch, pushRetiringOldest, type EffectFamily } from './effectInstances';
 import { MuzzleFlashPool, type MuzzleFlash } from './muzzleFlashPool';
 import { Player } from './player';
@@ -1091,6 +1091,8 @@ export class Game {
   muzzleFlash: THREE.PointLight;
   /** Gradient sky dome that follows the camera (one draw call, no depth). */
   private skyDome!: THREE.Mesh;
+  /** Seconds of wind for the clouds and their shadows. */
+  private cloudClock: number = 0;
   /** Highest pixel ratio this display allows (capped at 2). */
   private maxPixelRatio: number = Math.min(typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1, 2);
   /** Pixel ratio in use; adaptive quality lowers it only on slow high-DPI frames. */
@@ -1474,8 +1476,10 @@ export class Game {
     // the longer battlefield (was 60/150, which hid everything past midfield).
     this.scene.fog = new THREE.Fog(SKY_HORIZON_COLOR, 120, 400);
 
-    // One draw call each: gradient sky with a soft sun glow, and static block
-    // clouds high over the map. Neither adds per-frame work or lights.
+    // One draw call each: gradient sky with a soft sun glow, and block clouds
+    // that drift with the wind and throw moving shadows on the terrain. The
+    // clouds wrap in their vertex shader, so the wind costs one uniform write
+    // per frame and a fraction of a millisecond of CPU.
     this.skyDome = createSkyDome();
     this.scene.add(this.skyDome);
     this.scene.add(createVoxelClouds(WORLD_HALF));
@@ -11455,8 +11459,11 @@ export class Game {
     // the new view for a frame.
     const profileUpdateEnd = profile ? profile.mark() : 0;
     // The sky dome is centred on the camera, so its gradient and sun glow stay
-    // in world directions while the player moves across the map.
+    // in world directions while the player moves across the map. The clouds and
+    // their ground shadows share one drift value, written once here.
     this.skyDome.position.copy(this.player.camera.position);
+    this.cloudClock += dt;
+    updateCloudDrift(this.cloudClock);
     this.world.cull(this.player.camera.position.x, this.player.camera.position.z, WORLD_RENDER_RADIUS);
     // After every bot moved this frame, so the batched bodies match the camera.
     this.syncBotPartBatches();
