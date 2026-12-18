@@ -5,12 +5,21 @@ import * as THREE from 'three';
 export { THREE };
 export { createBotRig, TEAM_COLORS } from '../../src/game/botRig';
 export { BODY_MODEL } from '../../src/game/models/body';
-export { FIRST_PERSON_MODELS, BOT_GUN_MODELS, BOT_TOOL_MODELS } from '../../src/game/models/guns';
+export { FIRST_PERSON_MODELS, BOT_GUN_MODELS, BOT_TOOL_MODELS, ironSightParts, getBotGunParts } from '../../src/game/models/guns';
 export { STRUCTURE_MODELS, WORKSHOP_MODEL } from '../../src/game/models/structures';
 export { VEHICLE_MODELS, CREW_MODEL } from '../../src/game/models/vehicles';
 export { EDITOR_MODELS } from '../../src/editor/modelCatalog';
 export { normalizeVoxelParts } from '../../src/game/models/voxel';
-export { setModelParts, getModelParts, clearAllModelParts } from '../../src/game/modelOverrides';
+export { setModelParts, getModelParts, clearAllModelParts, getModelOverrideKeys } from '../../src/game/modelOverrides';
+export {
+  FLAG_POLE_MODEL,
+  FLAG_CLOTH_MODEL,
+  FLAG_BEACON_MODEL,
+  FLAG_PEDESTAL_MODEL,
+  FLAG_BACKPACK_MODEL,
+  buildFlagVoxels,
+} from '../../src/game/models/flags';
+export { pickHitVoxels, hitVoxelColor, hitVoxelSize } from '../../src/game/hitVoxels';
 export {
   bakePartSources,
   collectPartEntries,

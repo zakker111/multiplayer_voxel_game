@@ -268,6 +268,16 @@ test('the tank is a voxel model with repeated road shoes and the same turret, gu
     for (const mesh of gunMeshes) gunOnly.add(mesh.clone());
     assert.deepEqual(sizeOf(gunOnly), [0.38, 0.38, 3.2], `${team} tank cannon keeps its size`);
 
+    // The cannon must stick out of the front of the turret, not sit hidden in it.
+    const turretBounds = new THREE.Box3();
+    for (const mesh of turretMeshes) turretBounds.union(new THREE.Box3().setFromObject(mesh));
+    const gunBounds = new THREE.Box3();
+    for (const mesh of gunMeshes) gunBounds.union(new THREE.Box3().setFromObject(mesh));
+    assert.ok(
+      gunBounds.min.z < turretBounds.min.z - 2,
+      `${team} tank cannon sticks out in front of the turret (${round(gunBounds.min.z)} vs ${round(turretBounds.min.z)})`,
+    );
+
     const mgMeshes = mgMount.children.filter((child) => child.isMesh);
     assert.equal(mgMeshes.length, 3, `${team} tank MG is three voxels`);
     countTints(mgMeshes, {

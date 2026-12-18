@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { BOT_GUN_MODELS, BOT_TOOL_MODELS } from './models/guns';
+import { BOT_GUN_MODELS, BOT_TOOL_MODELS, getBotGunParts } from './models/guns';
 import { geometryKey, geometryOf, place } from './models/kit';
 import { getModelParts } from './modelOverrides';
 import { BODY_MODEL, TEAM_COLORS, bodyColor, type Team } from './models/body';
@@ -108,15 +108,14 @@ export function createBotRig(
     if (!named.has(name)) throw new Error(`BODY_MODEL needs a part named "${name}"`);
   }
 
-  // Weapon group (Rifle or SMG). The part tables live in models/guns.ts.
+  // Weapon group (Rifle or SMG). Bots and remote players hold the player gun
+  // model, including its iron sights; the editor's player gun edit applies too.
   const weaponGroup = parts.weaponGroup;
   const gun = BOT_GUN_MODELS[weaponType];
-  const gunParts = getModelParts(`bot:${weaponType}`, gun.parts);
-  const gunEdited = gunParts !== gun.parts;
+  const gunParts = getBotGunParts(weaponType);
   for (const spec of gunParts) {
     const color = spec.tint ?? spec.color;
-    const kind = gunEdited ? `${spec.kind}-${geometryKey(spec)}-${color.toString(16)}` : spec.kind;
-    const mesh = part(kind, () => geometryOf(spec), () => new THREE.MeshLambertMaterial({ color }));
+    const mesh = part(spec.kind, () => geometryOf(spec), () => new THREE.MeshLambertMaterial({ color }));
     place(mesh, spec);
     weaponGroup.add(mesh);
   }

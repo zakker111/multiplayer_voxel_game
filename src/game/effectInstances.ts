@@ -9,8 +9,10 @@ import * as THREE from 'three';
  * every new material compiled a program on the frame it first drew.
  *
  * A family is now one `InstancedMesh` at a fixed capacity whose `count` is the
- * number of live instances written this frame. A tracer is still a tracer and a
- * spark is still a spark, but the renderer sees one call for all of them.
+ * number of live instances written this frame. Every family is built from
+ * boxes only: a tracer is a thin bar, a spark is a small cube, the muzzle flame
+ * and blast fireball are block clusters, and an impact mark is a ring of cubes.
+ * The renderer sees one call for all instances of a family.
  *
  * Two things a shared material cannot do by itself are carried per instance:
  *
@@ -87,14 +89,14 @@ export const EFFECT_FAMILIES = {
     geometry: new THREE.BoxGeometry(0.04, 0.04, 1.4),
     material: new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, depthWrite: false }),
   }),
-  /** Muzzle flash core: the hot white point at the barrel. */
+  /** Muzzle flash core: the hot white cube at the barrel. */
   flashCore: () => ({
-    geometry: new THREE.SphereGeometry(0.045, 8, 8),
+    geometry: new THREE.BoxGeometry(0.07, 0.07, 0.07),
     material: new THREE.MeshBasicMaterial({ color: 0xffffff }),
   }),
-  /** Muzzle flash flame: a cone pushing out of the barrel. */
+  /** Muzzle flash flame: a small block pushing out of the barrel. */
   flashFlame: () => ({
-    geometry: new THREE.ConeGeometry(0.09, 0.24, 6),
+    geometry: new THREE.BoxGeometry(0.16, 0.16, 0.32),
     material: new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, depthWrite: false }),
   }),
   /** The four star-burst blades: one unit box, scaled per blade. */
@@ -107,24 +109,24 @@ export const EFFECT_FAMILIES = {
     geometry: new THREE.BoxGeometry(0.02, 0.02, 0.02),
     material: new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, depthWrite: false }),
   }),
-  /** Impact flash and its dust puff: the same sphere at two colours and scales. */
+  /** Impact flash and its dust puff: the same cube at two colours and scales. */
   impactFlash: () => ({
-    geometry: new THREE.SphereGeometry(0.26, 6, 4),
+    geometry: new THREE.BoxGeometry(0.38, 0.38, 0.38),
     material: new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, depthWrite: false }),
   }),
-  /** The expanding ring on the surface a round landed on. */
+  /** One cube of the expanding impact mark; the game writes eight in a ring. */
   impactRing: () => ({
-    geometry: new THREE.RingGeometry(0.22, 0.5, 14),
-    material: new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, depthWrite: false, side: THREE.DoubleSide }),
+    geometry: new THREE.BoxGeometry(1, 1, 1),
+    material: new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, depthWrite: false }),
   }),
   /** Debris chips thrown by an impact. */
   impactChip: () => ({
     geometry: new THREE.BoxGeometry(0.18, 0.18, 0.18),
     material: new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true }),
   }),
-  /** Ejected brass, tumbling and bouncing. */
+  /** Ejected brass box, tumbling and bouncing. */
   shell: () => ({
-    geometry: new THREE.CylinderGeometry(0.012, 0.012, 0.042, 8),
+    geometry: new THREE.BoxGeometry(0.024, 0.042, 0.024),
     material: new THREE.MeshStandardMaterial({ color: 0xdfa020, metalness: 0.85, roughness: 0.18, transparent: true }),
   }),
   /** Capture fireworks: one box, tinted per instance. */

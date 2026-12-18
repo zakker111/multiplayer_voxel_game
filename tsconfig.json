@@ -10,7 +10,8 @@
     "esModuleInterop": true,
     "isolatedModules": true,
     "noEmit": true,
-    "allowImportingTsExtensions": true
+    "allowImportingTsExtensions": true,
+    "resolveJsonModule": true
   },
   // server.ts is bundled by esbuild into dist/server.cjs; without it here the
   // entry point the host actually runs was the one file tsc never checked.

@@ -6,10 +6,11 @@ import {
   type WorkshopColors,
 } from '../game/models/structures';
 import {
-  BOT_GUN_MODELS,
   BOT_TOOL_MODELS,
   FIRST_PERSON_MODELS,
   GUN_MATERIALS,
+  gunSightsKey,
+  ironSightParts,
   type GunMaterialKey,
 } from '../game/models/guns';
 import { BODY_COLORS, BODY_MODEL, TEAM_COLORS, bodyColor } from '../game/models/body';
@@ -20,7 +21,7 @@ import {
   VEHICLE_TEAM_COLORS,
   vehicleColor,
 } from '../game/models/vehicles';
-import type { EmplacementKind, EquipmentId, VehicleKind, WeaponId } from '../shared/types';
+import { MANNED_EMPLACEMENTS, type EmplacementKind, type EquipmentId, type VehicleKind } from '../shared/types';
 
 export type EditorTeam = 'blue' | 'red';
 export type EditorPart = Record<string, any>;
@@ -31,6 +32,10 @@ export interface EditorGroup {
   label: string;
   /** Key used by `getModelParts` in the game builders. */
   overrideKey: string;
+  /** Source file to edit so all players get the pasted parts. */
+  sourceFile: string;
+  /** Table/array in that file that holds the editable parts. */
+  sourceTable: string;
   defaults: EditorPart[];
   colorOf(part: EditorPart, team: EditorTeam): number;
   makePart(): EditorPart;
@@ -38,6 +43,23 @@ export interface EditorGroup {
   /** Extra controls shown for this kind of model. */
   extras?: 'structure' | 'gunMaterial' | 'workshop';
   hint?: string;
+  /** Where this group sits in the assembled vehicle/character preview. */
+  previewAt?: [number, number, number];
+  /** Key of the parent group in the assembled preview (e.g. gun inside turret). */
+  previewParent?: string;
+  /** Repeated copies in the assembled preview (e.g. wheels at each wheel pivot). */
+  previewPlacements?: Array<[number, number, number]>;
+}
+
+/** One place where a player or bot stands or sits on this model. */
+export interface EditorOccupant {
+  /** Short name shown with the occupancy toggle (Gunner, Driver, ...). */
+  label: string;
+  /** Position in the model's own space [x, y, z] (feet for a standing body,
+   *  seat base for a seated crew figure). */
+  at: [number, number, number];
+  /** 'stand' draws the full player/bot body; 'seat' draws the seated crew. */
+  pose: 'stand' | 'seat';
 }
 
 export interface EditorModel {
@@ -45,6 +67,8 @@ export interface EditorModel {
   category: string;
   label: string;
   groups: EditorGroup[];
+  /** Where a player or bot occupies this model, shown by the Occupancy toggle. */
+  occupants?: EditorOccupant[];
 }
 
 export const EDITOR_CATEGORIES = [
@@ -78,20 +102,28 @@ function safeVehicleColor(team: EditorTeam, slot: unknown): number {
 }
 
 function structureGroup(kind: EmplacementKind, label: string): EditorModel {
+  // Every manned gun pins its gunner to the build origin, facing -Z (the model
+  // front). Non-manned builds (crates, spotting post) have no occupant.
+  const occupants: EditorOccupant[] | undefined = MANNED_EMPLACEMENTS.includes(kind)
+    ? [{ label: 'Gunner', at: [0, 0, 0], pose: 'stand' }]
+    : undefined;
   return {
     id: `structure-${kind}`,
     category: 'structures',
     label,
+    occupants,
     groups: [{
       key: 'parts',
       label: 'Voxel parts',
       overrideKey: `structure:${kind}`,
+      sourceFile: 'src/game/models/structures.ts',
+      sourceTable: `STRUCTURE_DESIGN.${kind}.parts`,
       defaults: STRUCTURE_MODELS[kind].parts as unknown as EditorPart[],
       colorOf: (part, team) => (part.role === 'gun' ? STRUCTURE_COLORS.gun : STRUCTURE_COLORS.team[team]),
       makePart: () => ({ shape: 'box', size: [0.4, 0.4, 0.4], at: [0, 1, 0], role: 'base' }),
       canDelete: () => true,
       extras: 'structure',
-      hint: 'Gun parts turn with the gun pivot. Keep the barrel and muzzle line if you move a barrel.',
+      hint: 'Gun parts turn with the gun pivot. Keep the barrel and muzzle line if you move a barrel. Turn on Show player/bot to see where the gunner stands.',
     }],
   };
 }
@@ -103,17 +135,30 @@ function vehicleGroup(
   overrideKey: string,
   defaults: EditorPart[],
   makePart: () => EditorPart,
-  hint?: string,
+  preview?: { at?: [number, number, number]; parent?: string; placements?: Array<[number, number, number]> },
 ): void {
+  const vehicleKind = overrideKey.split(':')[1];
+  const vehicleTables: Record<string, string> = {
+    hull: `VEHICLE_DESIGN.${vehicleKind}.hull`,
+    turret: `VEHICLE_DESIGN.${vehicleKind}.turret.parts`,
+    gun: `VEHICLE_DESIGN.${vehicleKind}.gun.parts`,
+    mgMount: `VEHICLE_DESIGN.${vehicleKind}.mgMount.parts`,
+    wheelTire: `VEHICLE_DESIGN.${vehicleKind}.wheel.tire`,
+    wheelHub: `VEHICLE_DESIGN.${vehicleKind}.wheel.hub`,
+  };
   model.groups.push({
     key: groupKey,
     label,
     overrideKey,
+    sourceFile: 'src/game/models/vehicles.ts',
+    sourceTable: vehicleTables[groupKey],
     defaults,
     colorOf: (part, team) => safeVehicleColor(team, part.color),
     makePart,
     canDelete: () => true,
-    hint,
+    previewAt: preview?.at,
+    previewParent: preview?.parent,
+    previewPlacements: preview?.placements,
   });
 }
 
@@ -137,6 +182,8 @@ function buildModels(): EditorModel[] {
       key: 'parts',
       label: 'Voxel parts',
       overrideKey: 'workshop',
+      sourceFile: 'src/game/models/structures.ts',
+      sourceTable: 'WORKSHOP_DESIGN',
       defaults: WORKSHOP_MODEL as unknown as EditorPart[],
       colorOf: (part, team) => WORKSHOP_COLORS[team][part.color as keyof WorkshopColors] ?? 0xffffff,
       makePart: () => ({ shape: 'box', size: [1.5, 1.5, 1.5], at: [0, 0.75, 0], color: 'team' }),
@@ -146,59 +193,58 @@ function buildModels(): EditorModel[] {
     }],
   });
 
-  // First-person guns and tools.
+  // First-person guns and tools. Players and bots share the same guns.
   const fpLabels: Record<EquipmentId, string> = {
-    rifle: 'Rifle (first person)',
-    smg: 'SMG (first person)',
+    rifle: 'Rifle (player + bots)',
+    smg: 'SMG (player + bots)',
     spade: 'Spade (first person)',
     pickaxe: 'Pickaxe (first person)',
   };
   for (const type of Object.keys(FIRST_PERSON_MODELS) as EquipmentId[]) {
+    const gunColor = (part: EditorPart) => hexColor(GUN_MATERIALS[part.mat as GunMaterialKey]?.color);
+    const gunSourceFile = (type === 'rifle' || type === 'smg') ? `models/fp-${type}.json` : 'src/game/models/guns.ts';
+    const gunSourceTable = (type === 'rifle' || type === 'smg') ? 'parts' : `FIRST_PERSON_DESIGN.${type}.parts`;
+    const groups: EditorGroup[] = [{
+      key: 'parts',
+      label: 'Voxel parts',
+      overrideKey: `fp:${type}`,
+      sourceFile: gunSourceFile,
+      sourceTable: gunSourceTable,
+      defaults: FIRST_PERSON_MODELS[type].parts as unknown as EditorPart[],
+      colorOf: gunColor,
+      makePart: () => ({
+        shape: 'box', size: [0.05, 0.05, 0.05], at: [0, 0, -0.1], mat: 'gunMetal' as GunMaterialKey,
+      }),
+      canDelete: () => true,
+      extras: 'gunMaterial',
+      hint: 'Iron sights stay on the aim line. Move the body freely; keep the sight parts clear.',
+    }];
+    if (type === 'rifle' || type === 'smg') {
+      groups.push({
+        key: 'sights',
+        label: 'Iron sights',
+        overrideKey: gunSightsKey(type),
+        sourceFile: `models/fp-${type}-sights.json`,
+        sourceTable: 'parts',
+        defaults: ironSightParts(type) as unknown as EditorPart[],
+        colorOf: gunColor,
+        makePart: () => ({
+          shape: 'box', size: [0.01, 0.02, 0.02], at: [0, 0.1, -0.1], mat: 'darkSteel' as GunMaterialKey,
+        }),
+        canDelete: () => true,
+        extras: 'gunMaterial',
+        hint: 'Keep the front post tip and the rear notch or ring on the aim line (y = IRON_SIGHTS.sightY).',
+      });
+    }
     models.push({
       id: `fp-${type}`,
       category: 'guns',
       label: fpLabels[type],
-      groups: [{
-        key: 'parts',
-        label: 'Voxel parts',
-        overrideKey: `fp:${type}`,
-        defaults: FIRST_PERSON_MODELS[type].parts as unknown as EditorPart[],
-        colorOf: part => hexColor(GUN_MATERIALS[part.mat as GunMaterialKey]?.color),
-        makePart: () => ({
-          shape: 'box', size: [0.05, 0.05, 0.05], at: [0, 0, -0.1], mat: 'gunMetal' as GunMaterialKey,
-        }),
-        canDelete: () => true,
-        extras: 'gunMaterial',
-        hint: 'Iron sights stay on the aim line. Move the body freely; keep the sight parts clear.',
-      }],
+      groups,
     });
   }
 
-  // Third-person guns and tools held by bots and remote players.
-  const botGunLabels: Record<WeaponId, string> = {
-    rifle: 'Bot rifle (third person)',
-    smg: 'Bot SMG (third person)',
-  };
-  for (const type of Object.keys(BOT_GUN_MODELS) as WeaponId[]) {
-    const defaults = BOT_GUN_MODELS[type].parts as unknown as EditorPart[];
-    models.push({
-      id: `bot-${type}`,
-      category: 'guns',
-      label: botGunLabels[type],
-      groups: [{
-        key: 'parts',
-        label: 'Voxel parts',
-        overrideKey: `bot:${type}`,
-        defaults,
-        colorOf: part => hexColor(part.color),
-        makePart: () => ({
-          kind: `voxel-add-${++addCounter}`, shape: 'box', size: [0.12, 0.12, 0.12],
-          at: [0, 0.02, -0.1], color: 0x777777,
-        }),
-        canDelete: () => true,
-      }],
-    });
-  }
+  // Bot tools: the spade and build-block props held during digging and building.
   const botToolLabels: Record<'spade' | 'buildBlock', string> = {
     spade: 'Bot spade',
     buildBlock: 'Bot build block',
@@ -212,6 +258,8 @@ function buildModels(): EditorModel[] {
         key: 'parts',
         label: 'Voxel parts',
         overrideKey: `botTool:${type}`,
+        sourceFile: 'src/game/models/guns.ts',
+        sourceTable: `BOT_TOOL_DESIGN.${type}`,
         defaults: BOT_TOOL_MODELS[type] as unknown as EditorPart[],
         colorOf: part => hexColor(part.color),
         makePart: () => ({
@@ -231,6 +279,11 @@ function buildModels(): EditorModel[] {
       id: `vehicle-${kind}`,
       category: 'vehicles',
       label: kind === 'jeep' ? 'Jeep' : 'Tank',
+      // Seats come from the same table the game builds the crew figures from.
+      occupants: [
+        { label: 'Driver', at: [...base.seats.driver] as [number, number, number], pose: 'seat' },
+        { label: 'Passenger', at: [...base.seats.passenger] as [number, number, number], pose: 'seat' },
+      ],
       groups: [],
     };
     const voxel = kind === 'tank' ? 0.75 : 0.5;
@@ -243,6 +296,7 @@ function buildModels(): EditorModel[] {
         model, 'turret', 'Turret', `vehicle:${kind}:turret`,
         base.turret.parts as unknown as EditorPart[],
         () => ({ shape: 'box', size: [voxel, voxel, voxel], at: [0, 0.4, 0], color: 'team' }),
+        { at: base.turret.at },
       );
     }
     if (base.gun) {
@@ -250,6 +304,7 @@ function buildModels(): EditorModel[] {
         model, 'gun', 'Main gun', `vehicle:${kind}:gun`,
         base.gun.parts as unknown as EditorPart[],
         () => ({ shape: 'box', size: [voxel, voxel, voxel], at: [0, 0, -0.8], color: 'gunMetal' }),
+        { at: base.gun.at, parent: 'turret' },
       );
     }
     if (base.mgMount) {
@@ -257,6 +312,7 @@ function buildModels(): EditorModel[] {
         model, 'mgMount', 'MG mount', `vehicle:${kind}:mgMount`,
         base.mgMount.parts as unknown as EditorPart[],
         () => ({ shape: 'box', size: [voxel, voxel, voxel], at: [0, 0.2, 0], color: 'darkMetal' }),
+        { at: base.mgMount.at, parent: 'turret' },
       );
     }
     if (base.wheel) {
@@ -264,17 +320,21 @@ function buildModels(): EditorModel[] {
         model, 'wheelTire', 'Wheel tire', `vehicle:${kind}:wheelTire`,
         base.wheel.tire as unknown as EditorPart[],
         () => ({ shape: 'box', size: [0.45, 0.45, 0.45], at: [0, 0, 0], color: 'darkMetal', material: 'tire' }),
+        { placements: base.wheels },
       );
       vehicleGroup(
         model, 'wheelHub', 'Wheel hub', `vehicle:${kind}:wheelHub`,
         base.wheel.hub as unknown as EditorPart[],
         () => ({ shape: 'box', size: [0.45, 0.45, 0.45], at: [0, 0, 0], color: 'midMetal', material: 'hub' }),
+        { placements: base.wheels },
       );
     }
     model.groups.push({
       key: 'crew',
       label: 'Seated crew',
       overrideKey: 'crew',
+      sourceFile: 'src/game/models/vehicles.ts',
+      sourceTable: 'CREW_DESIGN',
       defaults: CREW_MODEL as unknown as EditorPart[],
       colorOf: (part, team) => safeVehicleColor(team, part.color),
       makePart: () => ({
@@ -295,6 +355,8 @@ function buildModels(): EditorModel[] {
       key: 'parts',
       label: 'Voxel parts',
       overrideKey: 'body',
+      sourceFile: 'src/game/models/body.ts',
+      sourceTable: 'BODY_DESIGN',
       defaults: BODY_MODEL as unknown as EditorPart[],
       colorOf: (part, team) => safeBodyColor(team, part.color),
       makePart: () => ({

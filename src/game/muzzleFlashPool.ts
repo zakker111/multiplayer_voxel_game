@@ -43,8 +43,6 @@ export interface MuzzleFlashPartSpec {
   opacity: number;
 }
 
-const BLADE = new THREE.Quaternion().setFromEuler(new THREE.Euler(-Math.PI / 2, 0, 0));
-
 /**
  * The four parts of a flash, in local space. These used to be re-created as
  * offsets, quaternions and scales on every shot; they are constants now and the
@@ -60,11 +58,11 @@ export const MUZZLE_FLASH_PART_SPECS: ReadonlyArray<MuzzleFlashPartSpec> = [
     color: 0xffffff,
     opacity: 1,
   },
-  // Forward flame burst cone projecting from the barrel
+  // Forward flame block projecting from the barrel
   {
     family: 'flashFlame',
     offset: new THREE.Vector3(0, 0, 0.12),
-    rotation: BLADE,
+    rotation: new THREE.Quaternion(),
     scale: new THREE.Vector3(1, 1, 1),
     color: 0xffaa00,
     opacity: 0.85,

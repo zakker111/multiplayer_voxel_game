@@ -16,9 +16,16 @@ const {
   VEHICLE_MODELS,
   CREW_MODEL,
   EDITOR_MODELS,
+  FLAG_POLE_MODEL,
+  FLAG_CLOTH_MODEL,
+  FLAG_BEACON_MODEL,
+  FLAG_PEDESTAL_MODEL,
+  FLAG_BACKPACK_MODEL,
+  buildFlagVoxels,
   normalizeVoxelParts,
   setModelParts,
   getModelParts,
+  getModelOverrideKeys,
   clearAllModelParts,
 } = require('../dist/tests/bodyParts.cjs');
 
@@ -71,6 +78,62 @@ test('every game model is voxel based', () => {
     }
   }
   assertVoxelParts(CREW_MODEL, 'CREW_MODEL');
+  assertVoxelParts(FLAG_POLE_MODEL, 'FLAG_POLE_MODEL');
+  assertVoxelParts(FLAG_CLOTH_MODEL, 'FLAG_CLOTH_MODEL');
+  assertVoxelParts(FLAG_BEACON_MODEL, 'FLAG_BEACON_MODEL');
+  assertVoxelParts(FLAG_PEDESTAL_MODEL, 'FLAG_PEDESTAL_MODEL');
+  assertVoxelParts(FLAG_BACKPACK_MODEL, 'FLAG_BACKPACK_MODEL');
+});
+
+test('flag voxels build as shared box batches', () => {
+  const models = [FLAG_PEDESTAL_MODEL, FLAG_POLE_MODEL, FLAG_CLOTH_MODEL, FLAG_BEACON_MODEL, FLAG_BACKPACK_MODEL];
+  for (const parts of models) {
+    const group = buildFlagVoxels(parts, () => 0x336699, ['beacon']);
+    let instances = 0;
+    for (const child of group.children) {
+      assert.ok(child.isInstancedMesh, 'flag voxels are instanced boxes');
+      const geometry = child.geometry;
+      assert.equal(geometry.parameters.width, 1, 'flag batch shares the unit box');
+      assert.equal(geometry.parameters.height, 1, 'flag batch shares the unit box');
+      assert.equal(geometry.parameters.depth, 1, 'flag batch shares the unit box');
+      instances += child.count;
+    }
+    assert.equal(instances, parts.length, 'every flag voxel is drawn once');
+  }
+});
+
+test('editor occupancy marks only manned guns and vehicle seats', () => {
+  const byId = new Map(EDITOR_MODELS.map((model) => [model.id, model]));
+  for (const kind of ['mgNest', 'cannon', 'mortar']) {
+    const occupants = byId.get(`structure-${kind}`)?.occupants;
+    assert.equal(occupants?.length, 1, `${kind} has one gunner`);
+    assert.equal(occupants[0].label, 'Gunner');
+    assert.equal(occupants[0].pose, 'stand');
+    assert.deepEqual(occupants[0].at, [0, 0, 0], `${kind} gunner stands on the build origin`);
+  }
+  for (const kind of ['supplyCrate', 'ammoCache', 'spottingPost']) {
+    assert.equal(byId.get(`structure-${kind}`)?.occupants, undefined, `${kind} has no occupant`);
+  }
+  for (const kind of ['jeep', 'tank']) {
+    const occupants = byId.get(`vehicle-${kind}`)?.occupants;
+    assert.equal(occupants?.length, 2, `${kind} has driver and passenger`);
+    assert.deepEqual(occupants.map((o) => o.label), ['Driver', 'Passenger']);
+    assert.deepEqual(occupants.map((o) => o.pose), ['seat', 'seat']);
+    assert.deepEqual(occupants[0].at, VEHICLE_MODELS[kind].seats.driver, `${kind} driver seat comes from the model`);
+    assert.deepEqual(occupants[1].at, VEHICLE_MODELS[kind].seats.passenger, `${kind} passenger seat comes from the model`);
+  }
+  const withOccupants = EDITOR_MODELS.filter((model) => model.occupants);
+  assert.deepEqual(
+    withOccupants.map((model) => model.id).sort(),
+    ['structure-cannon', 'structure-mgNest', 'structure-mortar', 'vehicle-jeep', 'vehicle-tank'],
+    'only guns, mortars and vehicles show occupancy',
+  );
+  for (const model of withOccupants) {
+    for (const occupant of model.occupants) {
+      assert.equal(occupant.at.length, 3, `${model.id} occupancy is a 3D point`);
+      assert.ok(occupant.at.every((n) => typeof n === 'number' && Number.isFinite(n)), `${model.id} occupancy point is finite`);
+    }
+  }
 });
 
 test('every editor model is voxel based and lists every model family', () => {
@@ -100,7 +163,9 @@ test('legacy non-box and repeated parts become box voxels', () => {
   assert.deepEqual(normalized[3].at, [0.5, 2, 0], 'second repeat copy is shifted');
 
   clearAllModelParts();
+  assert.deepEqual(getModelOverrideKeys(), [], 'no override keys after a clear');
   setModelParts('test:legacy', [{ shape: 'cylinder', radius: 0.1, height: 0.4, at: [0, 0, 0] }]);
+  assert.deepEqual(getModelOverrideKeys(), ['test:legacy'], 'saved override key is listed');
   const saved = getModelParts('test:legacy', []);
   assert.equal(saved.length, 1, 'saved override is kept');
   assertVoxelPart(saved[0], 'saved legacy override');

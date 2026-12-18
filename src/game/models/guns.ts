@@ -1,23 +1,30 @@
 import * as THREE from 'three';
 import type { EquipmentId, WeaponId } from '../../shared/types';
-import { geometryOf, place, type GeometrySpec, type Placement, type Vec3 } from './kit';
+import { geometryKey, geometryOf, place, type GeometrySpec, type Placement, type Vec3 } from './kit';
 import { getModelParts } from '../modelOverrides';
 import { voxelizeParts } from './voxel';
+import rifleBodyParts from '../../../models/fp-rifle.json';
+import smgBodyParts from '../../../models/fp-smg.json';
+import rifleSightPartsJson from '../../../models/fp-rifle-sights.json';
+import smgSightPartsJson from '../../../models/fp-smg-sights.json';
 
 /**
  * GUN MODELS
  * ==========
- * Edit the tables in this file to change how guns look. All distances are
- * metres; `at` is always the centre of the part, in the parent's local space
- * (the gun origin). -Z is the muzzle direction, +Y is up.
+ * Gun part lists live in JSON files in `models/` so you can edit them in
+ * GitHub or in the in-game editor. This file loads them and builds the guns.
  *
- * - First-person guns: FIRST_PERSON_MODELS (rifle, smg, spade, pickaxe).
- * - Bots' guns and tools: BOT_GUN_MODELS (rifle, smg), BOT_TOOL_MODELS (spade, build block).
- * - Sight height / aim pose: IRON_SIGHTS at the top of this file.
+ * JSON files:
+ * - `models/fp-rifle.json` / `models/fp-smg.json` (gun body voxels)
+ * - `models/fp-rifle-sights.json` / `models/fp-smg-sights.json` (iron sights)
  *
- * The iron-sight parts are generated from IRON_SIGHTS so the front post, rear
- * notch/ring and the aim ray stay aligned. Change `sightY` to move the whole
- * sight line, or `frontZ` / `rearZ` to slide the sights along the barrel.
+ * Each part is one box voxel: {shape, size:[x,y,z], at:[x,y,z], mat}. Optional
+ * fields: name, rot, tint. All distances are metres. `at` is the centre of the
+ * part in gun space. -Z is the muzzle direction, +Y is up.
+ *
+ * The editor can also save an override in the browser. A saved override is
+ * used instead of the JSON file for that model group.
+ *
  * Keep the marker names ('rifleFrontPost', 'rifleRearSightLeft/Right',
  * 'smgFrontPost', 'smgRearSightRing', 'barrelMuzzle', 'ejectionPort') and the
  * bot part counts; the model tests check them.
@@ -69,12 +76,15 @@ interface GunMaterialDef {
 }
 
 export const GUN_MATERIALS: Record<GunMaterialKey, GunMaterialDef> = {
-  gunMetal: { color: 0x4d5358, metalness: 0.65, roughness: 0.4 },
-  darkSteel: { color: 0x24282c, metalness: 0.6, roughness: 0.36 },
-  barrelMetal: { color: 0x383d42, metalness: 0.75, roughness: 0.28 },
-  wood: { color: 0x6b3f22, metalness: 0.05, roughness: 0.82 },
-  woodDark: { color: 0x452715, metalness: 0.05, roughness: 0.86 },
-  brass: { color: 0xc9a24a, metalness: 0.6, roughness: 0.35 },
+  // The scene has no environment map, so a very high metalness reads almost
+  // black under direct light. Moderately metallic paints keep the steel look
+  // while still showing the sun and sky colour on each face.
+  gunMetal: { color: 0x6c757d, metalness: 0.32, roughness: 0.5 },
+  darkSteel: { color: 0x3c4248, metalness: 0.28, roughness: 0.5 },
+  barrelMetal: { color: 0x545c64, metalness: 0.36, roughness: 0.42 },
+  wood: { color: 0x85512d, metalness: 0.05, roughness: 0.8 },
+  woodDark: { color: 0x59341f, metalness: 0.04, roughness: 0.85 },
+  brass: { color: 0xc9a24a, metalness: 0.4, roughness: 0.42 },
   toolWood: { color: 0x6b4423, lambert: true },
   toolSteel: { color: 0x888888, lambert: true },
 };
@@ -100,47 +110,7 @@ export interface GunModel {
  * First-person gun models. Change a part's `size`, `at`, `mat` or `rot`, add a
  * new part to `parts`, or add a socket marker to `sockets`.
  */
-const FIRST_PERSON_DESIGN: Record<EquipmentId, GunModel> = {
-  // Rifle (M1 Garand style): the stock drops away below the sight line, the
-  // receiver carries a tall rear notch leaf, and the hooded front post tip
-  // (with a brass bead) marks the point of aim.
-  rifle: {
-    parts: [
-      { shape: 'box', size: [0.062, 0.07, 0.42], at: [0, 0, -0.08], mat: 'gunMetal' },
-      // Stock: a slimmer wrist into a wider butt, with a dark butt plate.
-      { shape: 'box', size: [0.048, 0.06, 0.1], at: [0, -0.015, 0.145], mat: 'wood' },
-      { shape: 'box', size: [0.06, 0.08, 0.15], at: [0, -0.04, 0.26], mat: 'wood' },
-      { shape: 'box', size: [0.064, 0.084, 0.008], at: [0, -0.04, 0.339], mat: 'woodDark' },
-      { shape: 'box', size: [0.054, 0.042, 0.5], at: [0, 0.002, -0.56], mat: 'wood' },
-      { shape: 'cylinder', radius: 0.013, height: 0.55, segments: 10, at: [0, 0.018, -0.655], rot: [Math.PI / 2, 0, 0], mat: 'barrelMetal' },
-      { shape: 'box', size: [0.016, 0.014, 0.055], at: [0.036, 0.012, 0], mat: 'gunMetal' }, // bolt handle
-    ],
-    sights: 'rifle',
-    sockets: {
-      barrelMuzzle: [0, 0.018, -0.93],
-      ejectionPort: [0.036, 0.02, -0.05],
-    },
-  },
-
-  // SMG (Thompson style): rear peep/aperture ring on a raised tower and a
-  // hooded front post with a brass bead.
-  smg: {
-    parts: [
-      { shape: 'box', size: [0.072, 0.072, 0.36], at: [0, 0, -0.1], mat: 'gunMetal' },
-      { shape: 'box', size: [0.052, 0.03, 0.18], at: [0, -0.05, -0.06], mat: 'gunMetal' },
-      { shape: 'box', size: [0.046, 0.058, 0.08], at: [0, -0.015, 0.14], mat: 'wood' },
-      { shape: 'box', size: [0.056, 0.075, 0.12], at: [0, -0.035, 0.235], mat: 'wood' },
-      { shape: 'box', size: [0.06, 0.079, 0.008], at: [0, -0.035, 0.299], mat: 'woodDark' },
-      { shape: 'box', size: [0.05, 0.036, 0.2], at: [0, -0.008, -0.4], mat: 'wood' },
-      { shape: 'cylinder', radius: 0.012, height: 0.34, segments: 10, at: [0, 0.016, -0.45], rot: [Math.PI / 2, 0, 0], mat: 'barrelMetal' },
-    ],
-    sights: 'smg',
-    sockets: {
-      barrelMuzzle: [0, 0.016, -0.62],
-      ejectionPort: [0.04, 0.02, -0.08],
-    },
-  },
-
+const TOOL_DESIGN: Record<'spade' | 'pickaxe', GunModel> = {
   spade: {
     parts: [
       { shape: 'cylinder', radius: 0.02, height: 0.5, segments: 8, at: [0, 0, -0.2], mat: 'toolWood' },
@@ -157,12 +127,30 @@ const FIRST_PERSON_DESIGN: Record<EquipmentId, GunModel> = {
 };
 
 /** Voxel build of the first-person guns and tools: 0.05 m blocks, same size. */
-export const FIRST_PERSON_MODELS: Record<EquipmentId, GunModel> = Object.fromEntries(
-  (Object.keys(FIRST_PERSON_DESIGN) as EquipmentId[]).map(type => [
-    type,
-    { ...FIRST_PERSON_DESIGN[type], parts: voxelizeParts(FIRST_PERSON_DESIGN[type].parts, 0.05) },
-  ]),
-) as Record<EquipmentId, GunModel>;
+export const FIRST_PERSON_MODELS: Record<EquipmentId, GunModel> = {
+  rifle: {
+    parts: rifleBodyParts as unknown as GunPart[],
+    sights: 'rifle',
+    sockets: {
+      barrelMuzzle: [0, 0.018, -0.93],
+      ejectionPort: [0.036, 0.02, -0.05],
+    },
+  },
+  smg: {
+    parts: smgBodyParts as unknown as GunPart[],
+    sights: 'smg',
+    sockets: {
+      barrelMuzzle: [0, 0.016, -0.62],
+      ejectionPort: [0.04, 0.02, -0.08],
+    },
+  },
+  ...Object.fromEntries(
+    (['spade', 'pickaxe'] as const).map(type => [
+      type,
+      { ...TOOL_DESIGN[type], parts: voxelizeParts(TOOL_DESIGN[type].parts, 0.05) },
+    ]),
+  ),
+} as unknown as Record<EquipmentId, GunModel>;
 
 const firstPersonMaterials = new Map<string, THREE.Material>();
 
@@ -180,55 +168,51 @@ function firstPersonMaterial(key: GunMaterialKey, tint?: number): THREE.Material
   return material;
 }
 
-function sightBox(
-  group: THREE.Group,
-  w: number, h: number, d: number,
-  mat: GunMaterialKey,
-  x: number, y: number, z: number,
-  name?: string,
-): THREE.Mesh {
-  const mesh = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), firstPersonMaterial(mat));
-  mesh.position.set(x, y, z);
-  if (name) mesh.name = name;
-  group.add(mesh);
-  return mesh;
+const RIFLE_SIGHT_DEFAULTS = rifleSightPartsJson as unknown as GunPart[];
+const SMG_SIGHT_DEFAULTS = smgSightPartsJson as unknown as GunPart[];
+
+/** The default iron-sight boxes for one gun. The editor can override them. */
+export function ironSightParts(weapon: WeaponId): GunPart[] {
+  return (weapon === 'rifle' ? RIFLE_SIGHT_DEFAULTS : SMG_SIGHT_DEFAULTS).map(part => ({ ...part }));
 }
 
-/** Rifle sights: ramp, front post with brass bead, rear leaf with two ears. */
-function addRifleSights(group: THREE.Group): void {
-  const s = IRON_SIGHTS.rifle;
-  sightBox(group, 0.022, 0.045, 0.032, 'darkSteel', 0, 0.0535, s.frontZ);
-  const postH = s.sightY - 0.076;
-  sightBox(group, 0.009, postH, 0.012, 'darkSteel', 0, 0.076 + postH / 2, s.frontZ, 'rifleFrontPost');
-  sightBox(group, 0.0105, 0.004, 0.013, 'brass', 0, s.sightY + 0.0005, s.frontZ - 0.001);
-  const earBase = 0.076;
-  sightBox(group, 0.026, earBase - 0.035, 0.03, 'darkSteel', 0, (0.035 + earBase) / 2, s.rearZ);
-  const earH = s.sightY - earBase;
-  sightBox(group, 0.010, earH, 0.018, 'darkSteel', -0.018, earBase + earH / 2, s.rearZ, 'rifleRearSightLeft');
-  sightBox(group, 0.010, earH, 0.018, 'darkSteel', 0.018, earBase + earH / 2, s.rearZ, 'rifleRearSightRight');
+/** Override key for one gun's editable iron-sight parts. */
+export function gunSightsKey(type: WeaponId): string {
+  return `fp:${type}:sights`;
 }
 
-/** SMG sights: hooded front post with bead, rear tower with aperture ring. */
-function addSmgSights(group: THREE.Group): void {
-  const s = IRON_SIGHTS.smg;
-  sightBox(group, 0.02, 0.047, 0.03, 'darkSteel', 0, 0.0515, s.frontZ);
-  const postH = s.sightY - 0.075;
-  sightBox(group, 0.009, postH, 0.012, 'darkSteel', 0, 0.075 + postH / 2, s.frontZ, 'smgFrontPost');
-  sightBox(group, 0.0105, 0.004, 0.013, 'brass', 0, s.sightY + 0.0005, s.frontZ - 0.001);
-  sightBox(group, 0.004, 0.058, 0.012, 'darkSteel', -0.015, 0.067, s.frontZ);
-  sightBox(group, 0.004, 0.058, 0.012, 'darkSteel', 0.015, 0.067, s.frontZ);
-  sightBox(group, 0.024, 0.044, 0.024, 'darkSteel', 0, 0.058, s.rearZ);
-  // Voxel ring: small cubes around the aperture, same outer size as a torus.
-  const ring = new THREE.Group();
-  ring.name = 'smgRearSightRing';
-  ring.position.set(0, s.sightY, s.rearZ);
-  const ringRadius = 0.019;
-  const cube = 0.0064;
-  for (let i = 0; i < 12; i++) {
-    const angle = (i / 12) * Math.PI * 2;
-    sightBox(ring, cube, cube, cube, 'darkSteel', Math.cos(angle) * ringRadius, Math.sin(angle) * ringRadius, 0);
+/** One gun's iron-sight parts, with the editor override for that gun, if saved. */
+function gunSightParts(type: WeaponId): GunPart[] {
+  return getModelParts(gunSightsKey(type), ironSightParts(type));
+}
+
+/** Build one gun's iron sights from its parts. Parts that share a name (the
+ *  SMG ring cubes) go into one named group so the whole ring is found. */
+function addSightParts(group: THREE.Group, type: WeaponId): void {
+  const parts = gunSightParts(type);
+  const nameCounts = new Map<string, number>();
+  for (const part of parts) {
+    if (typeof part.name === 'string') nameCounts.set(part.name, (nameCounts.get(part.name) ?? 0) + 1);
   }
-  group.add(ring);
+  const shared = new Map<string, THREE.Group>();
+  for (const spec of parts) {
+    const mesh = new THREE.Mesh(geometryOf(spec), firstPersonMaterial(spec.mat, spec.tint));
+    place(mesh, spec);
+    const name = typeof spec.name === 'string' ? spec.name : '';
+    if (name && (nameCounts.get(name) ?? 0) > 1) {
+      let holder = shared.get(name);
+      if (!holder) {
+        holder = new THREE.Group();
+        holder.name = name;
+        shared.set(name, holder);
+        group.add(holder);
+      }
+      holder.add(mesh);
+    } else {
+      if (name) mesh.name = name;
+      group.add(mesh);
+    }
+  }
 }
 
 /** Build one first-person gun (or tool) model from FIRST_PERSON_MODELS. */
@@ -241,8 +225,7 @@ export function buildFirstPersonWeapon(type: EquipmentId): THREE.Group {
     if (spec.name) mesh.name = spec.name;
     group.add(mesh);
   }
-  if (model.sights === 'rifle') addRifleSights(group);
-  else if (model.sights === 'smg') addSmgSights(group);
+  if (model.sights) addSightParts(group, model.sights);
   for (const [name, pos] of Object.entries(model.sockets ?? {})) {
     const socket = new THREE.Object3D();
     socket.name = name;
@@ -265,39 +248,38 @@ export interface BotGunModel {
   sockets: Record<string, Vec3>;
 }
 
-/** Third-person guns held by bots and remote players. */
-const BOT_GUN_DESIGN: Record<WeaponId, BotGunModel> = {
-  rifle: {
-    parts: [
-      { kind: 'rifle-stock', shape: 'box', size: [0.07, 0.12, 0.38], at: [0, 0, 0.12], color: 0x7a4b28 },
-      { kind: 'rifle-receiver', shape: 'box', size: [0.075, 0.08, 0.26], at: [0, 0.02, -0.15], color: 0x2e2e2e },
-      { kind: 'rifle-barrel', shape: 'cylinder', radius: 0.018, height: 0.52, segments: 8, at: [0, 0.03, -0.45], rot: [Math.PI / 2, 0, 0], color: 0x161616 },
-      { kind: 'rifle-sight', shape: 'box', size: [0.015, 0.03, 0.02], at: [0, 0.06, -0.65], color: 0x111111 },
-    ],
-    sockets: {
-      barrelMuzzle: [0, 0.03, -0.72],
-      ejectionPort: [0.045, 0.03, -0.15],
-    },
-  },
-  smg: {
-    parts: [
-      { kind: 'smg-body', shape: 'box', size: [0.08, 0.1, 0.32], at: [0, 0, -0.08], color: 0x252525 },
-      { kind: 'smg-drum', shape: 'cylinder', radius: 0.075, height: 0.08, segments: 12, at: [0, -0.09, -0.06], color: 0x141414 },
-      { kind: 'smg-grip', shape: 'box', size: [0.035, 0.11, 0.035], at: [0, -0.08, -0.22], color: 0x181818 },
-      { kind: 'smg-barrel', shape: 'cylinder', radius: 0.028, height: 0.22, segments: 8, at: [0, 0.02, -0.32], rot: [Math.PI / 2, 0, 0], color: 0x111111 },
-    ],
-    sockets: {
-      barrelMuzzle: [0, 0.02, -0.44],
-      ejectionPort: [0.048, 0.02, -0.08],
-    },
-  },
-};
+/** The player gun parts, with the editor override for that player gun, if saved. */
+function playerGunBase(type: WeaponId): GunPart[] {
+  return getModelParts(`fp:${type}`, FIRST_PERSON_MODELS[type].parts);
+}
 
-/** Voxel build of the third-person guns: 0.12 m blocks, same size and sockets. */
+/** Convert one player gun part to a flat-colour bot part, batched by look. */
+function botPartFromGun(type: WeaponId, part: GunPart): BotGunPart {
+  const material = GUN_MATERIALS[part.mat as GunMaterialKey];
+  const color = typeof part.tint === 'number' ? part.tint & 0xffffff : (material?.color ?? 0x888888);
+  const base = {
+    ...part,
+    kind: `fp-${type}-${part.mat}-${geometryKey(part)}-${color.toString(16)}`,
+    color,
+  } as Record<string, unknown>;
+  delete base.tint;
+  delete base.name;
+  return base as unknown as BotGunPart;
+}
+
+/** Bots and remote players hold the player gun model: same parts, same sights, same edits. */
+export function getBotGunParts(type: WeaponId): BotGunPart[] {
+  return [...playerGunBase(type), ...gunSightParts(type)].map(part => botPartFromGun(type, part));
+}
+
+/** Default bot gun models; these are the same models players use. */
 export const BOT_GUN_MODELS: Record<WeaponId, BotGunModel> = Object.fromEntries(
-  (Object.keys(BOT_GUN_DESIGN) as WeaponId[]).map(type => [
+  (['rifle', 'smg'] as WeaponId[]).map(type => [
     type,
-    { ...BOT_GUN_DESIGN[type], parts: voxelizeParts(BOT_GUN_DESIGN[type].parts, 0.12) },
+    {
+      parts: [...FIRST_PERSON_MODELS[type].parts, ...ironSightParts(type)].map(part => botPartFromGun(type, part)),
+      sockets: FIRST_PERSON_MODELS[type].sockets ?? {},
+    },
   ]),
 ) as Record<WeaponId, BotGunModel>;
 

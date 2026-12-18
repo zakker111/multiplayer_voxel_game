@@ -115,50 +115,97 @@ export class VoxelDebrisSystem {
     x: number, y: number, z: number, type: number, groundTop: number,
     from: { x: number; z: number }, blast = false,
   ): void {
-    const index = this.takeSlot(x, z);
-    // A full pool at a distance keeps every chip it has: this one would only
-    // replace a nearer explosion that the viewer can still see.
-    if (index < 0) return;
-    const item = this.items[index];
-    if (!item.active) this.activeCount++;
-    item.active = true;
-    this.mesh.visible = true;
-    item.x = x + 0.5;
-    item.y = y + 0.5;
-    item.z = z + 0.5;
-    item.size = blast ? 0.55 + Math.random() * 0.65 : 0.45 + Math.random() * 0.5;
+    const item = this.prepareSlot(x + 0.5, z + 0.5);
+    if (!item) return;
+    const index = item.index;
+    const d = item.item;
+    d.x = x + 0.5;
+    d.y = y + 0.5;
+    d.z = z + 0.5;
+    d.size = blast ? 0.55 + Math.random() * 0.65 : 0.45 + Math.random() * 0.5;
 
-    const bx = item.x - from.x;
-    const bz = item.z - from.z;
+    const bx = d.x - from.x;
+    const bz = d.z - from.z;
     const spread = Math.hypot(bx, bz) || 1;
     // A shell crater throws its blocks out and up hard, with enough scatter that
     // the wall of chips is ragged rather than a neat ring; a dug block just
     // hops out of its own cell.
     const away = blast ? 5.5 + Math.random() * 6.5 : 2.6 + Math.random() * 2.6;
     const scatter = blast ? 2.4 : 1.1;
-    item.vx = (bx / spread) * away + (Math.random() - 0.5) * scatter;
-    item.vz = (bz / spread) * away + (Math.random() - 0.5) * scatter;
-    item.vy = blast ? 5.5 + Math.random() * 4.5 : 3 + Math.random() * 2.2;
+    d.vx = (bx / spread) * away + (Math.random() - 0.5) * scatter;
+    d.vz = (bz / spread) * away + (Math.random() - 0.5) * scatter;
+    d.vy = blast ? 5.5 + Math.random() * 4.5 : 3 + Math.random() * 2.2;
 
-    item.pitch = Math.random() * Math.PI;
-    item.yaw = Math.random() * Math.PI;
-    item.roll = Math.random() * Math.PI;
+    d.pitch = Math.random() * Math.PI;
+    d.yaw = Math.random() * Math.PI;
+    d.roll = Math.random() * Math.PI;
     const spin = blast ? 26 : 14;
-    item.spinX = (Math.random() - 0.5) * spin;
-    item.spinY = (Math.random() - 0.5) * spin;
-    item.spinZ = (Math.random() - 0.5) * spin;
+    d.spinX = (Math.random() - 0.5) * spin;
+    d.spinY = (Math.random() - 0.5) * spin;
+    d.spinZ = (Math.random() - 0.5) * spin;
     // Blocks above the ground fall to it; a block broken underground rests in
     // its own cell instead of popping up through the ceiling above it.
-    const half = HALF_EDGE * item.size;
-    item.restY = Math.min(y + half, groundTop + half);
-    item.landed = false;
-    item.restAge = 0;
-    item.bounces = 0;
+    const half = HALF_EDGE * d.size;
+    d.restY = Math.min(y + half, groundTop + half);
+    d.landed = false;
+    d.restAge = 0;
+    d.bounces = 0;
 
     this.color.setHex(COLORS[type] ?? 0xffffff);
     this.mesh.setColorAt(index, this.color);
     if (this.mesh.instanceColor) this.mesh.instanceColor.needsUpdate = true;
-    this.writeMatrix(index, item);
+    this.writeMatrix(index, d);
+  }
+
+  /** Tiny visual chunk (hit gore / structure chip). Uses the same fall physics
+   *  as normal debris, but with an explicit world position, color and velocity.
+   *  Purely cosmetic. */
+  spawnChunk(
+    x: number, y: number, z: number,
+    colorHex: number, size: number,
+    vx: number, vy: number, vz: number,
+    groundTop: number,
+  ): void {
+    const slot = this.prepareSlot(x, z);
+    if (!slot) return;
+    const { index, item: d } = slot;
+    d.x = x;
+    d.y = y;
+    d.z = z;
+    d.size = size;
+    d.vx = vx;
+    d.vy = vy;
+    d.vz = vz;
+    d.pitch = Math.random() * Math.PI;
+    d.yaw = Math.random() * Math.PI;
+    d.roll = Math.random() * Math.PI;
+    const spin = 10 + Math.random() * 10;
+    d.spinX = (Math.random() - 0.5) * spin;
+    d.spinY = (Math.random() - 0.5) * spin;
+    d.spinZ = (Math.random() - 0.5) * spin;
+    const half = HALF_EDGE * d.size;
+    // Same rule as spawn(): a chip above the ground falls to it, a chip that
+    // starts underground (a low hull hit) rests in its own cell.
+    d.restY = Math.min(y + half, groundTop + half);
+    d.landed = false;
+    d.restAge = 0;
+    d.bounces = 0;
+    this.color.setHex(colorHex);
+    this.mesh.setColorAt(index, this.color);
+    if (this.mesh.instanceColor) this.mesh.instanceColor.needsUpdate = true;
+    this.writeMatrix(index, d);
+  }
+
+  /** Reserve a slot for a world-space spawn. Returns null when the pool is
+   *  full and the new chip is farther than every kept chip. */
+  private prepareSlot(worldX: number, worldZ: number): { index: number; item: Debris } | null {
+    const index = this.takeSlot(worldX, worldZ);
+    if (index < 0) return null;
+    const item = this.items[index];
+    if (!item.active) this.activeCount++;
+    item.active = true;
+    this.mesh.visible = true;
+    return { index, item };
   }
 
   /** Find a free slot, or the farthest live one when the pool is full.
@@ -174,7 +221,7 @@ export class VoxelDebrisSystem {
         return index;
       }
     }
-    const newDist2 = (x + 0.5 - this.viewX) ** 2 + (z + 0.5 - this.viewZ) ** 2;
+    const newDist2 = (x - this.viewX) ** 2 + (z - this.viewZ) ** 2;
     let farIndex = 0;
     let farDist2 = this.distance2(0);
     for (let i = 1; i < count; i++) {

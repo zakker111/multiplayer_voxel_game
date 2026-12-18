@@ -1,11 +1,16 @@
 import * as THREE from 'three';
 import { VoxelWorld, VOXEL_BUILT, VOXEL_SIZE, WORLD_SIZE, CHUNK_SIZE } from './world';
 import { VoxelDebrisSystem } from './voxelDebris';
+import { pickHitVoxels, hitVoxelSize, type HitVoxelKind } from './hitVoxels';
 import { FallingBlocks } from './fallingBlocks';
 import { RagdollSystem } from './ragdoll';
 import { createBotRig } from './botRig';
 import { buildFirstPersonWeapon, IRON_SIGHTS, ironSightAdsPosition } from './models/guns';
 import { createVehicleModel, JEEP_WHEEL_RADIUS } from './models/vehicles';
+import {
+  buildFlagVoxels, FLAG_POLE_MODEL, FLAG_CLOTH_MODEL, FLAG_BEACON_MODEL,
+  FLAG_PEDESTAL_MODEL, FLAG_BACKPACK_MODEL,
+} from './models/flags';
 import {
   DEFAULT_STRUCTURE_TINTS, buildStructureModel, buildWorkshopModel,
   structureMaterialFactory, structureTints, type StructureTints,
@@ -13,6 +18,7 @@ import {
 import { INSTANCE_COLOR_KEY, INSTANCE_EMISSIVE_KEY, MAX_BOT_PART_INSTANCES, MAX_PROP_PART_INSTANCES, bakePartSources, collectPartEntries, createPartBatch, type PartBatch, type PartSource } from './bodyParts';
 import { NameTagBatch, type NameTagHandle } from './nameTags';
 import { frameProfile } from './frameProfile';
+import { createSkyDome, createVoxelClouds, SKY_HORIZON_COLOR, SUN_DIRECTION } from './sky';
 import { EFFECT_FAMILIES, EFFECT_FORWARD, EFFECT_NO_ROTATION, EFFECT_ONE, EFFECT_X_AXIS, EffectWriter, MAX_LIVE_TRACERS, createEffectBatch, pushRetiringOldest, type EffectFamily } from './effectInstances';
 import { MuzzleFlashPool, type MuzzleFlash } from './muzzleFlashPool';
 import { Player } from './player';
@@ -152,6 +158,29 @@ const FIREWORK_SPIN_EULER = new THREE.Euler();
 /** Scale and spin scratch for the effect batches, which copy on write. */
 const EFFECT_SCALE = new THREE.Vector3();
 const EFFECT_SPIN = new THREE.Quaternion();
+/** Eight cube positions on a unit circle: the voxel ring left by an impact. */
+const IMPACT_MARK_DIRECTIONS: ReadonlyArray<readonly [number, number]> = [
+  [1, 0], [0.7071, 0.7071], [0, 1], [-0.7071, 0.7071],
+  [-1, 0], [-0.7071, -0.7071], [0, -1], [0.7071, -0.7071],
+];
+const IMPACT_MARK_RIGHT = new THREE.Vector3();
+const IMPACT_MARK_UP = new THREE.Vector3();
+const IMPACT_MARK_POS = new THREE.Vector3();
+/** Blast fireball voxels: [x, y, z, size, colour] in unit radius. */
+const BLAST_VOXELS: ReadonlyArray<readonly [number, number, number, number, number]> = [
+  [0, 0, 0, 1.0, 0xfff0a0],
+  [0.42, 0.2, 0.08, 0.72, 0xffd75e],
+  [-0.42, 0.15, -0.08, 0.72, 0xffd75e],
+  [0.08, 0.46, 0.05, 0.7, 0xffe066],
+  [0.05, -0.42, 0.1, 0.7, 0xffb347],
+  [0.08, 0.12, 0.44, 0.68, 0xffc247],
+  [-0.06, 0.08, -0.44, 0.68, 0xffc247],
+  [0.36, -0.24, 0.34, 0.6, 0xffa53d],
+  [-0.36, -0.2, 0.3, 0.6, 0xffa53d],
+  [0.34, 0.32, -0.3, 0.58, 0xffb347],
+  [-0.34, 0.28, -0.34, 0.58, 0xffb347],
+  [0.12, 0.3, 0.34, 0.56, 0xff9a3d],
+];
 /** Tracer-step scratch: the whiz check runs per tracer per frame and used to
  *  allocate five vectors each time, which a firefight paid as GC pauses. */
 const TRACER_PREV = new THREE.Vector3();
@@ -297,7 +326,7 @@ const BOT_JEEP_MAX_DRIVERS_PER_TEAM = 1;
  *  is not scenery. */
 const BOT_AREA_FIRE_SECONDS = 8;
 /** Chunks farther than this from the camera are fully fogged, so they are not
- *  drawn at all. Matches `THREE.Fog(0x87CEEB, 120, 400)` in the constructor. */
+ *  drawn at all. Matches `THREE.Fog(SKY_HORIZON_COLOR, 120, 400)` in the constructor. */
 const WORLD_RENDER_RADIUS = 400;
 /** Another body's footsteps fade out by this distance in metres. */
 const FOOTSTEP_AUDIBLE_RANGE = 40;
@@ -807,7 +836,7 @@ interface Flag {
   isCaptured: boolean;
   capturedTimer: number;
   mesh: THREE.Group;
-  clothMesh: THREE.Mesh;
+  clothMesh: THREE.Object3D;
   light: THREE.PointLight;
 }
 
@@ -918,6 +947,10 @@ export class Game {
   private scuttleHissDue = new Map<string, number>();
   private localJeepSeq = 0;
   private localJeepSync = 0;
+  /** Browser ms when this client's own shot already threw a vehicle's hit
+   *  voxels at the exact impact point, keyed by vehicle id. The server's
+   *  jeepDamaged event then skips its centre-of-hull burst for that hit. */
+  private localVehicleHitFxAt = new Map<string, number>();
   /** Offline Beta builds and their shells, owned by the client like the jeeps. */
   private localEmplacements: EmplacementSnapshot[] = [];
   private localEmplacementSeq = 0;
@@ -948,7 +981,7 @@ export class Game {
   /** Server-owned frags drawn locally in online play; the server owns the blast. */
   private onlineGrenades: Array<OfflineGrenade & { mesh: THREE.Mesh }> = [];
   /** One shared sphere for every thrown grenade; meshes are removed on burst. */
-  private grenadeGeometry: THREE.SphereGeometry | null = null;
+  private grenadeGeometry: THREE.BoxGeometry | null = null;
   private grenadeMaterial: THREE.MeshLambertMaterial | null = null;
   /** Bot vehicle errands, keyed by bot name, plus a per-team cooldown between them. */
   private botJeepMissions = new Map<string, BotJeepMission>();
@@ -1056,6 +1089,15 @@ export class Game {
   buildPreviewMesh: THREE.Mesh;
   /** The arena's single muzzle light: every shot moves it (see createMuzzleFlash). */
   muzzleFlash: THREE.PointLight;
+  /** Gradient sky dome that follows the camera (one draw call, no depth). */
+  private skyDome!: THREE.Mesh;
+  /** Highest pixel ratio this display allows (capped at 2). */
+  private maxPixelRatio: number = Math.min(typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1, 2);
+  /** Pixel ratio in use; adaptive quality lowers it only on slow high-DPI frames. */
+  private renderPixelRatio: number = Math.min(typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1, 2);
+  private adaptFrameSum: number = 0;
+  private adaptFrameCount: number = 0;
+  private adaptGoodWindows: number = 0;
   /** Seconds of glow left on that shared light. */
   private muzzleLightLife: number = 0;
   /** One instanced draw per body-part kind: 24 online players, 30 dev bots (DEV_MODE_BOT_BLOCKS=100), a
@@ -1426,24 +1468,33 @@ export class Game {
 
     this.scene = new THREE.Scene();
     this.nameTags = new NameTagBatch(this.scene);
-    this.scene.background = new THREE.Color(0x87CEEB);
+    // Horizon haze colour, matched to the sky dome so far terrain melts into it.
+    this.scene.background = new THREE.Color(SKY_HORIZON_COLOR);
     // Fog tuned for the enlarged map: distant flag bases stay visible across
     // the longer battlefield (was 60/150, which hid everything past midfield).
-    this.scene.fog = new THREE.Fog(0x87CEEB, 120, 400);
+    this.scene.fog = new THREE.Fog(SKY_HORIZON_COLOR, 120, 400);
 
-    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+    // One draw call each: gradient sky with a soft sun glow, and static block
+    // clouds high over the map. Neither adds per-frame work or lights.
+    this.skyDome = createSkyDome();
+    this.scene.add(this.skyDome);
+    this.scene.add(createVoxelClouds(WORLD_HALF));
+
+    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
     this.renderer.setSize(window.innerWidth, window.innerHeight);
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    this.renderer.setPixelRatio(this.renderPixelRatio);
     // Nothing in the arena casts a shadow (only the sun used to), so the shadow
     // pass has always rendered an empty map; leaving it on still cost a pass and
     // put the shadow-sampling code into every lit material.
     this.renderer.shadowMap.enabled = false;
 
-    const ambient = new THREE.AmbientLight(0xffffff, 0.6);
-    this.scene.add(ambient);
+    // Sky-tinted fill plus a warm key light: same two light sources as the old
+    // white ambient + sun, but faces now read with warmer tops and cooler sides.
+    const skyFill = new THREE.HemisphereLight(0xdff2ff, 0x7a7350, 0.85);
+    this.scene.add(skyFill);
 
-    const sun = new THREE.DirectionalLight(0xffffff, 0.8);
-    sun.position.set(30, 50, 20);
+    const sun = new THREE.DirectionalLight(0xfff0d5, 1.0);
+    sun.position.copy(SUN_DIRECTION).multiplyScalar(62);
     this.scene.add(sun);
 
     this.world = new VoxelWorld();
@@ -1667,6 +1718,9 @@ export class Game {
       showMessage(message);
     };
     (window as unknown as { __voxelDev?: Record<string, unknown> }).__voxelDev = {
+      // The running Game itself, for dev-mode checks of real game methods
+      // (hit effects, particles, seats). Only with Dev Mode + ?devtest=1.
+      game: this,
       workshop: () => this.workshops?.[this.playerTeam] ?? null,
       fleet,
       shots: () => shots.slice(),
@@ -1855,6 +1909,7 @@ export class Game {
         // group from the scene and let the batches own their resources.
         this.scene.remove(jeep.mesh);
         this.hullBurstGuards.delete(id);
+        this.localVehicleHitFxAt.delete(id);
         this.jeeps.delete(id);
       }
     }
@@ -2245,7 +2300,7 @@ export class Game {
         forward.z * CANNON_SHELL_SPEED * cosPitch,
       );
       const mesh = new THREE.Mesh(
-        new THREE.SphereGeometry(0.2, 8, 6),
+        new THREE.BoxGeometry(0.36, 0.36, 0.36),
         new THREE.MeshBasicMaterial({ color: 0x3a3a3a }),
       );
       mesh.position.copy(position);
@@ -4263,8 +4318,9 @@ export class Game {
         Math.sin(launchPitch) * speed,
         forward.z * speed * cosPitch,
       );
+    const shellSize = isMortar ? 0.48 : 0.36;
     const mesh = new THREE.Mesh(
-      new THREE.SphereGeometry(isMortar ? 0.28 : 0.2, 8, 6),
+      new THREE.BoxGeometry(shellSize, shellSize, shellSize),
       new THREE.MeshBasicMaterial({ color: isMortar ? 0x2b2b2b : 0x3a3a3a }),
     );
     mesh.position.copy(position);
@@ -4415,7 +4471,7 @@ export class Game {
    *  removed on burst or at a round reset, never disposed per throw. */
   private spawnLocalGrenade(team: Team, owner: string, from: THREE.Vector3, velocity: THREE.Vector3): void {
     if (this.localGrenades.length >= MAX_LIVE_GRENADES) return;
-    this.grenadeGeometry ??= new THREE.SphereGeometry(0.16, 8, 6);
+    this.grenadeGeometry ??= new THREE.BoxGeometry(0.24, 0.24, 0.24);
     this.grenadeMaterial ??= new THREE.MeshLambertMaterial({ color: 0x3d4a33 });
     const mesh = new THREE.Mesh(this.grenadeGeometry, this.grenadeMaterial);
     mesh.position.copy(from);
@@ -4442,7 +4498,7 @@ export class Game {
     if (!this.onlineGrenades) this.onlineGrenades = [];
     if (this.onlineGrenades.length >= MAX_LIVE_GRENADES) return;
     if (this.onlineGrenades.some((g) => g.id === msg.id)) return;
-    this.grenadeGeometry ??= new THREE.SphereGeometry(0.16, 8, 6);
+    this.grenadeGeometry ??= new THREE.BoxGeometry(0.24, 0.24, 0.24);
     this.grenadeMaterial ??= new THREE.MeshLambertMaterial({ color: 0x3d4a33 });
     const mesh = new THREE.Mesh(this.grenadeGeometry, this.grenadeMaterial);
     mesh.position.set(msg.position.x, msg.position.y, msg.position.z);
@@ -4717,11 +4773,30 @@ export class Game {
   }
 
   /** The orange fireball over a blast, shared by shell craters and a jeep that
-   *  scuttles itself after sitting abandoned. It expands briefly, then fades. */
+   *  scuttles itself after sitting abandoned. It is a cluster of small cubes
+   *  that expands briefly, then fades. */
   private spawnBlast(position: Position, radius: number): void {
-    const material = new THREE.MeshBasicMaterial({ color: 0xffb347, transparent: true, opacity: 0.85, depthWrite: false });
-    const mesh = new THREE.Mesh(new THREE.SphereGeometry(radius * 0.6, 12, 8), material);
+    const material = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.85, depthWrite: false });
+    const mesh = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), material, BLAST_VOXELS.length);
+    const matrix = new THREE.Matrix4();
+    const quaternion = new THREE.Quaternion();
+    const offset = new THREE.Vector3();
+    const scale = new THREE.Vector3();
+    const color = new THREE.Color();
+    for (let i = 0; i < BLAST_VOXELS.length; i++) {
+      const [x, y, z, size, tint] = BLAST_VOXELS[i];
+      offset.set(x, y, z);
+      scale.setScalar(size);
+      matrix.compose(offset, quaternion, scale);
+      mesh.setMatrixAt(i, matrix);
+      color.setHex(tint);
+      mesh.setColorAt(i, color);
+    }
+    mesh.instanceMatrix.needsUpdate = true;
+    if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
     mesh.position.set(position.x, position.y, position.z);
+    mesh.scale.setScalar(radius * 0.65);
+    mesh.frustumCulled = false;
     this.scene.add(mesh);
     this.shellBlasts.push({ mesh, material, until: performance.now() / 1000 + 0.35 });
   }
@@ -5614,17 +5689,25 @@ export class Game {
     this.redFlag = this.createFlagObject('red', RED_FLAG_POS);
   }
 
+  /** Voxel flag worn on a runner's back (the enemy flag colour for that team). */
+  private createBackpackFlag(carrierTeam: Team): THREE.Group {
+    const cloth = carrierTeam === 'blue' ? 0xee2222 : 0x2266ee;
+    const group = buildFlagVoxels(
+      FLAG_BACKPACK_MODEL,
+      slot => (slot === 'backpackPole' ? 0x222222 : cloth),
+    );
+    group.position.set(0, 1.1, 0.22);
+    return group;
+  }
+
   private createFlagObject(team: Team, pos: { x: number; z: number }): Flag {
     const gY = this.world.getGroundHeight(pos.x, pos.z);
+    const clothColor = team === 'blue' ? 0x2277ff : 0xff2233;
+    const beaconColor = team === 'blue' ? 0x66aaff : 0xff6666;
 
-    // Base pedestal remains permanently at the base zone to mark the capture point
-    const pedestalGeo = new THREE.CylinderGeometry(0.8, 1.0, 0.3, 16);
-    const pedestalMat = new THREE.MeshStandardMaterial({
-      color: team === 'blue' ? 0x113377 : 0x771122,
-      roughness: 0.4,
-      metalness: 0.5,
-    });
-    const pedestal = new THREE.Mesh(pedestalGeo, pedestalMat);
+    // Base pedestal remains permanently at the base zone to mark the capture
+    // point. Voxel model (models/flags.ts), one instanced draw call.
+    const pedestal = buildFlagVoxels(FLAG_PEDESTAL_MODEL, () => (team === 'blue' ? 0x113377 : 0x771122));
     pedestal.position.set(pos.x, gY + 0.15, pos.z);
     this.scene.add(pedestal);
 
@@ -5645,27 +5728,19 @@ export class Game {
     const group = new THREE.Group();
     group.position.set(pos.x, gY, pos.z);
 
-    // Flagpole
-    const poleGeo = new THREE.CylinderGeometry(0.06, 0.08, 4, 8);
-    const poleMat = new THREE.MeshStandardMaterial({ color: 0x999999, roughness: 0.3, metalness: 0.7 });
-    const pole = new THREE.Mesh(poleGeo, poleMat);
-    pole.position.y = 2;
+    // Flagpole: voxel model, one instanced draw call.
+    const pole = buildFlagVoxels(FLAG_POLE_MODEL, () => 0x999999);
     group.add(pole);
 
-    // Flag banner cloth
-    const flagColor = team === 'blue' ? 0x2277ff : 0xff2233;
-    const clothGeo = new THREE.BoxGeometry(1.6, 0.9, 0.06);
-    const clothMat = new THREE.MeshLambertMaterial({ color: flagColor });
-    const cloth = new THREE.Mesh(clothGeo, clothMat);
+    // Flag banner cloth: voxel group so the wave still swings the whole banner.
+    const cloth = buildFlagVoxels(FLAG_CLOTH_MODEL, () => clothColor);
     cloth.position.set(0.85, 3.3, 0);
     group.add(cloth);
 
-    // Glowing sphere beacon on top
-    const sphereGeo = new THREE.SphereGeometry(0.2, 12, 12);
-    const sphereMat = new THREE.MeshBasicMaterial({ color: team === 'blue' ? 0x66aaff : 0xff6666 });
-    const sphere = new THREE.Mesh(sphereGeo, sphereMat);
-    sphere.position.y = 4.0;
-    group.add(sphere);
+    // Glowing voxel beacon on top (unlit so it reads as a beacon at range).
+    const beacon = buildFlagVoxels(FLAG_BEACON_MODEL, () => beaconColor, ['beacon']);
+    beacon.position.y = 4.0;
+    group.add(beacon);
 
     // The unlit beacon sphere is what reads at range. A real point light per
     // flag added a shader light to every material on the map for little gain,
@@ -5819,19 +5894,7 @@ export class Game {
         (remote.state.team === 'red' && blueCarried && this.serverBlueFlagCarrierId === id);
       if (!remote.flagMesh) {
         if (!heldByThisRemote) continue;
-        const backpackFlagGroup = new THREE.Group();
-        const poleGeo = new THREE.CylinderGeometry(0.014, 0.014, 1.0, 6);
-        const poleMat = new THREE.MeshLambertMaterial({ color: 0x222222 });
-        const flagPole = new THREE.Mesh(poleGeo, poleMat);
-        flagPole.position.set(0, 0.5, 0);
-        backpackFlagGroup.add(flagPole);
-        const flagClothColor = remote.state.team === 'blue' ? 0xee2222 : 0x2266ee;
-        const clothGeo = new THREE.BoxGeometry(0.02, 0.35, 0.45);
-        const clothMat = new THREE.MeshLambertMaterial({ color: flagClothColor });
-        const flagCloth = new THREE.Mesh(clothGeo, clothMat);
-        flagCloth.position.set(0, 0.75, 0.23);
-        backpackFlagGroup.add(flagCloth);
-        backpackFlagGroup.position.set(0, 1.1, 0.22);
+        const backpackFlagGroup = this.createBackpackFlag(remote.state.team as Team);
         remote.mesh.add(backpackFlagGroup);
         remote.flagMesh = backpackFlagGroup;
       }
@@ -6085,23 +6148,9 @@ export class Game {
       botMesh.position.copy(pos);
       this.scene.add(botMesh);
 
-      // Backpack flag: visible only when carrying the enemy flag
-      const backpackFlagGroup = new THREE.Group();
-      const poleGeo = new THREE.CylinderGeometry(0.014, 0.014, 1.0, 6);
-      const poleMat = new THREE.MeshLambertMaterial({ color: 0x222222 });
-      const flagPole = new THREE.Mesh(poleGeo, poleMat);
-      flagPole.position.set(0, 0.5, 0);
-      backpackFlagGroup.add(flagPole);
-
-      // Enemy flag color on backpack
-      const flagClothColor = team === 'blue' ? 0xee2222 : 0x2266ee;
-      const clothGeo = new THREE.BoxGeometry(0.02, 0.35, 0.45);
-      const clothMat = new THREE.MeshLambertMaterial({ color: flagClothColor });
-      const flagCloth = new THREE.Mesh(clothGeo, clothMat);
-      flagCloth.position.set(0, 0.75, 0.23);
-      backpackFlagGroup.add(flagCloth);
-
-      backpackFlagGroup.position.set(0, 1.1, 0.22);
+      // Backpack flag: visible only when carrying the enemy flag. Voxel model
+      // shared by bots and remote players.
+      const backpackFlagGroup = this.createBackpackFlag(team);
       backpackFlagGroup.visible = false;
       botMesh.add(backpackFlagGroup);
 
@@ -6812,8 +6861,14 @@ export class Game {
           remote.mesh = mesh;
           remote.nameTag = nameTag;
         }
+        const wasDead = remote.state.isDead;
         remote.state = nextState;
-        if (!nextState.isDead) remote.corpseSpawned = false;
+        if (!nextState.isDead) {
+          remote.corpseSpawned = false;
+          // Bullet holes stay on a living body until it dies and respawns.
+          // Restoring on every state sync made online holes vanish at once.
+          if (wasDead) this.restoreHitVoxelParts(remote.mesh);
+        }
         remote.mesh.visible = !remote.hiddenByInterest && !nextState.isDead
           && !this.remoteBodySeated(msg.playerId);
         remote.targetPosition.set(nextState.position.x, nextState.position.y, nextState.position.z);
@@ -6875,6 +6930,26 @@ export class Game {
         if (remote && !remote.state.isDead) {
           // Feedback only: brief red damage flash tint on the remote mesh.
           remote.damageFlashTimer = 0.2;
+          // A bot's or another player's round chips the body too. Our own
+          // shot already threw its exact impact voxels in shoot().
+          if (msg.attackerId !== this.localPlayerId) {
+            const attacker = typeof msg.attackerId === 'string'
+              ? this.remotePlayers.get(msg.attackerId)
+              : undefined;
+            const point = new THREE.Vector3(
+              remote.state.position.x,
+              remote.state.position.y + 1.1,
+              remote.state.position.z,
+            );
+            const dir = attacker
+              ? new THREE.Vector3(
+                remote.state.position.x - attacker.state.position.x,
+                0,
+                remote.state.position.z - attacker.state.position.z,
+              )
+              : new THREE.Vector3();
+            this.spawnHitVoxels(remote.mesh, point, dir, 'body');
+          }
         }
       }
     });
@@ -7081,6 +7156,20 @@ export class Game {
       // A round ringing off the hull has to read on screen as well as in the
       // crew's HP line: a burst at the armour is where the eye is looking.
       this.burstHullSparks(msg.jeepId, msg.position);
+      // Voxel chips off the hull for every attributed hit (jeep and tank).
+      // The local shooter's own round already threw exact-impact voxels in
+      // shoot(), so skip that one unless it was a gun nest shot.
+      const nowHit = performance.now();
+      const ownHitAt = this.localVehicleHitFxAt.get(msg.jeepId);
+      const spawnedHere = msg.shooterId === this.localPlayerId
+        && ownHitAt !== undefined && nowHit - ownHitAt < 400;
+      if (!spawnedHere) {
+        const entry = this.jeeps.get(msg.jeepId);
+        if (entry && !entry.state.wreck) {
+          const point = new THREE.Vector3(msg.position.x, msg.position.y, msg.position.z);
+          this.spawnHitVoxels(entry.mesh, point, new THREE.Vector3(), 'vehicle');
+        }
+      }
       // The shooter still gets the body-style hit marker, but through this
       // dedicated vehicle event rather than a fake player hit.
       if (msg.shooterId === this.localPlayerId) {
@@ -7178,8 +7267,9 @@ export class Game {
     });
     this.networkClient.onMessage('shellFired', (msg: any) => {
       if (!msg.position || !msg.velocity) return;
+      const shellSize = msg.kind === 'mortar' ? 0.48 : 0.36;
       const mesh = new THREE.Mesh(
-        new THREE.SphereGeometry(msg.kind === 'mortar' ? 0.28 : 0.2, 8, 6),
+        new THREE.BoxGeometry(shellSize, shellSize, shellSize),
         new THREE.MeshBasicMaterial({ color: msg.kind === 'mortar' ? 0x2b2b2b : 0x3a3a3a }),
       );
       this.scene.add(mesh);
@@ -7740,19 +7830,13 @@ export class Game {
     return name || `Soldier ${id.slice(-4)}`;
   }
 
-  /** Release the backpack flag built for one remote body. The flag has its
-   *  own geometry and materials (unlike the shared body batches). */
+  /** Release the backpack flag built for one remote body. The voxel flag
+   *  shares its unit cube and paints (models/flags.ts), so only the group is
+   *  unparented — disposing them here would break every other flag. */
   private disposeRemoteFlag(remote: { flagMesh?: THREE.Group }): void {
     const flag = remote.flagMesh;
     if (!flag) return;
     flag.removeFromParent();
-    flag.traverse((object) => {
-      if (!(object instanceof THREE.Mesh)) return;
-      object.geometry.dispose();
-      const material = object.material;
-      if (Array.isArray(material)) material.forEach((entry) => entry.dispose());
-      else material.dispose();
-    });
     remote.flagMesh = undefined;
   }
 
@@ -7966,8 +8050,46 @@ export class Game {
     this.player.camera.updateProjectionMatrix();
     // Zooming the page, or dragging the window to a sharper display, changes
     // the device pixel ratio; without this the world stays soft at the old one.
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.maxPixelRatio = Math.min(window.devicePixelRatio || 1, 2);
+    if (this.renderPixelRatio > this.maxPixelRatio) this.renderPixelRatio = this.maxPixelRatio;
+    this.renderer.setPixelRatio(this.renderPixelRatio);
     this.renderer.setSize(window.innerWidth, window.innerHeight);
+  }
+
+  /** Lower the render scale one step when frames run slow on a high-DPI screen
+   *  (never below 1x), and raise it slowly when frames are fast again. UI and
+   *  CSS layout keep their full size; only the 3D backing store changes. */
+  private updateAdaptiveResolution(frameTime: number): void {
+    if (this.maxPixelRatio <= 1) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+    if (!Number.isFinite(frameTime) || frameTime <= 0 || frameTime > 2) return;
+    // Very slow frames count as a quarter second each, so the average still
+    // reads as slow without one long tab-switch pause skewing the window.
+    this.adaptFrameSum += Math.min(frameTime, 0.25);
+    this.adaptFrameCount++;
+    if (this.adaptFrameSum < 2) return;
+    const average = this.adaptFrameSum / this.adaptFrameCount;
+    this.adaptFrameSum = 0;
+    this.adaptFrameCount = 0;
+    if (average > 0.028) {
+      this.adaptGoodWindows = 0;
+      if (this.renderPixelRatio > 1) {
+        this.applyRenderPixelRatio(Math.max(1, this.renderPixelRatio - 0.25));
+      }
+    } else if (average < 0.015) {
+      if (this.renderPixelRatio < this.maxPixelRatio && ++this.adaptGoodWindows >= 3) {
+        this.adaptGoodWindows = 0;
+        this.applyRenderPixelRatio(Math.min(this.maxPixelRatio, this.renderPixelRatio + 0.25));
+      }
+    } else {
+      this.adaptGoodWindows = 0;
+    }
+  }
+
+  private applyRenderPixelRatio(ratio: number): void {
+    if (ratio === this.renderPixelRatio) return;
+    this.renderPixelRatio = ratio;
+    this.renderer.setPixelRatio(ratio);
   }
 
   // ---------------- Blueprint placement (Phase 4 prototype) --------------
@@ -9546,6 +9668,10 @@ export class Game {
       this.hitMarkerTimer = 0.25;
       this.sounds.hitMarker();
       this.createImpactSparks(actualImpactPoint);
+      const structMesh = this.emplacementMeshes.get(structureHit.build.id);
+      if (structMesh) {
+        this.spawnHitVoxels(structMesh, actualImpactPoint, dir, 'structure');
+      }
     }
 
     // An enemy workshop jeep takes the round too, crewed or not: every build
@@ -9576,6 +9702,50 @@ export class Game {
       this.hitMarkerTimer = 0.25;
       this.sounds.hitMarker();
       this.createImpactSparks(actualImpactPoint);
+      const jeepEntry = this.jeeps.get(hitLocalJeep.id);
+      if (jeepEntry) {
+        this.spawnHitVoxels(jeepEntry.mesh, actualImpactPoint, dir, 'vehicle');
+        this.localVehicleHitFxAt.set(hitLocalJeep.id, performance.now());
+      }
+    }
+
+    // Online, server-owned structures and vehicles are not in the local arrays
+    // above. Mirror the same ray test for the hit effect only: if a hostile
+    // build or vehicle is the nearest thing the round meets, chip its voxels
+    // at the impact point. Damage and the hit candidate stay untouched.
+    let onlineObstacleHit = false;
+    if (this.gameMode === 'online' && closestTargetDist > 0.3) {
+      const onlineStructure = rayCastBuilds(
+        cameraPos, dir, closestTargetDist, this.playerTeam, this.emplacedSnapshots.values(),
+      );
+      let onlineVehicleDist: number | null = null;
+      let onlineVehicleId: string | null = null;
+      for (const [id, entry] of this.jeeps) {
+        if (entry.state.wreck || entry.state.team === this.playerTeam) continue;
+        const near = rayVehicleDistance(
+          cameraPos, dir, entry.state, vehicleSpec(entry.state.kind),
+          onlineVehicleDist ?? closestTargetDist,
+        );
+        if (near === null || near <= 0.3) continue;
+        onlineVehicleDist = near;
+        onlineVehicleId = id;
+      }
+      if (onlineStructure && (onlineVehicleDist === null || onlineStructure.distance <= onlineVehicleDist)) {
+        const structMesh = this.emplacementMeshes.get(onlineStructure.build.id);
+        if (structMesh) {
+          const point = cameraPos.clone().add(dir.clone().multiplyScalar(onlineStructure.distance));
+          this.spawnHitVoxels(structMesh, point, dir, 'structure');
+          onlineObstacleHit = true;
+        }
+      } else if (onlineVehicleId !== null && onlineVehicleDist !== null) {
+        const entry = this.jeeps.get(onlineVehicleId);
+        if (entry) {
+          const point = cameraPos.clone().add(dir.clone().multiplyScalar(onlineVehicleDist));
+          this.spawnHitVoxels(entry.mesh, point, dir, 'vehicle');
+          this.localVehicleHitFxAt.set(onlineVehicleId, performance.now());
+          onlineObstacleHit = true;
+        }
+      }
     }
 
     if (hitRemoteId) {
@@ -9583,6 +9753,12 @@ export class Game {
       this.sounds.hitMarker();
       if (hitRemoteHeadshot) this.sounds.headshot();
       this.createImpactSparks(actualImpactPoint);
+      if (!onlineObstacleHit) {
+        const remote = this.remotePlayers.get(hitRemoteId);
+        if (remote) {
+          this.spawnHitVoxels(remote.mesh, actualImpactPoint, dir, this.equipment === 'rifle' ? 'rifleBody' : 'body');
+        }
+      }
     }
 
     // Send shoot event to network server with hit candidate
@@ -9613,6 +9789,9 @@ export class Game {
       this.sounds.hitMarker();
       if (hitBotHeadshot) this.sounds.headshot();
       this.createImpactSparks(actualImpactPoint);
+      if (!onlineObstacleHit) {
+        this.spawnHitVoxels(hitBot.mesh, actualImpactPoint, dir, this.equipment === 'rifle' ? 'rifleBody' : 'body');
+      }
 
       if (hitBot.hp > 0) {
         const wounded = hitBot.hp < hitBot.maxHp * BOT_WOUNDED_HP_FRACTION;
@@ -10082,10 +10261,11 @@ export class Game {
     const surface = normal ? normal.clone().normalize() : new THREE.Vector3(0, 1, 0);
 
     // A dust puff makes a strike legible at 50-90 m, where a spark is a pixel.
-    // Both are one sphere family, and the flash sits just off the surface.
+    // Both are cube families, and the flash sits just off the surface.
     const centre = position.clone().addScaledVector(surface, 0.06);
 
-    // RingGeometry lies in its local XY plane, so face it along the surface.
+    // Maps local +Z to the surface normal, so the local XY plane lies on the
+    // surface. The mark is written as eight small cubes in that plane.
     const ringQuaternion = new THREE.Quaternion().setFromUnitVectors(EFFECT_FORWARD, surface);
 
     const chips: ImpactBurst['chips'] = [];
@@ -10098,6 +10278,58 @@ export class Game {
     this.impactBursts.push({ position: centre, surface, ringQuaternion, chips, life: 0, maxLife: 1.0 });
     // A long firefight must not grow the effect list without bound.
     while (this.impactBursts.length > MAX_IMPACT_BURSTS) this.impactBursts.shift();
+  }
+
+  /** Tiny voxels fly off a hit body/vehicle/structure. Purely visual: the
+   *  picked parts are hidden to read as a hole (or chipped armour), and small
+   *  debris chips fall with the shared debris physics. Damage never reads it. */
+  private spawnHitVoxels(
+    mesh: THREE.Group,
+    hitPoint: THREE.Vector3,
+    shotDir: THREE.Vector3,
+    kind: HitVoxelKind,
+  ): void {
+    const picks = pickHitVoxels(mesh, hitPoint, shotDir, kind);
+    if (picks.length === 0) return;
+    const dirLength = Math.hypot(shotDir.x, shotDir.y, shotDir.z);
+    const hasDir = dirLength > 1e-6;
+    const dx = hasDir ? shotDir.x / dirLength : 0;
+    const dz = hasDir ? shotDir.z / dirLength : 0;
+    const isHole = kind === 'rifleBody';
+    for (const pick of picks) {
+      // Hide the original voxel so the body reads as losing that part.
+      pick.object.visible = false;
+      const size = hitVoxelSize(kind);
+      const groundTop = this.groundAt(pick.x, pick.z);
+      let vx: number;
+      let vy: number;
+      let vz: number;
+      if (isHole) {
+        // A rifle hole throws its chips through and away along the bullet line.
+        const speed = 3.5 + Math.random() * 3.5;
+        vx = dx * speed + (Math.random() - 0.5) * 2.2;
+        vy = 1.8 + Math.random() * 2.6;
+        vz = dz * speed + (Math.random() - 0.5) * 2.2;
+      } else {
+        // A burst throws chips out of the surface, drifting along the shot.
+        const ox = pick.x - hitPoint.x;
+        const oy = pick.y - hitPoint.y;
+        const oz = pick.z - hitPoint.z;
+        const length = Math.hypot(ox, oy, oz) || 1;
+        const away = 1.4 + Math.random() * 1.8;
+        vx = dx * 2.2 + (ox / length) * away + (Math.random() - 0.5) * 1.6;
+        vy = 1.5 + Math.random() * 2.2 + Math.max(0, oy / length) * 1.4;
+        vz = dz * 2.2 + (oz / length) * away + (Math.random() - 0.5) * 1.6;
+      }
+      this.voxelDebris.spawnChunk(pick.x, pick.y, pick.z, pick.color, size, vx, vy, vz, groundTop);
+    }
+  }
+
+  /** Restore parts hidden by a hit effect (call on respawn). */
+  private restoreHitVoxelParts(mesh: THREE.Group): void {
+    for (const { object } of collectPartEntries(mesh)) {
+      object.visible = true;
+    }
   }
 
   /** One writer per family, created the first time that family draws: an idle
@@ -10141,8 +10373,20 @@ export class Game {
         .push(burst.position, EFFECT_NO_ROTATION, EFFECT_SCALE.setScalar(1 + t * 2.2), 0xfff1a8, Math.max(0, 0.95 * (1 - t * 2.2)));
       this.effectWriter('impactFlash')
         .push(burst.position, EFFECT_NO_ROTATION, EFFECT_SCALE.setScalar(1 + t * 2.8), 0xd8cdb4, Math.max(0, 0.5 * (1 - t)));
-      this.effectWriter('impactRing')
-        .push(burst.position, burst.ringQuaternion, EFFECT_SCALE.setScalar(1 + t * 2.6), 0xffc44d, Math.max(0, 0.75 * (1 - t)));
+      // Voxel impact mark: eight small cubes expanding in a ring on the surface.
+      const markWriter = this.effectWriter('impactRing');
+      const markRadius = 0.36 * (1 + t * 2.6);
+      const markSize = 0.11 + t * 0.05;
+      const markOpacity = Math.max(0, 0.75 * (1 - t));
+      IMPACT_MARK_RIGHT.set(1, 0, 0).applyQuaternion(burst.ringQuaternion);
+      IMPACT_MARK_UP.set(0, 1, 0).applyQuaternion(burst.ringQuaternion);
+      for (let d = 0; d < IMPACT_MARK_DIRECTIONS.length; d++) {
+        const [dx, dy] = IMPACT_MARK_DIRECTIONS[d];
+        IMPACT_MARK_POS.copy(burst.position)
+          .addScaledVector(IMPACT_MARK_RIGHT, dx * markRadius)
+          .addScaledVector(IMPACT_MARK_UP, dy * markRadius);
+        markWriter.push(IMPACT_MARK_POS, burst.ringQuaternion, EFFECT_SCALE.setScalar(markSize), 0xffc44d, markOpacity);
+      }
       const chipOpacity = Math.max(0, 0.95 * (1 - t));
       for (const chip of burst.chips) {
         // The tumble is a rotation about X only; axis-angle skips the Euler
@@ -10511,7 +10755,9 @@ export class Game {
     // below is a skipped branch — no clock read, no allocation, no call.
     const profile = frameProfile.enabled ? frameProfile : null;
     const profileStart = profile ? profile.frameStart() : 0;
-    const dt = Math.min(this.clock.getDelta(), 0.05);
+    const rawFrameTime = this.clock.getDelta();
+    const dt = Math.min(rawFrameTime, 0.05);
+    this.updateAdaptiveResolution(rawFrameTime);
 
     // Ask the server for a safe spawn while dead, carrying the spot we are at.
     // The server refuses an out-of-world position as movement, so this request
@@ -10675,6 +10921,7 @@ export class Game {
         const left = blast.until - nowSeconds;
         if (left <= 0) {
           this.scene.remove(blast.mesh);
+          if ((blast.mesh as THREE.InstancedMesh).isInstancedMesh) (blast.mesh as THREE.InstancedMesh).dispose();
           blast.mesh.geometry.dispose();
           blast.material.dispose();
           this.shellBlasts.splice(i, 1);
@@ -11207,6 +11454,9 @@ export class Game {
     // swing to a different firefight, so culling earlier hid the terrain around
     // the new view for a frame.
     const profileUpdateEnd = profile ? profile.mark() : 0;
+    // The sky dome is centred on the camera, so its gradient and sun glow stay
+    // in world directions while the player moves across the map.
+    this.skyDome.position.copy(this.player.camera.position);
     this.world.cull(this.player.camera.position.x, this.player.camera.position.z, WORLD_RENDER_RADIUS);
     // After every bot moved this frame, so the batched bodies match the camera.
     this.syncBotPartBatches();
@@ -11641,6 +11891,7 @@ export class Game {
           // A fresh spawn gets the server's short shield; firing drops it.
           bot.spawnProtectedUntil = Date.now() + SPAWN_PROTECTION_SECONDS * 1000;
           bot.mesh.visible = true;
+          this.restoreHitVoxelParts(bot.mesh);
           const spawnPos = this.getSafeSpawnPos(bot.team);
           bot.position.copy(spawnPos);
           bot.lastPos.copy(spawnPos);

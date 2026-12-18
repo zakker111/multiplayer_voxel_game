@@ -19,9 +19,10 @@ all models and for the editor catalog.
 | Blue and red player bodies (torso, head, eyes, helmet, arms, legs) | `body.ts` | `BODY_DESIGN` -> `BODY_MODEL` (0.25 m voxels) |
 | Blue and red team body paint | `body.ts` | `TEAM_COLORS` |
 | Body colours that are the same for both teams (skin, eyes) | `body.ts` | `BODY_COLORS` |
-| First-person rifle, SMG, spade, pickaxe | `guns.ts` | `FIRST_PERSON_DESIGN` -> `FIRST_PERSON_MODELS` (0.05 m voxels) |
+| Player and bot rifle, SMG (shared) | `models/fp-rifle.json`, `models/fp-smg.json` | parts array (0.05 m voxels) |
 | Iron-sight line and ADS distance | `guns.ts` | `IRON_SIGHTS` |
-| Guns and tools held by bots and other players | `guns.ts` | `BOT_GUN_DESIGN` -> `BOT_GUN_MODELS` (0.12 m voxels), `BOT_TOOL_DESIGN` -> `BOT_TOOL_MODELS` |
+| Spade and pickaxe | `guns.ts` | `FIRST_PERSON_DESIGN` -> `FIRST_PERSON_MODELS` (0.05 m voxels) |
+| Bot/remote-player spade and build block | `guns.ts` | `BOT_TOOL_DESIGN` -> `BOT_TOOL_MODELS` (0.12 m voxels) |
 | Gun/tool colours and finishes | `guns.ts` | `GUN_MATERIALS` |
 | Jeep and tank body, turret, guns, wheels, crew | `vehicles.ts` | `VEHICLE_DESIGN` -> `VEHICLE_MODELS` (0.5 m / 0.75 m voxels), `CREW_DESIGN` -> `CREW_MODEL` (0.5 m voxels) |
 | Vehicle team paint and seated crew colours | `vehicles.ts` | `VEHICLE_TEAM_COLORS` |
@@ -108,16 +109,18 @@ from 56 to 58.
 
 ## Guns
 
-Edit `FIRST_PERSON_DESIGN` in `guns.ts` (exported as `FIRST_PERSON_MODELS`)
-for the gun you see in your hands. Example: make the SMG receiver wider and add
-a top rail:
+Edit the JSON files in `models/` for the gun you see in your hands. Example: make
+the SMG receiver wider and add a top rail in `models/fp-smg.json`:
 
 ```ts
 { shape: 'box', size: [0.08, 0.072, 0.36], at: [0, 0, -0.1], mat: 'gunMetal' },
 { shape: 'box', size: [0.03, 0.025, 0.2], at: [0, 0.05, -0.18], mat: 'darkSteel' },
 ```
 
-Iron sights are generated from `IRON_SIGHTS` at the top of `guns.ts`:
+Iron sights are editable parts in the editor (`Iron sights` group, keys
+`fp:rifle:sights` and `fp:smg:sights`). The default sight parts live in
+`models/fp-rifle-sights.json` and `models/fp-smg-sights.json`. `IRON_SIGHTS` at
+the top of `guns.ts` still sets the sight line and ADS camera position:
 
 - `sightY` moves the whole sight line. The front post, the rear notch/ring and
   the ADS camera position (`ironSightAdsPosition`) all follow it.
@@ -125,10 +128,11 @@ Iron sights are generated from `IRON_SIGHTS` at the top of `guns.ts`:
 - `adsDistance` moves the gun toward or away from the eye while aiming.
 - Keep `sightY` above 0.076 for the rifle and 0.075 for the SMG so the sight
   posts keep a positive height.
-- The sight part sizes (ramp, ears, hood, ring, post thickness) live in the
-  `addRifleSights` / `addSmgSights` helpers below the table. Edit those helpers
-  only if you want a different sight shape; the alignment still follows
-  `IRON_SIGHTS`.
+- The sight part sizes live in the JSON files. Edit those files to change the
+  default sight shape; the alignment still follows `IRON_SIGHTS`.
+- A saved sight edit replaces the default sight parts in the player gun, the
+  bot gun and the remote-player gun. The 12 SMG ring cubes share the name
+  `smgRearSightRing` so the game builds them as one ring.
 
 The game and tests look up these names, so keep them spelled the same:
 
@@ -137,14 +141,17 @@ The game and tests look up these names, so keep them spelled the same:
 - Rifle: `rifleFrontPost`, `rifleRearSightLeft`, `rifleRearSightRight`.
 - SMG: `smgFrontPost`, `smgRearSightRing`.
 
-`BOT_GUN_MODELS` (from `BOT_GUN_DESIGN`) holds the third-person rifle and SMG
-in bots' hands, and `BOT_TOOL_MODELS` (from `BOT_TOOL_DESIGN`) holds the spade
-and build-block props shown during digging and cover building. Each entry has a
-`kind` (its batch name; keep kinds unique per look) and a flat `color`. Adding
-or removing a bot gun or tool voxel changes the body part count:
-`tests/botParts.test.mjs` expects 56 parts per body (36 body + 10 rifle + 9
-spade + 1 block). Update `PARTS_PER_BODY` there if you change that count on
-purpose. First-person guns and tools do not affect that count.
+Bots and remote players hold the same rifle and SMG models as the player:
+`BOT_GUN_MODELS` and `getBotGunParts` build them from `FIRST_PERSON_MODELS`
+plus the iron-sight parts (`ironSightParts`). The player gun edit
+(`fp:rifle`, `fp:smg`) and its sight edit (`fp:rifle:sights`, `fp:smg:sights`)
+apply to bots and remote players too. `BOT_TOOL_MODELS`
+(from `BOT_TOOL_DESIGN`) holds the separate spade and build-block props shown
+during digging and cover building. Each bot tool entry has a `kind` (its batch
+name; keep kinds unique per look) and a flat `color`. Adding or removing a gun
+part changes the body part count: `tests/botParts.test.mjs` expects 92 parts per
+body (36 body + 46 rifle with sights + 9 spade + 1 block). Update
+`PARTS_PER_BODY` there if you change that count on purpose.
 
 ## Vehicles
 

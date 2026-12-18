@@ -63,7 +63,7 @@ export const STRUCTURE_COLORS: {
   neutralTeam: number;
 } = {
   team: { blue: 0x4a6fa8, red: 0xa8544a },
-  gun: 0x2b2f36,
+  gun: 0x3d444c,
   neutralTeam: 0x9a9a9a,
 };
 
@@ -72,7 +72,7 @@ export type StructureMaterialSlot = 'paint' | 'gun';
 /** Roughness / metalness for structure parts (colour is the part's tint). */
 export const STRUCTURE_MATERIALS: Record<StructureMaterialSlot, { roughness: number; metalness?: number }> = {
   paint: { roughness: 0.85 },
-  gun: { metalness: 0.55, roughness: 0.4 },
+  gun: { metalness: 0.3, roughness: 0.5 },
 };
 
 /** Material factory for one structure batch slot (always white, tinted per part). */
@@ -99,24 +99,21 @@ export function structureTints(team: Team): StructureTints {
 }
 
 const STRUCTURE_DESIGN: Record<EmplacementKind, StructureModel> = {
-  // Low sandbag parapet with a pintle-mounted MG in the middle: receiver,
-  // jacket and a long barrel have to read as a machine gun from 10 m out.
+  // Pintle-mounted MG on a post and base plate.
   mgNest: {
     parts: [
-      { shape: 'box', size: [2.2, 0.3, 2.2], at: [0, 0.15, 0] }, // sandbag floor
-      { shape: 'box', size: [0.34, 0.75, 1.95], at: [-0.93, 0.675, 0] },
-      { shape: 'box', size: [0.34, 0.75, 1.95], at: [0.93, 0.675, 0] },
-      { shape: 'box', size: [2.2, 0.75, 0.34], at: [0, 0.675, 0.93] },
-      // Fixed pintle post, then the gun that turns on the pivot: shield,
-      // receiver, jacket, barrel and ammo box.
-      { shape: 'box', size: [0.18, 0.9, 0.18], at: [0, 1.05, 0.1], role: 'gun' },
-      { shape: 'box', size: [0.9, 0.55, 0.12], at: [0, 1.125, -0.72], role: 'gun', pivot: true },
-      { shape: 'box', size: [0.5, 0.42, 1.15], at: [0, 1.23, 0.05], role: 'gun', pivot: true },
-      { shape: 'box', size: [0.3, 0.3, 0.55], at: [0, 1.23, -0.72], role: 'gun', pivot: true },
-      { shape: 'box', size: [0.16, 0.16, 1.25], at: [0, 1.23, -1.45], role: 'gun', pivot: true },
-      { shape: 'box', size: [0.42, 0.34, 0.4], at: [0.42, 1.12, 0.18], role: 'gun', pivot: true },
+      { shape: 'box', size: [0.45, 0.55, 0.12], at: [-0.225, 1.225, -1.27], role: 'gun', pivot: true, tint: 0x111111 },
+      { shape: 'box', size: [0.45, 0.55, 0.12], at: [0.225, 1.225, -1.27], role: 'gun', pivot: true, tint: 0x111111 },
+      { shape: 'box', size: [0.5, 0.42, 0.383333], at: [0, 1.23, -1.0333], role: 'gun', pivot: true },
+      { shape: 'box', size: [0.5, 0.42, 0.383333], at: [0, 1.23, -0.7], role: 'gun', pivot: true },
+      { shape: 'box', size: [0.5, 0.42, 0.383333], at: [0, 1.23, -0.3167], role: 'gun', pivot: true },
+      { shape: 'box', size: [0.3, 0.3, 0.55], at: [0, 1.23, -1.47], role: 'gun', pivot: true },
+      { shape: 'box', size: [0.16, 0.16, 1.31], at: [0, 1.23, -2.2167], role: 'gun', pivot: true, tint: 0x111111 },
+      { shape: 'box', size: [0.42, 0.34, 0.4], at: [0.42, 1.07, -0.67], role: 'gun', pivot: true },
+      { shape: 'box', size: [0.21, 1.41, 0.16], at: [0.045, 0.705, -0.8667], role: 'base', tint: 0x555f63 },
+      { shape: 'box', size: [0.81, 0.06, 0.71], at: [0.045, 0.01, -0.8667], role: 'base' },
     ],
-    muzzle: [0, 1.23, -2.08],
+    muzzle: [0, 1.23, -2.872],
   },
 
   cannon: {

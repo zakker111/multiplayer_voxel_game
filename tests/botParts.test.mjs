@@ -3,9 +3,9 @@
 // The scene check that would catch it is a screenshot somebody has to remember to
 // take, so these tests count the real rig against the real bake instead:
 //
-//   - a living body is 56 parts (36 body voxels + 10 voxel rifle + 9 voxel
-//     spade + 1 build block), and 30 of them (a dev-mode match) are 1680
-//     instances in the batches,
+//   - a living body is 92 parts (36 body voxels + 46 player rifle voxels with
+//     sights + 9 spade voxels + 1 build block), and 30 of them (a dev-mode
+//     match) are 2760 instances in the batches,
 //   - the death path (hide the body, hand its parts to a corpse clone) moves
 //     those 56 instances to the corpse instead of losing them,
 //   - a body that leaves the scene is pruned, and
@@ -18,6 +18,12 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const {
   THREE,
+  FIRST_PERSON_MODELS,
+  BOT_GUN_MODELS,
+  ironSightParts,
+  getBotGunParts,
+  setModelParts,
+  clearAllModelParts,
   createBotRig,
   bakePartSources,
   collectPartEntries,
@@ -29,9 +35,9 @@ const {
 } = require('../dist/tests/bodyParts.cjs');
 
 /** Parts in one rifle body (createBotRig): 36 body voxels (12 torso, 8 head,
- *  2 eyes, 4 helmet, 2 brim, 4 arm, 4 leg), 10 voxel rifle parts, 9 voxel
- *  spade parts and 1 build block. */
-const PARTS_PER_BODY = 56;
+ *  2 eyes, 4 helmet, 2 brim, 4 arm, 4 leg), 46 player rifle voxels (40 gun
+ *  voxels + 6 iron-sight voxels), 9 voxel spade parts and 1 build block. */
+const PARTS_PER_BODY = 92;
 const TORSO_VOXELS = 12;
 const HEAD_VOXELS = 8;
 const ARM_VOXELS = 4;
@@ -175,11 +181,47 @@ test('every part of every living body is in an instanced batch', () => {
   for (const [index, rig] of rigs.entries()) {
     assert.equal(collectPartEntries(rig.group).length, PARTS_PER_BODY, `body ${index} parts`);
   }
-  assert.equal(h.baked(), 30 * PARTS_PER_BODY, '30 bodies are 1680 instances');
+  assert.equal(h.baked(), 30 * PARTS_PER_BODY, '30 bodies are 2760 instances');
   assert.equal(h.kindCount('head'), 30 * HEAD_VOXELS, 'eight head voxels per body');
   assert.equal(h.kindCount('body-blue') + h.kindCount('body-red'), 30 * TORSO_VOXELS, 'twelve torso voxels per body');
   for (const [kind, batch] of h.batches) {
     assert.ok(batch.mesh.count > 0, `${kind} batch was never written`);
+  }
+});
+
+test('bots and remote players use the player rifle and SMG models with their sights', () => {
+  for (const type of ['rifle', 'smg']) {
+    const playerParts = FIRST_PERSON_MODELS[type].parts;
+    const sights = ironSightParts(type);
+    const expected = [...playerParts, ...sights];
+    const botParts = BOT_GUN_MODELS[type].parts;
+    assert.equal(botParts.length, expected.length, `${type}: bot model has the player parts and sights`);
+    expected.forEach((part, index) => {
+      assert.equal(botParts[index].shape, 'box', `${type}[${index}]: bot part is a box voxel`);
+      assert.deepEqual(botParts[index].size, part.size, `${type}[${index}]: same voxel size`);
+      assert.deepEqual(botParts[index].at, part.at, `${type}[${index}]: same voxel position`);
+    });
+    assert.deepEqual(BOT_GUN_MODELS[type].sockets, FIRST_PERSON_MODELS[type].sockets, `${type}: same muzzle sockets`);
+    assert.deepEqual(
+      getBotGunParts(type).map(part => [part.at, part.size]),
+      botParts.map(part => [part.at, part.size]),
+      `${type}: bot rig uses the player gun model`,
+    );
+
+    // A saved edit to the player gun changes the bot gun too.
+    setModelParts(`fp:${type}`, [
+      ...playerParts,
+      { shape: 'box', size: [0.05, 0.05, 0.05], at: [0, 0.25, -0.1], mat: 'brass' },
+    ]);
+    assert.equal(getBotGunParts(type).length, expected.length + 1, `${type}: saved player edit reaches the bot gun`);
+    clearAllModelParts();
+
+    // A saved edit to the iron sights changes the bot gun too.
+    setModelParts(`fp:${type}:sights`, [
+      { shape: 'box', size: [0.05, 0.05, 0.05], at: [0, 0.2, -0.2], mat: 'brass' },
+    ]);
+    assert.equal(getBotGunParts(type).length, playerParts.length + 1, `${type}: saved sight edit reaches the bot gun`);
+    clearAllModelParts();
   }
 });
 

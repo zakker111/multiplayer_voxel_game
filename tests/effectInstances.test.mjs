@@ -119,3 +119,18 @@ test('a batch with nothing live draws nothing', () => {
   assert.equal(batch.mesh.count, 0);
   assert.equal(batch.mesh.visible, false, 'an idle family is skipped by the renderer');
 });
+
+// RULE: effects are voxel based too. Every effect family, including impacts,
+// muzzle flash and brass, must be a box geometry so no sphere, cone, cylinder
+// or ring shape comes back.
+test('every effect family is built from box geometry only', () => {
+  for (const [name, factory] of Object.entries(EFFECT_FAMILIES)) {
+    const { geometry } = factory();
+    assert.equal(geometry.type, 'BoxGeometry', `${name} must use a box geometry`);
+    assert.ok(
+      geometry.parameters.width > 0 && geometry.parameters.height > 0 && geometry.parameters.depth > 0,
+      `${name} box has a positive size`,
+    );
+    geometry.dispose();
+  }
+});

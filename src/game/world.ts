@@ -150,6 +150,23 @@ export class VoxelWorld {
     }
   }
 
+  /** Cheap integer hash in [0, 1) for terrain shade variation. */
+  private static hash3(a: number, b: number, c: number): number {
+    let h = Math.imul(a, 374761393) + Math.imul(b, 668265263) + Math.imul(c, 1440662683);
+    h = Math.imul(h ^ (h >>> 13), 1274126177);
+    return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+  }
+
+  /** Small deterministic brightness shift per block plus wider patches, so
+   *  grass and dirt do not read as one flat sheet. Only runs while a chunk is
+   *  rebuilt or a block is chipped, never per frame. */
+  private static colorShade(type: number, x: number, y: number, z: number): number {
+    if (type !== VOXEL_DIRT && type !== VOXEL_STONE && type !== VOXEL_GRASS && type !== VOXEL_BUILT) return 1;
+    const patch = VoxelWorld.hash3(Math.floor(x / 9), Math.floor(z / 9), type * 17 + 5) - 0.5;
+    const fine = VoxelWorld.hash3(x, y, z + type * 31) - 0.5;
+    return 1 + patch * 0.14 + fine * 0.09;
+  }
+
   /** Reused by updateVoxelColor so a chipped block does not allocate. */
   private readonly colorScratch = new THREE.Color();
   /** Chunks waiting for a remesh; lets an idle frame skip the whole chunk map. */
@@ -598,11 +615,12 @@ export class VoxelWorld {
     return { count: toCollapse.length, voxels: collapsedVoxels };
   }
 
-  private getColorWithDurability(type: number, durability: number): THREE.Color {
+  private getColorWithDurability(type: number, durability: number, x: number, y: number, z: number): THREE.Color {
     const factor = durability / VOXEL_MAX_DURABILITY;
     // setHex converts sRGB to the renderer's linear working space, like every
     // other colour in the scene; multiplyScalar darkens in that same space.
-    return this.colorScratch.setHex(VoxelWorld.baseColor(type)).multiplyScalar(factor);
+    const shade = VoxelWorld.colorShade(type, x, y, z);
+    return this.colorScratch.setHex(VoxelWorld.baseColor(type)).multiplyScalar(factor * shade);
   }
 
   // Fast color update using instance colors
@@ -622,7 +640,7 @@ export class VoxelWorld {
     const instances = chunk.voxelIndices.get(key);
     if (!instances) return;
 
-    const color = this.getColorWithDurability(type, durability);
+    const color = this.getColorWithDurability(type, durability, x, y, z);
     let first = Infinity;
     let last = -Infinity;
     for (const instance of instances) {
@@ -823,7 +841,18 @@ export class VoxelWorld {
       // the base sRGB colour so terrain matches the rest of the scene.
       const base = VoxelWorld.baseColor(q.type);
       const factor = q.durability / VOXEL_MAX_DURABILITY;
-      color.setHex(base).multiplyScalar(factor);
+      // Cell coordinates of the quad's anchor: this matches the cell that
+      // updateVoxelColor passes, so a chipped block keeps its shade.
+      let cx: number, cy: number, cz: number;
+      if (q.face === 0 || q.face === 1) {
+        cx = q.plane; cy = q.u; cz = q.v;
+      } else if (q.face === 2 || q.face === 3) {
+        cx = q.u; cy = q.plane; cz = q.v;
+      } else {
+        cx = q.u; cy = q.v; cz = q.plane;
+      }
+      const shade = VoxelWorld.colorShade(q.type, cx, cy, cz);
+      color.setHex(base).multiplyScalar(factor * shade);
       mesh.setColorAt(offset + i, color);
 
       // A one-block quad is the only kind a damage recolour can patch in place.

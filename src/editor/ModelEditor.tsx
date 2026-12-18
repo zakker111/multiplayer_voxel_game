@@ -18,6 +18,7 @@ import {
   clearAllModelParts,
   clearModelParts,
   getAllModelParts,
+  getModelOverrideKeys,
   setModelParts,
 } from '../game/modelOverrides';
 import { GUN_MATERIALS, type GunMaterialKey } from '../game/models/guns';
@@ -95,6 +96,74 @@ function partDetail(part: EditorPart): string {
   return pieces.join(' · ');
 }
 
+function importedPartList(value: unknown, label: string): EditorPart[] {
+  if (!Array.isArray(value)) throw new Error(`${label} is not a list of parts.`);
+  return value.map(item => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw new Error(`${label} has a part that is not an object.`);
+    }
+    return item as EditorPart;
+  });
+}
+
+/** Read a downloaded model JSON file: grouped model parts and/or overrides. */
+function readImportedModel(
+  raw: unknown,
+  activeOverrideKey: string,
+): { entries: Map<string, EditorPart[]>; modelId?: string; preferredKeys: string[] } {
+  if (Array.isArray(raw)) {
+    return {
+      entries: new Map([[activeOverrideKey, importedPartList(raw, 'File')]]),
+      preferredKeys: [activeOverrideKey],
+    };
+  }
+  if (!raw || typeof raw !== 'object') {
+    throw new Error('The file must contain a JSON object.');
+  }
+  const data = raw as Record<string, unknown>;
+  const entries = new Map<string, EditorPart[]>();
+  const preferredKeys: string[] = [];
+
+  if (Array.isArray(data.groups)) {
+    for (const item of data.groups) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        throw new Error('The file has an invalid group.');
+      }
+      const groupData = item as Record<string, unknown>;
+      if (typeof groupData.overrideKey !== 'string' || !groupData.overrideKey) continue;
+      entries.set(groupData.overrideKey, importedPartList(groupData.parts, `Group "${groupData.overrideKey}"`));
+    }
+  }
+  if (data.overrides && typeof data.overrides === 'object' && !Array.isArray(data.overrides)) {
+    for (const [key, value] of Object.entries(data.overrides as Record<string, unknown>)) {
+      entries.set(key, importedPartList(value, `Override "${key}"`));
+      preferredKeys.push(key);
+    }
+  }
+
+  let modelId: string | undefined;
+  if (data.model && typeof data.model === 'object' && !Array.isArray(data.model)) {
+    const id = (data.model as Record<string, unknown>).id;
+    if (typeof id === 'string') modelId = id;
+  }
+  return { entries, modelId, preferredKeys };
+}
+
+interface EditorSnapshot {
+  modelId: string;
+  groupKey: string;
+  selected: number | null;
+  overrides: Record<string, unknown[]>;
+}
+
+interface EditorHistory {
+  undo: EditorSnapshot[];
+  redo: EditorSnapshot[];
+}
+
+const MAX_HISTORY = 50;
+const DRAG_COALESCE_MS = 800;
+
 function VectorRow({
   label, values, step, min, onChange,
 }: {
@@ -129,16 +198,33 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
   const [groupKey, setGroupKey] = useState<string>(model.groups[0].key);
   const group: EditorGroup = model.groups.find(item => item.key === groupKey) ?? model.groups[0];
   const [team, setTeam] = useState<EditorTeam>('blue');
+  const [showOccupancy, setShowOccupancy] = useState(true);
   const [snapEnabled, setSnapEnabled] = useState(true);
   const [snapStep, setSnapStep] = useState(0.05);
   const [reloadKey, setReloadKey] = useState(0);
   const [parts, setParts] = useState<EditorPart[]>(() => cloneParts(group.defaults));
   const [selected, setSelected] = useState<number | null>(null);
   const [status, setStatus] = useState('Edits save automatically in this browser.');
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [history, setHistory] = useState<EditorHistory>({ undo: [], redo: [] });
+  const lastChangeRef = useRef<{ key: string; at: number } | null>(null);
 
   const palette = useMemo(() => Array.from(new Set(teamPalette(team))), [team]);
-  const allSaved = getAllModelParts();
-  const savedCount = Object.keys(allSaved).length;
+  const savedKeys = new Set(getModelOverrideKeys());
+  const savedCount = savedKeys.size;
+
+  // Other groups stay visible around the active group so a tank shows its
+  // turret, cannon and wheels while you edit the hull, and so on.
+  const previewContext = useMemo(() => {
+    if (model.groups.length <= 1 || group.key === 'crew') return [];
+    const saved = getAllModelParts();
+    return model.groups
+      .filter(item => item.key !== group.key && item.key !== 'crew')
+      .map(item => ({
+        group: item,
+        parts: (Array.isArray(saved[item.overrideKey]) ? saved[item.overrideKey] : item.defaults) as EditorPart[],
+      }));
+  }, [model, group.key, reloadKey]);
 
   useEffect(() => {
     const saved = getAllModelParts()[group.overrideKey];
@@ -146,20 +232,78 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
       ? cloneParts(saved as EditorPart[])
       : cloneParts(group.defaults);
     setParts(next);
-    setSelected(next.length > 0 ? 0 : null);
+    setSelected(current => {
+      if (next.length === 0) return null;
+      return current !== null && current >= 0 && current < next.length ? current : 0;
+    });
   }, [modelId, groupKey, group.overrideKey, group.defaults, reloadKey]);
-
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
 
   const selectedPart = selected !== null ? parts[selected] : undefined;
 
-  const applyParts = (next: EditorPart[]) => {
+  const captureSnapshot = (): EditorSnapshot => ({
+    modelId,
+    groupKey,
+    selected,
+    overrides: getAllModelParts(),
+  });
+
+  const recordHistory = (coalesceKey?: string) => {
+    const now = Date.now();
+    const last = lastChangeRef.current;
+    if (coalesceKey && last && last.key === coalesceKey && now - last.at < DRAG_COALESCE_MS) {
+      last.at = now;
+      return;
+    }
+    const snapshot = captureSnapshot();
+    setHistory(prev => ({
+      undo: [...prev.undo, snapshot].slice(-MAX_HISTORY),
+      redo: [],
+    }));
+    lastChangeRef.current = coalesceKey ? { key: coalesceKey, at: now } : null;
+  };
+
+  const restoreSnapshot = (snapshot: EditorSnapshot) => {
+    clearAllModelParts();
+    for (const [key, value] of Object.entries(snapshot.overrides)) {
+      setModelParts(key, value);
+    }
+    const restoredModel = findEditorModel(snapshot.modelId);
+    const restoredGroup = restoredModel.groups.find(item => item.key === snapshot.groupKey) ?? restoredModel.groups[0];
+    const saved = snapshot.overrides[restoredGroup.overrideKey];
+    setModelId(snapshot.modelId);
+    setGroupKey(snapshot.groupKey);
+    setParts(cloneParts(Array.isArray(saved) ? saved as EditorPart[] : restoredGroup.defaults));
+    setSelected(snapshot.selected);
+    setReloadKey(value => value + 1);
+    lastChangeRef.current = null;
+  };
+
+  const undoEdit = () => {
+    const previous = history.undo[history.undo.length - 1];
+    if (!previous) return;
+    const current = captureSnapshot();
+    setHistory(prev => ({
+      undo: prev.undo.slice(0, -1),
+      redo: [...prev.redo, current].slice(-MAX_HISTORY),
+    }));
+    restoreSnapshot(previous);
+    setStatus('Undid the last edit.');
+  };
+
+  const redoEdit = () => {
+    const next = history.redo[history.redo.length - 1];
+    if (!next) return;
+    const current = captureSnapshot();
+    setHistory(prev => ({
+      undo: [...prev.undo, current].slice(-MAX_HISTORY),
+      redo: prev.redo.slice(0, -1),
+    }));
+    restoreSnapshot(next);
+    setStatus('Redone the last edit.');
+  };
+
+  const applyParts = (next: EditorPart[], coalesceKey?: string) => {
+    recordHistory(coalesceKey);
     setParts(next);
     setModelParts(group.overrideKey, next);
     setStatus('Saved. The game will use this edit in the next model build.');
@@ -185,6 +329,7 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
     const next = findEditorModel(id);
     const nextGroup = next.groups[0];
     const nextParts = loadPartsFor(nextGroup);
+    lastChangeRef.current = null;
     setModelId(id);
     setGroupKey(nextGroup.key);
     setParts(nextParts);
@@ -195,6 +340,7 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
   const chooseGroup = (key: string) => {
     const targetGroup = model.groups.find(item => item.key === key) ?? model.groups[0];
     const nextParts = loadPartsFor(targetGroup);
+    lastChangeRef.current = null;
     setGroupKey(key);
     setParts(nextParts);
     setSelected(nextParts.length > 0 ? 0 : null);
@@ -240,7 +386,7 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
     ) return;
     const next = parts.slice();
     next[index] = setField(part, 'at', local);
-    applyParts(next);
+    applyParts(next, `drag:${group.overrideKey}:${index}`);
   };
 
   const nudgeSelected = (axis: number, delta: number) => {
@@ -261,8 +407,54 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
     setSelected(next.length > 0 ? Math.min(index, next.length - 1) : null);
   };
 
+  /** Copy the selected voxel beside itself. A required named part loses its
+   *  name on the copy, so the game never sees two parts with one name. */
+  const duplicateSelected = () => {
+    if (selected === null || !selectedPart) return;
+    const copy = cloneParts([selectedPart])[0];
+    const size = Array.isArray(copy.size) ? copy.size : [0.4, 0.4, 0.4];
+    const at = Array.isArray(copy.at) ? copy.at : [0, 0, 0];
+    const width = Math.abs(Number(size[0]) || 0.4);
+    copy.at = [round4((Number(at[0]) || 0) + width), Number(at[1]) || 0, Number(at[2]) || 0];
+    if (typeof copy.name === 'string') delete copy.name;
+    const next = [...parts, copy];
+    applyParts(next);
+    setSelected(next.length - 1);
+    setStatus('Duplicated the selected voxel beside it.');
+  };
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        onClose();
+        return;
+      }
+      const target = event.target as HTMLElement | null;
+      if (target) {
+        const tag = target.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable) return;
+      }
+      if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
+      const key = event.key.toLowerCase();
+      if (key === 'z') {
+        event.preventDefault();
+        if (event.shiftKey) redoEdit();
+        else undoEdit();
+      } else if (key === 'y') {
+        event.preventDefault();
+        redoEdit();
+      } else if (key === 'd') {
+        event.preventDefault();
+        duplicateSelected();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose, undoEdit, redoEdit, duplicateSelected]);
+
   const resetModel = () => {
     if (!window.confirm(`Reset ${model.label} to the original game graphics?`)) return;
+    recordHistory();
     model.groups.forEach(item => clearModelParts(item.overrideKey));
     setReloadKey(value => value + 1);
     setStatus('Model reset to the original graphics.');
@@ -270,6 +462,7 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
 
   const resetAll = () => {
     if (!window.confirm('Reset every edited model to the original game graphics?')) return;
+    recordHistory();
     clearAllModelParts();
     setReloadKey(value => value + 1);
     setStatus('All models reset to the original graphics.');
@@ -308,6 +501,70 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
     setStatus(`Downloaded ${model.id}.json`);
   };
 
+  const importModel = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    try {
+      let raw: unknown;
+      try {
+        raw = JSON.parse(await file.text());
+      } catch {
+        throw new Error('The file is not valid JSON.');
+      }
+      const imported = readImportedModel(raw, group.overrideKey);
+      if (imported.entries.size === 0) throw new Error('The file has no model parts.');
+
+      const knownKeys = new Set<string>();
+      for (const item of EDITOR_MODELS) {
+        for (const itemGroup of item.groups) knownKeys.add(itemGroup.overrideKey);
+      }
+      const toApply: Array<[string, EditorPart[]]> = [];
+      for (const [key, importedParts] of imported.entries) {
+        if (knownKeys.has(key)) toApply.push([key, importedParts]);
+      }
+      const loaded = toApply.length;
+      if (loaded === 0) throw new Error('The file has no parts for an editor model.');
+
+      let target: { model: typeof model; group: EditorGroup } | null = null;
+      const pickGroup = (item: typeof model): EditorGroup | undefined => (
+        item.groups.find(groupItem => imported.preferredKeys.includes(groupItem.overrideKey) && imported.entries.has(groupItem.overrideKey))
+        ?? item.groups.find(groupItem => imported.entries.has(groupItem.overrideKey))
+      );
+      if (imported.modelId) {
+        const preferred = EDITOR_MODELS.find(item => item.id === imported.modelId);
+        const preferredGroup = preferred ? pickGroup(preferred) : undefined;
+        if (preferred && preferredGroup) target = { model: preferred, group: preferredGroup };
+      }
+      if (!target) {
+        for (const item of EDITOR_MODELS) {
+          const itemGroup = pickGroup(item);
+          if (itemGroup) {
+            target = { model: item, group: itemGroup };
+            break;
+          }
+        }
+      }
+      if (!target) throw new Error('The file has no parts for an editor model.');
+
+      recordHistory();
+      for (const [key, importedParts] of toApply) setModelParts(key, importedParts);
+      const saved = getAllModelParts()[target.group.overrideKey];
+      const nextParts = cloneParts(Array.isArray(saved) ? saved as EditorPart[] : target.group.defaults);
+      setModelId(target.model.id);
+      setGroupKey(target.group.key);
+      setParts(nextParts);
+      setSelected(nextParts.length > 0 ? 0 : null);
+      setReloadKey(value => value + 1);
+      setStatus(`Imported ${file.name}. Loaded ${loaded} model part ${loaded === 1 ? 'group' : 'groups'} into ${target.model.label}.`);
+    } catch (error) {
+      setStatus(`Import failed: ${error instanceof Error ? error.message : 'Unknown error.'}`);
+    }
+  };
+
+  const canUndo = history.undo.length > 0;
+  const canRedo = history.redo.length > 0;
+
   const sizeValues: [number, number, number] = Array.isArray(selectedPart?.size)
     ? [Number(selectedPart.size[0]) || 0, Number(selectedPart.size[1]) || 0, Number(selectedPart.size[2]) || 0]
     : [0.4, 0.4, 0.4];
@@ -333,8 +590,42 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".json,application/json"
+              className="hidden"
+              aria-label="Import model JSON file"
+              onChange={importModel}
+            />
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className={smallBtn}
+              title="Load a model JSON file downloaded from this editor"
+            >
+              Import JSON
+            </button>
             <button type="button" onClick={downloadModel} className="rounded-md bg-sky-500 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-400">
               Download JSON
+            </button>
+            <button
+              type="button"
+              onClick={undoEdit}
+              disabled={!canUndo}
+              className={smallBtn}
+              title="Undo the last edit (Ctrl+Z)"
+            >
+              Undo
+            </button>
+            <button
+              type="button"
+              onClick={redoEdit}
+              disabled={!canRedo}
+              className={smallBtn}
+              title="Redo the last edit (Ctrl+Shift+Z or Ctrl+Y)"
+            >
+              Redo
             </button>
             <button type="button" onClick={resetModel} className={smallBtn}>Reset model</button>
             <button type="button" onClick={onClose} className="rounded-md border border-slate-600 bg-slate-800 px-3 py-1.5 text-xs font-semibold text-white hover:border-slate-400">
@@ -342,6 +633,19 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
             </button>
           </div>
         </header>
+
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-sky-900/70 bg-sky-950/30 px-3 py-1.5 text-[11px] text-slate-300">
+          <span className="font-semibold text-sky-200">Paste in source for all players:</span>
+          <span className="whitespace-nowrap">
+            File{' '}
+            <code className="rounded bg-slate-950/70 px-1.5 py-0.5 font-mono text-slate-100">{group.sourceFile}</code>
+          </span>
+          <span className="whitespace-nowrap">
+            Table{' '}
+            <code className="rounded bg-slate-950/70 px-1.5 py-0.5 font-mono text-slate-100">{group.sourceTable}</code>
+          </span>
+          <span className="text-slate-400">Paste the exported parts list into this table.</span>
+        </div>
 
         <main className="grid min-h-0 flex-1 grid-cols-1 gap-2 overflow-y-auto sm:gap-3 lg:grid-cols-[220px_minmax(0,1fr)_340px] lg:overflow-hidden">
           <aside className="flex min-h-0 flex-col overflow-hidden rounded-lg border border-slate-800 bg-slate-900/60">
@@ -356,7 +660,7 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
                   <div className="grid grid-cols-2 gap-1 lg:grid-cols-1">
                     {EDITOR_MODELS.filter(item => item.category === cat.id).map(item => {
                       const active = item.id === modelId;
-                      const edited = item.groups.some(g => Array.isArray(allSaved[g.overrideKey]));
+                      const edited = item.groups.some(g => savedKeys.has(g.overrideKey));
                       const count = item.groups[0].defaults.length;
                       const meta = item.groups.length > 1 ? `${item.groups.length} groups` : `${count} ${count === 1 ? 'voxel' : 'voxels'}`;
                       return (
@@ -417,6 +721,9 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
                   snapStep={snapStep}
                   onSelect={index => setSelected(index)}
                   onMove={movePartTo}
+                  context={previewContext}
+                  occupants={model.occupants}
+                  showOccupancy={showOccupancy}
                 />
               </div>
               <div className="pointer-events-none absolute left-2 top-2 max-w-[calc(100%-7rem)] rounded bg-slate-950/75 px-2 py-1 text-[10px] text-slate-300">
@@ -424,6 +731,13 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
                   {model.label}{model.groups.length > 1 ? ` · ${group.label}` : ''}
                 </span>
                 <span className="block">Drag a voxel to move it · Hold Shift to move up/down · Drag empty space to turn</span>
+                {showOccupancy && model.occupants && model.occupants.length > 0 && (
+                  <span className="block text-sky-300">
+                    {model.occupants
+                      .map(occupant => `${occupant.label} ${occupant.pose === 'seat' ? 'sits' : 'stands'} at [${occupant.at.map(value => fmtNum(value)).join(', ')}]`)
+                      .join(' · ')}
+                  </span>
+                )}
               </div>
               <div className="absolute right-2 top-2 flex gap-1 rounded bg-slate-950/70 p-1">
                 {(['blue', 'red'] as const).map(side => (
@@ -462,6 +776,20 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
                     <option key={step} value={step}>{step} m</option>
                   ))}
                 </select>
+                {model.occupants && model.occupants.length > 0 && (
+                  <label
+                    className="flex cursor-pointer select-none items-center gap-1 border-l border-slate-700 pl-2"
+                    title="Show where the player or bot stands or sits when using this model"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={showOccupancy}
+                      onChange={event => setShowOccupancy(event.target.checked)}
+                      className="h-3.5 w-3.5 accent-sky-500"
+                    />
+                    Show player/bot
+                  </label>
+                )}
               </div>
             </div>
           </section>
@@ -535,15 +863,25 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
                       <div className="truncate text-xs font-semibold">{partLabel(selectedPart, selected ?? 0)}</div>
                       <div className="text-[10px] text-slate-400">Voxel {String((selected ?? 0) + 1).padStart(2, '0')}</div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => { if (selected !== null) deletePartAt(selected); }}
-                      disabled={!group.canDelete(selectedPart)}
-                      title={group.canDelete(selectedPart) ? 'Delete selected voxel' : 'This part is required by the game'}
-                      className="rounded border border-red-500/40 bg-red-500/10 px-2 py-1 text-xs font-medium text-red-300 hover:bg-red-500/20 disabled:cursor-not-allowed disabled:opacity-30"
-                    >
-                      Delete
-                    </button>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={duplicateSelected}
+                        title="Duplicate selected voxel beside it (Ctrl+D)"
+                        className="rounded border border-slate-600 bg-slate-800 px-2 py-1 text-xs font-medium text-slate-200 hover:border-sky-400"
+                      >
+                        Duplicate
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => { if (selected !== null) deletePartAt(selected); }}
+                        disabled={!group.canDelete(selectedPart)}
+                        title={group.canDelete(selectedPart) ? 'Delete selected voxel' : 'This part is required by the game'}
+                        className="rounded border border-red-500/40 bg-red-500/10 px-2 py-1 text-xs font-medium text-red-300 hover:bg-red-500/20 disabled:cursor-not-allowed disabled:opacity-30"
+                      >
+                        Delete
+                      </button>
+                    </div>
                   </div>
 
                   <div className="rounded border border-slate-800 bg-slate-950/40 p-2">
