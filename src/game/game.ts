@@ -143,6 +143,21 @@ const MAX_MUZZLE_FLASHES = 32;
  *  On a 1x screen the render scale may drop to 0.5, on a 2x screen to 1.0. */
 const MIN_ADAPTIVE_SCALE = 0.5;
 const ADAPTIVE_SCALE_STEP = 0.25;
+/** Average frame time over a 2 s window that lowers the render scale. */
+const ADAPTIVE_SLOW_SECONDS = 0.028;
+/** Average frame time that counts as healthy and may raise the scale again.
+ *  20 ms includes a 60 Hz vsync frame (~16.7 ms); the old 15 ms limit could
+ *  never be met on a 60 Hz display, so a lowered scale never recovered. */
+const ADAPTIVE_GOOD_SECONDS = 0.020;
+/** Healthy 2 s windows needed before a raise. */
+const ADAPTIVE_GOOD_WINDOWS = 3;
+/** Seconds after a drop before the scale may rise again. A raise that is
+ *  followed by a drop doubles this wait (up to the cap), so a scale that is
+ *  too slow cannot bounce up and down. */
+const ADAPTIVE_RAISE_COOLDOWN = 8;
+const ADAPTIVE_RAISE_COOLDOWN_MAX = 120;
+/** Seconds a raised scale must hold before the backoff resets. */
+const ADAPTIVE_PROBATION = 20;
 /** Exposure for the filmic tone curve on lit surfaces. Unlit art (sky,
  *  clouds, effects, labels, contact blobs) opts out with `toneMapped: false`
  *  and keeps its authored palette, so this only tunes shaded colours. */
@@ -1110,6 +1125,13 @@ export class Game {
   private adaptFrameSum: number = 0;
   private adaptFrameCount: number = 0;
   private adaptGoodWindows: number = 0;
+  /** Seconds left before the scale may rise again. */
+  private adaptRaiseCooldown: number = 0;
+  /** Current wait after a drop; doubles when a raise fails. */
+  private adaptBackoff: number = ADAPTIVE_RAISE_COOLDOWN;
+  /** True after a raise, until it holds for ADAPTIVE_PROBATION seconds. */
+  private adaptRaised: boolean = false;
+  private adaptSinceRaise: number = 0;
   /** One instanced draw per body-part kind: 24 online players, 30 dev bots (DEV_MODE_BOT_BLOCKS=100), a
    *  corpse or two, plus the local body and a reconnect in flight. */
   private botPartBatches = new Map<string, PartBatch>();
@@ -8144,34 +8166,62 @@ export class Game {
     const minRatio = this.maxPixelRatio * MIN_ADAPTIVE_SCALE;
     if (this.renderPixelRatio > this.maxPixelRatio) this.renderPixelRatio = this.maxPixelRatio;
     else if (this.renderPixelRatio < minRatio) this.renderPixelRatio = minRatio;
+    // A new display size or pixel ratio is a fresh start: drop the backoff so
+    // the new scale can settle on its own.
+    this.adaptGoodWindows = 0;
+    this.adaptRaiseCooldown = 0;
+    this.adaptBackoff = ADAPTIVE_RAISE_COOLDOWN;
+    this.adaptRaised = false;
+    this.adaptSinceRaise = 0;
     this.renderer.setPixelRatio(this.renderPixelRatio);
     this.renderer.setSize(window.innerWidth, window.innerHeight);
   }
 
-  /** Lower the render scale one step when frames run slow, and raise it slowly
-   *  when frames are fast again. It works on every display: a 1x screen may drop
-   *  to 0.75x or 0.5x, a 2x screen stops at 1.0 (half its pixel ratio). UI and
+  /** Lower the render scale one step when frames run slow, and raise it again
+   *  when frames are healthy. It works on every display: a 1x screen may drop
+   *  to 0.75x or 0.5x, a 2x screen stops at 1.0 (half its pixel ratio). A raise
+   *  waits for a cooldown that doubles each time the higher scale turns out
+   *  slow, so a 60 Hz screen recovers after a hitch without oscillating. UI and
    *  CSS layout keep their full size; only the 3D backing store changes. */
   private updateAdaptiveResolution(frameTime: number): void {
     if (typeof document !== 'undefined' && document.hidden) return;
     if (!Number.isFinite(frameTime) || frameTime <= 0 || frameTime > 2) return;
     // Very slow frames count as a quarter second each, so the average still
     // reads as slow without one long tab-switch pause skewing the window.
-    this.adaptFrameSum += Math.min(frameTime, 0.25);
+    const step = Math.min(frameTime, 0.25);
+    this.adaptFrameSum += step;
     this.adaptFrameCount++;
+    if (this.adaptRaiseCooldown > 0) this.adaptRaiseCooldown = Math.max(0, this.adaptRaiseCooldown - step);
+    if (this.adaptRaised) {
+      this.adaptSinceRaise += step;
+      if (this.adaptSinceRaise >= ADAPTIVE_PROBATION) {
+        // The raised scale held: the next drop starts from the base cooldown.
+        this.adaptRaised = false;
+        this.adaptBackoff = ADAPTIVE_RAISE_COOLDOWN;
+      }
+    }
     if (this.adaptFrameSum < 2) return;
     const average = this.adaptFrameSum / this.adaptFrameCount;
     this.adaptFrameSum = 0;
     this.adaptFrameCount = 0;
     const minRatio = this.maxPixelRatio * MIN_ADAPTIVE_SCALE;
-    if (average > 0.028) {
+    if (average > ADAPTIVE_SLOW_SECONDS) {
       this.adaptGoodWindows = 0;
       if (this.renderPixelRatio > minRatio + 1e-6) {
+        if (this.adaptRaised) {
+          // The raise just failed: wait twice as long before the next try.
+          this.adaptBackoff = Math.min(ADAPTIVE_RAISE_COOLDOWN_MAX, this.adaptBackoff * 2);
+          this.adaptRaised = false;
+        }
+        this.adaptRaiseCooldown = Math.max(this.adaptRaiseCooldown, this.adaptBackoff);
         this.applyRenderPixelRatio(Math.max(minRatio, this.renderPixelRatio - ADAPTIVE_SCALE_STEP));
       }
-    } else if (average < 0.015) {
-      if (this.renderPixelRatio < this.maxPixelRatio && ++this.adaptGoodWindows >= 3) {
+    } else if (average <= ADAPTIVE_GOOD_SECONDS) {
+      if (this.renderPixelRatio < this.maxPixelRatio && this.adaptRaiseCooldown <= 0
+        && ++this.adaptGoodWindows >= ADAPTIVE_GOOD_WINDOWS) {
         this.adaptGoodWindows = 0;
+        this.adaptRaised = true;
+        this.adaptSinceRaise = 0;
         this.applyRenderPixelRatio(Math.min(this.maxPixelRatio, this.renderPixelRatio + ADAPTIVE_SCALE_STEP));
       }
     } else {
