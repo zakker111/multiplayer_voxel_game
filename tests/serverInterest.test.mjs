@@ -9,7 +9,10 @@ import { createRequire } from 'node:module';
 process.env.SERVER_BOT_COUNT = process.env.SERVER_BOT_COUNT || '4';
 const require = createRequire(import.meta.url);
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
-const { INTEREST_RADIUS } = require('../dist/tests/sharedTypes.cjs');
+const sharedLayout = require('../dist/tests/sharedTypes.cjs');
+// Match the layout ServerGame applies for the default arena.
+sharedLayout.applyWorldSize(sharedLayout.DEFAULT_WORLD_SIZE);
+const { INTEREST_RADIUS } = sharedLayout;
 
 const STEP = 1 / 20;
 

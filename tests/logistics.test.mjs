@@ -3,7 +3,10 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
-const { WORKSHOP_START_STOCK, WORKSHOP_CENTERS, GROUND_LEVEL } = require('../dist/tests/sharedTypes.cjs');
+const sharedLayout = require('../dist/tests/sharedTypes.cjs');
+// Match the layout ServerGame applies for the default arena.
+sharedLayout.applyWorldSize(sharedLayout.DEFAULT_WORLD_SIZE);
+const { WORKSHOP_START_STOCK, WORKSHOP_CENTERS, GROUND_LEVEL } = sharedLayout;
 
 process.env.SERVER_BOT_COUNT = '0';
 

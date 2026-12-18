@@ -7,7 +7,7 @@ How to get the game live for developers and playtesters. **Render is the primary
 ## ✅ Current Game Behavior (what you're deploying)
 
 - **Single process**: `server.ts` serves the built client (`dist/`) AND the authoritative WebSocket game server on `process.env.PORT`. No separate frontend hosting needed.
-- **Always 15v15**: Server boots with `SERVER_BOT_COUNT` bots per team (default 15 → 30 total). A human joining retires one bot from *their* team; a human leaving/disconnecting/kicked triggers an instant backfill bot on that team.
+- **Always 20v20**: Server boots with `SERVER_BOT_COUNT` bots per team (default 20 → 40 total; the public Render config pins 12 → 24). A human joining retires one bot from *their* team; a human leaving/disconnecting/kicked triggers an instant backfill bot on that team.
 - **Server-authoritative gameplay**: damage/death/respawn/inventory, voxel edits (`canBuild()` flood-fill identical to client), and all CTF events (pickup/drop/return/capture at unified 7.0m radius) are validated server-side. Dead/spectating players' inputs are rejected (no ghost meshes). Respawn restores 20 blocks.
 - **Bots**: FSM AI (ENGAGE / FLANK / CAMP / ADVANCE / GRABFLAG / RETURN / ESCORT / DEFEND / BUILD / TRENCH / RETREAT), 130 HP, 36-block budget, revenge targeting, flag-carrier priority, LOS-checked fire with aim error and a human reaction delay, kiting/panic cover, and a four-plan defensive structure pool (trench, L-trench, bunker, firing-port bunker).
 - **Rounds & survivability**: 30-minute rounds (`ROUND_MINUTES`) with a 20s intermission that resets captures, flags, workshops and spawns; 2.5s spawn shields (cancelled by your own shot) and out-of-combat regeneration (6 HP/s after 6s). All server-authoritative.
@@ -21,8 +21,8 @@ How to get the game live for developers and playtesters. **Render is the primary
 | :--- | :--- | :--- |
 | `PORT` | `3000` | Bind port (Render injects its own automatically) |
 | `NODE_ENV` | `development` | Set `production` when hosted |
-| `SERVER_MAP_SIZE` | `640` | Square arena side in blocks (`320`-`1280`, multiple of 32); the client reads it from `/api/status` |
-| `SERVER_BOT_COUNT` | `12` | Bots per team at startup & rebalance target |
+| `SERVER_MAP_SIZE` | `768` | Square arena side in blocks (`320`-`1280`, multiple of 32); the client reads it from `/api/status` |
+| `SERVER_BOT_COUNT` | `20` | Bots per team at startup & rebalance target |
 | `SERVER_BOT_HP` | `130` | Bot max health |
 | `SERVER_BOT_BLOCKS` | `36` | Bot build budget per life |
 | `ROUND_MINUTES` | `30` | Round length in minutes (clock + reset between rounds) |
@@ -225,11 +225,11 @@ prints the shutdown summary.
     `reuse:` lines.
 
     The same dev battle is also available **without any server**: the landing
-    page's **Dev Mode — 15v15 bots** button (`?mode=dev`) runs an offline match
-    with 15 bots a side and no network, which is how a change is checked from
+    page's **Dev Mode — 20v20 bots** button (`?mode=dev`) runs an offline match
+    with 20 bots a side and no network, which is how a change is checked from
     the static GitHub Pages client.
 
-    **The two play the same battle.** Both field 15 bots a side from one shared
+    **The two play the same battle.** Both field 20 bots a side from one shared
     number — `DEV_MODE_BOTS_PER_TEAM` in `src/shared/types.ts`, which the dev unit
     passes as `SERVER_BOT_COUNT` — both run the same build from `main` (the dev
     deploy copies the public `dist/`), both are bots-only, and both use the
@@ -712,7 +712,7 @@ Clients on HTTPS domains automatically use `wss://` — no code edits required a
 ## 📄 Option 5: GitHub Pages (static client only) + External Server
 
 `.github/workflows/deploy-pages.yml` publishes the client to `https://<user>.github.io/<repo>/` on pushes to main. Pages is static (no game server), so players either:
-- play local modes (Bot Match / **Dev Mode 15v15** / Sandbox / Spectator) — Dev Mode (`?mode=dev`, or the landing page's second button) is the serverless twin of the dev server, so a deploy can be checked with the full 15v15 bot battle before any server is involved, or
+- play local modes (Bot Match / **Dev Mode 20v20** / Sandbox / Spectator) — Dev Mode (`?mode=dev`, or the landing page's second button) is the serverless twin of the dev server, so a deploy can be checked with the full 20v20 bot battle before any server is involved, or
 - open **Multiplayer** and paste your deployed server URL (Render/VPS/tunnel) into the address field under the server list, or bake it into the link: `https://<user>.github.io/<repo>/?mode=online&server=wss://your-app.onrender.com`.
 
 ---
@@ -736,7 +736,7 @@ npm run admin -- players --url https://your-app.onrender.com --token $ADMIN_TOKE
 npm run admin -- ban 203.0.113.42 "cheating" --url https://your-app.onrender.com --token $ADMIN_TOKEN
 ```
 
-Bans persist to `bans.json` (gitignored; path overridable with `BAN_FILE`) and are checked at the WebSocket upgrade stage, so banned players cannot reconnect. They survive restarts on a host with a persistent disk (local, Docker volume, VPS); on Render the filesystem is ephemeral, so a redeploy or restart clears them. Kicking a player also triggers the same-team bot backfill, keeping the match 15v15.
+Bans persist to `bans.json` (gitignored; path overridable with `BAN_FILE`) and are checked at the WebSocket upgrade stage, so banned players cannot reconnect. They survive restarts on a host with a persistent disk (local, Docker volume, VPS); on Render the filesystem is ephemeral, so a redeploy or restart clears them. Kicking a player also triggers the same-team bot backfill, keeping the match 20v20.
 
 ---
 
@@ -755,7 +755,7 @@ curl https://<your-url>.onrender.com/api/status
   "version": "2.4.0",
   "roster": { "red": 12, "blue": 12, "total": 24, "humans": 0, "bots": 24 },
   "maxPlayers": 12,
-  "mapSize": 640,
+  "mapSize": 768,
   "private": false,
   "requiresPassword": false,
   "transport": {
@@ -819,7 +819,7 @@ A cold instance (free plan, or the first request after a deploy) can take ~1 min
 
 Checklist:
 1. Open the URL → main menu loads, terrain renders.
-2. Join Multiplayer → HUD shows ~23 other entities (15v15 minus your retired bot); server log shows `human joined <team> — retiring bot`.
+2. Join Multiplayer → HUD shows ~39 other entities (20v20 minus your retired bot); server log shows `human joined <team> — retiring bot`.
 3. Close the tab → log shows backfill bot spawn; roster returns to 24.
 4. Right-click ground → exactly one block; stacking/bridging accepted; mid-air rejected.
 5. Rifle fires once per click; respawn grants 20 blocks; captures score only via the server.

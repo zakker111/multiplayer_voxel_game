@@ -12,7 +12,7 @@
  */
 import fs from 'fs';
 import path from 'path';
-import { DEFAULT_RESPAWN_SECONDS, DEFAULT_WORLD_SIZE, MAX_WORLD_SIZE, MIN_WORLD_SIZE, WORLD_SIZE_STEP } from '../shared/types';
+import { DEFAULT_RESPAWN_SECONDS, DEFAULT_WORLD_SIZE, DEV_MODE_BOTS_PER_TEAM, MAX_WORLD_SIZE, MIN_WORLD_SIZE, WORLD_SIZE_STEP } from '../shared/types';
 import { BOT_DEFAULT_MAX_HP } from '../shared/botBrain';
 
 export interface BotSettings {
@@ -53,7 +53,7 @@ export const DEFAULT_SETTINGS: ServerSettings = {
   port: 3000,
   mapSize: DEFAULT_WORLD_SIZE,
   maxPlayers: 12,
-  bots: { enabled: true, perTeam: 15, hp: BOT_DEFAULT_MAX_HP },
+  bots: { enabled: true, perTeam: DEV_MODE_BOTS_PER_TEAM, hp: BOT_DEFAULT_MAX_HP },
   roundMinutes: 30,
   respawnSeconds: DEFAULT_RESPAWN_SECONDS,
   respawnBlocks: null,
@@ -154,7 +154,7 @@ export function loadServerSettings(options: LoadOptions = {}): LoadResult {
 
   // render.yaml pins SERVER_BOT_COUNT=12 for the public Render service. A
   // dashboard-managed Render service without that variable should still boot
-  // the documented 12v12 roster instead of the local 15v15 default; an
+  // the documented 12v12 roster instead of the local 20v20 default; an
   // explicit SERVER_BOT_COUNT or server-settings.json still wins.
   if (env.RENDER === 'true' && (env.SERVER_BOT_COUNT === undefined || env.SERVER_BOT_COUNT === '')) {
     settings.bots.perTeam = 12;

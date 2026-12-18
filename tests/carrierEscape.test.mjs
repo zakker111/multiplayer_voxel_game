@@ -10,7 +10,10 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 process.env.SERVER_BOT_COUNT = '0';
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
-const { RED_FLAG_POS, BLUE_FLAG_POS, CAPTURE_ESCAPE_SECONDS } = require('../dist/tests/sharedTypes.cjs');
+const { CAPTURE_ESCAPE_SECONDS } = require('../dist/tests/sharedTypes.cjs');
+const types = require('../dist/tests/sharedTypes.cjs');
+// Match the layout ServerGame applies for the default arena.
+types.applyWorldSize(types.DEFAULT_WORLD_SIZE);
 
 /** Live round, a blue carrier at the red stand and a red attacker to shoot. */
 function setup() {
@@ -26,7 +29,7 @@ function setup() {
   };
   const carrier = add('blue');
   const attacker = add('red');
-  carrier.player.position = { x: RED_FLAG_POS.x, y: 10, z: RED_FLAG_POS.z };
+  carrier.player.position = { x: types.RED_FLAG_POS.x, y: 10, z: types.RED_FLAG_POS.z };
   game.handleMessage(carrier.id, { type: 'pickupFlag' });
   return { game, ...carrier, attacker };
 }
@@ -68,7 +71,7 @@ test('the window can be switched off for measurement runs', () => {
   const player = game.players.get(id);
   player.isDead = false;
   game.spawnProtectedUntil.delete(id);
-  player.position = { x: RED_FLAG_POS.x, y: 10, z: RED_FLAG_POS.z };
+  player.position = { x: types.RED_FLAG_POS.x, y: 10, z: types.RED_FLAG_POS.z };
   game.handleMessage(id, { type: 'pickupFlag' });
 
   const attackerId = game.addPlayer({ send: () => {}, isOpen: () => true, close: () => {} }, '127.0.0.2');
@@ -87,7 +90,7 @@ test('the carrier cannot score from the enemy stand with the flag', () => {
   // Guard rail: the window must not change scoring. A carrier at their OWN base
   // still captures, window or not.
   const { game, id, player } = setup();
-  player.position = { x: BLUE_FLAG_POS.x, y: 10, z: BLUE_FLAG_POS.z };
+  player.position = { x: types.BLUE_FLAG_POS.x, y: 10, z: types.BLUE_FLAG_POS.z };
   game.update(0.2);
   assert.equal(game.captures.blue, 1, 'the capture still scores during the window');
 });

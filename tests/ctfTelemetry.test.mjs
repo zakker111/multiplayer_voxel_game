@@ -9,7 +9,9 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 process.env.SERVER_BOT_COUNT = '0';
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
-const { BLUE_FLAG_POS, RED_FLAG_POS } = require('../dist/tests/sharedTypes.cjs');
+const types = require('../dist/tests/sharedTypes.cjs');
+// Match the layout ServerGame applies for the default arena.
+types.applyWorldSize(types.DEFAULT_WORLD_SIZE);
 
 /** A live round with one blue player, no bots. */
 function setup() {
@@ -25,7 +27,7 @@ function setup() {
 
 /** Stand on the red flag stand and take it. */
 function takeFlag(game, id, player) {
-  player.position = { x: RED_FLAG_POS.x, y: 10, z: RED_FLAG_POS.z };
+  player.position = { x: types.RED_FLAG_POS.x, y: 10, z: types.RED_FLAG_POS.z };
   game.handleMessage(id, { type: 'pickupFlag' });
 }
 
@@ -39,9 +41,9 @@ test('a capture records the carry, its clock and its progress', () => {
   assert.ok(open.carries[0].startProgress < 0.05, 'the carry starts at the enemy flag');
 
   // Carry it home over a few seconds of round clock, then score.
-  player.position = { x: 0, y: 10, z: (RED_FLAG_POS.z + BLUE_FLAG_POS.z) / 2 };
+  player.position = { x: 0, y: 10, z: (types.RED_FLAG_POS.z + types.BLUE_FLAG_POS.z) / 2 };
   game.update(0.2);
-  player.position = { x: BLUE_FLAG_POS.x, y: 10, z: BLUE_FLAG_POS.z };
+  player.position = { x: types.BLUE_FLAG_POS.x, y: 10, z: types.BLUE_FLAG_POS.z };
   game.update(0.2);
 
   const telemetry = game.getRoundTelemetry();
@@ -100,7 +102,7 @@ test('touches without a carry are still counted', () => {
   game.handleMessage(redId, { type: 'join', team: 'red' });
   const red = game.players.get(redId);
   red.isDead = false;
-  red.position = { x: BLUE_FLAG_POS.x, y: 10, z: BLUE_FLAG_POS.z };
+  red.position = { x: types.BLUE_FLAG_POS.x, y: 10, z: types.BLUE_FLAG_POS.z };
   game.handleMessage(redId, { type: 'pickupFlag' });
 
   assert.deepEqual(game.getRoundTelemetry().touches, { red: 1, blue: 0 });

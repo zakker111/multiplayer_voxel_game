@@ -9,7 +9,10 @@ const require = createRequire(import.meta.url);
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
 const { ServerWorld } = require('../dist/tests/serverWorld.cjs');
 const { ServerBot } = require('../dist/tests/serverBot.cjs');
-const { emplacementSpec, WEAPONS, GROUND_LEVEL, WRECK_LIFETIME_SECONDS } = require('../dist/tests/sharedTypes.cjs');
+const sharedLayout = require('../dist/tests/sharedTypes.cjs');
+// Match the layout ServerGame applies for the default arena.
+sharedLayout.applyWorldSize(sharedLayout.DEFAULT_WORLD_SIZE);
+const { emplacementSpec, WEAPONS, GROUND_LEVEL, WRECK_LIFETIME_SECONDS } = sharedLayout;
 process.env.SERVER_BOT_COUNT = '0';
 
 const SAMPLES = [[0, 0], [-1, -1], [-1, 1], [1, -1], [1, 1], [-2, 0], [2, 0], [0, -2], [0, 2]];

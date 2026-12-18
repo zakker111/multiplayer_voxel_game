@@ -3,11 +3,15 @@
 // Every team spawn must be INSIDE the "fell out of the world" bounds, otherwise
 // the client eliminates a player on the very first frame after spawning
 // ("player spawns eliminated"). The bound used to be a hardcoded 124 while the
-// map is 640 wide and spawns sit at |z| 262..300.
+// map is 768 wide and spawns sit at |z| 331..374.
 import { test } from 'node:test';
 import assert from 'node:assert';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
+const shared = require('../dist/tests/sharedTypes.cjs');
+// The layout constants start at the 640 m base layout; apply the default arena
+// size so the bounds below are checked against the 768 m default.
+shared.applyWorldSize(shared.DEFAULT_WORLD_SIZE);
 const {
   WORLD_SIZE,
   WORLD_HALF,
@@ -22,7 +26,7 @@ const {
   VOID_KILL_Y,
   WORLD_FLOOR_Y,
   isOutOfWorld,
-} = require('../dist/tests/sharedTypes.cjs');
+} = shared;
 
 test('world half extent covers the spawn zones', () => {
   assert.strictEqual(WORLD_HALF, WORLD_SIZE / 2);

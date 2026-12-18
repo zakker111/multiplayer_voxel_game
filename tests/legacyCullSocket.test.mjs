@@ -12,7 +12,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 
 const require = createRequire(import.meta.url);
 const { Game } = require('../dist/tests/gameRound.cjs');
-const { INTEREST_RADIUS } = require('../dist/tests/sharedTypes.cjs');
+const { INTEREST_RADIUS, DEFAULT_WORLD_SIZE } = require('../dist/tests/sharedTypes.cjs');
 
 const PLAYER_STATE = (overrides) => ({
   name: 'Soldier',
@@ -35,7 +35,7 @@ const PLAYER_STATE = (overrides) => ({
 const SESSION_INIT = ({ players, stats, playerHidden }) => ({
   type: 'init',
   playerId: 'local',
-  mapSize: 640,
+  mapSize: DEFAULT_WORLD_SIZE,
   playerHidden,
   state: PLAYER_STATE({ name: 'SocketTester', team: 'blue' }),
   players,

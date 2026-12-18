@@ -12,7 +12,10 @@ const require = createRequire(import.meta.url);
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
 const { ServerBot } = require('../dist/tests/serverBot.cjs');
 const { ServerWorld } = require('../dist/tests/serverWorld.cjs');
-const { emplacementSpec, GROUND_LEVEL, RED_FLAG_POS, BLUE_FLAG_POS, WEAPONS } = require('../dist/tests/sharedTypes.cjs');
+const { emplacementSpec, GROUND_LEVEL, WEAPONS } = require('../dist/tests/sharedTypes.cjs');
+const types = require('../dist/tests/sharedTypes.cjs');
+// Match the layout ServerGame applies for the default arena.
+types.applyWorldSize(types.DEFAULT_WORLD_SIZE);
 process.env.SERVER_BOT_COUNT = '0';
 
 const SAMPLES = [[0, 0], [-1, -1], [-1, 1], [1, -1], [1, 1], [-2, 0], [2, 0], [0, -2], [0, 2]];
@@ -78,8 +81,8 @@ test('an engineer emplaces a gun on the firebase facing the enemy base', () => {
   assert.equal(bot.gunsBuilt, 1);
 
   // Facing convention: forward is (-sin yaw, -cos yaw).
-  const dx = RED_FLAG_POS.x - center.x;
-  const dz = RED_FLAG_POS.z - center.z;
+  const dx = types.RED_FLAG_POS.x - center.x;
+  const dz = types.RED_FLAG_POS.z - center.z;
   const len = Math.hypot(dx, dz);
   const forward = { x: -Math.sin(calls[0].yaw), z: -Math.cos(calls[0].yaw) };
   const dot = (forward.x * dx + forward.z * dz) / len;

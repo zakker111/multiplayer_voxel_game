@@ -9,7 +9,10 @@ import assert from 'node:assert';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
-const { RED_FLAG_POS, INTERMISSION_SECONDS } = require('../dist/tests/sharedTypes.cjs');
+const { INTERMISSION_SECONDS } = require('../dist/tests/sharedTypes.cjs');
+const types = require('../dist/tests/sharedTypes.cjs');
+// Match the layout ServerGame applies for the default arena.
+types.applyWorldSize(types.DEFAULT_WORLD_SIZE);
 
 // A bot roster would fight over the stands and make these assertions flaky.
 process.env.SERVER_BOT_COUNT = '0';
@@ -39,7 +42,7 @@ test('a round with a steal but no capture is awarded to the team that stole the 
   player.team = 'blue';
 
   // Stand on the red stand: the authoritative pickup path runs inside update().
-  player.position = { x: RED_FLAG_POS.x, y: game.world.getGroundHeight(RED_FLAG_POS.x, RED_FLAG_POS.z), z: RED_FLAG_POS.z };
+  player.position = { x: types.RED_FLAG_POS.x, y: game.world.getGroundHeight(types.RED_FLAG_POS.x, types.RED_FLAG_POS.z), z: types.RED_FLAG_POS.z };
   game.update(0.25);
 
   assert.strictEqual(player.carryingFlag, true, 'the blue player must carry the red flag');

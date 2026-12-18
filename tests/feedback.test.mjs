@@ -8,13 +8,16 @@ import assert from 'node:assert';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
+const sharedLayout = require('../dist/tests/sharedTypes.cjs');
+// Match the layout ServerGame applies for the default arena.
+sharedLayout.applyWorldSize(sharedLayout.DEFAULT_WORLD_SIZE);
 const {
   SPAWN_PROTECTION_SECONDS,
   REGEN_DELAY_SECONDS,
   REGEN_RATE,
   GROUND_LEVEL,
   relativeBearingDegrees,
-} = require('../dist/tests/sharedTypes.cjs');
+} = sharedLayout;
 
 /** Two joined players (one per team), with open connections so the server
  *  actually delivers their messages. */

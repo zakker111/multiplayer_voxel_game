@@ -9,7 +9,10 @@ import assert from 'node:assert';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
-const { INTERMISSION_SECONDS, RED_FLAG_POS, DEFAULT_ROUND_MINUTES, BLUE_SPAWN_Z_MIN, BLUE_SPAWN_Z_MAX } = require('../dist/tests/sharedTypes.cjs');
+const { INTERMISSION_SECONDS, DEFAULT_ROUND_MINUTES } = require('../dist/tests/sharedTypes.cjs');
+const types = require('../dist/tests/sharedTypes.cjs');
+// Match the layout ServerGame applies for the default arena.
+types.applyWorldSize(types.DEFAULT_WORLD_SIZE);
 
 function connectedGame() {
   const game = new ServerGame();
@@ -86,7 +89,7 @@ test('equal captures at the whistle is a draw and wins nobody a round', () => {
 
 test('the objective is frozen between rounds', () => {
   const { game, id, messages, player } = connectedGame();
-  player.position = { x: RED_FLAG_POS.x, y: 10, z: RED_FLAG_POS.z }; // standing on the enemy stand
+  player.position = { x: types.RED_FLAG_POS.x, y: 10, z: types.RED_FLAG_POS.z }; // standing on the enemy stand
 
   // Intermission: the stand does not hand out the flag.
   game.roundPhase = 'intermission';
@@ -125,8 +128,8 @@ test('the next round resets captures, flags and returns everyone to spawn', () =
   assert.deepStrictEqual(snap.wins, { red: 0, blue: 1 });
 
   assert.strictEqual(player.isDead, false, 'players are revived at the round start');
-  const blueBackMostBlueZ = BLUE_SPAWN_Z_MIN;  // most negative z blue spawns can use
-  const blueFrontMostBlueZ = BLUE_SPAWN_Z_MAX; // least negative z blue spawns can use
+  const blueBackMostBlueZ = types.BLUE_SPAWN_Z_MIN;  // most negative z blue spawns can use
+  const blueFrontMostBlueZ = types.BLUE_SPAWN_Z_MAX; // least negative z blue spawns can use
   assert.ok(
     player.position.z <= blueFrontMostBlueZ,
     `blue respawn z was ${player.position.z}, must be <= ${blueFrontMostBlueZ}`,

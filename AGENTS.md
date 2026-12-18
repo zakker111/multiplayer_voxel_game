@@ -15,7 +15,7 @@ Every change belongs to **this** repository, `github.com/zakker111/multiplayer_v
 - **Frontend Tech Stack**: React 18, Three.js (`^0.186.0`), Tailwind CSS v4, Lucide React icons, Vite.
 - **Backend Tech Stack**: Node.js, Express (`^5.2.1`), `ws` (`^8.21.3`), `esbuild`, `tsx`.
 - **Target Runtime**: Node.js 24+ (`engines` in `package.json`; CI and the Dockerfile pin 26, the tested target) binding host `0.0.0.0`, port from **environment > `server-settings.json` > default** (`3000`; Render injects its own `PORT`).
-- **Game Balance**: Server maintains a full `SERVER_BOT_COUNT` (default 12) roster per team at all times — humans retiring bots on join, bot backfills spawning on leave/kick/disconnect. Entering spectator mode is not a free immortal slot: the server kills the body where it stands (`killBodyIntoSpectator`) and spawns a bot in the freed slot, and leaving spectator mode retires that stand-in and respawns the human (`returnFromSpectator`), so the teams keep the same number of bodies while somebody is watching. Spectating costs no death (`handlePlayerDeath(id, false)`), and a spectating body can never be revived: `ServerPlayer.respawn` refuses while `isSpectating`, the join path re-asserts the dead/stand-in state instead of respawning it, and neither a pending respawn timer nor `requestRespawn` brings it back.
+- **Game Balance**: Server maintains a full `SERVER_BOT_COUNT` (default 20; Render pins 12) roster per team at all times — humans retiring bots on join, bot backfills spawning on leave/kick/disconnect. Entering spectator mode is not a free immortal slot: the server kills the body where it stands (`killBodyIntoSpectator`) and spawns a bot in the freed slot, and leaving spectator mode retires that stand-in and respawns the human (`returnFromSpectator`), so the teams keep the same number of bodies while somebody is watching. Spectating costs no death (`handlePlayerDeath(id, false)`), and a spectating body can never be revived: `ServerPlayer.respawn` refuses while `isSpectating`, the join path re-asserts the dead/stand-in state instead of respawning it, and neither a pending respawn timer nor `requestRespawn` brings it back.
 - **Authority Model**: The server is authoritative for damage, deaths, respawns, inventories, voxel edits, and all CTF events. Clients render state; they never decide it. Death sets a 4 s `respawnTimers` entry that the tick honours; a dead player's `requestRespawn` (the client's liveness net, sent on its first dead frame) is ignored while that timer is pending, so it can never shortcut the respawn clock into an instant spawn. It is still honoured when no timer is left, so a lost `playerRespawned` event cannot strand a body.
 
 ---
@@ -93,7 +93,7 @@ Every change belongs to **this** repository, `github.com/zakker111/multiplayer_v
 ## 3. Game Modes & Lobby
 
 The landing page is a single screen with two buttons: **Multiplayer (Choose Server
-& Team)**, which opens the lobby modal, and **Dev Mode — 15v15 bots**, which starts
+& Team)**, which opens the lobby modal, and **Dev Mode — 20v20 bots**, which starts
 the offline dev match immediately. There are no Beta, Bot Match or Sandbox menu
 buttons. Every mode is also reachable as a URL launch parameter (`?mode=bots`,
 `?mode=spectator`, `?mode=sandbox`, `?mode=beta`, `?mode=dev`), which is how
@@ -112,18 +112,18 @@ automated harnesses start them.
      (`copyServerAddress`, 2.5 s `Copied` state) because the row itself is disabled and
      cannot be clicked. The address opens that server directly in its own tab; the https
      address of the same server can be selected normally.
-   - Server synchronizes players, positions, equipment, flag states, voxel modifications, and match scores at 20Hz. Teams are kept at a full `SERVER_BOT_COUNT` per side (15v15 by default) by retiring a bot when a human joins that team and backfilling a bot when a human leaves/is kicked/disconnects.
+   - Server synchronizes players, positions, equipment, flag states, voxel modifications, and match scores at 20Hz. Teams are kept at a full `SERVER_BOT_COUNT` per side (20v20 by default) by retiring a bot when a human joins that team and backfilling a bot when a human leaves/is kicked/disconnects.
    - Legacy client-side bots are DISABLED in online mode (server owns all bots) to prevent duplicates.
 2. **🤖 Bot Match (`'multiplayer'` client mode)**:
-   - Offline local simulation with client-side tactical AI bots on Red and Blue teams across the 640m arena (only used when NOT connected to a server).
+   - Offline local simulation with client-side tactical AI bots on Red and Blue teams across the 768m arena (only used when NOT connected to a server).
    - Runs the standard game's field systems locally: workshops, blueprint bench, emplacements, jeeps and shells (`Game.fieldSystems`).
    - Player can play as either team or enter Spectator mode (`P`).
 3. **🧪 Free Sandbox (`'singleplayer'` client mode)**:
    - No bots or enemies; used for free building, terrain destruction testing, and weapon mechanics.
 4. **🧪 Dev Mode (`'dev'` client mode)**:
-   - The landing page's second button, or `?mode=dev`; the HUD shows a `DEV MODE — 15v15 BOTS` badge.
-   - Offline like Bot Match and runs the same field systems, but with **15 bots a side** (`DEV_MODE_BOTS_PER_TEAM` in `src/shared/types.ts`), numbered `bot1…bot30` across both teams; server bots draw callsigns (`Bot Raven`) and name-less humans join as `Soldier_###`.
-   - **Dev Mode and the dev server on `:3355` are a mirror and must stay one.** The roster size is a single shared constant: the client spawns `DEV_MODE_BOTS_PER_TEAM` per side and the dev unit sets `SERVER_BOT_COUNT` to that same number (15). Both run the same build from `main` (the dev deploy copies the public `dist/` via `DEPLOY_REUSE_FROM`), both are bots-only 15v15, and both use the standard rules and 30-minute rounds — the dev unit sets neither `SERVER_BETA` nor `ROUND_MINUTES`, because those made it play a different game from the button. The round change itself is the one deliberate asymmetry: `ServerGame.startNextRound()` regenerates the terrain, clears builds, jeeps, emplacements and workshop stock (`worldReset`) and respawns everyone at their spawns, while `Game.startNextLocalRound()` resets the clock, captures, flags, winner, tiebreaks and scoreboard rows and leaves the battlefield as it is — there is no server world offline to regenerate. `tests/localBotParity.test.mjs` pins that difference, so changing it forces the README "Dev Mode" text to be revisited. What still differs is access and convenience: the dev server is server-authoritative and passworded (`SERVER_PRIVATE=1`), allows `MAX_PLAYERS=6`, and starts the tester with `SERVER_STARTING_BLOCKS=200`. The two inventory numbers are a mirror pair, not the same number: the dev human client starts with `DEV_MODE_PLAYER_BLOCKS` (200) and its bots start with `DEV_MODE_BOT_BLOCKS` (100) from `src/shared/types.ts`, and the dev unit passes the identical pair as `SERVER_STARTING_BLOCKS=200` / `SERVER_BOT_BLOCKS=100`. So a dev-bot match starts its bots with `DEV_MODE_BOT_BLOCKS` (100) — not 200 — while only the dev human client that joins the offline dev match starts with `DEV_MODE_PLAYER_BLOCKS` (200); `tests/docs.test.mjs` compares the unit's values with those constants. Both also open their workshops at the shared 80-block `WORKSHOP_START_STOCK`, and both engineers place the same 20-block forward supply crate under the shared 3-per-team cap. On the public server both come from the server (20 starting blocks, 36 bot blocks unless a host overrides them). Change a roster or inventory number in one place, not two.
+   - The landing page's second button, or `?mode=dev`; the HUD shows a `DEV MODE — 20v20 BOTS` badge.
+   - Offline like Bot Match and runs the same field systems, but with **20 bots a side** (`DEV_MODE_BOTS_PER_TEAM` in `src/shared/types.ts`), numbered `bot1…bot40` across both teams; server bots draw callsigns (`Bot Raven`) and name-less humans join as `Soldier_###`.
+   - **Dev Mode and the dev server on `:3355` are a mirror and must stay one.** The roster size is a single shared constant: the client spawns `DEV_MODE_BOTS_PER_TEAM` per side and the dev unit sets `SERVER_BOT_COUNT` to that same number (20). Both run the same build from `main` (the dev deploy copies the public `dist/` via `DEPLOY_REUSE_FROM`), both are bots-only 20v20, and both use the standard rules and 30-minute rounds — the dev unit sets neither `SERVER_BETA` nor `ROUND_MINUTES`, because those made it play a different game from the button. The round change itself is the one deliberate asymmetry: `ServerGame.startNextRound()` regenerates the terrain, clears builds, jeeps, emplacements and workshop stock (`worldReset`) and respawns everyone at their spawns, while `Game.startNextLocalRound()` resets the clock, captures, flags, winner, tiebreaks and scoreboard rows and leaves the battlefield as it is — there is no server world offline to regenerate. `tests/localBotParity.test.mjs` pins that difference, so changing it forces the README "Dev Mode" text to be revisited. What still differs is access and convenience: the dev server is server-authoritative and passworded (`SERVER_PRIVATE=1`), allows `MAX_PLAYERS=6`, and starts the tester with `SERVER_STARTING_BLOCKS=200`. The two inventory numbers are a mirror pair, not the same number: the dev human client starts with `DEV_MODE_PLAYER_BLOCKS` (200) and its bots start with `DEV_MODE_BOT_BLOCKS` (100) from `src/shared/types.ts`, and the dev unit passes the identical pair as `SERVER_STARTING_BLOCKS=200` / `SERVER_BOT_BLOCKS=100`. So a dev-bot match starts its bots with `DEV_MODE_BOT_BLOCKS` (100) — not 200 — while only the dev human client that joins the offline dev match starts with `DEV_MODE_PLAYER_BLOCKS` (200); `tests/docs.test.mjs` compares the unit's values with those constants. Both also open their workshops at the shared 80-block `WORKSHOP_START_STOCK`, and both engineers place the same 20-block forward supply crate under the shared 3-per-team cap. On the public server both come from the server (20 starting blocks, 36 bot blocks unless a host overrides them). Change a roster or inventory number in one place, not two.
    - `Game.devMode` stays true for the session (`Game.gameMode` is `'dev'`, not folded into `'multiplayer'`), so the roster size and the badge stay distinguishable.
    - **N hands the round over.** It is Dev Mode's only clock shortcut: a live round takes the whistle at once (`endLocalRound`) and an intermission opens the next round (`startNextLocalRound`), so the result banner, the scoreboard reset and the round hand-off can be checked without waiting out the 30-minute clock. `Game.forceRoundHandoff()` refuses every other mode — a Bot Match keeps its clock and an online round is the server's — and the key is bound only when `Game.devMode` is set. The HUD badge names the key. **Dev Mode runs the bench ammo economy** (`Game.buyLocalAmmo` / `buyLocalShellPack` / `loadLocalShellPack`, `Game.finishReload` / `refillLocalPouch`): the same magazines, shell packs, prices, limits and whole-pack rule as the server, with `devMode` gating them so a Bot Match keeps unlimited practice ammo. Like the server, a magazine, shell pack or shell load is refused while dead, spectating or between rounds, before any stock is charged or pack spent. **A dry gun loads a carried pack by itself** (`autoShellPack` in `src/shared/gunSupply.ts`): the cannon or mortar a gunner seats, and the tank cannon its driver fires, spend that crew member's pack on the shot after the last round, and Dev Mode does the same offline, so an empty belt never waits for the load key. A bot carries no pack and keeps buying one out of team stock. Dev Mode also keeps `localPouches` — one pouch per gun, the twin of serverPlayer's `carriedAmmo`; `changeEquipment` stores the live `ammoReserve` under the gun leaving the hand and loads the next gun's, `storeLocalPouch` writes it back after a purchase or reload, and `refillLocalPouch` fills both guns on spawn and respawn. A rifle magazine therefore never tops up the SMG's pouch or vice versa; online still takes its pouch from the server. The bench rows and the pouch line render for `gameMode === 'dev'` as well as a server session. **K runs the live round clock at 60×** and back (`Game.toggleDevClockSpeed()` / `Game.devClockSpeed`): `tickRoundClock` scales only the live phase, so the 20 s intermission stays real time and its result banner can be read. K is refused outside Dev Mode for the same reason as N, and the badge names it too. **Frags run in Dev Mode and online**: `src/game/localGrenades.ts` owns the ballistic arc, ground bounce, fuse and friendly-fire-safe blast (the shared `blastFalloff`/`blastBuildHits` paths), while `Game.throwPlayerGrenade` / `updateLocalGrenades` integrate it offline and the server owns the online stack, cooldown, flight and blast (`throwGrenade` / `grenadeState` / `grenadeFired` / `grenadeExploded`), with clients drawing server frags through `onlineGrenades`. The player and each bot get 3 per life (`grenadesForMode`), restocked on respawn and `startNextLocalRound`; `botMayThrowGrenade` gates the bots and their aim scan prefers a body behind cover or a cluster inside `GRENADE_BOT_MIN_RANGE`..`MAX`. `G` throws in the field but keeps the workshop jeep and supply-crate draw actions; Bot Match and Beta never stage a frag. `tests/localGrenades.test.mjs`, `tests/onlineGrenades.test.mjs` and `tests/grenadeLoadout.test.mjs` pin the simulation, the loadout and the key routing.
    - It needs no server at all, which is how a change is checked from the static GitHub Pages build.
@@ -174,7 +174,7 @@ The application supports direct URL launch parameters:
 - `?mode=multiplayer`: Alias kept for old links — same as `?mode=bots`.
 - `?mode=online`: Automatically connects to the local WebSocket multiplayer server.
 - `?mode=beta`: Standard game (online server or offline bot match) with the Beta (development) HUD badge.
-- `?mode=dev`: Offline Dev Mode — 15 bots a side (`bot2…bot30`, plus blue's first body, the named guest `eppo`), same game as the dev server, no network.
+- `?mode=dev`: Offline Dev Mode — 20 bots a side (`bot2…bot40`, plus blue's first body, the named guest `eppo`), same game as the dev server, no network.
 - `?mode=sandbox`: Starts free sandbox mode.
 - `?mode=singleplayer`: Alias kept for old links — same as `?mode=sandbox`.
 - `?spectate=1`: Starts the chosen mode on the spectator camera (`toggleSpectator` after boot), so a harness with no pointer lock watches the AI-tracked firefight — combine with `?mode=online&server=…` to capture an online one.
@@ -253,27 +253,27 @@ Releasing Tab hides it — there is no toggle state to get stuck in.
 ## 5. Arena Sizing, Spawns & Anti-Clipping System
 
 ### Arena Dimensions & Spawn Positioning
-- **World Dimensions**: Arena size `WORLD_SIZE = 640` meters by default (`-320` to `+320` along X and Z; chunk-aligned at 40x40 chunks of 16m). A host can set `mapSize` in `server-settings.json` (or `SERVER_MAP_SIZE`), a multiple of 32 from 320 to 1280; `applyWorldSize()` updates `WORLD_SIZE`/`WORLD_HALF` and scales the flag stands, spawn bands and workshop centres with it. Both sides must apply the same size: the server does so in `ServerGame` from the resolved environment, and the client receives it from `/api/status` before constructing `Game` (the `init` message carries it too). The region meshes use ten 8-chunk squares an edge, which covers the largest arena and only creates the squares a map actually uses.
+- **World Dimensions**: Arena size `WORLD_SIZE = 768` meters by default (`-384` to `+384` along X and Z; chunk-aligned at 48x48 chunks of 16m). A host can set `mapSize` in `server-settings.json` (or `SERVER_MAP_SIZE`), a multiple of 32 from 320 to 1280; `applyWorldSize()` updates `WORLD_SIZE`/`WORLD_HALF` and scales the flag stands, spawn bands and workshop centres with it. Both sides must apply the same size: the server does so in `ServerGame` from the resolved environment, and the client receives it from `/api/status` before constructing `Game` (the `init` message carries it too). The region meshes use ten 8-chunk squares an edge, which covers the largest arena and only creates the squares a map actually uses.
 - **Underground**: terrain is solid from the surface (`GROUND_LEVEL = 8`) down to the bedrock layer `WORLD_FLOOR_Y = -36`; `MAX_DIG_DOWN = 44` reaches it, and the floor layer itself is indestructible: `canDig` refuses it and both `damageVoxel` implementations ignore tool rounds and blasts there, so the floor under a full-depth shaft always survives. `VOID_KILL_Y = -48` sits under the floor. The server generates the whole underground at startup; the client generates the top three layers and fills the rest of each column lazily around the player (`VoxelWorld.prepareDeepAt`), so the bigger map loads cheaper than the old shallow one. **Any removal fills the 3x3 columns around it** (`setVoxel` → `ensureColumn`): meshing only draws a face where the neighbour is not solid, so a pit dug or blown outside the player's prepared columns used to have no floor and no side walls and rendered as sky. The fill is cached in `fullColumns`, costs a Set lookup per column after the first dig in an area (~3.8 ms for the first removal in fresh ground, ~1.9 ms after, node-measured) and matches the server's terrain.
-- **Flag Positions** (`BLUE_FLAG_POS` / `RED_FLAG_POS` in `src/shared/types.ts`; these are the default 640m values and `applyWorldSize()` scales them):
-  - Blue Flag: `(0, y, -175)`
-  - Red Flag: `(0, y, +175)` — 350m apart, so a flag run covers most of the default arena
-- **Spawn Zones**: Positioned deep behind home flags to ensure safe rallies and tactical progression (default 640m values; scaled with `mapSize`):
-  - Blue Team Spawn: `Z = -300` to `-262`, `X = ±150`
-  - Red Team Spawn: `Z = +262` to `+300`, `X = ±150`
-  - The nearest spawn is 70-100m behind the stand on purpose: at 32m defenders
+- **Flag Positions** (`BLUE_FLAG_POS` / `RED_FLAG_POS` in `src/shared/types.ts`; the base layout is authored for 640m and `applyWorldSize()` scales it, so the 768m default gives):
+  - Blue Flag: `(0, y, -210)`
+  - Red Flag: `(0, y, +210)` — 420m apart, so a flag run covers most of the default arena
+- **Spawn Zones**: Positioned deep behind home flags to ensure safe rallies and tactical progression (768m default values; base layout scaled with `mapSize`):
+  - Blue Team Spawn: `Z = -374` to `-331`, `X = ±204`
+  - Red Team Spawn: `Z = +331` to `+374`, `X = ±204`
+  - The nearest spawn is 121m behind the stand on purpose: at 32m defenders
     respawned onto their own flag and attackers never held it.
     `tests/spawnBounds.test.mjs` enforces ≥60m.
 - **Out-of-world check**: `isOutOfWorld()` / `VOID_KILL_Y` are derived from `WORLD_SIZE`
   (`WORLD_HALF`); never hardcode a map bound — a stale `124` was what made spawns
-  self-eliminate on the 640m map.
+  self-eliminate on the 768m map.
 - **Guaranteed Solid Ground & Headroom**:
   - Spawning checks up to 25 candidate spots using `world.getGroundHeight(x, z)` to position entity feet exactly on the surface (`pos.y = groundY`).
   - Headspace clearance is verified at `y + 0.8` and `y + 1.6` meters to prevent entities from ever spawning embedded inside blocks.
 
 ### Rounds & the map
 - **The map resets between rounds, the server never stops.** `ServerGame.startNextRound()` calls `world.resetTerrain()` (server) and broadcasts `{ type: 'worldReset' }`; clients then call `VoxelWorld.resetTerrain()`. `ServerWorld.resetTerrain()` clears `types`/`voxelObjects`/`modifiedVoxels` and re-runs generation + `levelWorkshopSites()`, so every build, crater and chipped block from the finished match is gone while the process, its sockets and all sessions stay up.
-- **The client reset must stay O(edits).** It rewrites only `editedCells` back to what generation would produce; regenerating the whole 640x640 map took ~2.4 s of main thread (a freeze at every round change), and re-meshing every chunk with `update(true)` was worse. Dirty chunks rebuild through the normal per-frame budget, and `resetting` suppresses the debris that restoring blocks would otherwise spawn. Measured: 0.7 ms for a 49-cell hole plus 3 builds, all restored.
+- **The client reset must stay O(edits).** It rewrites only `editedCells` back to what generation would produce; regenerating the whole 768x768 map took ~2.4 s of main thread (a freeze at every round change), and re-meshing every chunk with `update(true)` was worse. Dirty chunks rebuild through the normal per-frame budget, and `resetting` suppresses the debris that restoring blocks would otherwise spawn. Measured: 0.7 ms for a 49-cell hole plus 3 builds, all restored.
 - **Every mode behaves the same.** Tool digs draw no debris and never collapse neighbours, blast debris is drawn in every mode, and the client follows the *server's* ruleset (`init.betaRules`, `Game.betaRules`) rather than only `?mode=beta`, so a host started with `SERVER_BETA=1` gives the ammo cache and four-per-team caps to every client.
 
 ### Voxel Data & Sizing
@@ -325,7 +325,7 @@ recruit radius / idle limit / low-HP exit — live in `src/shared/botBrain.ts`,
 and both hosts import them; do not re-declare one here or in `game.ts`. The
 decision models stay separate on purpose: this FSM with personality weights
 online, attacker/defender/flanker tactics offline. Body sight range is still
-per host (75 m here, 140 m offline) and belongs with that model split. Defaults: **15 per team** (`SERVER_BOT_COUNT`), **130 HP** (`SERVER_BOT_HP`; the shared `BOT_DEFAULT_MAX_HP`, which the offline match also uses), **36-block** build budget (`SERVER_BOT_BLOCKS`), 4s respawn (same as humans). Healing is one rule for every host: `healedHp` in `src/shared/types.ts` runs in the server's health pass and in the offline match, so a body heals after `REGEN_DELAY_SECONDS` at `REGEN_RATE` wherever the match runs.
+per host (75 m here, 140 m offline) and belongs with that model split. Defaults: **20 per team** (`SERVER_BOT_COUNT`; Render pins 12), **130 HP** (`SERVER_BOT_HP`; the shared `BOT_DEFAULT_MAX_HP`, which the offline match also uses), **36-block** build budget (`SERVER_BOT_BLOCKS`), 4s respawn (same as humans). Healing is one rule for every host: `healedHp` in `src/shared/types.ts` runs in the server's health pass and in the offline match, so a body heals after `REGEN_DELAY_SECONDS` at `REGEN_RATE` wherever the match runs.
 
 ### Roles
 Every bot gets a role for life, derived deterministically from its id (no RNG draw):
@@ -519,6 +519,26 @@ rate-limited to one action per 2.5s and capped at four attempts:
   treats that pause as stationary by design: it used to fire 2.1s into it and
   drop the run for a 4s `ADVANCE`, which was 86% of the stuck recoveries on
   blue flag runs and half of all run abandonments.
+- **Escape probe and pathfinding (2.10.0)**: `pitEscape` in `src/shared/botTactics.ts`
+  scans the four cardinals and four diagonals (`PIT_ESCAPE_SIDES`), picks the
+  lowest rim (nearest on a tie, cardinal first) and cuts the nearest column on
+  that line. This is the one deliberate heightmap "cheat": the probe reads
+  ground beyond what the body can see, so a diagonal crater corner is found
+  instead of digging at the taller wall beside it. `recoverFromStuck` and
+  `planRoughGround` call `transition()` before setting the waypoint, so the
+  fresh escape heading is no longer cleared. `moveTo` probes ±22.5° and ±67.5°
+  in addition to 0/45/90°, and falls back to `chooseHeading` before giving up a
+  step. Offline `walkBotToward` tries both sides and `chooseHeading`, and a
+  refused step returns `false` so the normal AI and escape probe take over.
+- **Gun crews and shell resupply (2.10.0)**: server squad slots 6–8 are pinned
+  to `support` as a gun-crew squad. `doDefend` anchors a crew bot's post near a
+  squadmate with `manningGun` within 45 m; `doManGun` leaves the seat to
+  resupply when a shell gun is down to its last pack, HP is above 35% and team
+  stock can pay `SHELL_PACK_COST`, and a dry gun sends the bot to `ADVANCE` so
+  `supplyGun` can refill it. `GUN_SUPPLY_STATES` includes `DEFEND`. Offline
+  bots get the same gun-crew squad (slots 6–8, support), any free non-building
+  bot can run a shell pack, and the crew holds near the nearest friendly manned
+  emplacement within 90 m.
 - **Measured objective activity**: `npm run measure:bots -- 30` runs a headless
   bot-only round with the real `ServerGame` and reports captures, pickups,
   deaths, structure starts/completions, blocks placed and stuck recoveries.
@@ -527,7 +547,7 @@ rate-limited to one action per 2.5s and capped at four attempts:
   pickups, 450 deaths, 585 blocks and 17 completed structures** (5 trench,
   10 L-trench, 2 bunker, 0 firing-port) with **84 recoveries**; starts matched
   completions exactly. The 512m layout used for these runs (stands ±140, spawns
-  ±210–240; the arena is now 640m with stands at ±175) moved the
+  ±210–240; the arena is now 768m with stands at ±210) moved the
   objective: two 30-minute runs produced **17 and 33 captures** with 38 and 88
   pickups, 381–411 deaths, 1428–3284 blocks and 6–18 completed structures of all
   four kinds, against 0–12 captures and 12–63 pickups on the old 448m layout

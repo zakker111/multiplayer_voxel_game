@@ -9,7 +9,10 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
-const { BLUE_SPAWN_Z_MIN, BLUE_SPAWN_Z_MAX } = require('../dist/tests/sharedTypes.cjs');
+const sharedLayout = require('../dist/tests/sharedTypes.cjs');
+// Match the layout ServerGame applies for the default arena.
+sharedLayout.applyWorldSize(sharedLayout.DEFAULT_WORLD_SIZE);
+const { BLUE_SPAWN_Z_MIN, BLUE_SPAWN_Z_MAX } = sharedLayout;
 
 const conn = (frames) => ({
   send: (data) => frames.push(typeof data === 'string' ? JSON.parse(data) : data),

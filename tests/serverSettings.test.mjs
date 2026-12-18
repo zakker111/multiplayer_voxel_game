@@ -33,13 +33,13 @@ test('Render defaults to the 12v12 roster render.yaml configures', () => {
   assert.equal(render.settings.bots.enabled, true);
   assert.equal(loadServerSettings({ cwd, env: { RENDER: 'true', SERVER_BOT_COUNT: '6' } }).settings.bots.perTeam, 6);
   assert.equal(loadServerSettings({ cwd, env: { RENDER: 'true', SERVER_BOT_COUNT: '' } }).settings.bots.perTeam, 12);
-  assert.equal(loadServerSettings({ cwd, env: {} }).settings.bots.perTeam, 15);
+  assert.equal(loadServerSettings({ cwd, env: {} }).settings.bots.perTeam, 20);
   const file = fileIn('render-bots.json', { bots: { perTeam: 4 } });
   assert.equal(loadServerSettings({ file, env: { RENDER: 'true' } }).settings.bots.perTeam, 4);
 });
 
-test('mapSize defaults to the current 640 arena and can be changed on the 32-block grid', () => {
-  assert.equal(DEFAULT_SETTINGS.mapSize, 640);
+test('mapSize defaults to the current 768 arena and can be changed on the 32-block grid', () => {
+  assert.equal(DEFAULT_SETTINGS.mapSize, 768);
   assert.equal(loadServerSettings({ file: fileIn('map.json', { mapSize: 960 }), env: {} }).settings.mapSize, 960);
   assert.equal(loadServerSettings({ cwd: dir, env: { SERVER_MAP_SIZE: '1280' } }).settings.mapSize, 1280);
   assert.throws(
@@ -136,10 +136,10 @@ test('the bot count is a setting, and the shipped template keeps the default', (
   // The roster the game actually runs with is the settings file's value, so the
   // template must not quietly change it: copying the example is how a host
   // starts, and it used to say 10 per team while the default was 12.
-  assert.equal(DEFAULT_SETTINGS.bots.perTeam, 15, 'no settings file means 15v15');
+  assert.equal(DEFAULT_SETTINGS.bots.perTeam, 20, 'no settings file means 20v20');
   const example = JSON.parse(readFileSync(new URL('../server-settings.example.json', import.meta.url), 'utf8'));
   assert.equal(example.bots.perTeam, DEFAULT_SETTINGS.bots.perTeam,
-    'the example template keeps the current 15 per team');
+    'the example template keeps the current 20 per team');
   assert.equal(example.bots.enabled, DEFAULT_SETTINGS.bots.enabled);
   assert.equal(example.bots.hp, DEFAULT_SETTINGS.bots.hp);
 
@@ -236,7 +236,7 @@ test('applyServerSettings maps the resolved values onto the environment', () => 
 
 test('describeSettings reads like the banner', () => {
   const lines = describeSettings({ ...DEFAULT_SETTINGS, private: true, password: 'x', bots: { enabled: false, perTeam: 10, hp: 130 } });
-  assert.ok(lines.some((line) => line.includes('map') && line.includes('640 x 640')));
+  assert.ok(lines.some((line) => line.includes('map') && line.includes('768 x 768')));
   assert.ok(lines.some((line) => line.includes('bots') && line.includes('off')));
   assert.ok(lines.some((line) => line.includes('private') && line.includes('password')));
 });

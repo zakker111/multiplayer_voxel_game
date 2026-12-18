@@ -8,10 +8,13 @@ const { ServerGame } = require('../dist/tests/serverGame.cjs');
 const {
   VOXEL_BLAST_TOUGHNESS, blastVoxelDamage, blastVoxelHits,
 } = require('../dist/tests/ballistics.cjs');
+const sharedLayout = require('../dist/tests/sharedTypes.cjs');
+// Match the layout ServerGame applies for the default arena.
+sharedLayout.applyWorldSize(sharedLayout.DEFAULT_WORLD_SIZE);
 const {
   CANNON_BLAST_DAMAGE, CANNON_BLAST_RADIUS, MORTAR_BLAST_DAMAGE, MORTAR_BLAST_RADIUS,
   VOXEL_BUILT, VOXEL_MAX_DURABILITY,
-} = require('../dist/tests/sharedTypes.cjs');
+} = sharedLayout;
 
 const block = (game, x, y, z) => game.world.setVoxel(x, y, z, VOXEL_BUILT, VOXEL_MAX_DURABILITY);
 const shellAt = (kind, impact) => ({

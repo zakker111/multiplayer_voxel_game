@@ -13,6 +13,8 @@ const { ServerWorld } = require('../dist/tests/serverWorld.cjs');
 const { ServerBot } = require('../dist/tests/serverBot.cjs');
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
 const types = require('../dist/tests/sharedTypes.cjs');
+// Match the layout ServerGame applies for the default arena.
+types.applyWorldSize(types.DEFAULT_WORLD_SIZE);
 
 const GROUND = types.GROUND_LEVEL;
 

@@ -10,7 +10,10 @@ import assert from 'node:assert';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
-const { INTEREST_RADIUS } = require('../dist/tests/sharedTypes.cjs');
+const sharedLayout = require('../dist/tests/sharedTypes.cjs');
+// Match the layout ServerGame applies for the default arena.
+sharedLayout.applyWorldSize(sharedLayout.DEFAULT_WORLD_SIZE);
+const { INTEREST_RADIUS } = sharedLayout;
 
 const isBot = (entry) => entry.id.startsWith('bot_');
 
@@ -35,8 +38,8 @@ test('a joining client is handed the whole bot roster', () => {
   // bot-driven builds from it); only the per-tick positions are filtered by
   // interest radius (see the streaming test below).
   const bots = init.players.filter(isBot);
-  assert.ok(bots.length >= 29,
-    `init must carry the 15v15 roster minus the human's seat, got ${bots.length}`);
+  assert.ok(bots.length >= 39,
+    `init must carry the 20v20 roster minus the human's seat, got ${bots.length}`);
   const teams = [...new Set(bots.map((b) => b.state.team))].sort();
   assert.deepStrictEqual(teams, ['blue', 'red'], 'both teams must be represented');
 
@@ -50,9 +53,9 @@ test('a human takes a bot slot, so their team stays full of bots', () => {
   const { game } = joinMatch('blue');
   const blue = [...game.players.values()].filter((p) => p.team === 'blue');
 
-  assert.strictEqual(blue.length, 15, 'the human must not make blue 16 strong');
-  assert.strictEqual(blue.filter((p) => p.id.startsWith('bot_')).length, 14,
-    'one bot retires for the human, fourteen keep playing');
+  assert.strictEqual(blue.length, 20, 'the human must not make blue 16 strong');
+  assert.strictEqual(blue.filter((p) => p.id.startsWith('bot_')).length, 19,
+    'one bot retires for the human, nineteen keep playing');
 });
 
 // Spectating is a dev tool, not an immortal slot: the body dies where it stands
@@ -157,20 +160,20 @@ test('bots reach both teams even when the human joins red', () => {
   const redBots = players.filter((p) => p.team === 'red' && isBot(p));
   const blueBots = players.filter((p) => p.team === 'blue' && isBot(p));
 
-  assert.ok(redBots.length >= 14 && blueBots.length === 15, 'each team keeps a bot presence');
-  assert.strictEqual(players.filter((p) => p.team === 'red').length, 15);
+  assert.ok(redBots.length >= 19 && blueBots.length === 20, 'each team keeps a bot presence');
+  assert.strictEqual(players.filter((p) => p.team === 'red').length, 20);
 
   // The join ships the whole roster, not just the team standing nearby.
   const init = sent.find((m) => m.type === 'init');
   const initBots = init.players.filter(isBot);
-  assert.ok(initBots.length >= 29, `init shipped ${initBots.length} of the roster`);
+  assert.ok(initBots.length >= 39, `init shipped ${initBots.length} of the roster`);
   assert.ok(initBots.some((b) => b.state.team === 'red') && initBots.some((b) => b.state.team === 'blue'),
     'both teams are in the roster a joining red player is handed');
 });
 
 // A match must not go short-sided: the seat a human gives up goes back to a
 // bot the moment that human leaves, on the same team.
-test('a bot joins back when a player leaves, so the roster stays 15v15', () => {
+test('a bot joins back when a player leaves, so the roster stays 20v20', () => {
   const game = new ServerGame();
   const add = (team, ip) => {
     const conn = { send: () => {}, isOpen: () => true, close: () => {} };
@@ -183,38 +186,38 @@ test('a bot joins back when a player leaves, so the roster stays 15v15', () => {
   const blueA = add('blue', '127.0.0.2');
   const blueB = add('blue', '127.0.0.3');
   const redA = add('red', '127.0.0.4');
-  assert.equal(size('blue'), 15, 'two humans must not make blue 17 strong');
-  assert.equal(size('red'), 15);
+  assert.equal(size('blue'), 20, 'two humans must not make blue 22 strong');
+  assert.equal(size('red'), 20);
 
   game.removePlayer(blueA);
-  assert.equal(size('blue'), 15, 'blue refills the seat the human left');
+  assert.equal(size('blue'), 20, 'blue refills the seat the human left');
 
   game.removePlayer(blueB);
   game.removePlayer(redA);
-  assert.equal(size('blue'), 15);
-  assert.equal(size('red'), 15);
+  assert.equal(size('blue'), 20);
+  assert.equal(size('red'), 20);
 
   const bots = [...game.players.values()].filter(isBot);
-  assert.equal(bots.length, 30, 'every seat is a bot again');
+  assert.equal(bots.length, 40, 'every seat is a bot again');
   assert.ok(bots.every((bot) => !bot.isDead), 'a backfilled bot starts alive');
 });
 
-// The roster a host sees must stay 15v15 whatever a human does with their seat.
+// The roster a host sees must stay 20v20 whatever a human does with their seat.
 test('spectating does not inflate the team it left', () => {
   const { game, id } = joinMatch('red');
   assert.deepEqual(
     (({ red, blue, total }) => ({ red, blue, total }))(game.getRosterCounts()),
-    { red: 15, blue: 15, total: 30 },
+    { red: 20, blue: 20, total: 40 },
     'a joined human takes a bot seat, it does not add a body',
   );
 
   game.handleMessage(id, { type: 'toggleSpectator' });
   const counts = game.getRosterCounts();
   const body = `roster was ${JSON.stringify(counts)}`;
-  assert.equal(counts.total, 30, body);
-  assert.equal(counts.red, 15, body);
-  assert.equal(counts.blue, 15, body);
-  assert.equal(counts.bots, 30, 'the stand-in bot holds the spare seat');
+  assert.equal(counts.total, 40, body);
+  assert.equal(counts.red, 20, body);
+  assert.equal(counts.blue, 20, body);
+  assert.equal(counts.bots, 40, 'the stand-in bot holds the spare seat');
 });
 
 test('an idle lobby connection does not stop the backfill', () => {
@@ -228,9 +231,9 @@ test('an idle lobby connection does not stop the backfill', () => {
 
   const counts = game.getRosterCounts();
   const body = `roster was ${JSON.stringify(counts)}`;
-  assert.equal(counts.total, 30, body);
-  assert.equal(counts.blue, 15, body);
-  assert.equal(counts.red, 15, body);
+  assert.equal(counts.total, 40, body);
+  assert.equal(counts.blue, 20, body);
+  assert.equal(counts.red, 20, body);
 });
 
 test('spectating beside a dead teammate does not add a sixteenth body', () => {
@@ -247,9 +250,9 @@ test('spectating beside a dead teammate does not add a sixteenth body', () => {
 
   const counts = game.getRosterCounts();
   const body = `roster was ${JSON.stringify(counts)}`;
-  assert.equal(counts.total, 30, body);
-  assert.equal(counts.blue, 15, body);
-  assert.equal(counts.red, 15, body);
+  assert.equal(counts.total, 40, body);
+  assert.equal(counts.blue, 20, body);
+  assert.equal(counts.red, 20, body);
 });
 
 test('a spectator that leaves the game does not leave the team one body over', () => {
@@ -264,9 +267,9 @@ test('a spectator that leaves the game does not leave the team one body over', (
 
   const counts = game.getRosterCounts();
   const body = `roster was ${JSON.stringify(counts)}`;
-  assert.equal(counts.total, 30, body);
-  assert.equal(counts.red, 15, body);
-  assert.equal(counts.blue, 15, body);
+  assert.equal(counts.total, 40, body);
+  assert.equal(counts.red, 20, body);
+  assert.equal(counts.blue, 20, body);
 });
 
 test('a leave that arrives twice is announced once', () => {
@@ -286,5 +289,5 @@ test('a leave that arrives twice is announced once', () => {
 
   const lefts = sent.filter((m) => m.type === 'playerLeft' && m.playerId === id);
   assert.equal(lefts.length, 1, 'one body must not be reported leaving twice');
-  assert.equal(game.getRosterCounts().total, 30, 'and the roster stays full');
+  assert.equal(game.getRosterCounts().total, 40, 'and the roster stays full');
 });

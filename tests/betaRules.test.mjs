@@ -9,10 +9,13 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
 const { ServerBot } = require('../dist/tests/serverBot.cjs');
+const sharedLayout = require('../dist/tests/sharedTypes.cjs');
+// Match the layout ServerGame applies for the default arena.
+sharedLayout.applyWorldSize(sharedLayout.DEFAULT_WORLD_SIZE);
 const {
   EMPLACEMENTS, emplacementSpec, emplacementTeamLimit, emplacementAmmoCap,
   AMMO_CACHE_RADIUS, BETA_STRUCTURE_LIMIT, GROUND_LEVEL,
-} = require('../dist/tests/sharedTypes.cjs');
+} = sharedLayout;
 process.env.SERVER_BOT_COUNT = '0';
 
 const KINDS = Object.keys(EMPLACEMENTS);

@@ -10,7 +10,10 @@ import assert from 'node:assert';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
-const { WEAPONS, weaponDamage, rangeMultiplier } = require('../dist/tests/sharedTypes.cjs');
+const sharedLayout = require('../dist/tests/sharedTypes.cjs');
+// Match the layout ServerGame applies for the default arena.
+sharedLayout.applyWorldSize(sharedLayout.DEFAULT_WORLD_SIZE);
+const { WEAPONS, weaponDamage, rangeMultiplier } = sharedLayout;
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
 
 const CLIENT_SRC = new URL('../src/game/game.ts', import.meta.url);

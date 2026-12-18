@@ -55,9 +55,9 @@ test('a host map size rescales the arena layout and stays on the chunk grid', ()
     assert.equal(shared.WORLD_HALF, 640);
     assert.deepEqual(shared.BLUE_FLAG_POS, { x: 0, z: -350 });
     assert.deepEqual(shared.RED_FLAG_POS, { x: 0, z: 350 });
-    assert.equal(shared.BLUE_SPAWN_Z_MIN, -600);
-    assert.equal(shared.RED_SPAWN_Z_MAX, 600);
-    assert.equal(shared.SPAWN_X_RANGE, 300);
+    assert.equal(shared.BLUE_SPAWN_Z_MIN, -624);
+    assert.equal(shared.RED_SPAWN_Z_MAX, 624);
+    assert.equal(shared.SPAWN_X_RANGE, 340);
     assert.deepEqual(shared.WORKSHOP_CENTERS.blue, { x: 112, z: -462 });
     assert.equal(shared.applyWorldSize(650), 640, 'snaps to the 32-block grid');
     assert.equal(shared.applyWorldSize(9999), 1280, 'clamps to the maximum');

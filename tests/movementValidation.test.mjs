@@ -9,7 +9,10 @@ import assert from 'node:assert';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
-const { PLAYER_MAX_SPEED, PLAYER_MOVE_BURST_SECONDS } = require('../dist/tests/sharedTypes.cjs');
+const sharedLayout = require('../dist/tests/sharedTypes.cjs');
+// Match the layout ServerGame applies for the default arena.
+sharedLayout.applyWorldSize(sharedLayout.DEFAULT_WORLD_SIZE);
+const { PLAYER_MAX_SPEED, PLAYER_MOVE_BURST_SECONDS } = sharedLayout;
 
 const BURST = PLAYER_MAX_SPEED * PLAYER_MOVE_BURST_SECONDS;
 const RED_FLAG = { x: 0.5, z: 160.5 };

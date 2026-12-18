@@ -4,7 +4,7 @@
  * The build version shown in the HUD and `/api/status`. One home on purpose:
  * `package.json` mirrors it and `tests/integrity.test.mjs` fails when they drift.
  */
-export const GAME_VERSION = '2.9.5';
+export const GAME_VERSION = '2.10.0';
 
 export interface Position {
   x: number;
@@ -311,9 +311,9 @@ export interface GameState {
 // (src/game/world.ts) imports this value — do not re-declare it there.
 // The host may set `mapSize` in server-settings.json (SERVER_MAP_SIZE);
 // `applyWorldSize()` resizes the arena and every layout position derived from
-// it. The default is the original 640 m battlefield, so an unconfigured server
-// is unchanged.
-export const DEFAULT_WORLD_SIZE = 640; // 40 chunks of CHUNK_SIZE(16); keeps half=320 aligned to chunk grid
+// it. The default is the 768 m battlefield (48 chunks of 16 m, half 384 m), a
+// little larger than the original 640 m arena so the rear spawns have room.
+export const DEFAULT_WORLD_SIZE = 768; // 48 chunks of CHUNK_SIZE(16); keeps half=384 aligned to chunk grid
 /** Bounds a host may pick. The size must stay a multiple of CHUNK_SIZE*2 so the
  *  half-extent lands on the chunk grid and every gameplay position keeps its
  *  proportion of the arena. */
@@ -1196,14 +1196,16 @@ export let RED_FLAG_POS = { x: 0, z: 175 };
 // Spawns are placed behind the base flag and spread in x so teams do not all
 // start in one lane. The band is far enough back that a team still has to cross
 // most of the map to reach the enemy flag, and far enough from its own stand
-// that dying on defence costs a real run back. These are the 640 m layout;
+// that dying on defence costs a real run back. These are the 640 m layout
+// (scaled by 1.2 on the 768 m default): the rear spawns sit further back than
+// the original ±262–300 band so both teams start further from the middle.
 // `applyWorldSize()` scales them with the arena, and tests/spawnBounds.test.mjs
 // rechecks the proportions at the default size.
-export let BLUE_SPAWN_Z_MIN = -300;
-export let BLUE_SPAWN_Z_MAX = -262;
-export let RED_SPAWN_Z_MIN = 262;
-export let RED_SPAWN_Z_MAX = 300;
-export let SPAWN_X_RANGE = 150;
+export let BLUE_SPAWN_Z_MIN = -312;
+export let BLUE_SPAWN_Z_MAX = -276;
+export let RED_SPAWN_Z_MIN = 276;
+export let RED_SPAWN_Z_MAX = 312;
+export let SPAWN_X_RANGE = 170;
 
 /**
  * Resize the arena and every gameplay position laid out from it.
@@ -1222,7 +1224,10 @@ export function applyWorldSize(size: number): number {
   const requested = Number.isFinite(size) ? size : DEFAULT_WORLD_SIZE;
   const snapped = Math.round(requested / WORLD_SIZE_STEP) * WORLD_SIZE_STEP;
   const next = Math.max(MIN_WORLD_SIZE, Math.min(MAX_WORLD_SIZE, snapped));
-  const scale = next / DEFAULT_WORLD_SIZE;
+  // The layout numbers below (workshops 56/-231, flags ±175, spawn bands) are
+  // authored for the original 640 m arena; every arena scales them from there,
+  // including the 768 m default (scale 1.2).
+  const scale = next / 640;
   WORLD_SIZE = next;
   WORLD_HALF = next / 2;
   // Workshop centres are voxel coordinates: keep them whole so the leveling
@@ -1234,17 +1239,17 @@ export function applyWorldSize(size: number): number {
   };
   BLUE_FLAG_POS = { x: 0, z: Math.round(-175 * scale) };
   RED_FLAG_POS = { x: 0, z: Math.round(175 * scale) };
-  BLUE_SPAWN_Z_MIN = Math.round(-300 * scale);
-  BLUE_SPAWN_Z_MAX = Math.round(-262 * scale);
-  RED_SPAWN_Z_MIN = Math.round(262 * scale);
-  RED_SPAWN_Z_MAX = Math.round(300 * scale);
-  SPAWN_X_RANGE = Math.round(150 * scale);
+  BLUE_SPAWN_Z_MIN = Math.round(-312 * scale);
+  BLUE_SPAWN_Z_MAX = Math.round(-276 * scale);
+  RED_SPAWN_Z_MIN = Math.round(276 * scale);
+  RED_SPAWN_Z_MAX = Math.round(312 * scale);
+  SPAWN_X_RANGE = Math.round(170 * scale);
   return next;
 }
 
 /** Bots per side in Dev Mode, and the roster the dev server on :3355 fields.
  *
- * Both are the "test the game properly" setup: a full 15v15 to play against
+ * Both are the "test the game properly" setup: a full 20v20 to play against
  * alone. The landing page's Dev Mode button spawns them offline in the client
  * (this constant feeds `spawnTeamBots`), and the dev server runs the same build
  * with `SERVER_BOT_COUNT` set to the same number, so the two stay a mirror.
@@ -1256,7 +1261,7 @@ export function applyWorldSize(size: number): number {
  *
  * The value lives here, in the module client and server already share, rather
  * than in each side's own file. */
-export const DEV_MODE_BOTS_PER_TEAM = 15;
+export const DEV_MODE_BOTS_PER_TEAM = 20;
 
 /** Build blocks the offline Dev Mode match hands out. The joining player gets
  *  what the dev server's `SERVER_STARTING_BLOCKS` gives a tester (200), and its bots

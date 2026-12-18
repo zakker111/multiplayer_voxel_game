@@ -11,10 +11,10 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 process.env.SERVER_BOT_COUNT = '0';
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
-const {
-  WORKSHOP_CAPACITY, WORKSHOP_TRICKLE_PER_SECOND, WORKSHOP_TRICKLE_FLOOR, CAPTURE_BLOCK_REWARD,
-  emplacementSpec, benchPosition, BLUE_FLAG_POS,
-} = require('../dist/tests/sharedTypes.cjs');
+const { WORKSHOP_CAPACITY, WORKSHOP_TRICKLE_PER_SECOND, WORKSHOP_TRICKLE_FLOOR, CAPTURE_BLOCK_REWARD, emplacementSpec, benchPosition } = require('../dist/tests/sharedTypes.cjs');
+const types = require('../dist/tests/sharedTypes.cjs');
+// Match the layout ServerGame applies for the default arena.
+types.applyWorldSize(types.DEFAULT_WORLD_SIZE);
 
 /** A live round with one player standing at their bench and the given stock. */
 function setup(stock = 0, team = 'blue') {
@@ -72,7 +72,7 @@ test('a capture pays the scoring team blocks', () => {
   player.carryingFlag = true;
   game.redFlagCarrier = id;
   game.redFlagAtBase = false;
-  player.position = { x: 0, y: game.world.getGroundHeight(0, BLUE_FLAG_POS.z), z: BLUE_FLAG_POS.z }; // the home stand
+  player.position = { x: 0, y: game.world.getGroundHeight(0, types.BLUE_FLAG_POS.z), z: types.BLUE_FLAG_POS.z }; // the home stand
 
   game.handleMessage(id, { type: 'captureFlag', team: 'blue' });
 

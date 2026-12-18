@@ -18,13 +18,28 @@ export interface TacticalPoint {
 /** How high the ground is above the voxel floor, as `world.getGroundHeight`. */
 export type GroundProbe = (x: number, z: number) => number;
 
-/** The four sides a body can step toward, in a fixed order (a tie always
- *  picks the same side, so two runs of the same match dig the same wall). */
+/** The four cardinal sides a body can step toward, in a fixed order (a tie
+ *  always picks the same side, so two runs of the same match dig the same
+ *  wall). Kept for callers that only need the axis neighbours. */
 export const PIT_SIDES: ReadonlyArray<{ x: number; z: number }> = [
   { x: 1, z: 0 },
   { x: -1, z: 0 },
   { x: 0, z: 1 },
   { x: 0, z: -1 },
+];
+
+/** Every heading the escape probe reads: the four cardinals first, then the
+ *  four diagonals. A crater rim is rarely square to the grid, and reading only
+ *  the cardinals made a body walk past the low corner of a diagonal rim and
+ *  dig at the taller wall beside it. This is the one deliberate "cheat": the
+ *  probe reads the heightmap around the body in all eight directions, beyond
+ *  what the body can see, to pick the cheapest way out. */
+export const PIT_ESCAPE_SIDES: ReadonlyArray<{ x: number; z: number }> = [
+  ...PIT_SIDES,
+  { x: 1, z: 1 },
+  { x: -1, z: 1 },
+  { x: 1, z: -1 },
+  { x: -1, z: -1 },
 ];
 
 /** How far out a side is searched for its first wall, in cells. The walk has to
@@ -69,7 +84,9 @@ export function pitEscape(
   // body on a one-block ledge pace back and forth between two of them instead
   // of reaching one and cutting it. Only an opened side sends it looking again.
   if (committed) {
-    const kept = scanSide(from, groundAt, reach, committed);
+    const step = { x: Math.sign(committed.x), z: Math.sign(committed.z) };
+    if (step.x === 0 && step.z === 0) return null;
+    const kept = scanSide(from, groundAt, reach, step);
     return kept.kind === 'wall' ? rimEscape(from, groundAt, kept.wall) : null;
   }
   // A body is only in a hole while *no* heading is a walk out. Each side is
@@ -80,15 +97,17 @@ export function pitEscape(
   // wall on all four sides and the bot spent the match digging at a slope.
   // An open side (air, or a drop the walker takes) still means "not a hole".
   const walls: SideWall[] = [];
-  for (const side of PIT_SIDES) {
+  for (const side of PIT_ESCAPE_SIDES) {
     const scan = scanSide(from, groundAt, reach, side);
     if (scan.kind !== 'wall') return null;
     walls.push(scan.wall);
   }
-  // The lowest rim is the cheapest way out.
+  // The lowest rim is the cheapest way out; on a tie the nearest rim wins, and
+  // the cardinal-first order breaks an exact tie the same way every run.
   let best = walls[0];
   for (const wall of walls) {
-    if (wall.rise < best.rise) best = wall;
+    if (wall.rise < best.rise - 1e-6
+      || (Math.abs(wall.rise - best.rise) <= 1e-6 && wall.distance < best.distance)) best = wall;
   }
   return rimEscape(from, groundAt, best);
 }
@@ -121,7 +140,13 @@ function scanSide(
     if (ground === 0) return { kind: 'open' };
     // A drop is walked out; it never walls the body in.
     if (ground - previous > BOT_STEP_UP) {
-      return { kind: 'wall', wall: { dirX: side.x, dirZ: side.z, x, z, rise: ground - from.y, distance: d } };
+      return {
+        kind: 'wall',
+        wall: {
+          dirX: side.x, dirZ: side.z, stepX: side.x, stepZ: side.z,
+          x, z, rise: ground - from.y, distance: d,
+        },
+      };
     }
     previous = ground;
   }
@@ -131,12 +156,13 @@ function scanSide(
 /** A walled side as an escape: the rim is the wall, and the column to cut is the
  *  one step ahead when the floor does not come first. */
 function rimEscape(from: TacticalPoint, groundAt: GroundProbe, side: SideWall): PitEscape {
-  const nearX = Math.round(from.x + side.dirX);
-  const nearZ = Math.round(from.z + side.dirZ);
+  const nearX = Math.round(from.x + side.stepX);
+  const nearZ = Math.round(from.z + side.stepZ);
   const nearGround = groundAt(nearX, nearZ);
+  const length = Math.hypot(side.dirX, side.dirZ) || 1;
   return {
-    dirX: side.dirX,
-    dirZ: side.dirZ,
+    dirX: side.dirX / length,
+    dirZ: side.dirZ / length,
     rise: side.rise,
     distance: side.distance,
     wall: nearGround - from.y > BOT_STEP_UP
@@ -149,6 +175,8 @@ function rimEscape(from: TacticalPoint, groundAt: GroundProbe, side: SideWall): 
 interface SideWall {
   dirX: number;
   dirZ: number;
+  stepX: number;
+  stepZ: number;
   x: number;
   z: number;
   rise: number;

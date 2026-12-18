@@ -4,13 +4,16 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
+const sharedLayout = require('../dist/tests/sharedTypes.cjs');
+// Match the layout ServerGame applies for the default arena.
+sharedLayout.applyWorldSize(sharedLayout.DEFAULT_WORLD_SIZE);
 const {
   VEHICLES, WEAPONS, jeepRoundDamage, vehicleDamageTaken,
   TANK_COST, TANK_MAX_HP, TANK_ENTER_REACH, TANK_CANNON_ROUNDS,
   TANK_MG_CLIPS, TANK_MG_CLIP_SIZE, TANK_DIRECT_CANNON_DAMAGE, TANK_DIRECT_MORTAR_DAMAGE,
   GRENADE_BLAST_DAMAGE,
   JEEP_MAX_HP, JEEP_COST, WRECK_LIFETIME_SECONDS, WORKSHOP_CAPACITY,
-} = require('../dist/tests/sharedTypes.cjs');
+} = sharedLayout;
 const { stepOfflineShells } = require('../dist/tests/localShells.cjs');
 const { Game } = require('../dist/tests/gameRound.cjs');
 process.env.SERVER_BOT_COUNT = '0';

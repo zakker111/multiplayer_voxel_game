@@ -15,7 +15,10 @@ const THREE = require('three');
 const { Player, VoxelWorld } = require('../dist/tests/player.cjs');
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
 const { ServerBot } = require('../dist/tests/serverBot.cjs');
-const { WEAPONS, GROUND_LEVEL } = require('../dist/tests/sharedTypes.cjs');
+const sharedLayout = require('../dist/tests/sharedTypes.cjs');
+// Match the layout ServerGame applies for the default arena.
+sharedLayout.applyWorldSize(sharedLayout.DEFAULT_WORLD_SIZE);
+const { WEAPONS, GROUND_LEVEL } = sharedLayout;
 
 function serverWithPlayers() {
   const game = new ServerGame();

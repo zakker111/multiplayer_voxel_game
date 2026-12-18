@@ -9,11 +9,14 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 process.env.SERVER_BOT_COUNT = '0';
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
+const sharedLayout = require('../dist/tests/sharedTypes.cjs');
+// Match the layout ServerGame applies for the default arena.
+sharedLayout.applyWorldSize(sharedLayout.DEFAULT_WORLD_SIZE);
 const {
   SHELL_PACK_COST, SHELL_PACK_LIMIT, SHELL_PACK_ROUNDS, EMPLACEMENT_USE_REACH,
   emplacementAmmoCap, emplacementDismantleRefund, emplacementSpec,
   benchPosition, BENCH_REACH, WORKSHOP_CAPACITY,
-} = require('../dist/tests/sharedTypes.cjs');
+} = sharedLayout;
 
 /** The workshop pad is 8x8, so its corners sit 5.7 m from the pad centre and the
  *  bench point is 5.8 m off that centre: this is the whole usable floor. */

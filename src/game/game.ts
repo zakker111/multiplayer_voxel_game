@@ -2807,10 +2807,10 @@ export class Game {
       let best = GUN_SUPPLY_RADIUS;
       for (const bot of this.bots) {
         if (bot.team !== team || bot.isDead || bot.carryingFlag || bot.tunnelRat || bot.nestId) continue;
-        if (bot.role !== 'attacker' && bot.role !== 'flanker') continue;
-        // Going to the fight is what this errand is for: a defender holding the
-        // base or an engineer at its post already has a job.
-        if (bot.tacticalState !== 'capturing' && bot.tacticalState !== 'flanking') continue;
+        // Any free body near the gun can run the pack: a defender or a gun-crew
+        // squadmate is often closer than the attackers pushing the lane.
+        if (bot.isBuilding || bot.isDigging) continue;
+        if (bot.tacticalState === 'building' || bot.tacticalState === 'digging') continue;
         if (bot.supplyCooldown > 0) continue;
         if (this.botJeepMissions.has(bot.name) || this.botLogistics.has(bot.name)
           || this.botGunSupply.has(bot.name)) continue;
@@ -2850,7 +2850,9 @@ export class Game {
     const distance = Math.hypot(gun.position.x - bot.position.x, gun.position.z - bot.position.z);
     if (distance > EMPLACEMENT_USE_REACH - 0.5) {
       this.updateBotNameTag(bot, '🐚 RUNNING SHELLS', '#ffd166');
-      this.walkBotToward(bot, gun.position.x, gun.position.z, BOT_GUN_SUPPLY_SPEED, dt);
+      // A refused step hands the frame back to the normal AI and the escape
+      // probe, instead of holding the errand until its timeout while stuck.
+      if (!this.walkBotToward(bot, gun.position.x, gun.position.z, BOT_GUN_SUPPLY_SPEED, dt)) return false;
       return true;
     }
     const loaded = this.botLoadsShellPack(gun);
@@ -5307,20 +5309,30 @@ export class Game {
     const distance = Math.hypot(dx, dz);
     if (distance < 0.05) return true;
     const step = Math.min(distance, speed * dt);
-    let nx = bot.position.x + (dx / distance) * step;
-    let nz = bot.position.z + (dz / distance) * step;
-    let ground = this.world.getGroundHeight(nx, nz);
-    if (ground - bot.position.y > BOT_STEP_UP) {
-      const side = Math.sin(this.localTime + bot.laneOffset) > 0 ? 1 : -1;
-      nx = bot.position.x + (-dz / distance) * step * side;
-      nz = bot.position.z + (dx / distance) * step * side;
-      ground = this.world.getGroundHeight(nx, nz);
-      if (ground - bot.position.y > BOT_STEP_UP) return false;
-    }
-    bot.position.set(nx, ground, nz);
-    bot.mesh.position.copy(bot.position);
-    bot.mesh.rotation.y = Math.atan2(-dx, -dz);
-    return true;
+    const ux = dx / distance, uz = dz / distance;
+    const groundAt = (x: number, z: number) => this.world.getGroundHeight(x, z);
+    const tryStep = (dirX: number, dirZ: number): boolean => {
+      const nx = bot.position.x + dirX * step;
+      const nz = bot.position.z + dirZ * step;
+      const ground = groundAt(nx, nz);
+      if (ground - bot.position.y > BOT_STEP_UP) {
+        return false;
+      }
+      bot.position.set(nx, ground, nz);
+      bot.mesh.position.copy(bot.position);
+      bot.mesh.rotation.y = Math.atan2(-dirX, -dirZ);
+      return true;
+    };
+    if (tryStep(ux, uz)) return true;
+    // Slide round the obstacle: try both sides, then the shared heading planner
+    // (the same terrain probe the escape uses) so a wall or crater lip is
+    // walked round instead of stopping the errand.
+    const side = Math.sin(this.localTime + bot.laneOffset) > 0 ? 1 : -1;
+    if (tryStep(-uz * side, ux * side)) return true;
+    if (tryStep(uz * side, -ux * side)) return true;
+    const heading = chooseHeading(bot.position, { x: tx, z: tz }, groundAt);
+    if (heading && heading.rise <= BOT_STEP_UP && tryStep(heading.x, heading.z)) return true;
+    return false;
   }
 
   /** Walk to the workshop, build, board, then drive at the enemy flag stand. */
@@ -6184,6 +6196,11 @@ export class Game {
       } else if (i === 2) {
         role = 'attacker';
         archetype = 'breacher'; // Barricade demolisher & trench spade
+      } else if (i >= 6 && i <= 8) {
+        // Gun crew squad: stays with the team's cannon and mortar, crews them
+        // and runs shell packs when they run low.
+        role = 'support';
+        archetype = i === 6 ? 'engineer' : 'assault';
       } else {
         role = 'attacker';
         archetype = (i % 2 === 0) ? 'assault' : 'breacher';
@@ -6229,7 +6246,7 @@ export class Game {
         ? (team === 'blue' ? 1 : -1) * (44 + Math.random() * 8)
         : ((i % 5) - 2) * 13 + (Math.random() - 0.5) * 6;
       const maxAmmo = weapon === 'rifle' ? 10 : 30;
-      const initialTacticalState: Bot['tacticalState'] = role === 'attacker' ? 'capturing' : (role === 'defender' ? 'defending' : 'shooting');
+      const initialTacticalState: Bot['tacticalState'] = role === 'attacker' ? 'capturing' : (role === 'defender' || role === 'support' ? 'defending' : 'shooting');
 
       const bot: Bot = {
         mesh: botMesh,
@@ -12542,6 +12559,28 @@ export class Game {
                 bot.tacticalStateTimer = 6 + Math.random() * 3;
                 bot.targetPos.set(eFlag.currentPos.x + bot.laneOffset, 0, eFlag.currentPos.z);
                 this.updateBotNameTag(bot, '🚩 COUNTER-ATTACK', '#ffd700');
+              }
+            } else if (bot.role === 'support') {
+              // Gun crew: hold beside the nearest friendly gun (or the home
+              // stand when there is none), so the squad crews and resupplies
+              // the cannon and mortar instead of wandering off.
+              const gun = this.localEmplacements
+                .filter(e => !e.wreck && e.team === bot.team && MANNED_EMPLACEMENTS.includes(e.kind))
+                .sort((a, b) => Math.hypot(a.position.x - bot.position.x, a.position.z - bot.position.z)
+                  - Math.hypot(b.position.x - bot.position.x, b.position.z - bot.position.z))[0];
+              if (gun && Math.hypot(gun.position.x - bot.position.x, gun.position.z - bot.position.z) < 90) {
+                const side = bot.laneOffset >= 0 ? 1 : -1;
+                bot.targetPos.set(gun.position.x + side * 4, 0, gun.position.z + (bot.team === 'blue' ? 3 : -3));
+                bot.tacticalState = 'defending';
+                bot.tacticalStateTimer = 6 + Math.random() * 3;
+                this.updateBotNameTag(bot, '🛡️ GUN CREW', '#ffd166');
+              } else {
+                const angle = Math.random() * Math.PI * 2;
+                const dist = 8 + Math.random() * 14;
+                bot.targetPos.set(homeBasePos.x + Math.cos(angle) * dist, 0, homeBasePos.z + Math.sin(angle) * dist);
+                bot.tacticalState = 'defending';
+                bot.tacticalStateTimer = 5 + Math.random() * 4;
+                this.updateBotNameTag(bot, '🛡️ DEFENDING BASE', '#2979ff');
               }
             } else {
               // Support / Flanker

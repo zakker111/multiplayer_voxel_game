@@ -9,7 +9,10 @@ import assert from 'node:assert';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
-const { VOXEL_BUILT, VOXEL_MAX_DURABILITY, RED_FLAG_POS, BLUE_FLAG_POS, WORLD_FLOOR_Y } = require('../dist/tests/sharedTypes.cjs');
+const { VOXEL_BUILT, VOXEL_MAX_DURABILITY, WORLD_FLOOR_Y } = require('../dist/tests/sharedTypes.cjs');
+const types = require('../dist/tests/sharedTypes.cjs');
+// Match the layout ServerGame applies for the default arena.
+types.applyWorldSize(types.DEFAULT_WORLD_SIZE);
 
 const conn = () => ({ send: () => {}, isOpen: () => true, close: () => {} });
 
@@ -209,7 +212,7 @@ test('a body underground cannot pick up the flag', () => {
   const id = game.addPlayer(conn(), '127.0.0.1');
   game.handleMessage(id, { type: 'join', team: 'blue', name: 'Digger' });
   const player = game.players.get(id);
-  player.position = { x: RED_FLAG_POS.x, y: WORLD_FLOOR_Y, z: RED_FLAG_POS.z };
+  player.position = { x: types.RED_FLAG_POS.x, y: WORLD_FLOOR_Y, z: types.RED_FLAG_POS.z };
   game.handleFlagPickup(id);
   assert.equal(player.carryingFlag, false, 'the flag was not taken');
   assert.equal(game.redFlagAtBase, true, 'the flag stays at its stand');
@@ -217,7 +220,7 @@ test('a body underground cannot pick up the flag', () => {
 
 test('a body underground cannot score a capture', () => {
   const { game, id, player } = carrierHoldingEnemyFlag();
-  player.position = { x: BLUE_FLAG_POS.x, y: WORLD_FLOOR_Y, z: BLUE_FLAG_POS.z };
+  player.position = { x: types.BLUE_FLAG_POS.x, y: WORLD_FLOOR_Y, z: types.BLUE_FLAG_POS.z };
   const before = { ...game.captures };
   game.checkFlagCaptures();
   assert.deepEqual(game.captures, before, 'no score from underground');
@@ -239,7 +242,7 @@ test('an unjoined lobby body cannot return a dropped flag', () => {
 
 test('a client captureFlag message from underground is rejected', () => {
   const { game, id, player } = carrierHoldingEnemyFlag();
-  player.position = { x: BLUE_FLAG_POS.x, y: WORLD_FLOOR_Y, z: BLUE_FLAG_POS.z };
+  player.position = { x: types.BLUE_FLAG_POS.x, y: WORLD_FLOOR_Y, z: types.BLUE_FLAG_POS.z };
   const before = { ...game.captures };
 
   game.handleFlagCapture(id);
@@ -276,7 +279,7 @@ test('a body on ground higher than the base flag can pick up a dropped flag', ()
   const id = game.addPlayer(conn(), '127.0.0.1');
   game.handleMessage(id, { type: 'join', team: 'blue', name: 'Climber' });
   const player = game.players.get(id);
-  const baseGroundY = game.world.getGroundHeight(RED_FLAG_POS.x, RED_FLAG_POS.z);
+  const baseGroundY = game.world.getGroundHeight(types.RED_FLAG_POS.x, types.RED_FLAG_POS.z);
   const x = 10;
   const z = 10;
   for (let y = game.world.getGroundHeight(x, z); y < baseGroundY + 3; y++) {

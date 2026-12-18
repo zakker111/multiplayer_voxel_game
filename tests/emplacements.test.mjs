@@ -11,7 +11,10 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
-const { EMPLACEMENTS, emplacementSpec, RED_FLAG_POS, WRECK_LIFETIME_SECONDS, JEEP_IDLE_LIFETIME_SECONDS } = require('../dist/tests/sharedTypes.cjs');
+const { EMPLACEMENTS, emplacementSpec, WRECK_LIFETIME_SECONDS, JEEP_IDLE_LIFETIME_SECONDS } = require('../dist/tests/sharedTypes.cjs');
+const types = require('../dist/tests/sharedTypes.cjs');
+// Match the layout ServerGame applies for the default arena.
+types.applyWorldSize(types.DEFAULT_WORLD_SIZE);
 process.env.SERVER_BOT_COUNT = '0';
 
 /** Footprint samples the server's ground check uses. */
@@ -274,7 +277,7 @@ test('nothing can be placed near the enemy base', () => {
   game.workshopStock.blue = 200;
 
   craft(game, id, 'mortar', 0);
-  place(game, id, 'mortar', { x: RED_FLAG_POS.x, y: 10, z: RED_FLAG_POS.z }, 0, 0);
+  place(game, id, 'mortar', { x: types.RED_FLAG_POS.x, y: 10, z: types.RED_FLAG_POS.z }, 0, 0);
 
   assert.equal(game.emplacements.size, 0);
   assert.equal(game.craftedBlueprints.get(id)?.[0], 'mortar', 'the refused build keeps its blueprint');
@@ -573,7 +576,7 @@ test('the ghost preview explains a refusal', () => {
   const { game, id, frames } = setup('blue');
   game.workshopStock.blue = 200;
 
-  game.handleMessage(id, { type: 'previewEmplacement', kind: 'mortar', position: { x: RED_FLAG_POS.x, y: 10, z: RED_FLAG_POS.z }, yaw: 0, slot: 0 });
+  game.handleMessage(id, { type: 'previewEmplacement', kind: 'mortar', position: { x: types.RED_FLAG_POS.x, y: 10, z: types.RED_FLAG_POS.z }, yaw: 0, slot: 0 });
   const preview = frames.filter((f) => f.type === 'emplacementPreview').pop();
 
   assert.equal(preview.ok, false);

@@ -8,9 +8,12 @@ import { createRequire } from 'node:module';
 import { readFileSync } from 'node:fs';
 const require = createRequire(import.meta.url);
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
+const sharedLayout = require('../dist/tests/sharedTypes.cjs');
+// Match the layout ServerGame applies for the default arena.
+sharedLayout.applyWorldSize(sharedLayout.DEFAULT_WORLD_SIZE);
 const {
   VOXEL_BUILT, VOXEL_MAX_DURABILITY, isWorkshopProtectedCell,
-} = require('../dist/tests/sharedTypes.cjs');
+} = sharedLayout;
 
 const conn = (frames = []) => ({
   send: (data) => frames.push(typeof data === 'string' ? JSON.parse(data) : data),

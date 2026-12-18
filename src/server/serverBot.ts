@@ -48,6 +48,8 @@ import {
   EMPLACEMENT_USE_REACH,
   EMPLACEMENT_GUN_HEIGHT,
   EMPLACEMENT_SHELL_GRAVITY,
+  SHELL_PACK_COST,
+  SHELL_PACK_ROUNDS,
   emplacementSpec,
   EMPLACEMENTS,
   isWorkshopProtectedCell,
@@ -67,10 +69,10 @@ export type BotState =
   | 'MAN_GUN'
   | 'RETREAT';
 
-/** States that are a bot on its way to the fight: the only ones a shell-pack
- *  errand may borrow. An engineer at its post or a defender holding the base
- *  already has a job, and a retreat is not the time to go shopping. */
-const GUN_SUPPLY_STATES: ReadonlySet<BotState> = new Set<BotState>(['ADVANCE', 'FLANK', 'GRABFLAG', 'ESCORT']);
+/** States that may borrow a shell-pack errand: on the way to the fight, or a
+ *  gun-crew defender holding the gun. A retreat is not the time to go
+ *  shopping. */
+const GUN_SUPPLY_STATES: ReadonlySet<BotState> = new Set<BotState>(['ADVANCE', 'FLANK', 'GRABFLAG', 'ESCORT', 'DEFEND']);
 
 export interface BotTargetInfo {
   id: string;
@@ -87,6 +89,8 @@ export interface BotTargetInfo {
     /** True when a gunner is seated in it (the gun is live). */
     manned: boolean;
   };
+  /** True while this bot is seated in a friendly gun (squad gun crews). */
+  manningGun?: boolean;
   /** Bot roster grouping, used for squad cohesion. Omitted for humans. */
   squadId?: number;
   /** The leader this bot follows, or null when it leads its own squad. */
@@ -1557,7 +1561,20 @@ export class ServerBot extends ServerPlayer {
     t: number,
   ): void {
     const towardEnemy = this.team === 'blue' ? 1 : -1;
-    if (!this.defendPost) {
+    // A gun crew squad holds the gun, not a separate post: if a squadmate is
+    // manning a friendly cannon or mortar, the rest of the squad guards it and
+    // runs packs to it when it runs low (supplyGun above).
+    const crewGun = ctx.targets.find((mate) =>
+      mate.id !== this.id && !mate.isDead && mate.team === this.team
+      && mate.squadId === this.squadId && mate.manningGun
+      && Math.hypot(mate.position.x - this.position.x, mate.position.z - this.position.z) < 45);
+    if (crewGun) {
+      this.defendPost = {
+        x: crewGun.position.x + this.laneSeed * 4,
+        y: GROUND_LEVEL,
+        z: crewGun.position.z + towardEnemy * 4,
+      };
+    } else if (!this.defendPost) {
       this.defendPost = {
         x: homeBase.x + this.laneSeed * 22,
         y: GROUND_LEVEL,
@@ -1654,12 +1671,28 @@ export class ServerBot extends ServerPlayer {
       this.transition('RETURN', t, 60);
       return;
     }
+    // A shell gun down to its last pack is worth topping up before it runs
+    // dry: step out and let supplyGun load a pack from team stock. The gun
+    // stays where it is and the seat is free for the next crew.
+    const packRounds = SHELL_PACK_ROUNDS[seat.kind as keyof typeof SHELL_PACK_ROUNDS] ?? 0;
+    const lowShells = packRounds > 0 && seat.ammo <= packRounds
+      && this.hp > this.maxHp * 0.35
+      && (ctx.teamStock?.(this) ?? 0) >= SHELL_PACK_COST;
+    if (lowShells) {
+      if (seated) guns.leave(this);
+      this.gunCooldownUntil = t + 10;
+      this.transition('ADVANCE', t, 8);
+      return;
+    }
+
     // A dry belt, a wrecked nest or a losing fight sends the bot back to its
-    // post; the seat stays ready for the next defender.
+    // post; the seat stays ready for the next defender. A dry shell gun sends
+    // the bot to ADVANCE so the supply errand can refill it.
     if (botShouldLeaveGun({ ammo: seat.ammo, hp: this.hp, maxHp: this.maxHp })) {
       if (seated) guns.leave(this);
       this.gunCooldownUntil = t + 10;
-      this.transition(this.role === 'support' ? 'DEFEND' : 'ADVANCE', t, 8);
+      const dry = seat.ammo <= 0;
+      this.transition(dry ? 'ADVANCE' : (this.role === 'support' ? 'DEFEND' : 'ADVANCE'), t, 8);
       return;
     }
 
@@ -2551,10 +2584,12 @@ export class ServerBot extends ServerPlayer {
         ctx.digBlock(this, { x: pit.wall.x, y: pit.wall.y, z: pit.wall.z });
       }
       const out = { x: this.position.x + pit.dirX * 4, y: GROUND_LEVEL, z: this.position.z + pit.dirZ * 4 };
+      // Transition first: it clears the waypoint when the state changes, so
+      // setting the waypoint before it threw the fresh escape heading away.
+      this.transition('ADVANCE', t, 4);
       this.waypoint = out;
       this.wanderUntil = t + 4;
       this.moveTo(out, dtOf(ctx), ctx, false);
-      this.transition('ADVANCE', t, 4);
       return;
     }
 
@@ -2619,9 +2654,9 @@ export class ServerBot extends ServerPlayer {
     const side = this.detourDir;
     const wx = this.position.x + -fwd.z * side * 10 + fwd.x * 4;
     const wz = this.position.z + fwd.x * side * 10 + fwd.z * 4;
+    this.transition('ADVANCE', t, 4);
     this.waypoint = { x: wx, y: GROUND_LEVEL, z: wz };
     this.wanderUntil = t + 4;
-    this.transition('ADVANCE', t, 4);
 
     // 3. Repeated failures: ditch the task, clear plans and re-plan from scratch.
     if (this.recoveryAttempts >= 4) this.abandonStalledTask(t);
@@ -2656,13 +2691,13 @@ export class ServerBot extends ServerPlayer {
     if (heading && !heading.blocked && heading.rise <= BOT_STEP_UP) {
       // Commit a fresh leg along the chosen heading: keeping the old waypoint
       // would steer straight back into the ridge that stopped the body.
+      this.transition('ADVANCE', t, 4);
       this.waypoint = {
         x: this.position.x + heading.x * 6,
         y: GROUND_LEVEL,
         z: this.position.z + heading.z * 6,
       };
       this.wanderUntil = t + 4;
-      this.transition('ADVANCE', t, 4);
       return true;
     }
     // Every heading within the arc is a wall: cut the column on the goal line,
@@ -2851,8 +2886,12 @@ export class ServerBot extends ServerPlayer {
 
     const probes: Array<[number, number]> = [
       [nx, nz],
+      [nx * 0.92 - nz * 0.38, nz * 0.92 + nx * 0.38], // left 22.5
+      [nx * 0.92 + nz * 0.38, nz * 0.92 - nx * 0.38], // right 22.5
       [nx * 0.7 + 0.7 * -nz, nz * 0.7 + 0.7 * nx], // left 45
       [nx * 0.7 - 0.7 * -nz, nz * 0.7 - 0.7 * nx], // right 45
+      [nx * 0.38 - nz * 0.92, nz * 0.38 + nx * 0.92], // left 67.5
+      [nx * 0.38 + nz * 0.92, nz * 0.38 - nx * 0.92], // right 67.5
       [-nz, nx], // hard left
       [nz, -nx], // hard right
     ];
@@ -2905,6 +2944,20 @@ export class ServerBot extends ServerPlayer {
           chosen = mirror;
           chosenSide = -this.detourDir;
           this.detourDir = -this.detourDir;
+        }
+      }
+      if (!chosen) {
+        // The shared heading planner reads the ground around the body and
+        // picks the flattest line toward the goal: a crater lip or a parapet
+        // that blocks every fixed probe is walked round instead of ground into.
+        const heading = chooseHeading(
+          this.position,
+          target,
+          (x, z) => ctx.world.getGroundHeight(x, z),
+          (x, y, z) => !!ctx.blockedBy?.(x, z, y) || ctx.world.isSolid(x, y, z),
+        );
+        if (heading && !heading.blocked && heading.rise <= BOT_STEP_UP) {
+          chosen = [heading.x, heading.z];
         }
       }
       if (!chosen) {
@@ -3281,6 +3334,15 @@ export class ServerBot extends ServerPlayer {
     this.trenchDoneAt = null;
     this.gunCooldownUntil = -100;
     this.gunIdleAt = 0;
+    // A fresh life starts with a clean stuck record: strikes and recovery
+    // attempts from the death spot must not shorten the new run's patience.
+    this.stuckStrikes = 0;
+    this.recoveryAttempts = 0;
+    this.lastRecoveryAt = -100;
+    this.lastProgressCheckAt = 0;
+    this.progressPos = { x: this.position.x, y: this.position.y, z: this.position.z };
+    this.detourUntil = -1;
+    this.gunSupplyCooldownUntil = -100;
   }
 }
 

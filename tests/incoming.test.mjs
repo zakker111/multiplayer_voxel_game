@@ -14,10 +14,13 @@ const {
   INBOUND_DODGE_SECONDS, INBOUND_FRAG_MARGIN, INBOUND_SHELL_MARGIN, INBOUND_SUPPRESS_SECONDS,
   fragThreat, incomingDodge, predictedImpact, shellThreat,
 } = require('../dist/tests/incoming.cjs');
+const sharedLayout = require('../dist/tests/sharedTypes.cjs');
+// Match the layout ServerGame applies for the default arena.
+sharedLayout.applyWorldSize(sharedLayout.DEFAULT_WORLD_SIZE);
 const {
   GRENADE_BLAST_RADIUS, GRENADE_GRAVITY, GRENADE_LANDING_FUSE_SECONDS,
   CANNON_BLAST_RADIUS, EMPLACEMENT_SHELL_GRAVITY,
-} = require('../dist/tests/sharedTypes.cjs');
+} = sharedLayout;
 
 const SOURCE = readFileSync(new URL('../src/game/game.ts', import.meta.url), 'utf8');
 const SERVER_BOT = readFileSync(new URL('../src/server/serverBot.ts', import.meta.url), 'utf8');

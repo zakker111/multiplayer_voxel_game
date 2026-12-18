@@ -3,11 +3,10 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
-const {
-  JEEP_COST, JEEP_MAX_HP, JEEP_TEAM_LIMIT, JEEP_ENTER_REACH,
-  VEHICLES, WEAPONS, jeepRoundDamage, RED_FLAG_POS, VOXEL_BUILT,
-  WRECK_LIFETIME_SECONDS, JEEP_IDLE_LIFETIME_SECONDS,
-} = require('../dist/tests/sharedTypes.cjs');
+const { JEEP_COST, JEEP_MAX_HP, JEEP_TEAM_LIMIT, JEEP_ENTER_REACH, VEHICLES, WEAPONS, jeepRoundDamage, VOXEL_BUILT, WRECK_LIFETIME_SECONDS, JEEP_IDLE_LIFETIME_SECONDS } = require('../dist/tests/sharedTypes.cjs');
+const types = require('../dist/tests/sharedTypes.cjs');
+// Match the layout ServerGame applies for the default arena.
+types.applyWorldSize(types.DEFAULT_WORLD_SIZE);
 process.env.SERVER_BOT_COUNT = '0';
 const conn = frames => ({ send: data => frames.push(JSON.parse(data)), isOpen: () => true });
 
@@ -86,9 +85,9 @@ test('jeep construction, authority, terrain, exits, damage and lifecycle', () =>
   game.handleMessage(id, { type: 'enterJeep', vehicleId: jeep.id });
   assert.equal(jeep.driverId, id);
   assert.equal(game.jeepSnapshots()[0].driverId, id);
-  game.handleMessage(id, { type: 'playerInput', input: { moveX: 0, moveZ: 0, yaw: 0, pitch: 0, position: { ...RED_FLAG_POS, y: 10 } } });
-  assert.notEqual(p.position.z, RED_FLAG_POS.z, 'driver cannot spoof position');
-  p.position = { ...RED_FLAG_POS, y: 10 };
+  game.handleMessage(id, { type: 'playerInput', input: { moveX: 0, moveZ: 0, yaw: 0, pitch: 0, position: { ...types.RED_FLAG_POS, y: 10 } } });
+  assert.notEqual(p.position.z, types.RED_FLAG_POS.z, 'driver cannot spoof position');
+  p.position = { ...types.RED_FLAG_POS, y: 10 };
   game.handleMessage(id, { type: 'pickupFlag' });
   assert.equal(p.carryingFlag, false, 'seated player cannot pick up flag');
   p.position = { ...jeep.position };
@@ -293,7 +292,7 @@ test('the second seat is server-authoritative and keeps flag rules intact', () =
   passenger.position = { x: 0, y: 10, z: 0 };
   game.update(0.05);
   assert.deepEqual(passenger.position, jeep.position, 'passenger is server-positioned');
-  passenger.position = { ...RED_FLAG_POS, y: 10 };
+  passenger.position = { ...types.RED_FLAG_POS, y: 10 };
   game.handleMessage(passengerId, { type: 'pickupFlag' });
   assert.equal(passenger.carryingFlag, false, 'passenger cannot pick up a flag');
   passenger.position = { ...jeep.position };

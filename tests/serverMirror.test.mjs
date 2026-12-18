@@ -9,7 +9,10 @@ import { readFileSync } from 'node:fs';
 process.env.SERVER_BOT_COUNT = '0';
 const require = createRequire(import.meta.url);
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
-const { emplacementSpec, RED_FLAG_POS } = require('../dist/tests/sharedTypes.cjs');
+const { emplacementSpec } = require('../dist/tests/sharedTypes.cjs');
+const types = require('../dist/tests/sharedTypes.cjs');
+// Match the layout ServerGame applies for the default arena.
+types.applyWorldSize(types.DEFAULT_WORLD_SIZE);
 
 const SOURCE = readFileSync(new URL('../src/server/serverBot.ts', import.meta.url), 'utf8');
 const GAME = readFileSync(new URL('../src/server/serverGame.ts', import.meta.url), 'utf8');
@@ -42,7 +45,7 @@ test('a server shell gun reads the knot it cannot see, and leads it', () => {
     'the target list carries the speed the lead needs',
   );
 
-  const area = blue.findGunAreaTarget(seat, ctx, RED_FLAG_POS);
+  const area = blue.findGunAreaTarget(seat, ctx, types.RED_FLAG_POS);
   assert.ok(area, 'area fire has a point with nothing in sight');
   assert.ok(Math.hypot(area.x - red.position.x, area.z - red.position.z) < 6,
     'the round is aimed at the body, not somewhere else');
@@ -82,11 +85,11 @@ test('a seated server gunner holds fire while a round is inbound', () => {
   blue.aimTargetId = target.id; // already acquired: no reaction beat to wait out
 
   blue.suppressedUntil = 200;
-  blue.doManGun(seat, target, ctx, 100, RED_FLAG_POS);
+  blue.doManGun(seat, target, ctx, 100, types.RED_FLAG_POS);
   assert.equal(fired.length, 0, 'no round leaves while the sight picture is gone');
 
   blue.suppressedUntil = -1;
-  blue.doManGun(seat, target, ctx, 100, RED_FLAG_POS);
+  blue.doManGun(seat, target, ctx, 100, types.RED_FLAG_POS);
   assert.equal(fired.length, 1, 'and the round goes once the near miss has settled');
 });
 

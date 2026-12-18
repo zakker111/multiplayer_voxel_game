@@ -8,7 +8,10 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
 const { ServerBot } = require('../dist/tests/serverBot.cjs');
-const { WEAPONS, GROUND_LEVEL } = require('../dist/tests/sharedTypes.cjs');
+const sharedLayout = require('../dist/tests/sharedTypes.cjs');
+// Match the layout ServerGame applies for the default arena.
+sharedLayout.applyWorldSize(sharedLayout.DEFAULT_WORLD_SIZE);
+const { WEAPONS, GROUND_LEVEL } = sharedLayout;
 process.env.SERVER_BOT_COUNT = '0';
 
 /** A joined player standing at their team's bench, plus the frames sent. */

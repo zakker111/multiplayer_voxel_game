@@ -7,9 +7,12 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
 const { ServerBot } = require('../dist/tests/serverBot.cjs');
+const sharedLayout = require('../dist/tests/sharedTypes.cjs');
+// Match the layout ServerGame applies for the default arena.
+sharedLayout.applyWorldSize(sharedLayout.DEFAULT_WORLD_SIZE);
 const {
   VOXEL_AIR, VOXEL_BUILT, VOXEL_MAX_DURABILITY, VOXEL_SHOT_DAMAGE,
-} = require('../dist/tests/sharedTypes.cjs');
+} = sharedLayout;
 
 /** Two players on a cleared lane: A (blue) at z=10, B (red) at z=16. */
 function arena() {

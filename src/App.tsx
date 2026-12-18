@@ -281,7 +281,7 @@ function HelpPanel({ onClose }: { onClose: () => void }) {
                 <b className="text-gray-100">Bot Match</b> — offline, no server; bots fill both teams.
               </li>
               <li>
-                <b className="text-gray-100">Dev Mode</b> — the offline 15v15 bot battle, the page-side twin of the
+                <b className="text-gray-100">Dev Mode</b> — the offline 20v20 bot battle, the page-side twin of the
                 dev server on :3355. It is the only offline mode with the tank and frags, and where you can hand the
                 round over with <b className="text-gray-100">N</b> or run the clock at 60× with{' '}
                 <b className="text-gray-100">K</b>.
@@ -423,7 +423,7 @@ const MODE_LOADING: Record<StartMode, { name: string; blurb: string; tips: strin
   },
   online: {
     name: 'Online Multiplayer',
-    blurb: 'Server-authoritative 15v15 CTF',
+    blurb: 'Server-authoritative 20v20 CTF',
     tips: [
       'The HUD shows LIVE once the server match is connected.',
       'Press F to man a crew-served gun; right-click zooms a cannon or mortar.',
@@ -442,7 +442,7 @@ const MODE_LOADING: Record<StartMode, { name: string; blurb: string; tips: strin
   },
   dev: {
     name: 'Dev Mode',
-    blurb: 'Offline 15v15 bot match — the page-side twin of the dev server',
+    blurb: 'Offline 20v20 bot match — the page-side twin of the dev server',
     tips: [
       'Fifteen bots a side, no server and no other players: test anything from the page.',
               'Mine blocks, bank them at your workshop (E), craft at the bench (B). G throws a frag; at the workshop or a supply crate, G keeps its build/draw action.',
@@ -1333,9 +1333,9 @@ function App() {
               <button
                 onClick={() => setGameMode('dev')}
                 className="px-6 py-3.5 bg-gradient-to-r from-emerald-600 to-teal-600 text-white font-bold text-lg rounded-xl hover:from-emerald-500 hover:to-teal-500 transition-all shadow-lg shadow-emerald-600/30 cursor-pointer flex items-center gap-2.5"
-                title="Offline 15v15 bot match — checks changes without a server, straight from this page"
+                title="Offline 20v20 bot match — checks changes without a server, straight from this page"
               >
-                <span>🧪</span> <span>Dev Mode — 15v15 bots</span>
+                <span>🧪</span> <span>Dev Mode — 20v20 bots</span>
               </button>
               <button
                 onClick={() => setEditorOpen(true)}
@@ -1380,7 +1380,7 @@ function App() {
                   <p>🏗️ <b>How to build:</b> Harvest blocks with pickaxe (4), press E at your workshop to bank them, then press B at the blueprint bench and craft a build into slot 5, 6 or 7. G builds a jeep at the workshop.</p>
                   <p>💥 All terrain is destroyable by gunfire (3 shots per voxel)</p>
                   <p>🧪 Singleplayer mode: No bots, test building & combat freely</p>
-                  <p>🧪 Dev Mode: offline 15v15 bot match — the dev server's roster without a server, so it runs on GitHub Pages too</p>
+                  <p>🧪 Dev Mode: offline 20v20 bot match — the dev server's roster without a server, so it runs on GitHub Pages too</p>
                 </div>
               </div>
             </div>
@@ -2026,7 +2026,7 @@ function App() {
                     className="bg-emerald-900/80 rounded-lg px-2.5 py-0.5 border border-emerald-600 shadow"
                     title="N hands the round over now (end the live round, or start the next one during the intermission). K runs the live round clock at 60× and back; the intermission stays real time."
                   >
-                    <span className="text-emerald-200 font-bold text-[10px]">🧪 DEV MODE — 15v15 BOTS · N HAND-OFF · K 60×</span>
+                    <span className="text-emerald-200 font-bold text-[10px]">🧪 DEV MODE — 20v20 BOTS · N HAND-OFF · K 60×</span>
                   </div>
                 )}
                 {/* Round clock: from the server online, from the local match

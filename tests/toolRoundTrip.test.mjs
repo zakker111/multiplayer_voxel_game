@@ -10,7 +10,10 @@ import assert from 'node:assert';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
-const { VOXEL_AIR } = require('../dist/tests/sharedTypes.cjs');
+const sharedLayout = require('../dist/tests/sharedTypes.cjs');
+// Match the layout ServerGame applies for the default arena.
+sharedLayout.applyWorldSize(sharedLayout.DEFAULT_WORLD_SIZE);
+const { VOXEL_AIR } = sharedLayout;
 
 // Flat patch of generated terrain: ground voxels end at y=7, so a player stands
 // at y=8 and the block they build into is (20, 8, 20).

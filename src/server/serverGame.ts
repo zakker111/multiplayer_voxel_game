@@ -142,6 +142,7 @@ import {
   GRENADE_GRAVITY, GRENADE_THROW_SPEED, MAX_LIVE_GRENADES,
   vehicleDamageTaken, clampVehicleAim, vehicleDirectHitDamage,
   INTEREST_RADIUS,
+  DEV_MODE_BOTS_PER_TEAM,
   type Footprint, type EmplacementSpec, type EmplacementSnapshot, type BlueprintSlots, type BlueprintCounts, type SpotContact,
   type VehicleKind, type VehicleDamageSource,
 } from '../shared/types';
@@ -302,14 +303,14 @@ const BOT_AMMO_STOCK_FLOOR = 25;
 
 /** The bot count the host asked for.
  *
- *  `Number(process.env.SERVER_BOT_COUNT ?? 15)` turns an empty value into 0,
+ *  `Number(process.env.SERVER_BOT_COUNT ?? 20)` turns an empty value into 0,
  *  which silently stops every backfill and every spectator stand-in. A broken
- *  or missing value means the default 15. */
+ *  or missing value means the default 20 (the Dev Mode roster). */
 export function botCountFromEnv(env: NodeJS.ProcessEnv = process.env): number {
   const raw = env.SERVER_BOT_COUNT;
-  if (raw === undefined || String(raw).trim() === '') return 15;
+  if (raw === undefined || String(raw).trim() === '') return DEV_MODE_BOTS_PER_TEAM;
   const value = Number(raw);
-  return Number.isFinite(value) && value >= 0 ? value : 15;
+  return Number.isFinite(value) && value >= 0 ? value : DEV_MODE_BOTS_PER_TEAM;
 }
 
 export class ServerGame {
@@ -2970,11 +2971,15 @@ export class ServerGame {
     const squadLeaderId = squadSlot % 3 === 0
       ? null
       : (teamBots[squadId * 3]?.id ?? null);
+    // The third squad (slots 6-8) is the gun crew: support bots that hold the
+    // team's cannon and mortar, guard them and run shell packs when they run
+    // low, instead of walking off on the assault lane.
+    const gunCrewSquad = squadSlot >= 6 && squadSlot < 9;
     const bot = new ServerBot(
       botId, spawnPos, team, name,
       engineerCount < 2,
       engineerCount >= 2 && logisticsCount < (teamBots.length >= 6 ? 2 : 1),
-      engineerCount === 1 ? 'support' : undefined,
+      engineerCount === 1 || gunCrewSquad ? 'support' : undefined,
       // The first engineer is the base engineer: it digs the home position
       // before it moves out. The second keeps the forward/defend job, so every
       // team has both a garrison and a wave.
@@ -3154,6 +3159,7 @@ export class ServerGame {
         // A shell gunner leads a running body by its own speed.
         velocity: { ...p.velocity },
         emplacement: undefined,
+        manningGun: bot ? this.gunnerEmplacement(id) !== null : false,
         squadId: bot ? bot.squadId : undefined,
         squadLeaderId: bot ? bot.squadLeaderId : undefined,
       });
@@ -3175,6 +3181,7 @@ export class ServerGame {
           kind: e.kind,
           manned: e.gunnerId !== null,
         },
+        manningGun: false,
         squadId: undefined,
         squadLeaderId: undefined,
       });

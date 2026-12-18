@@ -9,7 +9,10 @@ import assert from 'node:assert';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
-const { BLUE_FLAG_POS, RED_FLAG_POS, GAME_VERSION } = require('../dist/tests/sharedTypes.cjs');
+const { GAME_VERSION } = require('../dist/tests/sharedTypes.cjs');
+const types = require('../dist/tests/sharedTypes.cjs');
+// Match the layout ServerGame applies for the default arena.
+types.applyWorldSize(types.DEFAULT_WORLD_SIZE);
 
 /** Connection stub that records every frame the server sends to it. */
 function recordingConn(frames = []) {
@@ -29,8 +32,8 @@ function playerOnEnemyStand() {
   game.handleMessage(id, { type: 'join', team: 'blue', name: 'Tester' });
   const player = game.players.get(id);
   player.team = 'blue';
-  const groundY = game.world.getGroundHeight(0, RED_FLAG_POS.z);
-  player.position = { x: 0, y: groundY, z: RED_FLAG_POS.z };
+  const groundY = game.world.getGroundHeight(0, types.RED_FLAG_POS.z);
+  player.position = { x: 0, y: groundY, z: types.RED_FLAG_POS.z };
   return { game, id, player };
 }
 
@@ -134,8 +137,8 @@ test('a shot from a spoofed origin does not cost ammo', () => {
 
 test('a base pickup does not also consume a dropped flag', () => {
   const { game, id, player } = playerOnEnemyStand();
-  const groundY = game.world.getGroundHeight(0, RED_FLAG_POS.z);
-  game.droppedFlags.push({ position: { x: 0, y: groundY + 0.5, z: RED_FLAG_POS.z }, team: 'red', respawnTimer: 60 });
+  const groundY = game.world.getGroundHeight(0, types.RED_FLAG_POS.z);
+  game.droppedFlags.push({ position: { x: 0, y: groundY + 0.5, z: types.RED_FLAG_POS.z }, team: 'red', respawnTimer: 60 });
 
   game.handleMessage(id, { type: 'pickupFlag' });
 
@@ -149,7 +152,7 @@ test('an automatic capture credits the scoreboard tally', () => {
   player.carryingFlag = true;
   game.redFlagCarrier = id;
   game.redFlagAtBase = false;
-  player.position = { x: 0, y: game.world.getGroundHeight(0, BLUE_FLAG_POS.z), z: BLUE_FLAG_POS.z }; // home base
+  player.position = { x: 0, y: game.world.getGroundHeight(0, types.BLUE_FLAG_POS.z), z: types.BLUE_FLAG_POS.z }; // home base
 
   game.update(0.05);
 
@@ -163,7 +166,7 @@ test('the client-driven capture path scores identically to the automatic one', (
   player.carryingFlag = true;
   game.redFlagCarrier = id;
   game.redFlagAtBase = false;
-  player.position = { x: 0, y: game.world.getGroundHeight(0, BLUE_FLAG_POS.z), z: BLUE_FLAG_POS.z };
+  player.position = { x: 0, y: game.world.getGroundHeight(0, types.BLUE_FLAG_POS.z), z: types.BLUE_FLAG_POS.z };
 
   game.handleMessage(id, { type: 'captureFlag', team: 'blue' });
 

@@ -12,7 +12,10 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
-const { emplacementSpec, WORKSHOP_CAPACITY } = require('../dist/tests/sharedTypes.cjs');
+const sharedLayout = require('../dist/tests/sharedTypes.cjs');
+// Match the layout ServerGame applies for the default arena.
+sharedLayout.applyWorldSize(sharedLayout.DEFAULT_WORLD_SIZE);
+const { emplacementSpec, WORKSHOP_CAPACITY } = sharedLayout;
 process.env.SERVER_BOT_COUNT = '0';
 
 const KINDS = ['mgNest', 'cannon', 'mortar', 'supplyCrate', 'spottingPost'];

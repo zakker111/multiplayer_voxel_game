@@ -9,10 +9,13 @@ import * as THREE from 'three';
 const require = createRequire(import.meta.url);
 process.env.SERVER_BOT_COUNT = '0';
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
+const sharedLayout = require('../dist/tests/sharedTypes.cjs');
+// Match the layout ServerGame applies for the default arena.
+sharedLayout.applyWorldSize(sharedLayout.DEFAULT_WORLD_SIZE);
 const {
   GRENADE_PER_LIFE, GRENADE_THROW_COOLDOWN_SECONDS, GRENADE_BOT_COOLDOWN_SECONDS,
   GRENADE_BLAST_RADIUS, MAX_LIVE_GRENADES, VOXEL_DIRT, VOXEL_MAX_DURABILITY, WORLD_SIZE,
-} = require('../dist/tests/sharedTypes.cjs');
+} = sharedLayout;
 const { Game } = require('../dist/tests/gameRound.cjs');
 
 const join = (game, team) => {

@@ -15,9 +15,12 @@ const { Game } = require('../dist/tests/gameRound.cjs');
 const {
   GUN_SUPPLY_RADIUS, autoShellPack, gunWantsShellPack,
 } = require('../dist/tests/gunSupply.cjs');
+const sharedLayout = require('../dist/tests/sharedTypes.cjs');
+// Match the layout ServerGame applies for the default arena.
+sharedLayout.applyWorldSize(sharedLayout.DEFAULT_WORLD_SIZE);
 const {
   SHELL_PACK_COST, SHELL_PACK_ROUNDS, emplacementAmmoCap, emplacementSpec, EMPLACEMENT_USE_REACH,
-} = require('../dist/tests/sharedTypes.cjs');
+} = sharedLayout;
 
 const SOURCE = readFileSync(new URL('../src/game/game.ts', import.meta.url), 'utf8');
 const SERVER_BOT = readFileSync(new URL('../src/server/serverBot.ts', import.meta.url), 'utf8');

@@ -7,12 +7,15 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
 const { ServerBot } = require('../dist/tests/serverBot.cjs');
+const sharedLayout = require('../dist/tests/sharedTypes.cjs');
+// Match the layout ServerGame applies for the default arena.
+sharedLayout.applyWorldSize(sharedLayout.DEFAULT_WORLD_SIZE);
 const {
   emplacementSpec, EMPLACEMENT_SHELL_GRAVITY, CANNON_BLAST_RADIUS, CANNON_BLAST_DAMAGE,
   MORTAR_BLAST_RADIUS, MANNED_EMPLACEMENTS, EMPLACEMENTS, EMPLACEMENT_MG_SPREAD, EMPLACEMENT_MG_SPREAD_MAX,
   EMPLACEMENT_ROUND_DAMAGE, emplacementMgSpread, emplacedShotDirection,
   WEAPONS, vehicleSpec, VOXEL_STONE, VOXEL_SHOT_DAMAGE, VOXEL_MAX_DURABILITY,
-} = require('../dist/tests/sharedTypes.cjs');
+} = sharedLayout;
 const {
   shellArc, shellStopsAt, CANNON_SHELL_SPEED, MORTAR_DISPERSION, SHELL_IMPACT_SAMPLE,
 } = require('../dist/tests/ballistics.cjs');

@@ -3,7 +3,10 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
-const { JEEP_COST, JEEP_MAX_HP, JEEP_IDLE_LIFETIME_SECONDS, WRECK_LIFETIME_SECONDS, RED_FLAG_POS } = require('../dist/tests/sharedTypes.cjs');
+const { JEEP_COST, JEEP_MAX_HP, JEEP_IDLE_LIFETIME_SECONDS, WRECK_LIFETIME_SECONDS } = require('../dist/tests/sharedTypes.cjs');
+const types = require('../dist/tests/sharedTypes.cjs');
+// Match the layout ServerGame applies for the default arena.
+types.applyWorldSize(types.DEFAULT_WORLD_SIZE);
 process.env.SERVER_BOT_COUNT = '0';
 const conn = () => ({ send: () => {}, isOpen: () => true });
 
@@ -42,7 +45,7 @@ test('bots build, board and drive; engineers and support stay on foot', () => {
   run(game, 2);
   assert.ok(Math.hypot(jeep.position.x - start.x, jeep.position.z - start.z) > 1, 'bot drives the real vehicle');
   assert.deepEqual(bot.position, jeep.position, 'infantry AI does not overwrite driving position');
-  jeep.position = { x: RED_FLAG_POS.x + 60, y: jeep.position.y, z: RED_FLAG_POS.z };
+  jeep.position = { x: types.RED_FLAG_POS.x + 60, y: jeep.position.y, z: types.RED_FLAG_POS.z };
   game.update(0.05);
   assert.equal(jeep.driverId, null, 'bot exits near objective');
   assert.equal(game.botJeepStats.arrived, 1);
@@ -74,10 +77,10 @@ test('each team can drive across real terrain and exit near the enemy objective'
 test('a bot jeep takes its flank lane and stages before the final leg', () => {
   const { game, bot } = fixture();
   const task = { lane: 0.8, staged: false };
-  const jeep = { position: { x: 0, y: RED_FLAG_POS.y ?? 10, z: 0 } };
+  const jeep = { position: { x: 0, y: types.RED_FLAG_POS.y ?? 10, z: 0 } };
   const stage = game.botJeepRouteTarget(bot, jeep, task);
   assert.ok(Math.abs(stage.x) > 40, `the lane is off the centre line (x=${stage.x})`);
-  assert.ok(stage.z > 0 && stage.z < RED_FLAG_POS.z, 'the flank ends short of the enemy stand');
+  assert.ok(stage.z > 0 && stage.z < types.RED_FLAG_POS.z, 'the flank ends short of the enemy stand');
   assert.equal(task.staged, false, 'the staging point is not reached yet');
 
   jeep.position = { x: stage.x, y: stage.y, z: stage.z };
