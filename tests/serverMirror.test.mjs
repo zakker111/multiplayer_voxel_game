@@ -157,7 +157,8 @@ test('the server mirror is wired, not just present', () => {
     'the wing is cut once per leg, not re-solved from the live body every tick');
   assert.match(SOURCE, /if \(state !== 'FLANK'\) this\.flankPoint = null;/,
     'and a leg belongs to one run');
-  assert.match(SOURCE, /const pit = pitEscape\(this\.position, \(x, z\) => ctx\.world\.getGroundHeight\(x, z\)\);/,
+  assert.match(SOURCE, /const pit = pitEscape\(\s*\{ x: this\.position\.x, y: this\.position\.y - 0\.5, z: this\.position\.z \},/,
     'a trapped body takes the lowest rim');
+
   assert.match(GAME, /velocity: \{ \.\.\.p\.velocity \}/, 'the target list hands the lead a speed');
 });

@@ -539,6 +539,35 @@ rate-limited to one action per 2.5s and capped at four attempts:
   bots get the same gun-crew squad (slots 6–8, support), any free non-building
   bot can run a shell pack, and the crew holds near the nearest friendly manned
   emplacement within 90 m.
+- **Bot, pathfinding and map pass (2.11.0)**: **Fixed hole escape on the server.**
+  `ServerWorld.getGroundHeight` answers the top solid cell + 1, but the shared
+  geometry in `botTactics.ts` is written for the client `VoxelWorld` answer
+  (top solid cell + 0.5). `recoverFromStuck`, `isEnclosed`, `planRoughGround`
+  and the `moveTo` heading fallback now pass `position.y - 0.5` and
+  `getGroundHeight - 0.5`, so `pitEscape().wall` names the solid rim cell the
+  spade can cut instead of the empty cell above it. Before the fix a bot in a
+  3x3, four-deep crater ground at the wall for 20 s and cut nothing; after it
+  it cuts one block and climbs out in ~3.5 s. `tests/botStuckStates.test.mjs`
+  locks this in, and `tests/botTactics.test.mjs` locks the 8-way diagonal rim.
+  **Bot balance at 20v20 on 768m:** the role hash is 70% assault (was 60%),
+  assault runners no longer cut a foxhole on every life unless pinned or an
+  engineer, support sorties leave sooner and stay out longer (14s cooldown,
+  12s window), the gun-crew squad (slots 6–8) may emplace the guns it crews,
+  and base emplacement weights favour cannon and mortar over a fourth nest.
+  Measured in one 20-minute 20v20 run: 6 captures, 13 pickups, 240 deaths
+  (before the pass on the same setup: 4 pickups and 1 capture in 10 minutes,
+  and 9 pickups / 6 captures in 20 minutes). **Measured in play:**
+  `npm run measure:bots` now reports `emplacementsBuilt`, `botGunCrew`
+  (seconds and peak crew per gun kind) and `shellPacksLoaded`; that run
+  showed bots holding cannon seats (1195s, peak 2) and mortar seats (884s,
+  peak 4), with 43 shell packs loaded from team stock (13 cannon, 30 mortar).
+  **Editor:** the model list has a search box; the arrow keys nudge the
+  selected voxel by the snap step (Shift+↑/↓ lifts it, PageUp/PageDown also
+  lift), and the preview uses the game's filmic tone mapping. **Map audit:**
+  every runtime layout constant defaults to `DEFAULT_WORLD_SIZE` (768m); 640
+  remains only the `applyWorldSize()` scaling base and a deliberate test
+  input in `tests/mapSize.test.mjs` / `tests/voxel.test.mjs`. The stale 640m
+  arena claims in README and AGENTS were corrected.
 - **Measured objective activity**: `npm run measure:bots -- 30` runs a headless
   bot-only round with the real `ServerGame` and reports captures, pickups,
   deaths, structure starts/completions, blocks placed and stuck recoveries.
@@ -561,7 +590,7 @@ rate-limited to one action per 2.5s and capped at four attempts:
   `structuresStarted`, so back-to-back plans are not collapsed into one.
 
 ### Rounds (`serverGame.ts`)
-- A round is a fixed-length window of CTF: `ROUND_MINUTES` (default 30) → `roundSeconds`. Rounds are long on purpose (640m arena, ~350m flag runs).
+- A round is a fixed-length window of CTF: `ROUND_MINUTES` (default 30) → `roundSeconds`. Rounds are long on purpose (768m default arena, flags at ±210m so the stands are ~420m apart and a full spawn-to-capture run is ~540–585m).
 - `updateRound(dt)` runs from the game loop: live → clock down → `endRound()` (more captures wins, equal is a draw) → 20s intermission → `startNextRound()` (captures reset, flags home, everyone respawns at their own spawn).
 - Scoring is frozen outside a live round: `handleFlagPickup()` and `handleFlagCapture()` early-return, and `update()` skips `checkFlagCaptures()`. The world keeps simulating so the battle stays alive through the intermission.
 - `getRoundSnapshot()` is the single source for the HUD (`init` + `roundUpdate`) and `/api/status`.

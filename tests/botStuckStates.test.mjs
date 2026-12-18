@@ -80,3 +80,59 @@ test('the retreat deadline is set once, not pushed forward every tick', () => {
 
   assert.strictEqual(bot.stateUntil, deadline, 'the deadline must not be refreshed while retreating');
 });
+
+test('a server bot climbs out of a deep hole with the spade', () => {
+  // ServerWorld reports ground as top solid + 1 while the shared geometry is
+  // written for the client's top + 0.5. The old call named the empty cell
+  // above the rim, so the bot ground against the crater wall forever.
+  const previous = process.env.SERVER_BOT_COUNT;
+  process.env.SERVER_BOT_COUNT = '0';
+  let game;
+  try {
+    game = new ServerGame();
+  } finally {
+    if (previous === undefined) delete process.env.SERVER_BOT_COUNT;
+    else process.env.SERVER_BOT_COUNT = previous;
+  }
+  game.workshopIncomeRate = 0;
+  let spot = null;
+  for (let z = -20; z <= 20 && !spot; z += 2) {
+    for (let x = -40; x <= 40 && !spot; x += 2) {
+      const top = game.world.solidTop(x, z, 30, -20);
+      if (top === null) continue;
+      let flat = true;
+      for (let dz = -2; dz <= 2 && flat; dz++) {
+        for (let dx = -2; dx <= 2; dx++) {
+          if (game.world.solidTop(x + dx, z + dz, 30, -20) !== top) { flat = false; break; }
+        }
+      }
+      if (flat) spot = { x, z, top };
+    }
+  }
+  assert.ok(spot, 'found flat ground for the crater');
+  const bot = game.players.get(game.addBot('blue', 'Digger'));
+  bot.baseEngineer = false;
+  bot.engineer = false;
+  bot.logistics = false;
+  bot.role = 'assault';
+
+  const { x, z, top } = spot;
+  for (let dx = -1; dx <= 1; dx++) {
+    for (let dz = -1; dz <= 1; dz++) {
+      for (let dy = 0; dy < 4; dy++) game.world.setVoxel(x + dx, top - dy, z + dz, 0);
+    }
+  }
+  bot.position = { x, y: top - 3, z };
+  bot.velocity = { x: 0, y: 0, z: 0 };
+  const changesBefore = game.world.getModifiedVoxels().size ?? game.world.getModifiedVoxels().length;
+
+  let outAt = null;
+  for (let tick = 1; tick <= 20 * 20; tick++) {
+    game.update(1 / 20);
+    if (bot.position.y >= top + 0.5 && outAt === null) outAt = tick / 20;
+  }
+  const changesAfter = game.world.getModifiedVoxels().size ?? game.world.getModifiedVoxels().length;
+
+  assert.ok(outAt !== null, `the bot left the crater (y=${bot.position.y}, rim at ${top + 1})`);
+  assert.ok(changesAfter > changesBefore, 'the spade cut at least one rim block');
+});

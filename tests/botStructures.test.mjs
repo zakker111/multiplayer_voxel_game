@@ -253,7 +253,7 @@ test('a bot crawling over rough ground turns onto the flattest heading', () => {
 test('the server crawl path is wired to the shared planner and spade', () => {
   assert.match(SOURCE, /const crawling = wanted > 1 && moved < wanted \* 0\.5;/, 'slow ground is a crawl, not progress');
   assert.match(SOURCE, /if \(rough && this\.planRoughGround\(ctx, t\)\)/, 'the recovery asks the planner first');
-  assert.match(SOURCE, /stepWallCell\(this\.position, goal\.x - this\.position\.x/, 'and hands the spade the column that stops it');
+  assert.match(SOURCE, /stepWallCell\(from, goal\.x - this\.position\.x/, 'and hands the spade the column that stops it');
 });
 
 test('digging and holding states are not treated as stuck', () => {

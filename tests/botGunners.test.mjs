@@ -300,3 +300,28 @@ test('a bot gunner is dismounted when it dies while manning the nest', () => {
   assert.ok(bot.isDead, 'the gunner was killed');
   assert.equal(game.gunnerEmplacement(bot.id), undefined, 'the dead gunner was dismounted');
 });
+
+test('a bot gun crew takes and holds a cannon and a mortar seat', () => {
+  for (const kind of ['cannon', 'mortar']) {
+    const game = new ServerGame();
+    const bot = supportBot(game);
+    const [spot] = findSpots(game, 1);
+    game.workshopStock[bot.team] = 500;
+    assert.equal(game.botPlaceEmplacement(bot, kind, spot, 0), true, `${kind} was placed`);
+    const gun = [...game.emplacements.values()].find((e) => e.kind === kind);
+    assert.ok(gun, `${kind} exists`);
+
+    bot.position = { x: gun.position.x + 1, y: gun.position.y, z: gun.position.z };
+    for (let i = 0; i < 120 && gun.gunnerId !== bot.id; i++) game.update(1 / 20);
+    assert.equal(gun.gunnerId, bot.id, `the bot took the ${kind} seat`);
+    assert.equal(bot.stateName, 'MAN_GUN', `the bot is in the gun state on the ${kind}`);
+
+    // It stays on the gun instead of walking off to a rifle fight.
+    for (let i = 0; i < 40; i++) game.update(1 / 20);
+    assert.equal(gun.gunnerId, bot.id, `the bot still holds the ${kind} seat`);
+    assert.ok(
+      Math.hypot(bot.position.x - gun.position.x, bot.position.z - gun.position.z) < 1.2,
+      `the ${kind} crew stays on the seat`,
+    );
+  }
+});

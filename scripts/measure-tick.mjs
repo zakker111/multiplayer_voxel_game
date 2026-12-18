@@ -52,7 +52,7 @@ if (JSON_OUT) {
   process.stdout.write = (chunk, encoding, callback) => process.stderr.write(chunk, encoding, callback);
 }
 
-process.env.SERVER_BOT_COUNT = process.env.SERVER_BOT_COUNT || '12';
+process.env.SERVER_BOT_COUNT = process.env.SERVER_BOT_COUNT || '20';
 const { ServerGame } = require(bundlePath);
 
 const TICK_RATE = 20;

@@ -205,6 +205,7 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
   const [parts, setParts] = useState<EditorPart[]>(() => cloneParts(group.defaults));
   const [selected, setSelected] = useState<number | null>(null);
   const [status, setStatus] = useState('Edits save automatically in this browser.');
+  const [query, setQuery] = useState('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [history, setHistory] = useState<EditorHistory>({ undo: [], redo: [] });
   const lastChangeRef = useRef<{ key: string; at: number } | null>(null);
@@ -212,6 +213,12 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
   const palette = useMemo(() => Array.from(new Set(teamPalette(team))), [team]);
   const savedKeys = new Set(getModelOverrideKeys());
   const savedCount = savedKeys.size;
+  const filteredModels = useMemo(() => {
+    const needle = query.trim().toLowerCase();
+    if (!needle) return EDITOR_MODELS;
+    return EDITOR_MODELS.filter(item =>
+      `${item.label} ${item.id} ${item.category}`.toLowerCase().includes(needle));
+  }, [query]);
 
   // Other groups stay visible around the active group so a tank shows its
   // turret, cannon and wheels while you edit the hull, and so on.
@@ -434,6 +441,22 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
         const tag = target.tagName;
         if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable) return;
       }
+      if (!(event.ctrlKey || event.metaKey) && !event.altKey) {
+        const step = snapEnabled ? snapStep : 0.05;
+        let axis = -1;
+        let delta = 0;
+        if (event.key === 'ArrowLeft') { axis = 0; delta = -step; }
+        else if (event.key === 'ArrowRight') { axis = 0; delta = step; }
+        else if (event.key === 'ArrowUp') { axis = event.shiftKey ? 1 : 2; delta = -step; }
+        else if (event.key === 'ArrowDown') { axis = event.shiftKey ? 1 : 2; delta = step; }
+        else if (event.key === 'PageUp') { axis = 1; delta = step; }
+        else if (event.key === 'PageDown') { axis = 1; delta = -step; }
+        if (axis >= 0) {
+          event.preventDefault();
+          nudgeSelected(axis, delta);
+          return;
+        }
+      }
       if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
       const key = event.key.toLowerCase();
       if (key === 'z') {
@@ -450,7 +473,7 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onClose, undoEdit, redoEdit, duplicateSelected]);
+  }, [onClose, undoEdit, redoEdit, duplicateSelected, nudgeSelected]);
 
   const resetModel = () => {
     if (!window.confirm(`Reset ${model.label} to the original game graphics?`)) return;
@@ -649,16 +672,30 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
 
         <main className="grid min-h-0 flex-1 grid-cols-1 gap-2 overflow-y-auto sm:gap-3 lg:grid-cols-[220px_minmax(0,1fr)_340px] lg:overflow-hidden">
           <aside className="flex min-h-0 flex-col overflow-hidden rounded-lg border border-slate-800 bg-slate-900/60">
-            <div className="flex items-center justify-between border-b border-slate-800 px-3 py-2">
-              <span className="text-xs font-semibold">All models</span>
-              <span className="text-[10px] text-slate-400">{EDITOR_MODELS.length} models</span>
+            <div className="border-b border-slate-800 px-3 py-2">
+              <div className="mb-1.5 flex items-center justify-between">
+                <span className="text-xs font-semibold">All models</span>
+                <span className="text-[10px] text-slate-400">
+                  {filteredModels.length === EDITOR_MODELS.length
+                    ? `${EDITOR_MODELS.length} models`
+                    : `${filteredModels.length} of ${EDITOR_MODELS.length}`}
+                </span>
+              </div>
+              <input
+                type="search"
+                value={query}
+                onChange={event => setQuery(event.target.value)}
+                placeholder="Search models…"
+                aria-label="Search models"
+                className={inputCls}
+              />
             </div>
             <div className="max-h-56 space-y-3 overflow-y-auto p-2 lg:max-h-none lg:flex-1">
-              {EDITOR_CATEGORIES.map(cat => (
+              {EDITOR_CATEGORIES.filter(cat => filteredModels.some(item => item.category === cat.id)).map(cat => (
                 <div key={cat.id}>
                   <div className="mb-1 px-1 text-[10px] font-semibold uppercase tracking-wide text-slate-500">{cat.label}</div>
                   <div className="grid grid-cols-2 gap-1 lg:grid-cols-1">
-                    {EDITOR_MODELS.filter(item => item.category === cat.id).map(item => {
+                    {filteredModels.filter(item => item.category === cat.id).map(item => {
                       const active = item.id === modelId;
                       const edited = item.groups.some(g => savedKeys.has(g.overrideKey));
                       const count = item.groups[0].defaults.length;
@@ -687,6 +724,11 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
                   </div>
                 </div>
               ))}
+              {filteredModels.length === 0 && (
+                <div className="rounded border border-dashed border-slate-700 p-3 text-center text-xs text-slate-400">
+                  No models match “{query}”.
+                </div>
+              )}
             </div>
           </aside>
 
@@ -730,7 +772,7 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
                 <span className="font-semibold text-slate-100">
                   {model.label}{model.groups.length > 1 ? ` · ${group.label}` : ''}
                 </span>
-                <span className="block">Drag a voxel to move it · Hold Shift to move up/down · Drag empty space to turn</span>
+                <span className="block">Drag a voxel to move it · Arrow keys nudge · Shift+↑/↓ lift · Ctrl+Z undo · Drag empty space to turn</span>
                 {showOccupancy && model.occupants && model.occupants.length > 0 && (
                   <span className="block text-sky-300">
                     {model.occupants

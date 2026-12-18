@@ -16,7 +16,7 @@
 //   RETREAT  -> fall back when low HP, out of ammo, or surrounded
 //
 // Difficulty knobs (env):
-//   SERVER_BOT_COUNT  bots per team (default 12)
+//   SERVER_BOT_COUNT  bots per team (default 20)
 //   SERVER_BOT_BLOCKS building budget per bot life (default 36)
 //   SERVER_BOT_HP     max HP for bots (default 130 — beefier than players)
 import { ServerPlayer } from './serverPlayer';
@@ -352,6 +352,8 @@ export class ServerBot extends ServerPlayer {
   /** One of a team's two engineers likes the base more than the wave: it digs
    *  the home position before it moves out. The other keeps the old job. */
   private readonly baseEngineer: boolean;
+  /** Gun-crew squad member: a support bot that may emplace and crew guns. */
+  private readonly gunCrew: boolean;
   /** Base job: 0 main position, 1 second position, 2 gun, 3 done. */
   private baseStage: number = 0;
   private basePost: Position | null = null;
@@ -465,10 +467,12 @@ export class ServerBot extends ServerPlayer {
     let hash = 0;
     for (const ch of id) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
     this.skill = 0.65 + ((hash % 31) / 30) * 0.3;
-    // ~60% commit to the flag run; the rest hold the defensive ring. Leaving
-    // every bot on attack meant both waves collided in midfield and neither
-    // stand was ever reached (measured: 0 captures in 10 simulated minutes).
-    this.role = roleOverride ?? (hash % 100 < 60 ? 'assault' : 'support');
+    // ~70% commit to the flag run; the rest hold the defensive ring. With the
+    // 20v20 roster and the 768 m arena, a 60/40 split left too few runners to
+    // pass the defensive line: measured 4 pickups and 1 capture in 10 simulated
+    // minutes at 20v20. 70% restored the attack wave while the garrison, the
+    // engineers and the gun-crew squad still hold the base.
+    this.role = roleOverride ?? (hash % 100 < 70 ? 'assault' : 'support');
     // The server normally assigns a guaranteed two engineers per team; the
     // hash is the fallback for standalone/test bots. Engineers build the
     // firebase while the rest of the squad fights and screens it.
@@ -477,6 +481,9 @@ export class ServerBot extends ServerPlayer {
     // The server pins one of a team's two engineers as the base engineer. A
     // standalone bot keeps the wave job unless a caller asks for a garrison.
     this.baseEngineer = baseEngineer === true;
+    // The server's third squad (slots 6-8) is pinned to support: let it emplace
+    // the cannon and mortar it crews instead of waiting for an engineer.
+    this.gunCrew = roleOverride === 'support' && squadId === 2;
     this.laneSeed = (hash % 97) / 48.5 - 1; // -1..1, stable per bot
   }
 
@@ -1073,7 +1080,7 @@ export class ServerBot extends ServerPlayer {
         p.team !== this.team &&
         Math.hypot(p.position.x - home.x, p.position.z - home.z) < 110,
       );
-      if (!homeThreatened && this.hp > this.maxHp * 0.55 && !this.carryingFlag && t - this.lastSortieAt > 22) {
+      if (!homeThreatened && this.hp > this.maxHp * 0.55 && !this.carryingFlag && t - this.lastSortieAt > 14) {
         this.lastSortieAt = t;
         // A sortie that can see someone flanking them rather than walking
         // straight at them: defenders were the one group that never flanked.
@@ -1090,7 +1097,7 @@ export class ServerBot extends ServerPlayer {
           this.transition('FLANK', t, 6);
           return;
         }
-        this.transition('ADVANCE', t, 9);
+        this.transition('ADVANCE', t, 12);
         return;
       }
       this.transition('DEFEND', t, 10);
@@ -1112,12 +1119,13 @@ export class ServerBot extends ServerPlayer {
         this.startStructure(ctx);
         return;
       }
-      // Everyone digs in, not just engineers: a runner with a full budget and
-      // nobody within 30m cuts a foxhole before the open stretch instead of
-      // jogging across it. This used to sit below the assault early-return, so
-      // no assault bot ever reached the trench code.
+      // Digging in on the way is for the defence and the engineers. Every
+      // assault runner cutting a foxhole on each life held the wave at
+      // midfield (one structure per life, 8-14% of bot time): let the runners
+      // push when the field is quiet, and dig only when someone shoots at them.
       if (
         this.fortifyStage === 0 &&
+        (this.engineer || t < this.pinnedDownUntil) &&
         this.remainingBlocks >= 14 &&
         distToEnemyFlag > 60 &&
         t - this.lastTrenchAt > 16 &&
@@ -2125,7 +2133,7 @@ export class ServerBot extends ServerPlayer {
     t: number,
     purpose: 'front' | 'base' = 'front',
   ): boolean {
-    if (!ctx.placeEmplacement || !this.engineer) return false;
+    if (!ctx.placeEmplacement || (!this.engineer && !this.gunCrew)) return false;
     if (t - this.lastGunAt < GUN_BUILD_COOLDOWN) return false;
     const kind = this.chooseEmplacementKind(ctx, purpose);
     if (!kind) {
@@ -2217,7 +2225,7 @@ export class ServerBot extends ServerPlayer {
    *  affordable pick and the supply trip's target. */
   private emplacementWeights(purpose: 'front' | 'base'): Record<string, number> {
     return purpose === 'base'
-      ? { mgNest: 4, spottingPost: 1.8, cannon: 1, mortar: 0.5, supplyCrate: 0.7 }
+      ? { mgNest: 2.2, spottingPost: 1.2, cannon: 1.6, mortar: 1.5, supplyCrate: 0.6 }
       : this.role === 'support'
         ? { mgNest: 2.4, cannon: 1.2, mortar: 1.1, spottingPost: 1.1, supplyCrate: 0.9 }
         : { mgNest: 1.2, cannon: 1.5, mortar: 1.4, spottingPost: 0.7, supplyCrate: 0.8 };
@@ -2550,7 +2558,14 @@ export class ServerBot extends ServerPlayer {
     // "clear" because it was air, so the body held its post (or ground its
     // wheel) at the bottom of a crater for the rest of the round instead of
     // taking the spade to the rim above it.
-    if (pitEscape(this.position, (x, z) => ctx.world.getGroundHeight(x, z))) return true;
+    // The shared geometry is authored for the client VoxelWorld height probe
+    // (top solid cell + 0.5); ServerWorld answers top + 1, so shift both the
+    // body and the probe by half a block. Without this the rim cell to cut
+    // came back as the empty cell above the rim and the pit test kept failing.
+    if (pitEscape(
+      { x: this.position.x, y: this.position.y - 0.5, z: this.position.z },
+      (x, z) => ctx.world.getGroundHeight(x, z) - 0.5,
+    )) return true;
     // A roofed cell is not a hole to walk out of but it is still no firing
     // position: keep the voxel-clearance test as well.
     const reach = 1.4; // the movement probe's look-ahead
@@ -2578,7 +2593,10 @@ export class ServerBot extends ServerPlayer {
     // lowest rim instead, the way the offline Dev Mode crew does
     // (botTactics.pitEscape): walk it out where the rim is a step, cut it
     // where it is not.
-    const pit = pitEscape(this.position, (x, z) => ctx.world.getGroundHeight(x, z));
+    const pit = pitEscape(
+      { x: this.position.x, y: this.position.y - 0.5, z: this.position.z },
+      (x, z) => ctx.world.getGroundHeight(x, z) - 0.5,
+    );
     if (pit) {
       if (ctx.digBlock && pit.wall && ctx.world.isSolid(pit.wall.x, pit.wall.y, pit.wall.z)) {
         ctx.digBlock(this, { x: pit.wall.x, y: pit.wall.y, z: pit.wall.z });
@@ -2684,10 +2702,12 @@ export class ServerBot extends ServerPlayer {
     const goal = this.carryingFlag
       ? (this.returnWaypoint ?? home)
       : (this.waypoint ?? (this.team === 'blue' ? RED_FLAG_POS : BLUE_FLAG_POS));
-    const groundAt = (x: number, z: number) => ctx.world.getGroundHeight(x, z);
+    // Half-block shift to the client ground convention the shared planner uses.
+    const groundAt = (x: number, z: number) => ctx.world.getGroundHeight(x, z) - 0.5;
+    const from = { x: this.position.x, y: this.position.y - 0.5, z: this.position.z };
     const blocked = (x: number, y: number, z: number) =>
       !!ctx.blockedBy?.(x, z, y) || ctx.world.isSolid(x, y, z);
-    const heading = chooseHeading(this.position, goal, groundAt, blocked);
+    const heading = chooseHeading(from, goal, groundAt, blocked);
     if (heading && !heading.blocked && heading.rise <= BOT_STEP_UP) {
       // Commit a fresh leg along the chosen heading: keeping the old waypoint
       // would steer straight back into the ridge that stopped the body.
@@ -2702,7 +2722,7 @@ export class ServerBot extends ServerPlayer {
     }
     // Every heading within the arc is a wall: cut the column on the goal line,
     // one course at a time, so the next step is one the walker can take.
-    const wall = stepWallCell(this.position, goal.x - this.position.x, goal.z - this.position.z, groundAt);
+    const wall = stepWallCell(from, goal.x - this.position.x, goal.z - this.position.z, groundAt);
     if (wall && ctx.digBlock && ctx.world.isSolid(wall.x, wall.y, wall.z)) {
       ctx.digBlock(this, wall);
       this.detourDir *= -1;
@@ -2951,9 +2971,9 @@ export class ServerBot extends ServerPlayer {
         // picks the flattest line toward the goal: a crater lip or a parapet
         // that blocks every fixed probe is walked round instead of ground into.
         const heading = chooseHeading(
-          this.position,
+          { x: this.position.x, y: this.position.y - 0.5, z: this.position.z },
           target,
-          (x, z) => ctx.world.getGroundHeight(x, z),
+          (x, z) => ctx.world.getGroundHeight(x, z) - 0.5,
           (x, y, z) => !!ctx.blockedBy?.(x, z, y) || ctx.world.isSolid(x, y, z),
         );
         if (heading && !heading.blocked && heading.rise <= BOT_STEP_UP) {

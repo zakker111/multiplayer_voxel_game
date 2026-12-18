@@ -4,7 +4,7 @@
  * The build version shown in the HUD and `/api/status`. One home on purpose:
  * `package.json` mirrors it and `tests/integrity.test.mjs` fails when they drift.
  */
-export const GAME_VERSION = '2.10.0';
+export const GAME_VERSION = '2.11.0';
 
 export interface Position {
   x: number;
@@ -1196,9 +1196,10 @@ export let RED_FLAG_POS = { x: 0, z: 175 };
 // Spawns are placed behind the base flag and spread in x so teams do not all
 // start in one lane. The band is far enough back that a team still has to cross
 // most of the map to reach the enemy flag, and far enough from its own stand
-// that dying on defence costs a real run back. These are the 640 m layout
-// (scaled by 1.2 on the 768 m default): the rear spawns sit further back than
-// the original ±262–300 band so both teams start further from the middle.
+// that dying on defence costs a real run back. The live default is 768 m; the
+// constants below are the original 640 m scaling base (scaled by 1.2 on the
+// default): the rear spawns sit further back than the original ±262–300 band
+// so both teams start further from the middle.
 // `applyWorldSize()` scales them with the arena, and tests/spawnBounds.test.mjs
 // rechecks the proportions at the default size.
 export let BLUE_SPAWN_Z_MIN = -312;

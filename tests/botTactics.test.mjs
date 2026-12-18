@@ -51,6 +51,25 @@ test('a crater is a hole, and the cheapest rim is the way out', () => {
   assert.deepEqual(beside.wall, { x: 2, y: 10, z: 0 }, 'the top cell of the rim column, one swing down');
 });
 
+test('the lowest diagonal rim is found by the 8-way probe', () => {
+  // Same three-wide crater, but only the diagonal corner is a low step up.
+  // The four cardinals alone used to miss it and dig at a taller wall.
+  const ground = (x, z) => {
+    if (Math.abs(x) <= 1 && Math.abs(z) <= 1) return FLAT;
+    if (x === 2 && z === 2) return RIM - 1;
+    return RIM;
+  };
+  const escape = pitEscape(at(0, FLAT, 0), ground);
+  assert.ok(escape, 'the crater is still a hole');
+  assert.ok(Math.abs(escape.dirX) > 0.7 && Math.abs(escape.dirZ) > 0.7,
+    `the diagonal rim is chosen (${escape.dirX.toFixed(2)}, ${escape.dirZ.toFixed(2)})`);
+  assert.equal(escape.rise, RIM - 1 - FLAT, 'the rise is the diagonal rim, not a cardinal one');
+  // At the corner of the floor the probe names the top solid cell to cut.
+  const corner = pitEscape(at(1, FLAT, 1), ground);
+  assert.ok(corner);
+  assert.deepEqual(corner.wall, { x: 2, y: 10, z: 2 }, 'the diagonal rim column, one swing down');
+});
+
 test('a wide shell crater is a hole even from its middle', () => {
   // Cannon shells leave a floor about eleven metres across. From the middle
   // every heading is open floor for several cells before the rim, which the
