@@ -252,17 +252,19 @@ test('the docs do not resurrect the Beta button', () => {
 // (MAX_FRAGMENT_UNIFORM_VECTORS = 1024) failed to compile an arena
 // MeshStandardMaterial once a firefight had put ~150 of them in the scene: the
 // muzzle flashes each added one and the loop that retires them had stalled in a
-// background tab. The flash path must keep the light count fixed.
-test('a muzzle flash reuses one shared light instead of adding one per shot', () => {
+// background tab. The flash path must add no light at all: the bright batched
+// blocks are the whole flash.
+test('a muzzle flash adds no point light to the scene', () => {
   const game = read('src/game/game.ts');
   const start = game.indexOf('private createMuzzleFlash(');
   assert.ok(start > 0, 'createMuzzleFlash must exist');
   const body = game.slice(start, game.indexOf('\n  private createBulletTracer(', start));
   assert.ok(body.length > 0, 'createMuzzleFlash body must be findable');
-  assert.doesNotMatch(body, /new THREE\.\w*Light\b/,
-    'no light may be created per flash: move the shared light instead');
-  assert.match(body, /this\.muzzleFlash\.position\.copy\(/,
-    'the shared muzzle light should be moved to the flash');
+  assert.doesNotMatch(body, /new THREE\.\w*Light\b/, 'no light may be created for a flash');
+  assert.doesNotMatch(game, /muzzleFlash\s*:\s*THREE\.PointLight/,
+    'the muzzle flash must not keep a point light: every lit shader carries it');
+  assert.doesNotMatch(game, /this\.scene\.add\(this\.muzzleFlash\)/,
+    'no muzzle light may be added to the scene');
   assert.match(game, /const MAX_MUZZLE_FLASHES = \d+;/, 'the flash list needs a cap');
   assert.match(body, /MAX_MUZZLE_FLASHES/, 'createMuzzleFlash must enforce that cap');
 });

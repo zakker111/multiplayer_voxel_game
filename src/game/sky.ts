@@ -127,6 +127,9 @@ export function createSkyDome(radius = 560): THREE.Mesh {
     // clouds already wrote depth, so the sky shader skips every covered pixel.
     depthTest: true,
     fog: false,
+    // The gradient is display-ready art, not lit geometry: keep its authored
+    // colours exact instead of running them through the filmic tone curve.
+    toneMapped: false,
   });
   const mesh = new THREE.Mesh(geometry, material);
   mesh.name = 'skyDome';
@@ -141,7 +144,19 @@ export function createSkyDome(radius = 560): THREE.Mesh {
  * the diffuse colour a little darker and cooler. Call once per material.
  */
 export function applyCloudShadow(material: THREE.Material): void {
-  material.onBeforeCompile = (shader) => {
+  // Only lit materials shade the diffuse colour; flat markers and effects
+  // keep their own program.
+  const lit = material instanceof THREE.MeshLambertMaterial
+    || material instanceof THREE.MeshStandardMaterial
+    || material instanceof THREE.MeshPhongMaterial;
+  if (!lit) return;
+  // Compose with any patch already on the material (the instanced body/prop
+  // batches attach their per-instance emissive), so neither call replaces the
+  // other's shader edit or program cache key.
+  const baseCompile = material.onBeforeCompile;
+  const baseKey = material.customProgramCacheKey;
+  material.onBeforeCompile = (shader, renderer) => {
+    baseCompile.call(material, shader, renderer);
     shader.uniforms.uCloudShadowMap = shadowMapUniform;
     shader.uniforms.uCloudDrift = driftUniform;
     shader.uniforms.uCloudHalf = halfUniform;
@@ -182,6 +197,7 @@ export function applyCloudShadow(material: THREE.Material): void {
         }`,
       );
   };
+  material.customProgramCacheKey = () => `${baseKey.call(material)}|voxel-cloud-shadow`;
 }
 
 /** Small deterministic generator so every match gets the same clouds. */
@@ -361,6 +377,9 @@ export function createVoxelClouds(halfExtent = 320): THREE.InstancedMesh {
     vertexColors: true,
     // Far clouds blend into the horizon haze instead of staying bright white.
     fog: true,
+    // Baked face tones match the sky palette; tone mapping would grey the
+    // white tops, so the clouds stay outside the filmic curve.
+    toneMapped: false,
   });
   // Drift and wrap in the vertex shader: a cloud's anchor moves by the shared
   // wind drift and wraps inside the field span, so the CPU writes one uniform

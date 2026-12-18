@@ -17,6 +17,7 @@ import {
 } from './models/structures';
 import { INSTANCE_COLOR_KEY, INSTANCE_EMISSIVE_KEY, MAX_BOT_PART_INSTANCES, MAX_PROP_PART_INSTANCES, bakePartSources, collectPartEntries, createPartBatch, type PartBatch, type PartSource } from './bodyParts';
 import { NameTagBatch, type NameTagHandle } from './nameTags';
+import { ContactShadowBatch } from './contactShadows';
 import { frameProfile } from './frameProfile';
 import { createSkyDome, createVoxelClouds, updateCloudDrift, SKY_HORIZON_COLOR, SUN_DIRECTION } from './sky';
 import { EFFECT_FAMILIES, EFFECT_FORWARD, EFFECT_NO_ROTATION, EFFECT_ONE, EFFECT_X_AXIS, EffectWriter, MAX_LIVE_TRACERS, createEffectBatch, pushRetiringOldest, type EffectFamily } from './effectInstances';
@@ -134,11 +135,18 @@ import { WreckSmoke } from './wreckSmoke';
 
 /** How long a killfeed row stays on screen. */
 const KILLFEED_SECONDS = 8;
-/** A muzzle flash lives 70 ms; these three keep its cost bounded (see
- *  createMuzzleFlash — one shared light, a capped list). */
+/** A muzzle flash lives 70 ms; the capped list keeps its cost bounded (see
+ *  createMuzzleFlash — batched parts and sparks, no light). */
 const MUZZLE_FLASH_SECONDS = 0.07;
-const MUZZLE_LIGHT_INTENSITY = 5;
 const MAX_MUZZLE_FLASHES = 32;
+/** Adaptive resolution floor as a fraction of the display's pixel ratio.
+ *  On a 1x screen the render scale may drop to 0.5, on a 2x screen to 1.0. */
+const MIN_ADAPTIVE_SCALE = 0.5;
+const ADAPTIVE_SCALE_STEP = 0.25;
+/** Exposure for the filmic tone curve on lit surfaces. Unlit art (sky,
+ *  clouds, effects, labels, contact blobs) opts out with `toneMapped: false`
+ *  and keeps its authored palette, so this only tunes shaded colours. */
+const TONE_MAPPING_EXPOSURE = 1.15;
 /** Landing bursts alive at once; the oldest is retired to make room. The
  *  per-family caps for tracers and sparks live in `effectInstances.ts`, where
  *  the client render probe asserts them (`measureSustainedFire`). */
@@ -498,7 +506,10 @@ export interface GameState {
   /** Blocks per second this workshop earns: the server's rate online, the
    *  compiled-in default offline. The HUD quotes it as blocks/minute. */
   workshopIncomePerSecond: number;
+  /** Whole metres to the team workshop; null before the workshop state arrives. */
   workshopDistance: number | null;
+  /** True inside the workshop's deposit reach (exact distance, not the display metres). */
+  workshopNearby: boolean;
   /** Distance to this team's blueprint bench; null before the workshop state
    *  arrives or outside online play. */
   benchDistance: number | null;
@@ -1087,26 +1098,25 @@ export class Game {
   isRightDown: boolean = false;
   highlightMesh: THREE.Mesh;
   buildPreviewMesh: THREE.Mesh;
-  /** The arena's single muzzle light: every shot moves it (see createMuzzleFlash). */
-  muzzleFlash: THREE.PointLight;
   /** Gradient sky dome that follows the camera (one draw call, no depth). */
   private skyDome!: THREE.Mesh;
   /** Seconds of wind for the clouds and their shadows. */
   private cloudClock: number = 0;
   /** Highest pixel ratio this display allows (capped at 2). */
   private maxPixelRatio: number = Math.min(typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1, 2);
-  /** Pixel ratio in use; adaptive quality lowers it only on slow high-DPI frames. */
+  /** Pixel ratio in use; adaptive quality lowers it on slow frames on any
+   *  display, down to MIN_ADAPTIVE_SCALE of maxPixelRatio. */
   private renderPixelRatio: number = Math.min(typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1, 2);
   private adaptFrameSum: number = 0;
   private adaptFrameCount: number = 0;
   private adaptGoodWindows: number = 0;
-  /** Seconds of glow left on that shared light. */
-  private muzzleLightLife: number = 0;
   /** One instanced draw per body-part kind: 24 online players, 30 dev bots (DEV_MODE_BOT_BLOCKS=100), a
    *  corpse or two, plus the local body and a reconnect in flight. */
   private botPartBatches = new Map<string, PartBatch>();
   /** Every overhead label in the match, drawn from one atlas in one call. */
   private nameTags!: NameTagBatch;
+  /** Soft contact blobs under bodies, vehicles and crates: one instanced call. */
+  private contactShadows!: ContactShadowBatch;
   /** Every part object of every body mesh (living or corpse), baked into those
    *  batches by `bakePartSources`. */
   private botPartSources: PartSource[] = [];
@@ -1168,6 +1178,11 @@ export class Game {
   weaponModels: Map<EquipmentType, THREE.Group> = new Map();
   currentWeaponModel: THREE.Group | null = null;
   weaponContainer: THREE.Group;
+  /** The first-person view model is drawn in its own scene after the world,
+   *  with the depth buffer cleared, so a wall the camera touches can never
+   *  clip through the gun. Its camera copies the player camera's pose. */
+  private weaponScene!: THREE.Scene;
+  private weaponCamera!: THREE.PerspectiveCamera;
   localPlayerMesh: THREE.Group | null = null;
   isAiming: boolean = false;
   aimTransition: number = 0;
@@ -1470,6 +1485,9 @@ export class Game {
 
     this.scene = new THREE.Scene();
     this.nameTags = new NameTagBatch(this.scene);
+    // One instanced batch of ground-contact blobs under bodies and hardware;
+    // the arena has no shadow map, so this is what keeps things from floating.
+    this.contactShadows = new ContactShadowBatch(this.scene);
     // Horizon haze colour, matched to the sky dome so far terrain melts into it.
     this.scene.background = new THREE.Color(SKY_HORIZON_COLOR);
     // Fog tuned for the enlarged map: distant flag bases stay visible across
@@ -1491,6 +1509,12 @@ export class Game {
     // pass has always rendered an empty map; leaving it on still cost a pass and
     // put the shadow-sampling code into every lit material.
     this.renderer.shadowMap.enabled = false;
+    // Filmic highlight roll-off: sunlit tops, the sky gradient and muzzle
+    // flashes roll into the curve instead of clipping to flat white. Custom
+    // shaders that write gl_FragColor include the tone-mapping chunk too, and
+    // name tags opt out so labels keep their exact team colour.
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = TONE_MAPPING_EXPOSURE;
 
     // Sky-tinted fill plus a warm key light: same two light sources as the old
     // white ambient + sun, but faces now read with warmer tops and cooler sides.
@@ -1543,11 +1567,18 @@ export class Game {
     this.buildPreviewMesh.visible = false;
     this.scene.add(this.buildPreviewMesh);
 
-    this.muzzleFlash = new THREE.PointLight(0xffb703, 0, 8);
-    this.scene.add(this.muzzleFlash);
-
     this.weaponContainer = new THREE.Group();
-    this.player.camera.add(this.weaponContainer);
+    // The view model gets its own pass: the world renders, the depth buffer
+    // is cleared, then the gun renders over it with the same lights. A wall
+    // the camera stands against can no longer cut through the gun.
+    this.weaponScene = new THREE.Scene();
+    this.weaponCamera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.01, 10);
+    this.weaponScene.add(this.weaponCamera);
+    this.weaponScene.add(new THREE.HemisphereLight(0xdff2ff, 0x7a7350, 0.85));
+    const weaponSun = new THREE.DirectionalLight(0xfff0d5, 1.0);
+    weaponSun.position.copy(SUN_DIRECTION).multiplyScalar(62);
+    this.weaponScene.add(weaponSun);
+    this.weaponCamera.add(this.weaponContainer);
     this.scene.add(this.player.camera);
 
     this.createWeaponModels();
@@ -6351,6 +6382,59 @@ export class Game {
     bakePartSources(this.botPartSources, this.botPartBatches);
   }
 
+  /**
+   * Write this frame's contact blobs: one soft dark ellipse on the terrain
+   * under every visible body, vehicle and live supply crate. The batch is one
+   * draw call no matter how many there are, and a frame with none hides it.
+   */
+  private updateContactShadows(): void {
+    const batch = this.contactShadows;
+    batch.reset();
+    const groundAt = this.groundAt;
+    // Bodies are about 0.6 m across; the blob is slightly wider than the feet
+    // so it reads as a soft shadow rather than a disc bolted to the boots.
+    for (const bot of this.bots) {
+      if (bot.isDead || !bot.mesh.visible || !bot.mesh.parent) continue;
+      const p = bot.position;
+      batch.add(p.x, groundAt(p.x, p.z), p.z, 1.15, 1.15, 0);
+    }
+    for (const remote of this.remotePlayers.values()) {
+      if (!remote.mesh.visible || !remote.mesh.parent) continue;
+      const p = remote.mesh.position;
+      batch.add(p.x, groundAt(p.x, p.z), p.z, 1.15, 1.15, 0);
+    }
+    if (this.localPlayerMesh && this.localPlayerMesh.visible && this.localPlayerMesh.parent) {
+      const p = this.localPlayerMesh.position;
+      batch.add(p.x, groundAt(p.x, p.z), p.z, 1.15, 1.15, 0);
+    }
+    // Vehicles use their smoothed mesh pose and footprint, so the shadow turns
+    // and slides with the bodywork instead of stepping with the snapshot.
+    for (const { state, mesh } of this.jeeps.values()) {
+      if (!mesh.parent || !mesh.visible) continue;
+      const spec = vehicleSpec(state.kind);
+      const p = mesh.position;
+      batch.add(
+        p.x, groundAt(p.x, p.z), p.z,
+        spec.halfWidth * 2 + 0.7, spec.halfLength * 2 + 0.7, mesh.rotation.y,
+      );
+    }
+    // Supply crates: the physical footprint from the shared emplacement spec.
+    const crate = emplacementSpec('supplyCrate');
+    if (crate) {
+      for (const [id, mesh] of this.emplacementMeshes) {
+        const snapshot = this.emplacedSnapshots.get(id);
+        if (!snapshot || snapshot.kind !== 'supplyCrate' || snapshot.wreck) continue;
+        if (!mesh.parent || !mesh.visible) continue;
+        const p = mesh.position;
+        batch.add(
+          p.x, groundAt(p.x, p.z), p.z,
+          crate.halfWidth * 2 + 0.6, crate.halfLength * 2 + 0.6, mesh.rotation.y,
+        );
+      }
+    }
+    batch.finish();
+  }
+
   private createBotMesh(team: Team, weaponType: 'rifle' | 'smg' = 'rifle'): {
     group: THREE.Group;
     parts: NonNullable<Bot['bodyParts']>;
@@ -8052,19 +8136,23 @@ export class Game {
   private onResize(): void {
     this.player.camera.aspect = window.innerWidth / window.innerHeight;
     this.player.camera.updateProjectionMatrix();
+    this.weaponCamera.aspect = this.player.camera.aspect;
+    this.weaponCamera.updateProjectionMatrix();
     // Zooming the page, or dragging the window to a sharper display, changes
     // the device pixel ratio; without this the world stays soft at the old one.
     this.maxPixelRatio = Math.min(window.devicePixelRatio || 1, 2);
+    const minRatio = this.maxPixelRatio * MIN_ADAPTIVE_SCALE;
     if (this.renderPixelRatio > this.maxPixelRatio) this.renderPixelRatio = this.maxPixelRatio;
+    else if (this.renderPixelRatio < minRatio) this.renderPixelRatio = minRatio;
     this.renderer.setPixelRatio(this.renderPixelRatio);
     this.renderer.setSize(window.innerWidth, window.innerHeight);
   }
 
-  /** Lower the render scale one step when frames run slow on a high-DPI screen
-   *  (never below 1x), and raise it slowly when frames are fast again. UI and
+  /** Lower the render scale one step when frames run slow, and raise it slowly
+   *  when frames are fast again. It works on every display: a 1x screen may drop
+   *  to 0.75x or 0.5x, a 2x screen stops at 1.0 (half its pixel ratio). UI and
    *  CSS layout keep their full size; only the 3D backing store changes. */
   private updateAdaptiveResolution(frameTime: number): void {
-    if (this.maxPixelRatio <= 1) return;
     if (typeof document !== 'undefined' && document.hidden) return;
     if (!Number.isFinite(frameTime) || frameTime <= 0 || frameTime > 2) return;
     // Very slow frames count as a quarter second each, so the average still
@@ -8075,15 +8163,16 @@ export class Game {
     const average = this.adaptFrameSum / this.adaptFrameCount;
     this.adaptFrameSum = 0;
     this.adaptFrameCount = 0;
+    const minRatio = this.maxPixelRatio * MIN_ADAPTIVE_SCALE;
     if (average > 0.028) {
       this.adaptGoodWindows = 0;
-      if (this.renderPixelRatio > 1) {
-        this.applyRenderPixelRatio(Math.max(1, this.renderPixelRatio - 0.25));
+      if (this.renderPixelRatio > minRatio + 1e-6) {
+        this.applyRenderPixelRatio(Math.max(minRatio, this.renderPixelRatio - ADAPTIVE_SCALE_STEP));
       }
     } else if (average < 0.015) {
       if (this.renderPixelRatio < this.maxPixelRatio && ++this.adaptGoodWindows >= 3) {
         this.adaptGoodWindows = 0;
-        this.applyRenderPixelRatio(Math.min(this.maxPixelRatio, this.renderPixelRatio + 0.25));
+        this.applyRenderPixelRatio(Math.min(this.maxPixelRatio, this.renderPixelRatio + ADAPTIVE_SCALE_STEP));
       }
     } else {
       this.adaptGoodWindows = 0;
@@ -8654,10 +8743,13 @@ export class Game {
     const spec = EMPLACEMENTS.mortar;
     const aim = this.crosshairAimPoint(mounted.position, spec.minRange, spec.maxRange, mounted.yaw);
     if (!aim) return null;
+    // The HUD prints one decimal for the target and whole metres for the range,
+    // so emit those precisions: a full-float aim point changed on every 50 ms
+    // emit and re-rendered the whole HUD tree for digits it never showed.
     return {
-      x: aim.x,
-      z: aim.z,
-      range: Math.hypot(aim.x - mounted.position.x, aim.z - mounted.position.z),
+      x: Math.round(aim.x * 10) / 10,
+      z: Math.round(aim.z * 10) / 10,
+      range: Math.round(Math.hypot(aim.x - mounted.position.x, aim.z - mounted.position.z)),
     };
   }
 
@@ -9849,6 +9941,7 @@ export class Game {
 
     // Update camera and weapon model world matrices to ensure pinpoint locator accuracy
     this.player.camera.updateMatrixWorld(true);
+    this.syncWeaponCamera();
     if (this.currentWeaponModel) this.currentWeaponModel.updateMatrixWorld(true);
 
     let barrelMuzzlePos = new THREE.Vector3();
@@ -10530,25 +10623,20 @@ export class Game {
       : 0;
   }
 
-  /** A shot's flash: a brief bright sprite plus flying sparks.
+  /** A shot's flash: a brief bright block cluster plus flying sparks.
    *
-   *  The glow is one *shared* light, not one per shot. A point light is
-   *  fragment-shader uniforms in every lit material, and a firefight spawns
-   *  dozens of these 70 ms pops a second while the step loop that retires them
-   *  can stall (a background tab still receives remote shots). One light per
-   *  flash piled up ~150 point lights in that state, which recompiled the
-   *  arena's MeshStandardMaterials past MAX_FRAGMENT_UNIFORM_VECTORS(1024) and
-   *  left the program invalid — every draw after it logged "program not valid".
-   *  The newest flash moves the one light instead, and the flash list is capped
-   *  so a stalled loop cannot pile up mesh groups either. */
+   *  The flash casts no light. A point light is fragment-shader uniforms in
+   *  every lit material, and the scene already has two full-scene lights (sky
+   *  fill and sun). A firefight spawns dozens of these 70 ms pops a second, so
+   *  the old shared muzzle light had to be moved and faded every frame and
+   *  still cost every lit pixel a point-light loop for no visible gain beyond
+   *  the bright emissive blocks drawn here. The flash list stays capped so a
+   *  stalled loop cannot pile up parts either. */
   private createMuzzleFlash(position: THREE.Vector3, direction: THREE.Vector3): void {
     while (this.muzzleFlashes.length >= MAX_MUZZLE_FLASHES) {
       const retired = this.muzzleFlashes.shift();
       if (retired) this.muzzleFlashPool.release(retired);
     }
-    this.muzzleFlash.position.copy(position);
-    this.muzzleFlash.intensity = MUZZLE_LIGHT_INTENSITY;
-    this.muzzleLightLife = MUZZLE_FLASH_SECONDS;
 
     // The flash used to be a group of meshes turned to face the shot. Its parts
     // are fixed relative to that group, so they are wound once here into world
@@ -10750,6 +10838,35 @@ export class Game {
     if (!this.weaponContainer) return;
     const inJeep = !!(this.drivingJeepId || this.ridingJeepId);
     this.weaponContainer.visible = !this.isSpectating && !this.mountedEmplacementId && !inJeep;
+  }
+
+  /** Put the view-model camera where the main camera is this frame, so the
+   *  gun's world pose (and its muzzle marker) follows the player camera. */
+  private syncWeaponCamera(): void {
+    const camera = this.player.camera;
+    this.weaponCamera.position.copy(camera.position);
+    this.weaponCamera.quaternion.copy(camera.quaternion);
+    if (this.weaponCamera.fov !== camera.fov || this.weaponCamera.aspect !== camera.aspect) {
+      this.weaponCamera.fov = camera.fov;
+      this.weaponCamera.aspect = camera.aspect;
+      this.weaponCamera.updateProjectionMatrix();
+    }
+    this.weaponCamera.updateMatrixWorld(true);
+  }
+
+  /** Draw the first-person gun over the finished world frame with a fresh
+   *  depth buffer. Returns the draw calls this pass added, so the frame
+   *  profiler still reports the whole frame rather than only the gun. */
+  private renderWeaponView(): number {
+    if (!this.weaponContainer.visible) return 0;
+    this.syncWeaponCamera();
+    const renderer = this.renderer;
+    const autoClear = renderer.autoClear;
+    renderer.autoClear = false;
+    renderer.clearDepth();
+    renderer.render(this.weaponScene, this.weaponCamera);
+    renderer.autoClear = autoClear;
+    return renderer.info.render.calls;
   }
 
   private animate = (): void => {
@@ -11026,13 +11143,6 @@ export class Game {
         }
         this.muzzleFlashes.pop();
       }
-    }
-
-    // The shared light fades out with the newest flash. If the loop was stalled
-    // long enough for the light to be stale, this lands on 0 either way.
-    if (this.muzzleLightLife > 0) {
-      this.muzzleLightLife = Math.max(0, this.muzzleLightLife - dt);
-      this.muzzleFlash.intensity = MUZZLE_LIGHT_INTENSITY * (this.muzzleLightLife / MUZZLE_FLASH_SECONDS);
     }
 
     for (let i = this.impactBursts.length - 1; i >= 0; i--) {
@@ -11465,19 +11575,24 @@ export class Game {
     this.cloudClock += dt;
     updateCloudDrift(this.cloudClock);
     this.world.cull(this.player.camera.position.x, this.player.camera.position.z, WORLD_RENDER_RADIUS);
+    // Ground-contact blobs follow the poses this frame is about to draw.
+    this.updateContactShadows();
     // After every bot moved this frame, so the batched bodies match the camera.
     this.syncBotPartBatches();
     const profileBakeEnd = profile ? profile.mark() : 0;
     this.nameTags.update(this.player.camera);
     this.renderEffects();
     this.renderer.render(this.scene, this.player.camera);
+    // The view-model pass resets renderer.info, so count the world first.
+    let frameCalls = this.renderer.info.render.calls;
+    frameCalls += this.renderWeaponView();
     profile?.endFrame({
       start: profileStart,
       terrainStart: profileTerrainStart,
       terrainEnd: profileTerrainEnd,
       updateEnd: profileUpdateEnd,
       bakeEnd: profileBakeEnd,
-      calls: this.renderer.info.render.calls,
+      calls: frameCalls,
     });
   };
 
@@ -13490,8 +13605,19 @@ export class Game {
       );
 
       const bench = this.workshops ? benchPosition(this.workshops[this.playerTeam].position) : null;
-      const benchDistance = bench ? this.player.position.distanceTo(new THREE.Vector3(bench.x, bench.y, bench.z)) : null;
+      const benchDistance = bench
+        ? Math.hypot(this.player.position.x - bench.x, this.player.position.y - bench.y, this.player.position.z - bench.z)
+        : null;
       this.benchOpen = benchDistance !== null && benchDistance <= BENCH_REACH;
+      const workshopPos = this.workshops ? this.workshops[this.playerTeam].position : null;
+      const workshopDistance = workshopPos
+        ? Math.hypot(
+            this.player.position.x - workshopPos.x,
+            this.player.position.y - workshopPos.y,
+            this.player.position.z - workshopPos.z,
+          )
+        : null;
+      const workshopNearby = workshopDistance !== null && workshopDistance <= WORKSHOP_REACH;
       const crate = this.nearbySupplyCrate();
       // Counts only the player's own team: the bench needs to know how close
       // the team is to each build's limit, not how many the enemy has.
@@ -13531,18 +13657,15 @@ export class Game {
         jeepHp: this.drivingJeepId
           ? (this.jeeps.get(this.drivingJeepId)?.state.hp ?? 0)
           : this.ridingJeepId ? (this.jeeps.get(this.ridingJeepId)?.state.hp ?? 0) : 0,
-        jeepSpeed: this.drivingJeepId ? (this.jeeps.get(this.drivingJeepId)?.state.speed ?? 0) : 0,
+        jeepSpeed: Math.round(this.drivingJeepId ? (this.jeeps.get(this.drivingJeepId)?.state.speed ?? 0) : 0),
         vehicleKind: tankSeat?.state.kind ?? null,
         vehicleRole: tankSeat?.role ?? null,
         cannonRounds: tankSeat?.state.cannonRounds ?? null,
         mgRounds: tankSeat?.state.mgRounds ?? null,
         mgClips: tankSeat?.state.mgClips ?? null,
-        workshopDistance: this.workshops ? this.player.position.distanceTo(new THREE.Vector3(
-          this.workshops[this.playerTeam].position.x,
-          this.workshops[this.playerTeam].position.y,
-          this.workshops[this.playerTeam].position.z,
-        )) : null,
-        benchDistance,
+        workshopDistance: workshopDistance !== null ? Math.round(workshopDistance) : null,
+        workshopNearby,
+        benchDistance: benchDistance !== null ? Math.round(benchDistance) : null,
         benchOpen: this.benchOpen,
         blueprints: [...this.craftedSlots],
         teamBlueprints,
@@ -13569,7 +13692,7 @@ export class Game {
         crateStock: crate ? crate.stock : null,
         dismantleTarget: this.dismantleCandidate()?.type ?? null,
         dismantleProgress: this.dismantling
-          ? Math.min(1, Math.max(0, 1 - (this.dismantling.endsAt - performance.now()) / (EMPLACEMENT_DISMANTLE_SECONDS * 1000)))
+          ? Math.round(Math.min(1, Math.max(0, 1 - (this.dismantling.endsAt - performance.now()) / (EMPLACEMENT_DISMANTLE_SECONDS * 1000))) * 100) / 100
           : null,
         dismantleLabel: this.dismantling?.label ?? null,
         isDead: this.player.isDead,
@@ -13662,13 +13785,17 @@ export class Game {
     const geometries = new Set<THREE.BufferGeometry>();
     const materials = new Set<THREE.Material>();
     const textures = new Set<THREE.Texture>();
-    this.scene.traverse((object) => {
+    const collect = (root: THREE.Object3D) => root.traverse((object) => {
       const mesh = object as THREE.Mesh & { material?: THREE.Material | THREE.Material[] };
       if (mesh.geometry) geometries.add(mesh.geometry);
       const material = mesh.material;
       if (Array.isArray(material)) material.forEach((entry) => materials.add(entry));
       else if (material) materials.add(material);
     });
+    // The view-model pass owns the gun meshes in its own scene, so collect
+    // both trees; the shared gun materials are disposed with the rest.
+    collect(this.scene);
+    collect(this.weaponScene);
     for (const material of materials) {
       for (const value of Object.values(material as unknown as Record<string, unknown>)) {
         if (value && (value as THREE.Texture).isTexture) textures.add(value as THREE.Texture);
@@ -13678,6 +13805,7 @@ export class Game {
     for (const texture of textures) texture.dispose();
     for (const geometry of geometries) geometry.dispose();
     this.scene.clear();
+    this.weaponScene.clear();
   }
 
   destroy(): void {
@@ -13704,6 +13832,7 @@ export class Game {
     window.removeEventListener('blur', this.boundBlur);
     this.canvas.removeEventListener('contextmenu', this.boundContextMenu);
     this.nameTags.dispose();
+    this.contactShadows.dispose();
     this.disposeScene();
     this.sounds.dispose();
     this.renderer.dispose();

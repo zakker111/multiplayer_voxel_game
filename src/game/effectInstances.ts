@@ -82,47 +82,50 @@ export const EFFECT_ONE = new THREE.Vector3(1, 1, 1);
 export const EFFECT_NO_ROTATION = new THREE.Quaternion();
 
 /** The families the game draws, and the single geometry and material each one
- *  owns. A factory runs once, when the family's first effect appears. */
+ *  owns. A factory runs once, when the family's first effect appears. Unlit
+ *  effect colours are display-ready: a tracer, flash or spark keeps its exact
+ *  colour instead of being rolled off by the renderer's tone curve; the lit
+ *  brass shell below is the one family that stays tone mapped. */
 export const EFFECT_FAMILIES = {
   /** Rifle/cannon round in flight: a 1.4 m bar aimed down the shot. */
   tracer: () => ({
     geometry: new THREE.BoxGeometry(0.04, 0.04, 1.4),
-    material: new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, depthWrite: false }),
+    material: new THREE.MeshBasicMaterial({ toneMapped: false, color: 0xffffff, transparent: true, depthWrite: false }),
   }),
   /** Muzzle flash core: the hot white cube at the barrel. */
   flashCore: () => ({
     geometry: new THREE.BoxGeometry(0.07, 0.07, 0.07),
-    material: new THREE.MeshBasicMaterial({ color: 0xffffff }),
+    material: new THREE.MeshBasicMaterial({ toneMapped: false, color: 0xffffff }),
   }),
   /** Muzzle flash flame: a small block pushing out of the barrel. */
   flashFlame: () => ({
     geometry: new THREE.BoxGeometry(0.16, 0.16, 0.32),
-    material: new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, depthWrite: false }),
+    material: new THREE.MeshBasicMaterial({ toneMapped: false, color: 0xffffff, transparent: true, depthWrite: false }),
   }),
   /** The four star-burst blades: one unit box, scaled per blade. */
   flashBar: () => ({
     geometry: new THREE.BoxGeometry(1, 1, 1),
-    material: new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, depthWrite: false }),
+    material: new THREE.MeshBasicMaterial({ toneMapped: false, color: 0xffffff, transparent: true, depthWrite: false }),
   }),
   /** Incandescent bits spraying from the barrel. */
   spark: () => ({
     geometry: new THREE.BoxGeometry(0.02, 0.02, 0.02),
-    material: new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, depthWrite: false }),
+    material: new THREE.MeshBasicMaterial({ toneMapped: false, color: 0xffffff, transparent: true, depthWrite: false }),
   }),
   /** Impact flash and its dust puff: the same cube at two colours and scales. */
   impactFlash: () => ({
     geometry: new THREE.BoxGeometry(0.38, 0.38, 0.38),
-    material: new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, depthWrite: false }),
+    material: new THREE.MeshBasicMaterial({ toneMapped: false, color: 0xffffff, transparent: true, depthWrite: false }),
   }),
   /** One cube of the expanding impact mark; the game writes eight in a ring. */
   impactRing: () => ({
     geometry: new THREE.BoxGeometry(1, 1, 1),
-    material: new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, depthWrite: false }),
+    material: new THREE.MeshBasicMaterial({ toneMapped: false, color: 0xffffff, transparent: true, depthWrite: false }),
   }),
   /** Debris chips thrown by an impact. */
   impactChip: () => ({
     geometry: new THREE.BoxGeometry(0.18, 0.18, 0.18),
-    material: new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true }),
+    material: new THREE.MeshBasicMaterial({ toneMapped: false, color: 0xffffff, transparent: true }),
   }),
   /** Ejected brass box, tumbling and bouncing. */
   shell: () => ({
@@ -132,7 +135,7 @@ export const EFFECT_FAMILIES = {
   /** Capture fireworks: one box, tinted per instance. */
   firework: () => ({
     geometry: new THREE.BoxGeometry(0.18, 0.18, 0.18),
-    material: new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true }),
+    material: new THREE.MeshBasicMaterial({ toneMapped: false, color: 0xffffff, transparent: true }),
   }),
 } as const;
 

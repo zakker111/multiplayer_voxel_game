@@ -699,6 +699,7 @@ function App() {
     hp: 100, maxHp: 100, equipment: 'rifle', inventory: 0,
     depositable: 0, workshopStock: 0, workshopCapacity: 0,
     workshopIncomePerSecond: WORKSHOP_TRICKLE_PER_SECOND, workshopDistance: null,
+    workshopNearby: false,
     benchDistance: null, benchOpen: false,
     blueprints: [null, null, null],
     blueprintCatalogue: ['mgNest', 'supplyCrate', 'spottingPost'],
@@ -2369,7 +2370,7 @@ function App() {
                     <div className="text-xs text-gray-400">
                       HQ trickle +{Math.round(gameState.workshopIncomePerSecond * 60)} blocks/min · no miner needed
                     </div>
-                    {gameState.workshopDistance <= WORKSHOP_REACH ? (
+                    {gameState.workshopNearby ? (
                       <>
                         <div className={`mt-1 text-xs font-semibold ${gameState.workshopStock >= gameState.workshopCapacity
                           ? 'text-rose-300'
@@ -2605,7 +2606,7 @@ function App() {
                 {/* Standing at the workshop carrying blocks: the one action that
                     pays the team, called out like the jeep and gun prompts. */}
                 {fieldSystems && !gameState.isDead && !gameState.isSpectating && !gameState.jeepDriving
-                  && gameState.workshopDistance !== null && gameState.workshopDistance <= WORKSHOP_REACH
+                  && gameState.workshopNearby
                   && bankableBlocks > 0 && (
                   <div className="max-w-full rounded-xl border border-amber-400/70 bg-gray-900/95 px-3 py-1.5 text-center text-xs text-white shadow-lg [@media(max-height:699px)]:hidden">
                     🏭 WORKSHOP · {gameState.workshopStock >= gameState.workshopCapacity

@@ -13,6 +13,8 @@ const PUFF_MATERIAL = new THREE.MeshBasicMaterial({
   transparent: true,
   opacity: 0.5,
   depthWrite: false,
+  // Unlit smoke keeps its authored grey outside the filmic tone curve.
+  toneMapped: false,
 });
 
 /** One puff's own motion: it drifts sideways while it rises, then respawns. */

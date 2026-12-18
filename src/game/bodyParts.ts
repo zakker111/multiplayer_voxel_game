@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { applyCloudShadow } from './sky';
 
 /**
  * The instanced body batches: one `InstancedMesh` per part kind, and the bake
@@ -67,7 +68,12 @@ export function attachInstanceEmissive(material: THREE.Material): void {
     || material instanceof THREE.MeshStandardMaterial
     || material instanceof THREE.MeshPhongMaterial;
   if (!emissiveCapable) return;
-  material.onBeforeCompile = (shader) => {
+  // Chain onto whatever already patched the material (the shared cloud shadow),
+  // so both shader edits and both cache keys survive.
+  const baseCompile = material.onBeforeCompile;
+  const baseKey = material.customProgramCacheKey;
+  material.onBeforeCompile = (shader, renderer) => {
+    baseCompile.call(material, shader, renderer);
     shader.vertexShader = shader.vertexShader
       .replace('#include <common>', '#include <common>\nattribute vec3 instanceEmissive;\nvarying vec3 vInstanceEmissive;')
       .replace('#include <begin_vertex>', '#include <begin_vertex>\n  vInstanceEmissive = instanceEmissive;');
@@ -77,7 +83,7 @@ export function attachInstanceEmissive(material: THREE.Material): void {
   };
   // The injection is identical for every patched material, so they can share a
   // program instead of compiling one per part kind.
-  material.customProgramCacheKey = () => 'voxel-instanced-emissive';
+  material.customProgramCacheKey = () => `${baseKey.call(material)}|voxel-instanced-emissive`;
 }
 
 /**
@@ -97,6 +103,10 @@ export function createPartBatch(
   const existing = batches.get(kind);
   if (existing) return existing;
   const materialInstance = material();
+  // Bodies and props sit in the world too, so they take the same moving cloud
+  // shadow as the terrain. The two patches compose, so one program still covers
+  // every part of a kind.
+  applyCloudShadow(materialInstance);
   attachInstanceEmissive(materialInstance);
   const geometryInstance = geometry();
   const emissive = new THREE.InstancedBufferAttribute(new Float32Array(capacity * 3), 3);

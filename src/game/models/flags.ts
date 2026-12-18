@@ -72,8 +72,10 @@ function flagMaterial(color: number, unlit: boolean): THREE.Material {
   const key = `${color}:${unlit ? 'basic' : 'lambert'}`;
   let material = MATERIAL_CACHE.get(key);
   if (!material) {
+    // Unlit flag parts (the beacon glow) are display-ready colour art, so they
+    // skip the filmic tone curve; the lit cloth and pole are shaded normally.
     material = unlit
-      ? new THREE.MeshBasicMaterial({ color })
+      ? new THREE.MeshBasicMaterial({ color, toneMapped: false })
       : new THREE.MeshLambertMaterial({ color });
     MATERIAL_CACHE.set(key, material);
   }

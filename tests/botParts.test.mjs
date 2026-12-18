@@ -408,6 +408,42 @@ test('the emissive injection reaches the shader and skips materials without one'
   assert.equal(basic.fragmentShader, '#include <common>');
 });
 
+// The shared batches take two shader patches: the moving cloud shadow (applied
+// in createPartBatch before this one) and the per-instance emissive. Either
+// patch used to assign onBeforeCompile and the cache key outright, so the second
+// replaced the first. This checks both survive on the real lambert source and
+// that every part kind still shares one program key.
+test('a part batch keeps both the cloud shadow and the emissive patches', () => {
+  const batches = new Map();
+  const make = (kind) => createPartBatch(
+    batches, kind,
+    () => new THREE.BoxGeometry(1, 1, 1),
+    () => new THREE.MeshLambertMaterial(),
+    8,
+  );
+  const first = make('patched-a');
+  const second = make('patched-b');
+  const shader = {
+    uniforms: {},
+    vertexShader: THREE.ShaderLib.lambert.vertexShader,
+    fragmentShader: THREE.ShaderLib.lambert.fragmentShader,
+  };
+  first.mesh.material.onBeforeCompile(shader, null);
+  assert.match(shader.vertexShader, /vCloudShadowXZ = cloudGround\.xz;/,
+    'the cloud-shadow world position must reach the fragment stage');
+  assert.match(shader.fragmentShader, /uniform sampler2D uCloudShadowMap;/,
+    'body and prop materials must sample the cloud shadow map');
+  assert.match(shader.fragmentShader, /totalEmissiveRadiance = emissive \+ vInstanceEmissive;/,
+    'the hit-flash emissive patch must survive the cloud-shadow patch');
+  assert.equal(
+    first.mesh.material.customProgramCacheKey(),
+    second.mesh.material.customProgramCacheKey(),
+    'every patched part kind must share one program cache key',
+  );
+  assert.match(first.mesh.material.customProgramCacheKey(), /cloud-shadow/);
+  assert.match(first.mesh.material.customProgramCacheKey(), /instanced-emissive/);
+});
+
 // onBeforeCompile patches shaders by string, so a three upgrade that renames a
 // chunk would silently stop the glow instead of failing a build. This runs the
 // injection against the real lambert source three ships, so the anchors are
