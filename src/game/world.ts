@@ -42,11 +42,19 @@ export interface VoxelData {
   z: number;
 }
 
-/** One region of the map drawn by a single InstancedMesh: 8x8 chunks (128 m).
- *  Small enough for the camera frustum to drop the half of the terrain behind
- *  the player, big enough that the whole map stays a couple of dozen draws. */
+/** One region of the map drawn by a single merged Mesh: 8x8 chunks (128 m).
+ *  Every quad is written as four vertices in one shared static-style buffer
+ *  instead of an instance matrix: on integrated GPUs instanced draws cost
+ *  several times more per quad, while one indexed mesh per region keeps the
+ *  draw count in the dozens and lets the frustum drop regions behind you. */
 interface RegionBatch {
-  mesh: THREE.InstancedMesh;
+  mesh: THREE.Mesh;
+  geometry: THREE.BufferGeometry;
+  positions: THREE.BufferAttribute;
+  normals: THREE.BufferAttribute;
+  colors: THREE.BufferAttribute;
+  indices: THREE.BufferAttribute;
+  /** Capacity in quads, not instances: each quad is 4 vertices and 6 indices. */
   capacity: number;
   /** First slot never handed out here: everything below is live or freed. */
   end: number;
@@ -57,12 +65,35 @@ interface RegionBatch {
   radius: number;
 }
 
-/** This chunk's own range of instances in its region batch. */
+/** This chunk's own range of quads in its region batch. */
 interface ChunkSlot {
   first: number;
   capacity: number;
+  /** Quads this chunk actually writes; spare slots are zero-indexed. */
+  quads: number;
   batch: RegionBatch;
 }
+
+/** Face axes for quad writing, in the same face order as the mesher:
+ *  +X, -X, +Y, -Y, +Z, -Z. `dx`/`dy` are the local plane axes and `n` is the
+ *  outward normal (dx x dy). */
+const FACE_AXES: ReadonlyArray<{
+  dx: readonly [number, number, number];
+  dy: readonly [number, number, number];
+  n: readonly [number, number, number];
+}> = [
+  { dx: [0, 0, -1], dy: [0, 1, 0], n: [1, 0, 0] },
+  { dx: [0, 0, 1], dy: [0, 1, 0], n: [-1, 0, 0] },
+  { dx: [1, 0, 0], dy: [0, 0, -1], n: [0, 1, 0] },
+  { dx: [1, 0, 0], dy: [0, 0, 1], n: [0, -1, 0] },
+  { dx: [1, 0, 0], dy: [0, 1, 0], n: [0, 0, 1] },
+  { dx: [-1, 0, 0], dy: [0, 1, 0], n: [0, 0, -1] },
+];
+
+/** Local corner u/v signs in PlaneGeometry order: top-left, top-right,
+ *  bottom-left, bottom-right, which keeps the original triangle winding. */
+const CORNER_U = [-1, 1, -1, 1] as const;
+const CORNER_V = [1, 1, -1, -1] as const;
 
 /** One exposed face waiting to be merged, in the local axes of its plane: for
  *  a +Y face u is x and v is z, for a +X face u is y and v is z, and for a +Z
@@ -173,57 +204,35 @@ export class VoxelWorld {
   /** Chunks waiting for a remesh; lets an idle frame skip the whole chunk map. */
   private dirtyChunks = 0;
 
-  private static sharedGeometry: THREE.BufferGeometry | null = null;
   private static sharedMaterial: THREE.MeshLambertMaterial | null = null;
-  /** One rotation per face, mapping the plane's +Z normal to +X, -X, +Y, -Y,
-   *  +Z, -Z (in that order, matching FACE_OFFSETS). */
-  private static faceQuats: THREE.Quaternion[] | null = null;
   /** The terrain is batched per region instead of per chunk: 1600 chunk meshes
    *  were ~60 ms/frame of draw-call overhead on this GPU, and one mesh over the
    *  whole map submitted ~1M quads every frame even with the far half behind the
    *  camera. Regions keep the draw count in the dozens and give the frustum
    *  something to cull again. */
   private readonly batches: Array<RegionBatch | undefined> = [];
-  /** 8 chunks = 128 m: ~30k faces per region, so one draw per visible region. */
-  private static readonly CHUNKS_PER_BATCH = 8;
-  /** Ten 8-chunk squares cover the largest allowed arena (80 chunks a side).
-   *  The default 640 map only ever creates the 5x5 it uses, so the extra batch
-   *  ids cost nothing until a host actually asks for a bigger map. */
-  private static readonly BATCHES_PER_EDGE = 10;
-  /** Spare slots a chunk keeps, so a rebuild can grow a little in place. */
-  private static readonly SLOT_SLACK = 64;
-  /** First size of a region's instance buffer; growth starts from here. */
-  private static readonly INITIAL_CAPACITY = 8192;
+  /** 4 chunks = 64 m: small enough for the frustum and the fog radius to drop
+   *  regions behind the camera and beyond the haze, still one draw per region. */
+  private static readonly CHUNKS_PER_BATCH = 4;
+  /** The largest allowed arena is 80 chunks a side, so 20 four-chunk regions
+   *  per edge cover it. Only the regions the actual map uses allocate buffers. */
+  private static readonly BATCHES_PER_EDGE = 20;
+  /** Spare quads a chunk keeps, so a rebuild can grow a little in place. */
+  private static readonly SLOT_SLACK = 16;
+  /** First size of a region's quad buffer; growth starts from here. */
+  private static readonly INITIAL_CAPACITY = 512;
 
   constructor() {
     this.mesh = new THREE.Group();
-    
-    if (!VoxelWorld.sharedGeometry) {
-      // A single face, not a cube: chunk meshing instances one quad per exposed
-      // side, so a block buried on five sides costs 2 triangles instead of 12.
-      VoxelWorld.sharedGeometry = new THREE.PlaneGeometry(VOXEL_SIZE, VOXEL_SIZE);
-    }
-    if (!VoxelWorld.faceQuats) {
-      const axisAngle = (axis: THREE.Vector3, angle: number) =>
-        new THREE.Quaternion().setFromAxisAngle(axis, angle);
-      const ax = new THREE.Vector3(1, 0, 0);
-      const ay = new THREE.Vector3(0, 1, 0);
-      VoxelWorld.faceQuats = [
-        axisAngle(ay, Math.PI / 2), // +X
-        axisAngle(ay, -Math.PI / 2), // -X
-        axisAngle(ax, -Math.PI / 2), // +Y
-        axisAngle(ax, Math.PI / 2), // -Y
-        new THREE.Quaternion(), // +Z
-        axisAngle(ay, Math.PI), // -Z
-      ];
-    }
+
     if (!VoxelWorld.sharedMaterial) {
-      // Use white material color so instance colors show through correctly
-      VoxelWorld.sharedMaterial = new THREE.MeshLambertMaterial({ color: 0xffffff });
+      // Vertex colours carry the block tint, so the material itself stays
+      // white. One shared material keeps every region in the same program.
+      VoxelWorld.sharedMaterial = new THREE.MeshLambertMaterial({ color: 0xffffff, vertexColors: true });
       // Drifting cloud shadows: one baked texture fetch per terrain pixel.
       applyCloudShadow(VoxelWorld.sharedMaterial);
     }
-    
+
     this.initializeChunks();
     this.generateTerrain();
     this.rebuildAllChunks();
@@ -626,36 +635,43 @@ export class VoxelWorld {
     return this.colorScratch.setHex(VoxelWorld.baseColor(type)).multiplyScalar(factor * shade);
   }
 
-  // Fast color update using instance colors
+  // Fast colour update using the terrain vertex colours
   updateVoxelColor(x: number, y: number, z: number, type: number, durability: number): void {
     const chunk = this.chunks.get(this.getChunkKey(x, z));
-    const mesh = chunk?.slot?.batch.mesh;
-    if (!chunk || !mesh) return;
+    const slot = chunk?.slot;
+    if (!chunk || !slot) return;
 
     const key = VoxelWorld.cellKey(x - chunk.minX, z - chunk.minZ, y + 128);
-    // A face merged into a bigger quad shares its instance with its neighbours,
+    // A face merged into a bigger quad shares its vertices with its neighbours,
     // so darkening just this block means cutting the quad: remesh the chunk
     // (the update loop runs a few per frame) instead of patching a colour.
     if (chunk.mergedCells.has(key)) {
       chunk.dirty = true;
       return;
     }
-    const instances = chunk.voxelIndices.get(key);
-    if (!instances) return;
+    const quads = chunk.voxelIndices.get(key);
+    if (!quads) return;
 
     const color = this.getColorWithDurability(type, durability, x, y, z);
+    const colors = slot.batch.colors.array as Float32Array;
     let first = Infinity;
     let last = -Infinity;
-    for (const instance of instances) {
-      mesh.setColorAt(instance, color);
-      if (instance < first) first = instance;
-      if (instance > last) last = instance;
+    for (const quad of quads) {
+      const o = quad * 12;
+      for (let c = 0; c < 4; c++) {
+        const v = o + c * 3;
+        colors[v] = color.r;
+        colors[v + 1] = color.g;
+        colors[v + 2] = color.b;
+      }
+      if (quad < first) first = quad;
+      if (quad > last) last = quad;
     }
-    const colors = mesh.instanceColor;
-    if (colors && last >= first) {
+    const attr = slot.batch.colors;
+    if (last >= first) {
       // Only the chipped block's faces are re-sent, not the whole buffer.
-      colors.addUpdateRange(first * 3, (last - first + 1) * 3);
-      colors.needsUpdate = true;
+      attr.addUpdateRange(first * 12, (last - first + 1) * 12);
+      attr.needsUpdate = true;
     }
   }
 
@@ -800,50 +816,71 @@ export class VoxelWorld {
 
     // The chunk keeps its own range of the world batch across edits: a rebuild
     // that still fits is written in place and uploaded as one ranged
-    // bufferSubData, so a dig never re-sends the whole instance buffer.
+    // bufferSubData, so a dig never re-sends the whole region buffer.
     const slot = this.reserveSlots(chunk, quads.length);
-    const mesh = slot.batch.mesh;
+    const batch = slot.batch;
     const offset = slot.first;
-
-    const quats = VoxelWorld.faceQuats!;
-    const matrix = new THREE.Matrix4();
-    const position = new THREE.Vector3();
-    const scale = new THREE.Vector3();
-    const color = new THREE.Color();
+    const positions = batch.positions.array as Float32Array;
+    const normals = batch.normals.array as Int8Array;
+    const colors = batch.colors.array as Float32Array;
+    const indices = batch.indices.array as Uint32Array;
 
     for (let i = 0; i < quads.length; i++) {
       const q = quads[i];
       // Half a block out along the face normal: the quad sits in the gap
       // between this cell and the air cell beside it. The rectangle's centre is
-      // the base cell's centre plus half its span, and its local x/y axes are
-      // scaled by that span, so one instance covers w x h blocks.
+      // the base cell's centre plus half its span, and the plane's local axes
+      // are scaled by that span, so one quad covers w x h blocks.
       const midU = (q.w - 1) / 2;
       const midV = (q.h - 1) / 2;
+      let px: number, py: number, pz: number;
       let sx: number, sy: number;
       if (q.face === 0 || q.face === 1) {
         // Plane is x, u is y, v is z; the plane's local x runs along z.
-        position.set(q.plane + (q.face === 0 ? 0.5 : -0.5), q.u + midU, q.v + midV);
+        px = q.plane + (q.face === 0 ? 0.5 : -0.5);
+        py = q.u + midU;
+        pz = q.v + midV;
         sx = q.h;
         sy = q.w;
       } else if (q.face === 2 || q.face === 3) {
         // Plane is y, u is x, v is z.
-        position.set(q.u + midU, q.plane + (q.face === 2 ? 0.5 : -0.5), q.v + midV);
+        px = q.u + midU;
+        py = q.plane + (q.face === 2 ? 0.5 : -0.5);
+        pz = q.v + midV;
         sx = q.w;
         sy = q.h;
       } else {
         // Plane is z, u is x, v is y.
-        position.set(q.u + midU, q.v + midV, q.plane + (q.face === 4 ? 0.5 : -0.5));
+        px = q.u + midU;
+        py = q.v + midV;
+        pz = q.plane + (q.face === 4 ? 0.5 : -0.5);
         sx = q.w;
         sy = q.h;
       }
-      scale.set(sx, sy, 1);
-      matrix.compose(position, quats[q.face], scale);
-      mesh.setMatrixAt(offset + i, matrix);
 
-      // Durability darkens the block directly in linear space; setHex converts
-      // the base sRGB colour so terrain matches the rest of the scene.
-      const base = VoxelWorld.baseColor(q.type);
-      const factor = q.durability / VOXEL_MAX_DURABILITY;
+      const axes = FACE_AXES[q.face];
+      const hx = sx / 2;
+      const hy = sy / 2;
+      const slotIndex = offset + i;
+      const vBase = slotIndex * 12;
+      for (let c = 0; c < 4; c++) {
+        const a = CORNER_U[c] * hx;
+        const b = CORNER_V[c] * hy;
+        const o = vBase + c * 3;
+        positions[o] = px + axes.dx[0] * a + axes.dy[0] * b;
+        positions[o + 1] = py + axes.dx[1] * a + axes.dy[1] * b;
+        positions[o + 2] = pz + axes.dx[2] * a + axes.dy[2] * b;
+      }
+      // Same winding as PlaneGeometry: (0,2,1) and (2,3,1).
+      const b0 = slotIndex * 4;
+      const io = slotIndex * 6;
+      indices[io] = b0;
+      indices[io + 1] = b0 + 2;
+      indices[io + 2] = b0 + 1;
+      indices[io + 3] = b0 + 2;
+      indices[io + 4] = b0 + 3;
+      indices[io + 5] = b0 + 1;
+
       // Cell coordinates of the quad's anchor: this matches the cell that
       // updateVoxelColor passes, so a chipped block keeps its shade.
       let cx: number, cy: number, cz: number;
@@ -854,32 +891,46 @@ export class VoxelWorld {
       } else {
         cx = q.u; cy = q.v; cz = q.plane;
       }
-      const shade = VoxelWorld.colorShade(q.type, cx, cy, cz);
-      color.setHex(base).multiplyScalar(factor * shade);
-      mesh.setColorAt(offset + i, color);
+      const color = this.getColorWithDurability(q.type, q.durability, cx, cy, cz);
+      for (let c = 0; c < 4; c++) {
+        const o = vBase + c * 3;
+        normals[o] = axes.n[0] * 127;
+        normals[o + 1] = axes.n[1] * 127;
+        normals[o + 2] = axes.n[2] * 127;
+        colors[o] = color.r;
+        colors[o + 1] = color.g;
+        colors[o + 2] = color.b;
+      }
 
       // A one-block quad is the only kind a damage recolour can patch in place.
       if (q.area === 1) {
         const list = chunk.voxelIndices.get(q.key);
-        if (list) list.push(offset + i);
-        else chunk.voxelIndices.set(q.key, [offset + i]);
+        if (list) list.push(slotIndex);
+        else chunk.voxelIndices.set(q.key, [slotIndex]);
       }
     }
 
-    // A rebuild often has fewer quads than the last one; collapse the spare
-    // slots so nothing of the old shape is still drawn from them.
-    const spare = slot.capacity - quads.length;
-    if (spare > 0) {
-      matrix.makeScale(0, 0, 0);
-      for (let i = 0; i < spare; i++) mesh.setMatrixAt(offset + quads.length + i, matrix);
+    // A rebuild often has fewer quads than the last one. Zero the spare slots'
+    // indices so the old shape's triangles collapse to nothing; their vertices
+    // are never referenced. (Unused vertex data costs nothing because the index
+    // buffer skips it.)
+    for (let i = quads.length; i < slot.capacity; i++) {
+      const io = (offset + i) * 6;
+      indices[io] = 0;
+      indices[io + 1] = 0;
+      indices[io + 2] = 0;
+      indices[io + 3] = 0;
+      indices[io + 4] = 0;
+      indices[io + 5] = 0;
     }
 
+    slot.quads = quads.length;
     this.uploadSlot(slot);
   }
 
-  /** Give a chunk the instance range its faces need, in its region batch. A
+  /** Give a chunk the quad range its faces need, in its region batch. A
    *  chunk that still fits keeps its range and is rewritten in place, which is
-   *  what keeps a dig cheap: one ranged upload for ~700 matrices instead of a
+   *  what keeps a dig cheap: one ranged upload for its vertices instead of a
    *  new mesh and a full re-upload. */
   private reserveSlots(chunk: Chunk, needed: number): ChunkSlot {
     const batch = this.getBatch(chunk.batch);
@@ -903,16 +954,17 @@ export class VoxelWorld {
       capacity = needed + VoxelWorld.SLOT_SLACK;
       batch.end += capacity;
       // The new range has to exist in the buffer before it can be written. 1.5x
-      // steps: doubling a ~2 MB attribute buffer to make room for a few hundred
-      // slots would double the region's memory for nothing. Compaction can
-      // leave a region smaller than INITIAL_CAPACITY, so growth starts there.
+      // steps: doubling a multi-megabyte region buffer to make room for a few
+      // hundred quads would double the region's memory for nothing. Compaction
+      // can leave a region smaller than INITIAL_CAPACITY, so growth starts there.
       if (batch.capacity < batch.end) {
         let grown = Math.max(batch.capacity, VoxelWorld.INITIAL_CAPACITY);
         while (grown < batch.end) grown = Math.ceil(grown * 1.5);
         this.resizeBatch(batch, grown);
       }
+      this.syncDrawRange(batch);
     }
-    slot = { first, capacity, batch };
+    slot = { first, capacity, quads: 0, batch };
     chunk.slot = slot;
     return slot;
   }
@@ -926,26 +978,41 @@ export class VoxelWorld {
     chunk.slot = undefined;
   }
 
-  /** Collapse a range's instances to nothing and upload just that range. */
+  /** Collapse a range's quads to nothing and upload just its indices. */
   private hideSlots(slot: ChunkSlot): void {
-    const mesh = slot.batch.mesh;
-    const matrix = new THREE.Matrix4().makeScale(0, 0, 0);
-    for (let i = 0; i < slot.capacity; i++) mesh.setMatrixAt(slot.first + i, matrix);
-    this.uploadSlot(slot);
+    const batch = slot.batch;
+    const indices = batch.indices.array as Uint32Array;
+    const start = slot.first * 6;
+    const end = (slot.first + slot.capacity) * 6;
+    indices.fill(0, start, end);
+    batch.indices.addUpdateRange(start, end - start);
+    batch.indices.needsUpdate = true;
+    slot.quads = 0;
+    this.syncDrawRange(batch);
   }
 
-  /** Upload one chunk's slots. Ranged updates keep a dig from re-sending a whole
-   *  region's instance buffer. */
+  /** The draw range covers every slot ever handed out; freed or spare slots
+   *  have zero indices, so their triangles collapse without uploading vertices. */
+  private syncDrawRange(batch: RegionBatch): void {
+    batch.geometry.setDrawRange(0, batch.end * 6);
+  }
+
+  /** Upload one chunk's vertices and indices. Ranged updates keep a dig from
+   *  re-sending a whole region's buffer. */
   private uploadSlot(slot: ChunkSlot): void {
-    const mesh = slot.batch.mesh;
-    mesh.count = slot.batch.end;
-    mesh.instanceMatrix.addUpdateRange(slot.first * 16, slot.capacity * 16);
-    mesh.instanceMatrix.needsUpdate = true;
-    const colors = mesh.instanceColor;
-    if (colors) {
-      colors.addUpdateRange(slot.first * 3, slot.capacity * 3);
-      colors.needsUpdate = true;
-    }
+    const { batch } = slot;
+    const vStart = slot.first * 12;
+    const vCount = slot.capacity * 12;
+    batch.positions.addUpdateRange(vStart, vCount);
+    batch.positions.needsUpdate = true;
+    batch.normals.addUpdateRange(vStart, vCount);
+    batch.normals.needsUpdate = true;
+    batch.colors.addUpdateRange(vStart, vCount);
+    batch.colors.needsUpdate = true;
+    const iStart = slot.first * 6;
+    batch.indices.addUpdateRange(iStart, slot.capacity * 6);
+    batch.indices.needsUpdate = true;
+    this.syncDrawRange(batch);
   }
 
   /** The region batch for a chunk square, created on first use. */
@@ -957,77 +1024,92 @@ export class VoxelWorld {
     const halfChunks = WORLD_SIZE / 2 / CHUNK_SIZE;
     // Centre of the square in world metres. The radius covers a chunk's
     // half-voxel face offset and the full dig/build height, so the frustum can
-    // test a region with one static sphere instead of recomputing a sphere over
-    // ~30k instances after every edit (which is what made the single-map batch
-    // switch culling off).
+    // test a region with one static sphere instead of recomputing a sphere after
+    // every edit (which is what made the single-map batch switch culling off).
     const center = new THREE.Vector3(
       (id % edge) * per * CHUNK_SIZE - halfChunks * CHUNK_SIZE + (per / 2) * CHUNK_SIZE,
       0,
       Math.floor(id / edge) * per * CHUNK_SIZE - halfChunks * CHUNK_SIZE + (per / 2) * CHUNK_SIZE,
     );
     const radius = Math.hypot((per * CHUNK_SIZE) / 2, (per * CHUNK_SIZE) / 2, 40) + 1;
-    // 8192 faces: a full region grows past this once, and a square nobody ever
-    // meshes never allocates anything.
-    const mesh = this.createBatchMesh(VoxelWorld.INITIAL_CAPACITY, center, radius);
-    this.mesh.add(mesh);
-    const batch: RegionBatch = {
-      mesh,
-      capacity: VoxelWorld.INITIAL_CAPACITY,
-      end: 0,
-      freeSlots: [],
-      center,
-      radius,
-    };
+    // 512 quads: most 64 m regions fit outright, larger ones grow once, and a
+    // square nobody ever meshes never allocates anything.
+    const batch = this.createRegion(VoxelWorld.INITIAL_CAPACITY, center, radius);
+    this.mesh.add(batch.mesh);
     this.batches[id] = batch;
     return batch;
   }
 
-  /** A region's instanced mesh, with dynamic attributes and its static sphere. */
-  private createBatchMesh(capacity: number, center: THREE.Vector3, radius: number): THREE.InstancedMesh {
-    const mesh = new THREE.InstancedMesh(
-      VoxelWorld.sharedGeometry!,
-      VoxelWorld.sharedMaterial!,
-      capacity,
-    );
-    mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-    mesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(capacity * 3).fill(1), 3);
-    mesh.instanceColor.setUsage(THREE.DynamicDrawUsage);
+  /** A region's merged mesh and its four vertex/index buffers. */
+  private createRegion(capacity: number, center: THREE.Vector3, radius: number): RegionBatch {
+    const geometry = new THREE.BufferGeometry();
+    const positions = new THREE.BufferAttribute(new Float32Array(capacity * 12), 3);
+    positions.setUsage(THREE.DynamicDrawUsage);
+    const normals = new THREE.BufferAttribute(new Int8Array(capacity * 12), 3, true);
+    normals.setUsage(THREE.DynamicDrawUsage);
+    const colors = new THREE.BufferAttribute(new Float32Array(capacity * 12), 3);
+    colors.setUsage(THREE.DynamicDrawUsage);
+    const indices = new THREE.BufferAttribute(new Uint32Array(capacity * 6), 1);
+    indices.setUsage(THREE.DynamicDrawUsage);
+    geometry.setAttribute('position', positions);
+    geometry.setAttribute('normal', normals);
+    geometry.setAttribute('color', colors);
+    geometry.setIndex(indices);
+    geometry.setDrawRange(0, 0);
+    // Constant per region: the frustum test costs one sphere, not a scan of
+    // every quad in the batch.
+    geometry.boundingSphere = new THREE.Sphere(center, radius);
+    const mesh = new THREE.Mesh(geometry, VoxelWorld.sharedMaterial!);
     // No shadow map pass (renderer.shadowMap is off in game.ts): cloud shadows
     // come from the baked coverage map sampled in the material shader.
     mesh.castShadow = false;
     mesh.receiveShadow = false;
-    // Chunks never move, so the mesh's own matrix is built once and the
-    // instances carry all the geometry.
     mesh.matrixAutoUpdate = false;
-    // Constant per region: the frustum test costs one sphere, not a pass over
-    // every instance in the batch.
-    mesh.boundingSphere = new THREE.Sphere(center, radius);
-    return mesh;
+    mesh.frustumCulled = true;
+    return {
+      mesh, geometry, positions, normals, colors, indices,
+      capacity, end: 0, freeSlots: [], center, radius,
+    };
   }
 
   /** Rebuild one region at `capacity`, keeping every slot number intact. */
   private resizeBatch(batch: RegionBatch, capacity: number): void {
-    const current = batch.mesh;
-    const mesh = this.createBatchMesh(capacity, batch.center, batch.radius);
+    const next = this.createRegion(capacity, batch.center, batch.radius);
     const used = Math.min(batch.end, batch.capacity);
-    (mesh.instanceMatrix.array as Float32Array).set(
-      (current.instanceMatrix.array as Float32Array).subarray(0, used * 16),
+    (next.positions.array as Float32Array).set(
+      (batch.positions.array as Float32Array).subarray(0, used * 12),
     );
-    (mesh.instanceColor!.array as Float32Array).set(
-      (current.instanceColor!.array as Float32Array).subarray(0, used * 3),
+    (next.normals.array as Int8Array).set(
+      (batch.normals.array as Int8Array).subarray(0, used * 12),
     );
-    mesh.instanceMatrix.needsUpdate = true;
-    mesh.instanceColor!.needsUpdate = true;
-    mesh.count = batch.end;
-    this.mesh.remove(current);
-    current.dispose();
-    batch.mesh = mesh;
+    (next.colors.array as Float32Array).set(
+      (batch.colors.array as Float32Array).subarray(0, used * 12),
+    );
+    (next.indices.array as Uint32Array).set(
+      (batch.indices.array as Uint32Array).subarray(0, used * 6),
+    );
+    next.positions.needsUpdate = true;
+    next.normals.needsUpdate = true;
+    next.colors.needsUpdate = true;
+    next.indices.needsUpdate = true;
+    next.end = batch.end;
+    next.freeSlots = batch.freeSlots;
+    next.geometry.setDrawRange(0, next.end * 6);
+    next.mesh.visible = batch.mesh.visible;
+    this.mesh.remove(batch.mesh);
+    batch.geometry.dispose();
+    batch.mesh = next.mesh;
+    batch.geometry = next.geometry;
+    batch.positions = next.positions;
+    batch.normals = next.normals;
+    batch.colors = next.colors;
+    batch.indices = next.indices;
     batch.capacity = capacity;
-    this.mesh.add(mesh);
+    this.mesh.add(next.mesh);
   }
 
   /** The region mesh holding a world position's faces (inspection and tests). */
-  batchMeshFor(x: number, z: number): THREE.InstancedMesh | null {
+  batchMeshFor(x: number, z: number): THREE.Mesh | null {
     const id = VoxelWorld.batchIndex(Math.floor(x / CHUNK_SIZE), Math.floor(z / CHUNK_SIZE));
     return this.batches[id]?.mesh ?? null;
   }

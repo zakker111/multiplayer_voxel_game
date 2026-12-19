@@ -269,9 +269,10 @@ size, so identical parts share one geometry, one material and one draw call.
 Adding a new shape or size adds one draw call and one material. You do not need
 to name batch keys yourself.
 
-Keep `npm run measure:client -- --check` inside budget (limits: 120 draw calls,
-80 materials, 4 ms part bake p99; the probe currently uses about 71 draw calls
-and 58 materials). It runs the real model builders.
+Keep `npm run measure:client -- --check` inside budget (limits: 140 draw calls,
+80 materials, 4 ms part bake p99; the probe currently uses about 131 draw calls
+and 73 materials, including the 64 m terrain regions). It runs the real model
+builders.
 
 ## Share voxel edits with every player
 

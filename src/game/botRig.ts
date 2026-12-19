@@ -116,6 +116,8 @@ export function createBotRig(
   for (const spec of gunParts) {
     const color = spec.tint ?? spec.color;
     const mesh = part(spec.kind, () => geometryOf(spec), () => new THREE.MeshLambertMaterial({ color }));
+    // Gun voxels are tiny: beyond the detail radius a bot draws only its body.
+    mesh.userData.botPartFine = true;
     place(mesh, spec);
     weaponGroup.add(mesh);
   }
@@ -136,6 +138,7 @@ export function createBotRig(
     const color = spec.tint ?? spec.color;
     const kind = spadeParts !== BOT_TOOL_MODELS.spade ? `${spec.kind}-${geometryKey(spec)}-${color.toString(16)}` : spec.kind;
     const mesh = part(kind, () => geometryOf(spec), () => new THREE.MeshLambertMaterial({ color }));
+    mesh.userData.botPartFine = true;
     place(mesh, spec);
     spadeGroup.add(mesh);
   }
@@ -150,6 +153,7 @@ export function createBotRig(
     const color = spec.tint ?? spec.color;
     const kind = blockParts !== BOT_TOOL_MODELS.buildBlock ? `${spec.kind}-${geometryKey(spec)}-${color.toString(16)}` : spec.kind;
     const mesh = part(kind, () => geometryOf(spec), () => new THREE.MeshLambertMaterial({ color }));
+    mesh.userData.botPartFine = true;
     place(mesh, spec);
     blockGroup.add(mesh);
   }

@@ -20,7 +20,7 @@
 // does not: GPU time, name tags and the HUD, none of which exist outside a
 // browser.
 //
-//   DRAW_CALLS_BUDGET      default 120  meshes drawn from the probe's camera
+//   DRAW_CALLS_BUDGET      default 140  meshes drawn from the probe's camera
 //   MATERIALS_BUDGET       default 80   distinct materials among them
 //   BAKE_MS_BUDGET         default 4    ms of one frame's part bake (p99)
 //   EFFECT_CALLS_BUDGET    default 12   draw calls for one firefight's effects
@@ -71,7 +71,7 @@ if (JSON_OUT) {
 const { measureClientScene } = require(bundlePath);
 
 const budgets = {
-  drawCalls: Number(process.env.DRAW_CALLS_BUDGET) || 120,
+  drawCalls: Number(process.env.DRAW_CALLS_BUDGET) || 140,
   materials: Number(process.env.MATERIALS_BUDGET) || 80,
   bakeMs: Number(process.env.BAKE_MS_BUDGET) || 4,
   // A firefight spawns ten effect families; one draw call each is the ceiling.

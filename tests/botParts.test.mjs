@@ -32,6 +32,7 @@ const {
   attachInstanceEmissive,
   INSTANCE_COLOR_KEY,
   INSTANCE_EMISSIVE_KEY,
+  markFullRange,
 } = require('../dist/tests/bodyParts.cjs');
 
 /** Parts in one rifle body (createBotRig): 36 body voxels (12 torso, 8 head,
@@ -106,6 +107,33 @@ function closeTo(actual, expected, label) {
     `${label}: got ${JSON.stringify(actual)}, expected ${JSON.stringify(expected)}`,
   );
 }
+
+// Three's buffer upload merges updateRanges with a loop that assumes every
+// entry is a real range object. Setting the array length to 1 on an empty list
+// leaves an empty slot, and the next render throws inside updateBuffer on the
+// undefined entry (that bug made the whole 3D view run at ~2 fps in 2.12.0).
+test('a full-range buffer mark leaves one dense range and reuses its object', () => {
+  const attr = new THREE.BoxGeometry(1, 1, 1).attributes.position;
+  attr.clearUpdateRanges();
+  markFullRange(attr, 12);
+  assert.equal(attr.updateRanges.length, 1);
+  assert.deepEqual({ ...attr.updateRanges[0] }, { start: 0, count: 12 });
+  assert.ok(attr.updateRanges.every(Boolean), 'no sparse slot for three to trip on');
+  const first = attr.updateRanges[0];
+
+  // Three clears the list after each upload; the next mark must be dense again.
+  attr.clearUpdateRanges();
+  markFullRange(attr, 6);
+  assert.equal(attr.updateRanges.length, 1);
+  assert.deepEqual({ ...attr.updateRanges[0] }, { start: 0, count: 6 });
+  assert.equal(attr.updateRanges[0], first, 'the range object is reused, not reallocated');
+
+  // Stale extras from anywhere else are trimmed to the single full range.
+  attr.addUpdateRange(4, 2);
+  markFullRange(attr, 9);
+  assert.equal(attr.updateRanges.length, 1);
+  assert.deepEqual({ ...attr.updateRanges[0] }, { start: 0, count: 9 });
+});
 
 test('body voxels keep the original body size and animation joints', () => {
   const part = (kind, geometry, material) => {

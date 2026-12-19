@@ -20,6 +20,7 @@ export {
   buildFlagVoxels,
 } from '../../src/game/models/flags';
 export { pickHitVoxels, hitVoxelColor, hitVoxelSize } from '../../src/game/hitVoxels';
+export { markFullRange } from '../../src/game/updateRange';
 export {
   bakePartSources,
   collectPartEntries,

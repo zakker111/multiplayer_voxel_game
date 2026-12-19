@@ -10,11 +10,12 @@ import * as THREE from 'three';
  *   follows the camera, never writes depth, and is drawn after the opaque
  *   scene with depth test on, so it only shades pixels that no wall, terrain
  *   or cloud covers. Cost: one draw call and no overdraw.
- * - Voxel clouds: one InstancedMesh of unit boxes, spaced across the map at
- *   high altitude. They match the blocky world style, use baked face colours
+ * - Voxel clouds: unit boxes baked into one merged Mesh, spaced across the map
+ *   at high altitude. They match the blocky world style, use baked face colours
  *   instead of per-pixel lighting, and cost one draw call. They drift with the
  *   wind and wrap around the map edge in the vertex shader, so motion costs no
- *   per-frame matrix writes and no draw calls.
+ *   per-frame matrix writes and no draw calls. Merged geometry (not instancing)
+ *   is several times cheaper per box on integrated GPUs.
  * - Cloud shadows: a small baked coverage texture (one red channel) made from
  *   the same cloud layout and projected onto the ground along the sun
  *   direction. The terrain material samples it once per pixel, shifted by the
@@ -272,7 +273,7 @@ export function buildCloudShadowTexture(boxes: CloudShadowBox[], half: number): 
   return texture;
 }
 
-export function createVoxelClouds(halfExtent = 320): THREE.InstancedMesh {
+export function createVoxelClouds(halfExtent = 320): THREE.Mesh {
   const random = seededRandom(0x51c0d5);
   const matrices: THREE.Matrix4[] = [];
   const anchors: number[] = [];
@@ -301,7 +302,7 @@ export function createVoxelClouds(halfExtent = 320): THREE.InstancedMesh {
   // stand at a corner and look outward.
   const half = Math.max(160, halfExtent) + 120;
   const span = half * 2;
-  const grid = Math.max(4, Math.min(14, Math.round(Math.sqrt((half * 2 * half * 2) / 6500))));
+  const grid = Math.max(4, Math.min(9, Math.round(Math.sqrt((half * 2 * half * 2) / 16000))));
   const cell = (half * 2) / grid;
   for (let gz = 0; gz < grid; gz++) {
     for (let gx = 0; gx < grid; gx++) {
@@ -314,8 +315,8 @@ export function createVoxelClouds(halfExtent = 320): THREE.InstancedMesh {
       anchorX = cx;
       anchorZ = cz;
       // Overlapping chunky boxes in two tiers make a block cloud with a ragged
-      // top instead of a flat slab. All clouds share one box geometry and
-      // material, so the whole sky layer is a single instanced draw call.
+      // top instead of a flat slab. All boxes are baked into one geometry, so
+      // the whole sky layer is a single draw call.
       addBox(cx, cy, cz, width, height, depth);
       addBox(cx - width * 0.34, cy + height * 0.12, cz + 0.4, width * 0.62, height * 0.85, depth * 0.8);
       addBox(cx + width * 0.32, cy + height * 0.06, cz - 0.3, width * 0.58, height * 0.78, depth * 0.76);
@@ -351,27 +352,74 @@ export function createVoxelClouds(halfExtent = 320): THREE.InstancedMesh {
   shadowMapUniform.value.dispose();
   shadowMapUniform.value = buildCloudShadowTexture(shadowBoxes, half);
 
-  const geometry = new THREE.BoxGeometry(1, 1, 1);
-  // Bake the face tones into vertex colours: top bright white, sides pale
-  // blue-white, underside a little darker. This keeps the same block-cloud
-  // look as a lit material but skips per-pixel lighting for every cloud pixel.
+  // One unit box template with baked face tones: top bright white, sides pale
+  // blue-white, underside a little darker. Baking the boxes into one geometry
+  // keeps the same block-cloud look but skips per-pixel lighting and avoids the
+  // per-instance vertex cost that integrated GPUs charge.
+  const box = new THREE.BoxGeometry(1, 1, 1);
   const faceColors = [0xe9f2fb, 0xe9f2fb, 0xffffff, 0xc6d8e8, 0xe9f2fb, 0xe9f2fb];
-  const colors = new Float32Array(24 * 3);
+  const boxColors = new Float32Array(24 * 3);
   const color = new THREE.Color();
   for (let face = 0; face < 6; face++) {
     color.setHex(faceColors[face]);
     for (let v = 0; v < 4; v++) {
       const i = (face * 4 + v) * 3;
-      colors[i] = color.r;
-      colors[i + 1] = color.g;
-      colors[i + 2] = color.b;
+      boxColors[i] = color.r;
+      boxColors[i + 1] = color.g;
+      boxColors[i + 2] = color.b;
     }
   }
+  const boxPos = box.attributes.position.array as Float32Array;
+  const boxNormal = box.attributes.normal.array as Float32Array;
+  const boxIndex = box.index!.array;
+  const perBox = boxPos.length / 3;
+  const vertexCount = matrices.length * perBox;
+  const positions = new Float32Array(vertexCount * 3);
+  const normals = new Float32Array(vertexCount * 3);
+  const colors = new Float32Array(vertexCount * 3);
+  const anchorAttr = new Float32Array(vertexCount * 2);
+  const indices = new Uint32Array(matrices.length * boxIndex.length);
+  const vertex = new THREE.Vector3();
+  for (let i = 0; i < matrices.length; i++) {
+    const m = matrices[i];
+    const ax = anchors[i * 2];
+    const az = anchors[i * 2 + 1];
+    for (let v = 0; v < perBox; v++) {
+      const o = v * 3;
+      vertex.set(boxPos[o], boxPos[o + 1], boxPos[o + 2]).applyMatrix4(m);
+      const dst = i * perBox + v;
+      const p = dst * 3;
+      positions[p] = vertex.x;
+      positions[p + 1] = vertex.y;
+      positions[p + 2] = vertex.z;
+      // Boxes are only translated and scaled by positive axis-aligned
+      // amounts, so the template normals stay valid after the transform.
+      normals[p] = boxNormal[o];
+      normals[p + 1] = boxNormal[o + 1];
+      normals[p + 2] = boxNormal[o + 2];
+      colors[p] = boxColors[o];
+      colors[p + 1] = boxColors[o + 1];
+      colors[p + 2] = boxColors[o + 2];
+      anchorAttr[dst * 2] = ax;
+      anchorAttr[dst * 2 + 1] = az;
+    }
+    const io = i * boxIndex.length;
+    for (let k = 0; k < boxIndex.length; k++) indices[io + k] = i * perBox + boxIndex[k];
+  }
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geometry.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
   geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-  geometry.setAttribute(
-    'aCloudAnchor',
-    new THREE.InstancedBufferAttribute(new Float32Array(anchors), 2),
+  geometry.setAttribute('aCloudAnchor', new THREE.BufferAttribute(anchorAttr, 2));
+  geometry.setIndex(new THREE.BufferAttribute(indices, 1));
+  // Clouds wrap within [-half, half] on both axes, so one static sphere covers
+  // the whole drifting field and keeps the frustum test cheap.
+  geometry.boundingSphere = new THREE.Sphere(
+    new THREE.Vector3(0, 100, 0),
+    Math.hypot(half, half) + 80,
   );
+  box.dispose();
+
   const material = new THREE.MeshBasicMaterial({
     color: 0xffffff,
     vertexColors: true,
@@ -382,7 +430,7 @@ export function createVoxelClouds(halfExtent = 320): THREE.InstancedMesh {
   });
   // Drift and wrap in the vertex shader: a cloud's anchor moves by the shared
   // wind drift and wraps inside the field span, so the CPU writes one uniform
-  // per frame and never touches an instance matrix.
+  // per frame and never touches a vertex.
   material.onBeforeCompile = (shader) => {
     shader.uniforms.uCloudDrift = driftUniform;
     shader.uniforms.uCloudHalf = halfUniform;
@@ -399,21 +447,15 @@ export function createVoxelClouds(halfExtent = 320): THREE.InstancedMesh {
       .replace(
         '#include <project_vertex>',
         `vec4 mvPosition = vec4( transformed, 1.0 );
-        #ifdef USE_INSTANCING
-          mvPosition = instanceMatrix * mvPosition;
-          vec2 cloudWrapped = mod( aCloudAnchor + uCloudDrift + uCloudHalf, uCloudSpan ) - uCloudHalf;
-          mvPosition.x += cloudWrapped.x - aCloudAnchor.x;
-          mvPosition.z += cloudWrapped.y - aCloudAnchor.y;
-        #endif
+        vec2 cloudWrapped = mod( aCloudAnchor + uCloudDrift + uCloudHalf, uCloudSpan ) - uCloudHalf;
+        mvPosition.x += cloudWrapped.x - aCloudAnchor.x;
+        mvPosition.z += cloudWrapped.y - aCloudAnchor.y;
         mvPosition = modelViewMatrix * mvPosition;
         gl_Position = projectionMatrix * mvPosition;`,
       );
   };
-  const mesh = new THREE.InstancedMesh(geometry, material, matrices.length);
-  for (let i = 0; i < matrices.length; i++) mesh.setMatrixAt(i, matrices[i]);
-  mesh.instanceMatrix.needsUpdate = true;
+  const mesh = new THREE.Mesh(geometry, material);
   mesh.name = 'voxelClouds';
   mesh.matrixAutoUpdate = false;
-  mesh.computeBoundingSphere();
   return mesh;
 }

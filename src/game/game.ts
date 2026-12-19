@@ -139,12 +139,22 @@ const KILLFEED_SECONDS = 8;
  *  createMuzzleFlash — batched parts and sparks, no light). */
 const MUZZLE_FLASH_SECONDS = 0.07;
 const MAX_MUZZLE_FLASHES = 32;
-/** Adaptive resolution floor as a fraction of the display's pixel ratio.
- *  On a 1x screen the render scale may drop to 0.5, on a 2x screen to 1.0. */
-const MIN_ADAPTIVE_SCALE = 0.5;
+/** Lowest render pixel ratio adaptive quality will use, in device pixels per
+ *  CSS pixel. A 1x display drops to half resolution, a 2x display much further
+ *  than before: the old 0.5-of-display floor stopped at 1.0 on a 2x screen,
+ *  which is still native resolution on a weak GPU. */
+const MIN_ADAPTIVE_PIXEL_RATIO = 0.5;
+/** On a large window, 0.5 of the pixel ratio is still a big backing store, so
+ *  the low-quality floor also caps the 3D render at this many pixels. A 1080p
+ *  window settles near 0.35, a 4K window near 0.19; small windows keep 0.5. */
+const MAX_ADAPTIVE_LOW_PIXELS = 260000;
 const ADAPTIVE_SCALE_STEP = 0.25;
-/** Average frame time over a 2 s window that lowers the render scale. */
-const ADAPTIVE_SLOW_SECONDS = 0.028;
+/** Average frame time over one adaptive window (seconds of sampled frames). */
+const ADAPTIVE_WINDOW_SECONDS = 0.75;
+/** Average frame time over a window that lowers the render scale. */
+const ADAPTIVE_SLOW_SECONDS = 0.030;
+/** Average frame time that also shortens the terrain view distance. */
+const ADAPTIVE_VERY_SLOW_SECONDS = 0.045;
 /** Average frame time that counts as healthy and may raise the scale again.
  *  20 ms includes a 60 Hz vsync frame (~16.7 ms); the old 15 ms limit could
  *  never be met on a 60 Hz display, so a lowered scale never recovered. */
@@ -350,7 +360,19 @@ const BOT_JEEP_MAX_DRIVERS_PER_TEAM = 1;
 const BOT_AREA_FIRE_SECONDS = 8;
 /** Chunks farther than this from the camera are fully fogged, so they are not
  *  drawn at all. Matches `THREE.Fog(SKY_HORIZON_COLOR, 120, 400)` in the constructor. */
-const WORLD_RENDER_RADIUS = 400;
+/** Terrain view distance steps, longest first. Adaptive quality steps down
+ *  this list on slow frames; the fog end follows the same number, so nothing
+ *  pops at the edge of the drawn terrain. */
+const WORLD_DISTANCES = [400, 300, 220, 160] as const;
+/** Fog starts at this fraction of the view distance. */
+const WORLD_FOG_START = 0.3;
+/** Bots (and corpses) beyond this camera distance are not baked into the part
+ *  batches. They are only a few pixels tall at this range, and hiding them
+ *  removes thousands of instanced boxes from a full 20v20 match. */
+const BOT_PART_RENDER_DISTANCE = 200;
+/** Past this distance a bot skips its tiny gun, spade and build-block voxels
+ *  (about 56 of its 92 boxes) and draws only the body silhouette. */
+const BOT_PART_DETAIL_DISTANCE = 55;
 /** Another body's footsteps fade out by this distance in metres. */
 const FOOTSTEP_AUDIBLE_RANGE = 40;
 /** A blast throws its blocks into view up to this far from the camera — the
@@ -1136,6 +1158,8 @@ export class Game {
   /** True after a raise, until it holds for ADAPTIVE_PROBATION seconds. */
   private adaptRaised: boolean = false;
   private adaptSinceRaise: number = 0;
+  /** Index into WORLD_DISTANCES; 0 is full view, higher is shorter. */
+  private worldDetailIndex: number = 0;
   /** One instanced draw per body-part kind: 24 online players, 30 dev bots (DEV_MODE_BOT_BLOCKS=100), a
    *  corpse or two, plus the local body and a reconnect in flight. */
   private botPartBatches = new Map<string, PartBatch>();
@@ -1521,6 +1545,7 @@ export class Game {
     // Fog tuned for the enlarged map: distant flag bases stay visible across
     // the longer battlefield (was 60/150, which hid everything past midfield).
     this.scene.fog = new THREE.Fog(SKY_HORIZON_COLOR, 120, 400);
+    this.applyWorldDistance();
 
     // One draw call each: gradient sky with a soft sun glow, and block clouds
     // that drift with the wind and throw moving shadows on the terrain. The
@@ -1560,7 +1585,7 @@ export class Game {
     this.fallingBlocks = new FallingBlocks(this.scene);
     // Corpses come back through the same bake as the living bodies: a clone's
     // 19 boxes become instances in their kind's batch, not 19 draw calls.
-    this.ragdolls = new RagdollSystem(this.scene, (group) => this.registerBotPartSource(group));
+    this.ragdolls = new RagdollSystem(this.scene, (group) => this.registerBotPartSource(group, BOT_PART_RENDER_DISTANCE));
     // Cosmetic only: a block that leaves the world drops a chunk of itself for
     // a moment. Nothing in the simulation reads debris, so it blocks nothing.
     this.world.onVoxelDestroyed = (x, y, z, type) => this.spawnVoxelDebris(x, y, z, type);
@@ -6421,13 +6446,23 @@ export class Game {
    * players) come through here when they are built, and a corpse clone when it
    * is thrown, so a body costs instances rather than a draw call per box.
    */
-  private registerBotPartSource(group: THREE.Group): void {
-    this.botPartSources.push({ group, entries: collectPartEntries(group) });
+  private registerBotPartSource(group: THREE.Group, maxDistance?: number): void {
+    this.botPartSources.push({ group, entries: collectPartEntries(group), maxDistance });
   }
 
-  /** Bake every body's parts into the shared instanced batches. */
+  /** Bake every body's parts into the shared instanced batches. Far bodies are
+   *  skipped: at 200 m a bot is a few pixels tall, but its 92 boxes still cost
+   *  as much GPU time as the ones beside the player. */
   private syncBotPartBatches(): void {
-    bakePartSources(this.botPartSources, this.botPartBatches);
+    const camera = this.player.camera.position;
+    // Props leave the bake at the fog wall; bots leave earlier (BOT_PART_RENDER_DISTANCE),
+    // and past DETAIL_DISTANCE only their body boxes stay.
+    bakePartSources(this.botPartSources, this.botPartBatches, {
+      x: camera.x,
+      z: camera.z,
+      maxDistance: this.worldDistance(),
+      detailDistance: BOT_PART_DETAIL_DISTANCE,
+    });
   }
 
   /**
@@ -6506,7 +6541,7 @@ export class Game {
     // The rig is shared with the instancing regression test (botRig.ts), which
     // builds the real 56-part voxel body headlessly and counts it in the batches.
     const rig = createBotRig((kind, geometry, material) => this.botPart(kind, geometry, material), team, weaponType);
-    this.registerBotPartSource(rig.group);
+    this.registerBotPartSource(rig.group, BOT_PART_RENDER_DISTANCE);
     return rig;
   }
 
@@ -8199,7 +8234,7 @@ export class Game {
     // Zooming the page, or dragging the window to a sharper display, changes
     // the device pixel ratio; without this the world stays soft at the old one.
     this.maxPixelRatio = Math.min(window.devicePixelRatio || 1, 2);
-    const minRatio = this.maxPixelRatio * MIN_ADAPTIVE_SCALE;
+    const minRatio = this.minPixelRatio();
     if (this.renderPixelRatio > this.maxPixelRatio) this.renderPixelRatio = this.maxPixelRatio;
     else if (this.renderPixelRatio < minRatio) this.renderPixelRatio = minRatio;
     // A new display size or pixel ratio is a fresh start: drop the backoff so
@@ -8213,17 +8248,41 @@ export class Game {
     this.renderer.setSize(window.innerWidth, window.innerHeight);
   }
 
-  /** Lower the render scale one step when frames run slow, and raise it again
-   *  when frames are healthy. It works on every display: a 1x screen may drop
-   *  to 0.75x or 0.5x, a 2x screen stops at 1.0 (half its pixel ratio). A raise
-   *  waits for a cooldown that doubles each time the higher scale turns out
-   *  slow, so a 60 Hz screen recovers after a hitch without oscillating. UI and
-   *  CSS layout keep their full size; only the 3D backing store changes. */
+  /** Lowest render pixel ratio this display and window size allow. */
+  private minPixelRatio(): number {
+    const area = typeof window !== 'undefined'
+      ? Math.max(1, window.innerWidth * window.innerHeight)
+      : 1;
+    const pixelFloor = Math.sqrt(MAX_ADAPTIVE_LOW_PIXELS / area);
+    return Math.min(this.maxPixelRatio, MIN_ADAPTIVE_PIXEL_RATIO, pixelFloor);
+  }
+
+  /** Current terrain view and fog distance in metres. */
+  private worldDistance(): number {
+    return WORLD_DISTANCES[this.worldDetailIndex];
+  }
+
+  /** Match the fog to the current view distance. */
+  private applyWorldDistance(): void {
+    const distance = this.worldDistance();
+    if (this.scene.fog instanceof THREE.Fog) {
+      this.scene.fog.near = distance * WORLD_FOG_START;
+      this.scene.fog.far = distance;
+    }
+  }
+
+  /** Lower render scale (and, on very slow frames, the terrain view distance)
+   *  when frames run slow, and raise them again when frames are healthy. It
+   *  works on every display: a 1x screen may drop to 0.5, a 2x screen well
+   *  below 1.0. UI and CSS layout keep their full size; only the 3D backing
+   *  store and the fog distance change. A raise waits for a cooldown that
+   *  doubles each time the higher quality turns out slow, so a 60 Hz screen
+   *  recovers after a hitch without oscillating. */
   private updateAdaptiveResolution(frameTime: number): void {
     if (typeof document !== 'undefined' && document.hidden) return;
-    if (!Number.isFinite(frameTime) || frameTime <= 0 || frameTime > 2) return;
-    // Very slow frames count as a quarter second each, so the average still
-    // reads as slow without one long tab-switch pause skewing the window.
+    // A steady 0.1 fps must still adapt, so only a multi-second pause (tab
+    // wake-up, long GC) is ignored; real frames count at most a quarter second
+    // each, so the average still reads as slow without one pause skewing it.
     const step = Math.min(frameTime, 0.25);
     this.adaptFrameSum += step;
     this.adaptFrameCount++;
@@ -8231,16 +8290,17 @@ export class Game {
     if (this.adaptRaised) {
       this.adaptSinceRaise += step;
       if (this.adaptSinceRaise >= ADAPTIVE_PROBATION) {
-        // The raised scale held: the next drop starts from the base cooldown.
+        // The raise held: the next drop starts from the base cooldown.
         this.adaptRaised = false;
         this.adaptBackoff = ADAPTIVE_RAISE_COOLDOWN;
       }
     }
-    if (this.adaptFrameSum < 2) return;
+    if (this.adaptFrameSum < ADAPTIVE_WINDOW_SECONDS) return;
     const average = this.adaptFrameSum / this.adaptFrameCount;
     this.adaptFrameSum = 0;
     this.adaptFrameCount = 0;
-    const minRatio = this.maxPixelRatio * MIN_ADAPTIVE_SCALE;
+    const minRatio = this.minPixelRatio();
+    const lastDetail = WORLD_DISTANCES.length - 1;
     if (average > ADAPTIVE_SLOW_SECONDS) {
       this.adaptGoodWindows = 0;
       if (this.renderPixelRatio > minRatio + 1e-6) {
@@ -8252,13 +8312,24 @@ export class Game {
         this.adaptRaiseCooldown = Math.max(this.adaptRaiseCooldown, this.adaptBackoff);
         this.applyRenderPixelRatio(Math.max(minRatio, this.renderPixelRatio - ADAPTIVE_SCALE_STEP));
       }
+      // Fill rate only explains part of a very slow frame; the terrain is
+      // mostly geometry, so a very slow window also shortens the view.
+      if (average > ADAPTIVE_VERY_SLOW_SECONDS && this.worldDetailIndex < lastDetail) {
+        this.worldDetailIndex++;
+        this.applyWorldDistance();
+        this.adaptRaiseCooldown = Math.max(this.adaptRaiseCooldown, this.adaptBackoff);
+      }
     } else if (average <= ADAPTIVE_GOOD_SECONDS) {
-      if (this.renderPixelRatio < this.maxPixelRatio && this.adaptRaiseCooldown <= 0
-        && ++this.adaptGoodWindows >= ADAPTIVE_GOOD_WINDOWS) {
+      if (this.adaptRaiseCooldown <= 0 && ++this.adaptGoodWindows >= ADAPTIVE_GOOD_WINDOWS) {
         this.adaptGoodWindows = 0;
         this.adaptRaised = true;
         this.adaptSinceRaise = 0;
-        this.applyRenderPixelRatio(Math.min(this.maxPixelRatio, this.renderPixelRatio + ADAPTIVE_SCALE_STEP));
+        if (this.renderPixelRatio < this.maxPixelRatio - 1e-6) {
+          this.applyRenderPixelRatio(Math.min(this.maxPixelRatio, this.renderPixelRatio + ADAPTIVE_SCALE_STEP));
+        } else if (this.worldDetailIndex > 0) {
+          this.worldDetailIndex--;
+          this.applyWorldDistance();
+        }
       }
     } else {
       this.adaptGoodWindows = 0;
@@ -11648,11 +11719,11 @@ export class Game {
       this.emitState();
     }
     this.updateEmplacementFlashes(performance.now());
-    // Fog ends at 400: anything past it is drawn entirely in fog colour. Cull
-    // against the camera this frame actually renders from, after it has been
-    // placed: the spectator camera is moved near the end of the frame and can
-    // swing to a different firefight, so culling earlier hid the terrain around
-    // the new view for a frame.
+    // Fog ends at the current view distance: anything past it is drawn entirely
+    // in fog colour. Cull against the camera this frame actually renders from,
+    // after it has been placed: the spectator camera is moved near the end of
+    // the frame and can swing to a different firefight, so culling earlier hid
+    // the terrain around the new view for a frame.
     const profileUpdateEnd = profile ? profile.mark() : 0;
     // The sky dome is centred on the camera, so its gradient and sun glow stay
     // in world directions while the player moves across the map. The clouds and
@@ -11660,7 +11731,7 @@ export class Game {
     this.skyDome.position.copy(this.player.camera.position);
     this.cloudClock += dt;
     updateCloudDrift(this.cloudClock);
-    this.world.cull(this.player.camera.position.x, this.player.camera.position.z, WORLD_RENDER_RADIUS);
+    this.world.cull(this.player.camera.position.x, this.player.camera.position.z, this.worldDistance());
     // Ground-contact blobs follow the poses this frame is about to draw.
     this.updateContactShadows();
     // After every bot moved this frame, so the batched bodies match the camera.

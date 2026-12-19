@@ -30,7 +30,11 @@ export const HIDDEN_INSTANCE_MATRIX = new THREE.Matrix4().makeScale(0, 0, 0);
 
 export interface PartSource {
   group: THREE.Group;
-  entries: Array<{ object: THREE.Object3D; kind: string }>;
+  entries: Array<{ object: THREE.Object3D; kind: string; fine?: boolean }>;
+  /** Skip this whole source when its group is farther than this many metres
+   *  from the view position. Bots use it so a 40-bot field does not bake 3,700
+   *  tiny far boxes into the batches every frame. */
+  maxDistance?: number;
 }
 
 export interface PartBatch {
@@ -140,11 +144,13 @@ function colorComponents(hex: number): [number, number, number] {
 }
 
 /** Every part placeholder under `group`, in rig order. */
-export function collectPartEntries(group: THREE.Group): Array<{ object: THREE.Object3D; kind: string }> {
-  const entries: Array<{ object: THREE.Object3D; kind: string }> = [];
+export function collectPartEntries(group: THREE.Group): Array<{ object: THREE.Object3D; kind: string; fine?: boolean }> {
+  const entries: Array<{ object: THREE.Object3D; kind: string; fine?: boolean }> = [];
   group.traverse((object) => {
     const kind = object.userData.botPartKind;
-    if (typeof kind === 'string') entries.push({ object, kind });
+    if (typeof kind === 'string') {
+      entries.push({ object, kind, fine: object.userData.botPartFine === true });
+    }
   });
   return entries;
 }
@@ -172,13 +178,16 @@ export function partVisible(object: THREE.Object3D): boolean {
  * nothing. A body that has left the scene loses its parent, which is checked
  * here rather than remembered at every removal site.
  */
-export function bakePartSources(sources: PartSource[], batches: Map<string, PartBatch>): void {
+export function bakePartSources(
+  sources: PartSource[],
+  batches: Map<string, PartBatch>,
+  view?: { x: number; z: number; maxDistance?: number; detailDistance?: number },
+): void {
   for (const batch of batches.values()) {
     batch.used = 0;
-    // Keep one range object for markFullRange to rewrite in place below;
-    // clearUpdateRanges() would drop it and addUpdateRange() would allocate.
-    const ranges = batch.mesh.instanceMatrix.updateRanges;
-    ranges.length = Math.min(ranges.length, 1);
+    // Drop any range left from a previous frame; markFullRange sets the one
+    // range this batch needs at the end of the bake.
+    batch.mesh.instanceMatrix.clearUpdateRanges();
   }
   for (let i = sources.length - 1; i >= 0; i--) {
     const source = sources[i];
@@ -187,8 +196,23 @@ export function bakePartSources(sources: PartSource[], batches: Map<string, Part
       continue;
     }
     if (!source.group.visible) continue;
+    // Distance culling: a source beyond the view cap (or its own cap) leaves
+    // the bake whole; inside the detail radius, tiny weapon/tool voxels stay.
+    let hideFine = false;
+    if (view) {
+      const p = source.group.position;
+      const dx = p.x - view.x;
+      const dz = p.z - view.z;
+      const d2 = dx * dx + dz * dz;
+      const cap = source.maxDistance !== undefined && view.maxDistance !== undefined
+        ? Math.min(source.maxDistance, view.maxDistance)
+        : source.maxDistance ?? view.maxDistance;
+      if (cap !== undefined && d2 > cap * cap) continue;
+      hideFine = view.detailDistance !== undefined && d2 > view.detailDistance * view.detailDistance;
+    }
     source.group.updateMatrixWorld(true);
-    for (const { object, kind } of source.entries) {
+    for (const { object, kind, fine } of source.entries) {
+      if (hideFine && fine) continue;
       const batch = batches.get(kind);
       // The mesh's own capacity is the limit. It used to be a parameter as well,
       // and the game passed the body default (96) while prop batches were built

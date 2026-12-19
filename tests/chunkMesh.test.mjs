@@ -61,13 +61,12 @@ test('a run of identical faces is one quad, and damage re-cuts it', () => {
   const world = new VoxelWorld();
   const x = 300, z = 300, y = surfaceY(world, x, z) + 3;
   const batch = world.batchMeshFor(x, z);
-  // Instances that are actually drawn: a spare slot is a zero-scale matrix.
+  // Quads that are actually drawn in this region: each chunk records how many
+  // of its slots hold faces (spare slots are zero-indexed).
   const drawn = () => {
     let count = 0;
-    const array = batch.instanceMatrix.array;
-    for (let i = 0; i < batch.count; i++) {
-      const o = i * 16;
-      if (Math.hypot(array[o], array[o + 1], array[o + 2]) > 1e-6) count++;
+    for (const chunk of world.chunks.values()) {
+      if (chunk.slot && chunk.slot.batch.mesh === batch) count += chunk.slot.quads;
     }
     return count;
   };
@@ -113,22 +112,35 @@ test('damage recolours the faces a voxel was meshed with', () => {
   assert.ok(chunk?.slot, 'the built block is meshed into the world batch');
   const batch = world.batchMeshFor(x, z);
   assert.ok(batch, 'the region batch for that chunk exists');
-  // A lone block's faces are one quad each, so every instance it draws is
-  // listed against its cell and a damage recolour can patch them in place.
-  const instances = chunk.voxelIndices.get(
+  assert.equal(batch.isMesh, true, 'a region is one plain mesh, not an instanced draw');
+  assert.equal(batch.isInstancedMesh, undefined, 'terrain is merged geometry');
+  const geometry = batch.geometry;
+  const index = geometry.index;
+  assert.ok(index && index.count > 0, 'the merged mesh is indexed');
+  assert.equal(geometry.attributes.position.itemSize, 3);
+  assert.equal(geometry.attributes.normal.normalized, true);
+  assert.equal(batch.material.vertexColors, true, 'block tint comes from vertex colours');
+
+  // A lone block's faces are one quad each, so every quad it draws is listed
+  // against its cell and a damage recolour can patch its vertices in place.
+  const quads = chunk.voxelIndices.get(
     (x - chunk.minX) * CHUNK_SIZE * 512 + (z - chunk.minZ) * 512 + (top + 1 + 128),
   );
-  assert.ok(Array.isArray(instances), 'a cell maps to the instances that draw it');
-  const count = instances.length;
+  assert.ok(Array.isArray(quads), 'a cell maps to the quads that draw it');
+  const count = quads.length;
   assert.ok(count >= 1 && count <= 6, `a voxel draws between one and six faces, got ${count}`);
   const cellKey = (x - chunk.minX) * CHUNK_SIZE * 512 + (z - chunk.minZ) * 512 + (top + 1 + 128);
   assert.equal(chunk.mergedCells.has(cellKey), false, 'a lone block keeps one quad per face');
-  assert.ok(Math.max(...instances) < batch.count, 'its faces are inside the instance buffer');
+  assert.ok(Math.max(...quads) < chunk.slot.first + chunk.slot.capacity, 'its quads are inside the chunk slot');
+  for (const quad of quads) {
+    // Six indices per quad, none of them the degenerate zero triangle.
+    assert.ok(index.array.subarray(quad * 6, quad * 6 + 6).some((value) => value !== 0), 'the quad has real triangles');
+  }
 
-  const color = batch.instanceColor;
-  const red = instances.map((instance) => color.array[instance * 3]);
+  const color = geometry.getAttribute('color');
+  const red = quads.map((quad) => color.array[quad * 12]);
   world.updateVoxelColor(x, top + 1, z, VOXEL_STONE, 1);
-  instances.forEach((instance, i) => {
-    assert.ok(color.array[instance * 3] < red[i], 'a chipped block darkens every face it owns');
+  quads.forEach((quad, i) => {
+    assert.ok(color.array[quad * 12] < red[i], 'a chipped block darkens every face it owns');
   });
 });
