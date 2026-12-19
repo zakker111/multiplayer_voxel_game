@@ -140,21 +140,24 @@ const KILLFEED_SECONDS = 8;
 const MUZZLE_FLASH_SECONDS = 0.07;
 const MAX_MUZZLE_FLASHES = 32;
 /** Lowest render pixel ratio adaptive quality will use, in device pixels per
- *  CSS pixel. A 1x display drops to half resolution, a 2x display much further
- *  than before: the old 0.5-of-display floor stopped at 1.0 on a 2x screen,
- *  which is still native resolution on a weak GPU. */
-const MIN_ADAPTIVE_PIXEL_RATIO = 0.5;
-/** On a large window, 0.5 of the pixel ratio is still a big backing store, so
- *  the low-quality floor also caps the 3D render at this many pixels. A 1080p
- *  window settles near 0.35, a 4K window near 0.19; small windows keep 0.5. */
+ *  CSS pixel. A 1x display can drop to 0.35 of its size (the adaptive probe
+ *  showed the last step from 0.5 to 0.35 saves ~7 ms on an integrated GPU); a
+ *  small window is limited by this ratio, a large one by the pixel cap below. */
+const MIN_ADAPTIVE_PIXEL_RATIO = 0.35;
+/** Large windows also cap the 3D backing store at this many pixels: a 1080p
+ *  window settles near 0.35, a 4K window near 0.19, a small 502x788 window at
+ *  0.35. */
 const MAX_ADAPTIVE_LOW_PIXELS = 260000;
 const ADAPTIVE_SCALE_STEP = 0.25;
 /** Average frame time over one adaptive window (seconds of sampled frames). */
 const ADAPTIVE_WINDOW_SECONDS = 0.75;
-/** Average frame time over a window that lowers the render scale. */
-const ADAPTIVE_SLOW_SECONDS = 0.030;
-/** Average frame time that also shortens the terrain view distance. */
-const ADAPTIVE_VERY_SLOW_SECONDS = 0.045;
+/** Average frame time over a window that lowers the render scale. 22 ms is
+ *  below 45 fps, so a 60 Hz display with a slower frame steps down instead of
+ *  sitting in the 30-45 fps band. */
+const ADAPTIVE_SLOW_SECONDS = 0.022;
+/** Average frame time that also shortens the terrain view distance. 32 ms is
+ *  slower than 30 fps; below that, shortening the view is the biggest win. */
+const ADAPTIVE_VERY_SLOW_SECONDS = 0.032;
 /** Average frame time that counts as healthy and may raise the scale again.
  *  20 ms includes a 60 Hz vsync frame (~16.7 ms); the old 15 ms limit could
  *  never be met on a 60 Hz display, so a lowered scale never recovered. */
@@ -363,9 +366,13 @@ const BOT_AREA_FIRE_SECONDS = 8;
 /** Terrain view distance steps, longest first. Adaptive quality steps down
  *  this list on slow frames; the fog end follows the same number, so nothing
  *  pops at the edge of the drawn terrain. */
-const WORLD_DISTANCES = [400, 300, 220, 160] as const;
+const WORLD_DISTANCES = [400, 300, 220, 160, 120, 90, 65] as const;
 /** Fog starts at this fraction of the view distance. */
 const WORLD_FOG_START = 0.3;
+/** At this view distance and below, adaptive quality hides clouds and contact
+ *  blobs: together they cost ~6 ms of GPU on an integrated adapter and matter
+ *  least when the whole view is short and fogged. */
+const DECOR_HIDE_DISTANCE = 120;
 /** Bots (and corpses) beyond this camera distance are not baked into the part
  *  batches. They are only a few pixels tall at this range, and hiding them
  *  removes thousands of instanced boxes from a full 20v20 match. */
@@ -373,6 +380,12 @@ const BOT_PART_RENDER_DISTANCE = 200;
 /** Past this distance a bot skips its tiny gun, spade and build-block voxels
  *  (about 56 of its 92 boxes) and draws only the body silhouette. */
 const BOT_PART_DETAIL_DISTANCE = 55;
+/** Capacity of one merged box batch. All opaque box parts of the same finish
+ *  share it: on this project's Intel test adapter each instanced draw costs
+ *  ~0.3 ms, so 40 bot/prop kinds as 40 draws cost ~12 ms while the same boxes
+ *  in one instanced draw cost a fraction of that. 16k slots cover 40 bodies
+ *  plus corpses and every prop, vehicle and structure part in view. */
+const MERGED_BOX_CAPACITY = 16384;
 /** Another body's footsteps fade out by this distance in metres. */
 const FOOTSTEP_AUDIBLE_RANGE = 40;
 /** A blast throws its blocks into view up to this far from the camera — the
@@ -947,6 +960,68 @@ interface BotJeepMission {
   nextPlanAt: number;
 }
 
+/** MSAA 4x is cheap on a discrete GPU and expensive on an integrated or
+ *  software adapter: on this project's Intel test adapter turning it off cut
+ *  the 3D frame from ~35 ms to ~18 ms at the low-quality render scale. Probe
+ *  the adapter once; keep antialiasing everywhere else. */
+function gpuWantsAntialias(): boolean {
+  if (typeof document === 'undefined') return false;
+  try {
+    const probe = document.createElement('canvas');
+    const gl = probe.getContext('webgl2') ?? probe.getContext('webgl');
+    if (!gl) return false;
+    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+    const name = String(ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER));
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+    return !/intel|llvmpipe|swiftshader|software|basic render|microsoft basic|mesa|adreno|mali|powervr|videocore/i.test(name);
+  } catch {
+    return false;
+  }
+}
+
+/** A cached decision for one original part kind: either the shared merged
+ *  box batch (unit box scaled per placeholder) or its own per-kind batch. */
+interface PartKindCache {
+  key: string;
+  batch: PartBatch;
+  merged: boolean;
+  sx: number;
+  sy: number;
+  sz: number;
+  /** Material colour for merged body parts (props pass their own tint). */
+  color: number;
+}
+
+/** Shared opaque box batch key + material factory, or null when the part must
+ *  keep its own batch (non-box geometry, transparent/textured/unusual finish).
+ *  White material + per-instance colour lets every finish share one draw. */
+function mergedBoxBucket(geometry: THREE.BufferGeometry, material: THREE.Material, requireWhite: boolean): { key: string; make: () => THREE.Material } | null {
+  if (!(geometry instanceof THREE.BoxGeometry)) return null;
+  const p = geometry.parameters;
+  if (!(p.width > 0 && p.height > 0 && p.depth > 0)) return null;
+  const m = material as THREE.MeshLambertMaterial & { map?: unknown; alphaMap?: unknown };
+  if (m.transparent || m.opacity < 1 || m.map || m.alphaMap || m.side !== THREE.FrontSide) return null;
+  if (m.depthWrite === false || m.toneMapped === false) return null;
+  if (requireWhite && m.color && m.color.getHex() !== 0xffffff) return null;
+  if (material instanceof THREE.MeshLambertMaterial) {
+    return { key: '__box:lambert', make: () => new THREE.MeshLambertMaterial({ color: 0xffffff }) };
+  }
+  if (material instanceof THREE.MeshStandardMaterial) {
+    const roughness = material.roughness;
+    const metalness = material.metalness;
+    const flat = material.flatShading === true;
+    return {
+      key: `__box:std:${roughness.toFixed(2)}:${metalness.toFixed(2)}:${flat ? 1 : 0}`,
+      make: () => new THREE.MeshStandardMaterial({ color: 0xffffff, roughness, metalness, flatShading: flat }),
+    };
+  }
+  if (material instanceof THREE.MeshBasicMaterial) {
+    const toneMapped = material.toneMapped !== false;
+    return { key: `__box:basic:${toneMapped ? 1 : 0}`, make: () => new THREE.MeshBasicMaterial({ color: 0xffffff, toneMapped }) };
+  }
+  return null;
+}
+
 export class Game {
   scene: THREE.Scene;
   renderer: THREE.WebGLRenderer;
@@ -1141,6 +1216,8 @@ export class Game {
   buildPreviewMesh: THREE.Mesh;
   /** Gradient sky dome that follows the camera (one draw call, no depth). */
   private skyDome!: THREE.Mesh;
+  /** Merged cloud mesh; hidden by adaptive quality at short view distances. */
+  private clouds!: THREE.Mesh;
   /** Seconds of wind for the clouds and their shadows. */
   private cloudClock: number = 0;
   /** Highest pixel ratio this display allows (capped at 2). */
@@ -1170,6 +1247,10 @@ export class Game {
   /** Every part object of every body mesh (living or corpse), baked into those
    *  batches by `bakePartSources`. */
   private botPartSources: PartSource[] = [];
+  /** First-seen decision per original part kind (shared box batch or own). */
+  private partKindCache = new Map<string, PartKindCache>();
+  /** Flag pedestals and base rings: hidden past the current view distance. */
+  private flagDecor: Array<{ object: THREE.Object3D; x: number; z: number }> = [];
   muzzleTimer: number = 0;
   hitMarkerTimer: number = 0;
   // Feedback layer
@@ -1553,11 +1634,13 @@ export class Game {
     // per frame and a fraction of a millisecond of CPU.
     this.skyDome = createSkyDome();
     this.scene.add(this.skyDome);
-    this.scene.add(createVoxelClouds(WORLD_HALF));
+    this.clouds = createVoxelClouds(WORLD_HALF);
+    this.scene.add(this.clouds);
 
-    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
+    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: gpuWantsAntialias(), powerPreference: 'high-performance' });
     this.renderer.setSize(window.innerWidth, window.innerHeight);
     this.renderer.setPixelRatio(this.renderPixelRatio);
+    this.applyWorldDistance();
     // Nothing in the arena casts a shadow (only the sun used to), so the shadow
     // pass has always rendered an empty map; leaving it on still cost a pass and
     // put the shadow-sampling code into every lit material.
@@ -5813,6 +5896,7 @@ export class Game {
     const pedestal = buildFlagVoxels(FLAG_PEDESTAL_MODEL, () => (team === 'blue' ? 0x113377 : 0x771122));
     pedestal.position.set(pos.x, gY + 0.15, pos.z);
     this.scene.add(pedestal);
+    this.flagDecor.push({ object: pedestal, x: pos.x, z: pos.z });
 
     // Base ring indicator
     const ringGeo = new THREE.RingGeometry(1.2, 1.45, 24);
@@ -5826,6 +5910,7 @@ export class Game {
     ring.rotation.x = -Math.PI / 2;
     ring.position.set(pos.x, gY + 0.05, pos.z);
     this.scene.add(ring);
+    this.flagDecor.push({ object: ring, x: pos.x, z: pos.z });
 
     // Flag group (the flag object itself that disappears when carried)
     const group = new THREE.Group();
@@ -6405,18 +6490,52 @@ export class Game {
    * animations already set, but the batch draws them all with one call.
    */
   private botPart(kind: string, geometry: () => THREE.BufferGeometry, material: () => THREE.Material): THREE.Object3D {
-    // Bodies and props share one factory: the batch must carry the per-instance
-    // emissive for a hit flash, and a second copy of this code is how the two
-    // paths drifted apart before.
-    const batch = createPartBatch(this.botPartBatches, kind, geometry, material, MAX_BOT_PART_INSTANCES);
-    if (!batch.mesh.parent) this.scene.add(batch.mesh);
-    // The part is drawn by the batch, never by the camera: a layer the camera
-    // does not see keeps its Mesh, so a ragdoll clone still has real geometry
-    // to hang limbs on (a corpse hands its posed copies to the same batches).
-    const part = new THREE.Mesh(batch.mesh.geometry, batch.mesh.material);
+    const cached = this.resolvePartKind('bot:' + kind, geometry, material, MAX_BOT_PART_INSTANCES, false);
+    const part = new THREE.Mesh(cached.batch.mesh.geometry, cached.batch.mesh.material);
     part.layers.set(1);
-    part.userData.botPartKind = kind;
+    part.userData.botPartKind = cached.key;
+    if (cached.merged) {
+      part.scale.set(cached.sx, cached.sy, cached.sz);
+      part.userData[INSTANCE_COLOR_KEY] = cached.color;
+    }
     return part;
+  }
+
+  /** Resolve (once per original kind) whether that kind shares a merged box
+   *  batch or keeps its own. The first call inspects the geometry/material;
+   *  later parts of the same kind only reuse the cached decision, so dozens of
+   *  bodies never rebuild geometry or materials. */
+  private resolvePartKind(
+    cacheKey: string,
+    geometry: () => THREE.BufferGeometry,
+    material: () => THREE.Material,
+    capacity: number,
+    requireWhite: boolean,
+  ): PartKindCache {
+    const cached = this.partKindCache.get(cacheKey);
+    if (cached) return cached;
+    const geo = geometry();
+    const mat = material();
+    const bucket = mergedBoxBucket(geo, mat, requireWhite);
+    let entry: PartKindCache;
+    if (bucket) {
+      const batch = createPartBatch(
+        this.botPartBatches, bucket.key,
+        () => new THREE.BoxGeometry(1, 1, 1), bucket.make, MERGED_BOX_CAPACITY,
+      );
+      if (!batch.mesh.parent) this.scene.add(batch.mesh);
+      const size = (geo as THREE.BoxGeometry).parameters;
+      const color = mat instanceof THREE.MeshBasicMaterial || mat instanceof THREE.MeshLambertMaterial || mat instanceof THREE.MeshStandardMaterial
+        ? mat.color.getHex()
+        : 0xffffff;
+      entry = { key: bucket.key, batch, merged: true, sx: size.width, sy: size.height, sz: size.depth, color };
+    } else {
+      const batch = createPartBatch(this.botPartBatches, cacheKey, () => geo, () => mat, capacity);
+      if (!batch.mesh.parent) this.scene.add(batch.mesh);
+      entry = { key: cacheKey, batch, merged: false, sx: 1, sy: 1, sz: 1, color: 0xffffff };
+    }
+    this.partKindCache.set(cacheKey, entry);
+    return entry;
   }
 
   /**
@@ -6432,12 +6551,12 @@ export class Game {
   private propPart(
     kind: string, geometry: () => THREE.BufferGeometry, material: () => THREE.Material, tint: number,
   ): THREE.Mesh {
-    const batch = createPartBatch(this.botPartBatches, kind, geometry, material, MAX_PROP_PART_INSTANCES);
-    if (!batch.mesh.parent) this.scene.add(batch.mesh);
-    const part = new THREE.Mesh(batch.mesh.geometry, batch.mesh.material);
+    const cached = this.resolvePartKind('prop:' + kind, geometry, material, MAX_PROP_PART_INSTANCES, true);
+    const part = new THREE.Mesh(cached.batch.mesh.geometry, cached.batch.mesh.material);
     part.layers.set(1);
-    part.userData.botPartKind = kind;
+    part.userData.botPartKind = cached.key;
     part.userData[INSTANCE_COLOR_KEY] = tint;
+    if (cached.merged) part.scale.set(cached.sx, cached.sy, cached.sz);
     return part;
   }
 
@@ -6461,7 +6580,9 @@ export class Game {
       x: camera.x,
       z: camera.z,
       maxDistance: this.worldDistance(),
-      detailDistance: BOT_PART_DETAIL_DISTANCE,
+      // Tiny gun/tool voxels only stay within the detail radius; a shorter view
+      // pulls that radius in too, so far bots drop ~50 tiny boxes each.
+      detailDistance: Math.min(BOT_PART_DETAIL_DISTANCE, this.worldDistance() * 0.34),
     });
   }
 
@@ -8262,12 +8383,38 @@ export class Game {
     return WORLD_DISTANCES[this.worldDetailIndex];
   }
 
-  /** Match the fog to the current view distance. */
+  /** Match the fog and scene decor to the current view distance. */
   private applyWorldDistance(): void {
     const distance = this.worldDistance();
     if (this.scene.fog instanceof THREE.Fog) {
       this.scene.fog.near = distance * WORLD_FOG_START;
       this.scene.fog.far = distance;
+    }
+    const decor = distance > DECOR_HIDE_DISTANCE;
+    if (this.clouds) this.clouds.visible = decor;
+    if (this.contactShadows) this.contactShadows.enabled = decor;
+    if (this.skyDome) this.skyDome.visible = decor;
+    if (this.nameTags) this.nameTags.setVisible(decor);
+  }
+
+  /** Flags, pedestals and base rings beyond the current view distance are fully
+   *  fogged, so skip their draws; at the shortest view that is up to a dozen
+   *  draw calls. The flag group's own visible flag (carried, captured, dropped)
+   *  still decides whether its children may draw. */
+  private cullFlags(x: number, z: number, distance: number): void {
+    const reach = distance + 4;
+    const reachSq = reach * reach;
+    for (const decor of this.flagDecor) {
+      const dx = decor.x - x;
+      const dz = decor.z - z;
+      decor.object.visible = dx * dx + dz * dz <= reachSq;
+    }
+    for (const flag of [this.blueFlag, this.redFlag]) {
+      if (!flag) continue;
+      const dx = flag.mesh.position.x - x;
+      const dz = flag.mesh.position.z - z;
+      const inRange = dx * dx + dz * dz <= reachSq;
+      for (const child of flag.mesh.children) child.visible = inRange;
     }
   }
 
@@ -11732,6 +11879,7 @@ export class Game {
     this.cloudClock += dt;
     updateCloudDrift(this.cloudClock);
     this.world.cull(this.player.camera.position.x, this.player.camera.position.z, this.worldDistance());
+    this.cullFlags(this.player.camera.position.x, this.player.camera.position.z, this.worldDistance());
     // Ground-contact blobs follow the poses this frame is about to draw.
     this.updateContactShadows();
     // After every bot moved this frame, so the batched bodies match the camera.

@@ -24,6 +24,16 @@ const ROWS = 8;
 export const MAX_NAME_TAGS = COLUMNS * ROWS;
 const ATLAS_WIDTH = COLUMNS * TAG_CELL_WIDTH;
 const ATLAS_HEIGHT = ROWS * TAG_CELL_HEIGHT;
+/** The atlas canvas is drawn at half the cell pixels: a world-space name tag is
+ *  a few dozen screen pixels tall, so half resolution is visually the same and
+ *  uploads a quarter of the pixels (1.6 MB instead of 6.3 MB per update). */
+const ATLAS_SCALE = 0.5;
+/** Minimum gap between atlas texture uploads. Bots change action/health text
+ *  many times a second; each change marks the atlas dirty, and a full-canvas
+ *  upload on every one of them was the single biggest main-thread stall on an
+ *  integrated GPU (measured with the V8 profiler: texSubImage2D ~18% of all
+ *  samples). Labels still refresh several times a second. */
+const UPLOAD_INTERVAL_MS = 150;
 
 export interface NameTagHandle {
   /** Drawn where this object's world matrix puts it. */
@@ -58,12 +68,13 @@ export class NameTagBatch {
   private readonly handles: NameTagHandle[] = [];
   private readonly freeCells: number[] = [];
   private dirty = false;
+  private lastUpload = 0;
 
   constructor(scene: THREE.Scene, maxTags = MAX_NAME_TAGS) {
     this.root = scene;
     this.canvas = document.createElement('canvas');
-    this.canvas.width = ATLAS_WIDTH;
-    this.canvas.height = ATLAS_HEIGHT;
+    this.canvas.width = Math.round(ATLAS_WIDTH * ATLAS_SCALE);
+    this.canvas.height = Math.round(ATLAS_HEIGHT * ATLAS_SCALE);
     const ctx = this.canvas.getContext('2d');
     if (!ctx) throw new Error('name tag atlas needs a 2d context');
     this.ctx = ctx;
@@ -128,6 +139,9 @@ export class NameTagBatch {
     const y = Math.floor(handle.cell / COLUMNS) * TAG_CELL_HEIGHT;
     const ctx = this.ctx;
     ctx.save();
+    // Draw in the full-size cell coordinates; the transform maps them onto
+    // the half-resolution canvas.
+    ctx.setTransform(ATLAS_SCALE, 0, 0, ATLAS_SCALE, 0, 0);
     ctx.beginPath();
     ctx.rect(x, y, TAG_CELL_WIDTH, handle.texHeight);
     ctx.clip();
@@ -138,6 +152,11 @@ export class NameTagBatch {
     this.dirty = true;
   }
 
+  /** Adaptive quality hides every label at the shortest view distance. */
+  setVisible(visible: boolean): void {
+    this.mesh.visible = visible;
+  }
+
   /** Give the cell back. The caller removes the anchor from the scene. */
   remove(handle: NameTagHandle): void {
     if (handle.cell < 0) return;
@@ -145,7 +164,11 @@ export class NameTagBatch {
     if (index >= 0) this.handles.splice(index, 1);
     const x = (handle.cell % COLUMNS) * TAG_CELL_WIDTH;
     const y = Math.floor(handle.cell / COLUMNS) * TAG_CELL_HEIGHT;
-    this.ctx.clearRect(x, y, TAG_CELL_WIDTH, TAG_CELL_HEIGHT);
+    const ctx = this.ctx;
+    ctx.save();
+    ctx.setTransform(ATLAS_SCALE, 0, 0, ATLAS_SCALE, 0, 0);
+    ctx.clearRect(x, y, TAG_CELL_WIDTH, TAG_CELL_HEIGHT);
+    ctx.restore();
     this.dirty = true;
     this.freeCells.push(handle.cell);
     handle.cell = -1;
@@ -155,8 +178,12 @@ export class NameTagBatch {
    *  placed for the frame and before the render. */
   update(camera: THREE.Camera): void {
     if (this.dirty) {
-      this.texture.needsUpdate = true;
-      this.dirty = false;
+      const now = performance.now();
+      if (now - this.lastUpload >= UPLOAD_INTERVAL_MS) {
+        this.texture.needsUpdate = true;
+        this.lastUpload = now;
+        this.dirty = false;
+      }
     }
     camera.updateMatrixWorld();
     scratchRight.setFromMatrixColumn(camera.matrixWorld, 0).normalize();

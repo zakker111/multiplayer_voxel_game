@@ -62,6 +62,8 @@ const scratchMatrix = new THREE.Matrix4();
 
 export class ContactShadowBatch {
   readonly mesh: THREE.InstancedMesh;
+  /** Adaptive quality turns contact blobs off at the shortest view distance. */
+  enabled = true;
   private used = 0;
 
   constructor(scene: THREE.Scene, capacity = MAX_CONTACT_SHADOWS) {
@@ -101,7 +103,7 @@ export class ContactShadowBatch {
    * blob's full size in metres and `yaw` turns the footprint about Y.
    */
   add(x: number, groundY: number, z: number, width: number, depth: number, yaw: number): void {
-    if (this.used >= this.mesh.instanceMatrix.count) return;
+    if (!this.enabled || this.used >= this.mesh.instanceMatrix.count) return;
     scratchPosition.set(x, groundY + CONTACT_SHADOW_LIFT, z);
     scratchQuaternion.setFromAxisAngle(AXIS_UP, yaw);
     scratchScale.set(width, 1, depth);
@@ -113,7 +115,7 @@ export class ContactShadowBatch {
   /** Publish the slots written this frame, or hide the batch when empty. */
   finish(): void {
     this.mesh.count = this.used;
-    this.mesh.visible = this.used > 0;
+    this.mesh.visible = this.enabled && this.used > 0;
     if (this.used === 0) return;
     markFullRange(this.mesh.instanceMatrix, this.used * 16);
   }
