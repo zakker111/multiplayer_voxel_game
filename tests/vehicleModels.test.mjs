@@ -16,6 +16,7 @@ const {
   createPartBatch,
   bakePartSources,
   collectPartEntries,
+  partVisible,
 } = require('../dist/tests/vehicleModels.cjs');
 
 const TEAM_COLORS = {
@@ -312,20 +313,31 @@ test('a full jeep roster bakes every hull and tire voxel', () => {
   }
   const expected = new Map();
   let total = 0;
+  let hidden = 0;
   for (const source of sources) {
-    for (const { kind } of source.entries) {
+    for (const { object, kind } of source.entries) {
+      if (!partVisible(object)) {
+        hidden++;
+        continue;
+      }
       expected.set(kind, (expected.get(kind) ?? 0) + 1);
       total++;
     }
   }
+  assert.ok(hidden > 0, 'unoccupied seat crew starts hidden');
   bakePartSources(sources, batches);
   let baked = 0;
   for (const [kind, count] of expected) {
     const batch = batches.get(kind);
     assert.ok(batch, `${kind} batch exists`);
-    assert.equal(batch.mesh.count, count, `${kind} bakes every jeep voxel`);
-    baked += batch.mesh.count;
+    assert.equal(batch.mesh.isInstancedMesh, undefined, `${kind} batch is merged geometry`);
+    assert.equal(batch.used, count, `${kind} bakes every jeep voxel`);
+    assert.equal(batch.mesh.geometry.drawRange.count, count * batch.indexCount, `${kind} draws every jeep voxel`);
+    baked += batch.used;
   }
-  assert.equal(baked, total, 'all jeep voxels are baked');
+  for (const [kind, batch] of batches) {
+    if (!expected.has(kind)) assert.equal(batch.used, 0, `${kind} hidden crew is not drawn`);
+  }
+  assert.equal(baked, total, 'all visible jeep voxels are baked');
   assert.ok(MAX_PROP_PART_INSTANCES >= 30 * 28, 'prop cap covers 30 jeeps of hull voxels');
 });

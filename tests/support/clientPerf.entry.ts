@@ -12,8 +12,8 @@
  * whole Game (camera rig, audio, sockets, DOM) into Node.
  *
  * The numbers the probe reports are the ones a regression moves:
- *   - draw calls: meshes the camera would actually draw, one per instanced mesh
- *     regardless of how many instances it holds;
+ *   - draw calls: meshes the camera would actually draw, one per merged batch
+ *     regardless of how many parts it holds;
  *   - materials and geometries *created*: one per part kind, never per prop;
  *   - bake cost: `bakePartSources`, which is `syncBotPartBatches` in the game.
  */
@@ -66,8 +66,10 @@ export interface ClientPerfReport {
   drawCalls: number;
   materials: number;
   textures: number;
-  instancedMeshes: number;
-  instances: number;
+  /** One merged mesh per used part kind. */
+  batchedMeshes: number;
+  /** Parts baked into those merged meshes. */
+  parts: number;
   /** Factory calls: one per distinct part kind, never one per part. */
   createdMaterials: number;
   createdGeometries: number;
@@ -189,18 +191,12 @@ export function measureClientScene(options: ClientPerfOptions = {}): ClientPerfR
   const materials = new Set<string>();
   const textures = new Set<string>();
   let drawCalls = 0;
-  let instancedMeshes = 0;
-  let instances = 0;
   scene.traverse((object) => {
     const mesh = object as THREE.Mesh;
     if (!mesh.isMesh || !mesh.visible || !mesh.layers.test(camera.layers)) return;
     if (mesh.isInstancedMesh && mesh.count === 0) return;
     if (mesh.frustumCulled && !frustum.intersectsObject(mesh)) return;
     drawCalls++;
-    if (mesh.isInstancedMesh) {
-      instancedMeshes++;
-      instances += mesh.count;
-    }
     const list = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
     for (const material of list) {
       if (!material) continue;
@@ -209,6 +205,14 @@ export function measureClientScene(options: ClientPerfOptions = {}): ClientPerfR
       if (map) textures.add(map.uuid);
     }
   });
+
+  let batchedMeshes = 0;
+  let parts = 0;
+  for (const batch of batches.values()) {
+    if (!batch.mesh.parent || !batch.mesh.visible || batch.used === 0) continue;
+    batchedMeshes++;
+    parts += batch.used;
+  }
 
   const effects = measureEffectScene({ frames });
 
@@ -220,8 +224,8 @@ export function measureClientScene(options: ClientPerfOptions = {}): ClientPerfR
     drawCalls,
     materials: materials.size,
     textures: textures.size,
-    instancedMeshes,
-    instances,
+    batchedMeshes,
+    parts,
     createdMaterials,
     createdGeometries,
     distinctKinds: batches.size,

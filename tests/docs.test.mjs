@@ -353,8 +353,8 @@ test('the Pages build ships the stable link page and the advertised server list'
 
 // A bot mesh used to build a `THREE.Mesh` per body part and per weapon piece —
 // about 16 boxes of a dozen triangles each. At 24 bots that measured 349 of the
-// frame's 622 draw calls, so the bodies are baked into shared InstancedMeshes.
-test('bot bodies are drawn as instanced batches, not one mesh each', () => {
+// frame's 622 draw calls, so the bodies are baked into shared merged batches.
+test('bot bodies are drawn as merged batches, not one mesh each', () => {
   const game = read('src/game/game.ts');
   const start = game.indexOf('private createBotMesh(');
   assert.ok(start > 0, 'createBotMesh must exist');
@@ -374,8 +374,12 @@ test('bot bodies are drawn as instanced batches, not one mesh each', () => {
     'the batch bake, the label atlas update and the effect write must all run before the frame renders');
   assert.doesNotMatch(body, /new THREE\.Sprite\b/,
     'no Sprite may be built per bot: labels go through the shared atlas');
-  assert.match(read('src/game/bodyParts.ts'), /HIDDEN_INSTANCE_MATRIX/,
-    'a hidden part must be shrunk, since a batch cannot skip one');
+  assert.doesNotMatch(read('src/game/bodyParts.ts'), /new THREE\.InstancedMesh/,
+    'part batches must be merged geometry, not InstancedMeshes');
+  assert.match(read('src/game/bodyParts.ts'), /setDrawRange\(/,
+    'a merged batch must draw only its used part range');
+  assert.match(read('src/game/bodyParts.ts'), /if \(!partVisible\(object\)\) continue;/,
+    'hidden parts are skipped by the merged bake');
   assert.match(read('src/game/botRig.ts'), /export function createBotRig\(/,
     'the body rig must stay shared with tests/botParts.test.mjs, which counts the real parts');
   assert.match(game, /part\.layers\.set\(1\)/, 'the batch draws the part; the camera must not draw it twice');

@@ -3,8 +3,17 @@ import { markFullRange } from './updateRange';
 import { applyCloudShadow } from './sky';
 
 /**
- * The instanced body batches: one `InstancedMesh` per part kind, and the bake
- * that writes every living (or freshly dead) body's boxes into them.
+ * The merged body batches: one `Mesh` with pre-sized vertex buffers per part
+ * kind, and the bake that writes every living (or freshly dead) body's parts
+ * into them.
+ *
+ * On weak integrated GPUs instanced draws cost several times an ordinary draw
+ * with the same triangles (an instanced terrain quad measured 5-6x slower than
+ * a merged quad). The batches were `InstancedMesh`es; now each kind owns one
+ * ordinary merged `Mesh`: positions and normals are transformed per part into
+ * world space by the CPU bake, the shared colour and emissive buffers are only
+ * rewritten when a part's tint or flash changes, and the indexed geometry
+ * draws just the used part range.
  *
  * This lives outside `Game` so the regression test (`tests/botParts.test.mjs`)
  * can build the real rig headlessly, count it, and walk the death path without a
@@ -13,20 +22,16 @@ import { applyCloudShadow } from './sky';
  * the scene.
  */
 
-/** Slots for one part kind of the shared body batches. A voxel body spends 12
- *  instances on `body-<team>`, 8 on `head` and 4 on `arm-<team>`/`leg-<team>`;
- *  the voxel spade has five handle voxels per body. 768 covers 54 bodies (40
- *  living plus the whole corpse pool) even when all are on one team. */
+/** Parts for one part kind of the shared body batches. A voxel body spends 12
+ *  parts on `body-<team>`, 8 on `head` and 4 on `arm-<team>`/`leg-<team>`; the
+ *  voxel spade has nine handle voxels per body. 768 covers 54 bodies (40 living
+ *  plus the whole corpse pool) even when all are on one team. */
 export const MAX_BOT_PART_INSTANCES = 768;
 
 /** Props (jeeps, emplacements, zone markers) share the same batches but are
  *  spawned far more often per kind: 30 jeeps (15 per team) put 28 hull voxels
  *  each in one batch (840), plus wrecks. 2048 covers 73 jeeps. */
 export const MAX_PROP_PART_INSTANCES = 2048;
-
-/** A batch cannot skip one instance, so a hidden part is written with this
- *  zero-scale matrix instead. */
-export const HIDDEN_INSTANCE_MATRIX = new THREE.Matrix4().makeScale(0, 0, 0);
 
 export interface PartSource {
   group: THREE.Group;
@@ -38,32 +43,49 @@ export interface PartSource {
 }
 
 export interface PartBatch {
-  mesh: THREE.InstancedMesh;
+  mesh: THREE.Mesh;
+  /** Parts written by the last bake; the drawn index range covers exactly these. */
   used: number;
-  /** Per-instance tint, written from `userData.instanceColor`. Prop batches
-   *  carry one so a destroyed jeep or a flashing bunker can still change its
-   *  own paint while every part of its kind shares one material. */
-  colors?: THREE.InstancedBufferAttribute;
-  /** Per-instance emissive, written from `userData.instanceEmissive`. A hit
-   *  flash has to glow, and a shared material has no per-instance emissive of
-   *  its own, so the batch carries the light each instance emits. */
-  emissive?: THREE.InstancedBufferAttribute;
+  /** Maximum parts this batch's buffers can hold. */
+  capacity: number;
+  /** Vertices and indices in one part's template geometry. */
+  vertexCount: number;
+  indexCount: number;
+  /** Dynamic merged vertex arrays, sized `capacity * vertexCount` vertices. */
+  positions: Float32Array;
+  normals: Float32Array;
+  colors: Float32Array;
+  emissive: Float32Array;
+  /** Scratch copies of one part's template geometry. */
+  basePositions: Float32Array;
+  baseNormals: Float32Array;
+  /** Last tint/emissive written to each part slot, so unchanged buffers skip uploads. */
+  slotColors: Float32Array;
+  slotEmissive: Float32Array;
+  colorDirty: boolean;
+  emissiveDirty: boolean;
+  positionAttribute: THREE.BufferAttribute;
+  normalAttribute: THREE.BufferAttribute;
+  colorAttribute: THREE.BufferAttribute;
+  emissiveAttribute: THREE.BufferAttribute;
 }
 
 /** A part that draws through a batch carries its paint here, not on the shared
- *  material (which every instance of the kind would inherit). */
+ *  material (which every part of the kind would inherit). */
 export const INSTANCE_COLOR_KEY = 'instanceColor';
 
-/** Light a single instance emits, as a hex colour, on top of the shared
- *  material's own emissive. Unset means none. */
+/** Light a single part emits, as a hex colour, on top of the shared material's
+ *  own emissive. Unset means none. */
 export const INSTANCE_EMISSIVE_KEY = 'instanceEmissive';
 
 /**
- * Add `instanceEmissive` to a material's shaders, so a batch can light one
- * instance without giving it a material: the geometry attribute is read in the
- * vertex shader and added to `totalEmissiveRadiance`, the same term the flash
- * used to set on a per-part `MeshStandardMaterial`. Costs one vec3 attribute and
- * a varying; no extra draw call, material or program per flashing prop.
+ * Add per-part emissive to a material's shaders, so a batch can light one part
+ * without giving it a material: the geometry attribute is read in the vertex
+ * shader and added to `totalEmissiveRadiance`, the same term the flash used to
+ * set on a per-part `MeshStandardMaterial`. The attribute is now an ordinary
+ * per-vertex buffer (one value per vertex of the part), not an instanced one;
+ * the shader attribute name stays `instanceEmissive` so the patch and its
+ * program cache key stay compatible.
  *
  * Only emissive-capable materials are patched: the team-zone markers are
  * `MeshBasicMaterial`, which has no emissive term and never flashes.
@@ -92,10 +114,11 @@ export function attachInstanceEmissive(material: THREE.Material): void {
 }
 
 /**
- * One instanced mesh per part kind, created on first use and shared by every
- * body and prop of that kind afterwards. The geometry and material factories run
- * once per kind, which is the whole point: a jeep's twenty boxes cost two
- * creators and one draw call for all jeeps in view, not forty of each.
+ * One merged mesh per part kind, created on first use and shared by every body
+ * and prop of that kind afterwards. The geometry and material factories run
+ * once per kind; the single index buffer repeats the template indices for every
+ * slot up front, so the bake only moves vertices and the draw range picks the
+ * used prefix.
  *
  * The game's `propPart` and the client render probe both build through this, so
  * a regression that gives a part its own material shows up in both places.
@@ -113,18 +136,70 @@ export function createPartBatch(
   // every part of a kind.
   applyCloudShadow(materialInstance);
   attachInstanceEmissive(materialInstance);
-  const geometryInstance = geometry();
-  const emissive = new THREE.InstancedBufferAttribute(new Float32Array(capacity * 3), 3);
-  emissive.setUsage(THREE.DynamicDrawUsage);
-  geometryInstance.setAttribute('instanceEmissive', emissive);
-  const mesh = new THREE.InstancedMesh(geometryInstance, materialInstance, capacity);
-  mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  // Per-part paint arrives as a merged vertex colour; the material's own colour
+  // still multiplies it, exactly as the old instance colour did.
+  (materialInstance as THREE.Material & { vertexColors: boolean }).vertexColors = true;
+  const source = geometry();
+  const sourcePositions = source.getAttribute('position');
+  if (!sourcePositions) throw new Error(`part batch "${kind}" needs a position attribute`);
+  if (!source.getAttribute('normal')) source.computeVertexNormals();
+  const sourceNormals = source.getAttribute('normal');
+  const vertexCount = sourcePositions.count;
+  const basePositions = new Float32Array(vertexCount * 3);
+  const baseNormals = new Float32Array(vertexCount * 3);
+  for (let i = 0; i < vertexCount; i++) {
+    basePositions[i * 3] = sourcePositions.getX(i);
+    basePositions[i * 3 + 1] = sourcePositions.getY(i);
+    basePositions[i * 3 + 2] = sourcePositions.getZ(i);
+    baseNormals[i * 3] = sourceNormals.getX(i);
+    baseNormals[i * 3 + 1] = sourceNormals.getY(i);
+    baseNormals[i * 3 + 2] = sourceNormals.getZ(i);
+  }
+  const sourceIndex = source.getIndex();
+  const indexCount = sourceIndex ? sourceIndex.count : vertexCount;
+  const totalVertices = capacity * vertexCount;
+  const positions = new Float32Array(totalVertices * 3);
+  const normals = new Float32Array(totalVertices * 3);
+  const colors = new Float32Array(totalVertices * 3);
+  colors.fill(1);
+  const emissive = new Float32Array(totalVertices * 3);
+  const indices = new Uint32Array(capacity * indexCount);
+  for (let part = 0; part < capacity; part++) {
+    const vertexOffset = part * vertexCount;
+    const indexOffset = part * indexCount;
+    for (let i = 0; i < indexCount; i++) {
+      indices[indexOffset + i] = vertexOffset + (sourceIndex ? sourceIndex.getX(i) : i);
+    }
+  }
+  source.dispose();
+  const merged = new THREE.BufferGeometry();
+  const positionAttribute = new THREE.BufferAttribute(positions, 3);
+  positionAttribute.setUsage(THREE.DynamicDrawUsage);
+  const normalAttribute = new THREE.BufferAttribute(normals, 3);
+  normalAttribute.setUsage(THREE.DynamicDrawUsage);
+  const colorAttribute = new THREE.BufferAttribute(colors, 3);
+  colorAttribute.setUsage(THREE.DynamicDrawUsage);
+  const emissiveAttribute = new THREE.BufferAttribute(emissive, 3);
+  emissiveAttribute.setUsage(THREE.DynamicDrawUsage);
+  merged.setAttribute('position', positionAttribute);
+  merged.setAttribute('normal', normalAttribute);
+  merged.setAttribute('color', colorAttribute);
+  merged.setAttribute('instanceEmissive', emissiveAttribute);
+  merged.setIndex(new THREE.BufferAttribute(indices, 1));
+  merged.setDrawRange(0, 0);
+  const mesh = new THREE.Mesh(merged, materialInstance);
   mesh.frustumCulled = false;
-  mesh.count = 0;
-  const colors = new THREE.InstancedBufferAttribute(new Float32Array(capacity * 3), 3);
-  colors.setUsage(THREE.DynamicDrawUsage);
-  mesh.instanceColor = colors;
-  const batch: PartBatch = { mesh, used: 0, colors, emissive };
+  mesh.visible = false;
+  const slotColors = new Float32Array(capacity * 3);
+  slotColors.fill(1);
+  const slotEmissive = new Float32Array(capacity * 3);
+  const batch: PartBatch = {
+    mesh, used: 0, capacity, vertexCount, indexCount,
+    positions, normals, colors, emissive,
+    basePositions, baseNormals, slotColors, slotEmissive,
+    colorDirty: false, emissiveDirty: false,
+    positionAttribute, normalAttribute, colorAttribute, emissiveAttribute,
+  };
   batches.set(kind, batch);
   return batch;
 }
@@ -155,24 +230,100 @@ export function collectPartEntries(group: THREE.Group): Array<{ object: THREE.Ob
   return entries;
 }
 
-/** Visible through its own parents, up to the body root it belongs to. */
+/** Visible through its own parents, up to the body root it belongs to. Props
+ *  without a `botMeshRoot` marker are visible when their own ancestor chain is. */
 export function partVisible(object: THREE.Object3D): boolean {
   if (!object.visible) return false;
   let node: THREE.Object3D | null = object.parent;
-  while (node && !node.userData.botMeshRoot) {
+  while (node) {
     if (!node.visible) return false;
+    if (node.userData.botMeshRoot) return true;
     node = node.parent;
   }
-  return node !== null;
+  return true;
+}
+
+const WHITE: [number, number, number] = [1, 1, 1];
+const NO_GLOW: [number, number, number] = [0, 0, 0];
+
+/** Transform one visible part into its batch slot: world-space vertices and
+ *  normals, plus its paint and glow only when they changed since last bake. */
+function writeBatchPart(
+  batch: PartBatch,
+  slot: number,
+  world: THREE.Matrix4,
+  userData: Record<string, unknown>,
+): void {
+  const { positions, normals, basePositions, baseNormals, vertexCount } = batch;
+  const out = slot * vertexCount * 3;
+  const e = world.elements;
+  const e0 = e[0], e1 = e[1], e2 = e[2];
+  const e4 = e[4], e5 = e[5], e6 = e[6];
+  const e8 = e[8], e9 = e[9], e10 = e[10];
+  const tx = e[12], ty = e[13], tz = e[14];
+  for (let i = 0, o = out; i < vertexCount * 3; i += 3, o += 3) {
+    const x = basePositions[i], y = basePositions[i + 1], z = basePositions[i + 2];
+    positions[o] = e0 * x + e4 * y + e8 * z + tx;
+    positions[o + 1] = e1 * x + e5 * y + e9 * z + ty;
+    positions[o + 2] = e2 * x + e6 * y + e10 * z + tz;
+    const nx = baseNormals[i], ny = baseNormals[i + 1], nz = baseNormals[i + 2];
+    const wx = e0 * nx + e4 * ny + e8 * nz;
+    const wy = e1 * nx + e5 * ny + e9 * nz;
+    const wz = e2 * nx + e6 * ny + e10 * nz;
+    const len = Math.sqrt(wx * wx + wy * wy + wz * wz);
+    const inv = len > 0 ? 1 / len : 0;
+    normals[o] = wx * inv;
+    normals[o + 1] = wy * inv;
+    normals[o + 2] = wz * inv;
+  }
+
+  const slotOffset = slot * 3;
+  const tint = userData[INSTANCE_COLOR_KEY];
+  const color = typeof tint === 'number' ? colorComponents(tint) : WHITE;
+  if (batch.slotColors[slotOffset] !== color[0]
+    || batch.slotColors[slotOffset + 1] !== color[1]
+    || batch.slotColors[slotOffset + 2] !== color[2]) {
+    batch.slotColors[slotOffset] = color[0];
+    batch.slotColors[slotOffset + 1] = color[1];
+    batch.slotColors[slotOffset + 2] = color[2];
+    const colors = batch.colors;
+    const [r, g, b] = color;
+    for (let i = 0, o = out; i < vertexCount; i++, o += 3) {
+      colors[o] = r;
+      colors[o + 1] = g;
+      colors[o + 2] = b;
+    }
+    batch.colorDirty = true;
+  }
+
+  const glow = userData[INSTANCE_EMISSIVE_KEY];
+  const emissive = typeof glow === 'number' ? colorComponents(glow) : NO_GLOW;
+  if (batch.slotEmissive[slotOffset] !== emissive[0]
+    || batch.slotEmissive[slotOffset + 1] !== emissive[1]
+    || batch.slotEmissive[slotOffset + 2] !== emissive[2]) {
+    batch.slotEmissive[slotOffset] = emissive[0];
+    batch.slotEmissive[slotOffset + 1] = emissive[1];
+    batch.slotEmissive[slotOffset + 2] = emissive[2];
+    const glowArray = batch.emissive;
+    const [r, g, b] = emissive;
+    for (let i = 0, o = out; i < vertexCount; i++, o += 3) {
+      glowArray[o] = r;
+      glowArray[o + 1] = g;
+      glowArray[o + 2] = b;
+    }
+    batch.emissiveDirty = true;
+  }
 }
 
 /**
- * Bake every body's parts into the shared instanced batches.
+ * Bake every body's parts into the shared merged batches.
  *
  * Measured in game.ts at 30 bots (dev mode, 1680 body/weapon parts plus props):
  * the bake updates the same transforms the per-bot path runs inside the renderer
- * and writes each part's instance matrix, tint and glow. The tint/glow cache
- * keeps the per-frame colour conversion out of the hot loop.
+ * and writes each visible part's vertices straight into its batch buffers.
+ * Hidden parts are skipped entirely (no vertices, no slot). The tint/glow cache
+ * keeps the per-frame colour conversion out of the hot loop, and unchanged
+ * colour/emissive buffers are not rewritten.
  *
  * A body that is hidden (dead, before its corpse clone is built) contributes
  * nothing. A body that has left the scene loses its parent, which is checked
@@ -185,9 +336,8 @@ export function bakePartSources(
 ): void {
   for (const batch of batches.values()) {
     batch.used = 0;
-    // Drop any range left from a previous frame; markFullRange sets the one
-    // range this batch needs at the end of the bake.
-    batch.mesh.instanceMatrix.clearUpdateRanges();
+    batch.colorDirty = false;
+    batch.emissiveDirty = false;
   }
   for (let i = sources.length - 1; i >= 0; i--) {
     const source = sources[i];
@@ -214,38 +364,23 @@ export function bakePartSources(
     for (const { object, kind, fine } of source.entries) {
       if (hideFine && fine) continue;
       const batch = batches.get(kind);
-      // The mesh's own capacity is the limit. It used to be a parameter as well,
-      // and the game passed the body default (96) while prop batches were built
-      // for 256, so props were silently clamped well below their allocation.
-      if (!batch || batch.used >= batch.mesh.instanceMatrix.count) continue;
-      batch.mesh.setMatrixAt(batch.used, partVisible(object) ? object.matrixWorld : HIDDEN_INSTANCE_MATRIX);
-      if (batch.colors) {
-        const tint = object.userData[INSTANCE_COLOR_KEY];
-        if (typeof tint === 'number') {
-          const c = colorComponents(tint);
-          batch.colors.setXYZ(batch.used, c[0], c[1], c[2]);
-        } else {
-          batch.colors.setXYZ(batch.used, 1, 1, 1);
-        }
-      }
-      if (batch.emissive) {
-        const glow = object.userData[INSTANCE_EMISSIVE_KEY];
-        if (typeof glow === 'number') {
-          const c = colorComponents(glow);
-          batch.emissive.setXYZ(batch.used, c[0], c[1], c[2]);
-        } else {
-          batch.emissive.setXYZ(batch.used, 0, 0, 0);
-        }
-      }
-      batch.used++;
+      // The batch's own capacity is the limit.
+      if (!batch || batch.used >= batch.capacity) continue;
+      // Merged geometry can skip a hidden part outright, unlike an instanced
+      // batch that had to keep a zero-scale slot for it.
+      if (!partVisible(object)) continue;
+      writeBatchPart(batch, batch.used++, object.matrixWorld, object.userData);
     }
   }
   for (const batch of batches.values()) {
-    batch.mesh.count = batch.used;
-    if (batch.used === 0) continue;
-    // Upload only the slots this frame wrote; the tail holds stale matrices.
-    markFullRange(batch.mesh.instanceMatrix, batch.used * 16);
-    if (batch.colors) markFullRange(batch.colors, batch.used * 3);
-    if (batch.emissive) markFullRange(batch.emissive, batch.used * 3);
+    const used = batch.used;
+    batch.mesh.geometry.setDrawRange(0, used * batch.indexCount);
+    batch.mesh.visible = used > 0;
+    if (used === 0) continue;
+    const range = used * batch.vertexCount * 3;
+    markFullRange(batch.positionAttribute, range);
+    markFullRange(batch.normalAttribute, range);
+    if (batch.colorDirty) markFullRange(batch.colorAttribute, range);
+    if (batch.emissiveDirty) markFullRange(batch.emissiveAttribute, range);
   }
 }

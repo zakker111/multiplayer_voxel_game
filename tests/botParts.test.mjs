@@ -1,13 +1,13 @@
-// A body missing from the instanced batches looks like nothing at all: no error,
+// A body missing from the merged batches looks like nothing at all: no error,
 // no exception, just one draw call per box for however many bodies were skipped.
 // The scene check that would catch it is a screenshot somebody has to remember to
 // take, so these tests count the real rig against the real bake instead:
 //
-//   - a living body is 92 parts (36 body voxels + 46 player rifle voxels with
-//     sights + 9 spade voxels + 1 build block), and 30 of them (a dev-mode
-//     match) are 2760 instances in the batches,
+//   - a living body is 92 entries (36 body voxels + 46 player rifle voxels with
+//     sights + 9 spade voxels + 1 build block); 10 tool entries start hidden,
+//     so 30 bodies (a dev-mode match) bake 30 * 82 = 2460 merged parts,
 //   - the death path (hide the body, hand its parts to a corpse clone) moves
-//     those 56 instances to the corpse instead of losing them,
+//     those 82 visible parts to the corpse instead of losing them,
 //   - a body that leaves the scene is pruned, and
 //   - the batch cap still covers a full match plus every corpse the pool allows,
 //     so a "silently skipped" body fails here rather than in a screenshot.
@@ -39,6 +39,10 @@ const {
  *  2 eyes, 4 helmet, 2 brim, 4 arm, 4 leg), 46 player rifle voxels (40 gun
  *  voxels + 6 iron-sight voxels), 9 voxel spade parts and 1 build block. */
 const PARTS_PER_BODY = 92;
+/** Spade (9 voxels) and build block (1 voxel) start hidden; merged geometry
+ *  skips hidden parts instead of writing a zero-scale instance. */
+const HIDDEN_TOOL_PARTS = 10;
+const VISIBLE_PARTS_PER_BODY = PARTS_PER_BODY - HIDDEN_TOOL_PARTS;
 const TORSO_VOXELS = 12;
 const HEAD_VOXELS = 8;
 const ARM_VOXELS = 4;
@@ -52,7 +56,11 @@ function harness() {
   const batches = new Map();
   const sources = [];
 
+  // One geometry/material factory per kind, captured from the rig so the real
+  // merged batch is built from the same part shapes the game uses.
+  const factories = new Map();
   const part = (kind, geometry, material) => {
+    if (!factories.has(kind)) factories.set(kind, { geometry, material });
     const mesh = new THREE.Mesh(geometry(), material());
     // botPart's contract: the batch draws the part, the camera does not.
     mesh.layers.set(1);
@@ -67,22 +75,18 @@ function harness() {
     sources.push({ group: rig.group, entries });
     for (const { kind } of entries) {
       if (batches.has(kind)) continue;
-      const mesh = new THREE.InstancedMesh(
-        new THREE.BoxGeometry(),
-        new THREE.MeshLambertMaterial(),
-        MAX_BOT_PART_INSTANCES,
+      const factory = factories.get(kind);
+      const batch = createPartBatch(
+        batches, kind, factory.geometry, factory.material, MAX_BOT_PART_INSTANCES,
       );
-      mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-      mesh.frustumCulled = false;
-      mesh.count = 0;
-      batches.set(kind, { mesh, used: 0 });
+      scene.add(batch.mesh);
     }
     return rig;
   };
 
   const bake = () => bakePartSources(sources, batches);
-  const baked = () => [...batches.values()].reduce((total, batch) => total + batch.mesh.count, 0);
-  const kindCount = (kind) => batches.get(kind).mesh.count;
+  const baked = () => [...batches.values()].reduce((total, batch) => total + batch.used, 0);
+  const kindCount = (kind) => batches.get(kind).used;
 
   return { scene, batches, sources, addBody, bake, baked, kindCount };
 }
@@ -200,7 +204,7 @@ test('body voxels keep the original body size and animation joints', () => {
   assert.ok(Math.abs(turnedEye.y - 1.925) < 0.002, 'eye keeps the head pivot');
 });
 
-test('every part of every living body is in an instanced batch', () => {
+test('every visible part of every living body is in a merged batch', () => {
   const h = harness();
   const rigs = [];
   for (let i = 0; i < 30; i++) rigs.push(h.addBody(i % 2 ? 'red' : 'blue'));
@@ -209,12 +213,37 @@ test('every part of every living body is in an instanced batch', () => {
   for (const [index, rig] of rigs.entries()) {
     assert.equal(collectPartEntries(rig.group).length, PARTS_PER_BODY, `body ${index} parts`);
   }
-  assert.equal(h.baked(), 30 * PARTS_PER_BODY, '30 bodies are 2760 instances');
+  assert.equal(h.baked(), 30 * VISIBLE_PARTS_PER_BODY, '30 bodies bake 2460 visible parts');
   assert.equal(h.kindCount('head'), 30 * HEAD_VOXELS, 'eight head voxels per body');
   assert.equal(h.kindCount('body-blue') + h.kindCount('body-red'), 30 * TORSO_VOXELS, 'twelve torso voxels per body');
   for (const [kind, batch] of h.batches) {
-    assert.ok(batch.mesh.count > 0, `${kind} batch was never written`);
+    assert.ok(!batch.mesh.isInstancedMesh, `${kind} batch must be merged geometry, not an InstancedMesh`);
+    assert.equal(batch.mesh.visible, batch.used > 0, `${kind} mesh visibility follows its used range`);
+    assert.equal(
+      batch.mesh.geometry.drawRange.count,
+      batch.used * batch.indexCount,
+      `${kind} draws exactly its used index range`,
+    );
+    assert.equal(batch.mesh.geometry.getAttribute('position').count, batch.capacity * batch.vertexCount);
+    assert.equal(batch.mesh.geometry.getAttribute('color').count, batch.capacity * batch.vertexCount);
+    assert.ok(!batch.mesh.geometry.getAttribute('instanceEmissive').isInstancedBufferAttribute);
   }
+  // The hidden spade and build-block kinds start with no slots at all.
+  const hidden = [...h.batches.entries()].filter(([, batch]) => batch.used === 0);
+  assert.ok(hidden.length > 0, 'hidden tool parts take no batch slots');
+  for (const [kind, batch] of hidden) {
+    assert.equal(batch.mesh.visible, false, `${kind} hidden batch is not drawn`);
+  }
+
+  // Showing the tools bakes their ten parts into the same merged batches.
+  rigs[0].parts.spadeGroup.visible = true;
+  rigs[0].parts.blockGroup.visible = true;
+  h.bake();
+  assert.equal(h.baked(), 30 * VISIBLE_PARTS_PER_BODY + HIDDEN_TOOL_PARTS, 'shown tools add their parts');
+  rigs[0].parts.spadeGroup.visible = false;
+  rigs[0].parts.blockGroup.visible = false;
+  h.bake();
+  assert.equal(h.baked(), 30 * VISIBLE_PARTS_PER_BODY, 'hidden tools leave the merged range again');
 });
 
 test('bots and remote players use the player rifle and SMG models with their sights', () => {
@@ -258,7 +287,7 @@ test('the death path moves a body to its corpse instead of losing it', () => {
   const rigs = [];
   for (let i = 0; i < 30; i++) rigs.push(h.addBody(i % 2 ? 'red' : 'blue'));
   h.bake();
-  assert.equal(h.baked(), 30 * PARTS_PER_BODY);
+  assert.equal(h.baked(), 30 * VISIBLE_PARTS_PER_BODY);
 
   // What Game does when a bot dies: clone the body for the ragdoll, hand the
   // clone to the bake, hide the living mesh.
@@ -268,14 +297,14 @@ test('the death path moves a body to its corpse instead of losing it', () => {
   rigs[0].group.visible = false;
   h.bake();
 
-  assert.equal(h.baked(), 30 * PARTS_PER_BODY, '29 living bodies + 1 corpse');
+  assert.equal(h.baked(), 30 * VISIBLE_PARTS_PER_BODY, '29 living bodies + 1 corpse');
   assert.equal(h.kindCount('head'), 30 * HEAD_VOXELS, 'the corpse head took the dead head\'s slot');
   assert.equal(h.kindCount('body-blue') + h.kindCount('body-red'), 30 * TORSO_VOXELS);
 
   // Without its corpse the dead body leaves the batches entirely.
   h.scene.remove(corpse);
   h.bake();
-  assert.equal(h.baked(), 29 * PARTS_PER_BODY, 'a dead body is not baked');
+  assert.equal(h.baked(), 29 * VISIBLE_PARTS_PER_BODY, 'a dead body is not baked');
   assert.equal(h.kindCount('head'), 29 * HEAD_VOXELS);
 });
 
@@ -288,7 +317,7 @@ test('a body that leaves the scene is pruned from the bake', () => {
   h.scene.remove(rigs[1].group);
   h.bake();
   assert.equal(h.sources.length, 1, 'the departed body is dropped from the bake');
-  assert.equal(h.baked(), PARTS_PER_BODY);
+  assert.equal(h.baked(), VISIBLE_PARTS_PER_BODY);
 });
 
 // An interest cull hides a body without removing it. The bake must keep that
@@ -298,16 +327,16 @@ test('a hidden body keeps its bake slot and comes back when shown', () => {
   const h = harness();
   const rigs = [h.addBody('blue'), h.addBody('red')];
   h.bake();
-  assert.equal(h.baked(), 2 * PARTS_PER_BODY);
+  assert.equal(h.baked(), 2 * VISIBLE_PARTS_PER_BODY);
 
   rigs[1].group.visible = false;
   h.bake();
   assert.equal(h.sources.length, 2, 'a hidden body is not pruned');
-  assert.equal(h.baked(), PARTS_PER_BODY, 'and draws nothing');
+  assert.equal(h.baked(), VISIBLE_PARTS_PER_BODY, 'and draws nothing');
 
   rigs[1].group.visible = true;
   h.bake();
-  assert.equal(h.baked(), 2 * PARTS_PER_BODY, 'the body comes back');
+  assert.equal(h.baked(), 2 * VISIBLE_PARTS_PER_BODY, 'the body comes back');
 });
 
 test('the batch cap covers the largest server match plus every corpse allowed', () => {
@@ -315,7 +344,7 @@ test('the batch cap covers the largest server match plus every corpse allowed', 
   const rigs = [];
   // 20 bots a side is the biggest roster the server settings allow, and it is
   // what playtest_1 runs: 40 living bodies, each arms-and-legs kind taking two
-  // instances per body.
+  // parts per body.
   for (let i = 0; i < 40; i++) rigs.push(h.addBody(i % 2 ? 'red' : 'blue'));
   h.bake();
 
@@ -331,13 +360,13 @@ test('the batch cap covers the largest server match plus every corpse allowed', 
   h.bake();
 
   const bodies = 40 + corpses.length;
-  assert.equal(h.baked(), bodies * PARTS_PER_BODY, `${bodies} bodies all baked`);
+  assert.equal(h.baked(), bodies * VISIBLE_PARTS_PER_BODY, `${bodies} bodies all baked`);
   assert.equal(h.kindCount('head'), bodies * HEAD_VOXELS);
   assert.equal(h.kindCount('eye'), bodies * 2);
   assert.equal(h.kindCount('arm-blue') + h.kindCount('arm-red'), bodies * ARM_VOXELS);
   assert.equal(h.kindCount('body-blue') + h.kindCount('body-red'), bodies * TORSO_VOXELS);
   for (const [kind, batch] of h.batches) {
-    assert.ok(batch.mesh.count < MAX_BOT_PART_INSTANCES, `${kind} still under the cap`);
+    assert.ok(batch.used < MAX_BOT_PART_INSTANCES, `${kind} still under the cap`);
   }
   // The torso kind has twelve voxels per body and is the largest kind: keep the
   // cap above what the biggest match plus the whole corpse pool needs.
@@ -371,7 +400,15 @@ test('a prop batch bakes past the body cap', () => {
   scene.add(group);
 
   bakePartSources([{ group, entries: collectPartEntries(group) }], batches);
-  assert.equal(batch.mesh.count, MAX_BOT_PART_INSTANCES + 24, 'props were clamped to the body cap');
+  assert.ok(!batch.mesh.isInstancedMesh, 'prop batch is merged geometry');
+  assert.equal(batch.used, MAX_BOT_PART_INSTANCES + 24, 'props were clamped to the body cap');
+  assert.equal(
+    batch.mesh.geometry.drawRange.count,
+    (MAX_BOT_PART_INSTANCES + 24) * batch.indexCount,
+    'the draw range covers every baked prop part',
+  );
+  assert.equal(batch.mesh.visible, true);
+  assert.equal(batch.mesh.geometry.getAttribute('position').count, (MAX_BOT_PART_INSTANCES + 64) * batch.vertexCount);
 });
 
 // A hit would flash a prop's paint instead of lighting it if the batch had no
@@ -401,17 +438,21 @@ test('a hit flash lights one instance without repainting it', () => {
 
   bakePartSources(sources, batches);
   const emissive = batch.mesh.geometry.getAttribute('instanceEmissive');
-  assert.ok(emissive && emissive.isInstancedBufferAttribute, 'the batch geometry carries a per-instance emissive');
-  assert.equal(emissive.count, 8);
+  assert.ok(emissive && !emissive.isInstancedBufferAttribute, 'the merged geometry carries a per-vertex emissive');
+  assert.equal(emissive.count, 8 * batch.vertexCount);
   assert.deepEqual([emissive.getX(0), emissive.getY(0), emissive.getZ(0)], [0, 0, 0], 'no glow without a flash');
+  assert.equal(batch.used, 1, 'one part baked');
+  assert.equal(batch.mesh.geometry.drawRange.count, batch.indexCount, 'one part is drawn');
 
   part.userData[INSTANCE_EMISSIVE_KEY] = 0xffffff;
   bakePartSources(sources, batches);
-  assert.deepEqual([emissive.getX(0), emissive.getY(0), emissive.getZ(0)], [1, 1, 1], 'the flash lights the instance');
+  assert.deepEqual([emissive.getX(0), emissive.getY(0), emissive.getZ(0)], [1, 1, 1], 'the flash lights the part');
+  assert.deepEqual([emissive.getX(batch.vertexCount - 1), emissive.getY(batch.vertexCount - 1), emissive.getZ(batch.vertexCount - 1)], [1, 1, 1], 'every vertex of the part glows');
 
   const paint = new THREE.Color(0x4a6fa8);
-  assert.ok(Math.abs(batch.mesh.instanceColor.getX(0) - paint.r) < 1e-6, 'the paint is untouched by the flash');
-  assert.ok(Math.abs(batch.mesh.instanceColor.getZ(0) - paint.b) < 1e-6, 'the paint is untouched by the flash');
+  const color = batch.mesh.geometry.getAttribute('color');
+  assert.ok(Math.abs(color.getX(0) - paint.r) < 1e-6, 'the paint is untouched by the flash');
+  assert.ok(Math.abs(color.getZ(0) - paint.b) < 1e-6, 'the paint is untouched by the flash');
 });
 
 test('the emissive injection reaches the shader and skips materials without one', () => {

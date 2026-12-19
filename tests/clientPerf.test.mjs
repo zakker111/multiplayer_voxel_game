@@ -13,7 +13,8 @@ test('client scene draws one call and one material per part kind', () => {
   assert.ok(scene.distinctKinds > 20, `expected the bot rig plus props to be many kinds, got ${scene.distinctKinds}`);
   assert.equal(scene.createdMaterials, scene.distinctKinds, 'a material was created per part instead of per kind');
   assert.equal(scene.createdGeometries, scene.distinctKinds, 'a geometry was created per part instead of per kind');
-  assert.ok(scene.instances > scene.bots, 'bots did not produce part instances');
+  assert.ok(scene.parts > scene.bots, 'bots did not produce batched parts');
+  assert.ok(scene.batchedMeshes > 0, 'part batches are drawn as merged meshes');
 });
 
 test('draw calls and materials do not grow with the roster', () => {
@@ -21,5 +22,5 @@ test('draw calls and materials do not grow with the roster', () => {
   const heavy = measureClientScene({ bots: 24, props: 14, frames: 2 });
   assert.equal(heavy.drawCalls, light.drawCalls, 'draw calls grew with more bodies and props');
   assert.equal(heavy.materials, light.materials, 'materials grew with more bodies and props');
-  assert.ok(heavy.instances > light.instances, 'instances did not grow with the scene');
+  assert.ok(heavy.parts > light.parts, 'batched parts did not grow with the scene');
 });

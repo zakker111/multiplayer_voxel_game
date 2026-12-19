@@ -13,4 +13,5 @@ export {
   createPartBatch,
   bakePartSources,
   collectPartEntries,
+  partVisible,
 } from '../../src/game/bodyParts';
