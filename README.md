@@ -2,10 +2,10 @@
 
 A high-performance, full-stack 3D voxel first-person shooter with Red vs Blue Capture the Flag gameplay, a fully destructible/buildable voxel world, vicious tactical AI bots (server-side), and real-time authoritative multiplayer. Built with React 18, Three.js, TypeScript, Vite, Express, and `ws`.
 
-![Version](https://img.shields.io/badge/version-2.14.0-blue.svg)
+![Version](https://img.shields.io/badge/version-2.15.0-blue.svg)
 ![License](https://img.shields.io/badge/license-MIT-green.svg)
 ![TypeScript](https://img.shields.io/badge/typescript-5.7+-blue.svg)
-![Tests](https://img.shields.io/badge/tests-985%20tests-brightgreen.svg)
+![Tests](https://img.shields.io/badge/tests-987%20tests-brightgreen.svg)
 
 ---
 
@@ -57,7 +57,7 @@ Visual edits do not change gameplay stats or hitboxes — those stay in
 `src/shared/types.ts`. The full guide, examples, marker rules and check commands
 are in [`src/game/models/README.md`](src/game/models/README.md).
 
-- **In-game Voxel Model Editor**: open it from the landing page, pick any model, drag voxels (Shift-drag lifts), nudge with arrow keys, delete with Delete, undo with Ctrl+Z. **Download JSON** saves your edits. To give them to every player, save the exported file as `public/model-overrides.json` (a JSON object keyed by model group). Each browser loads it at start; an edit saved in that browser still wins.
+- **In-game Voxel Model Editor**: open it from the landing page and pick any model, or start from **Blank model** in the Custom & Blank category (the editor opens on it, and **+ New blank model** clears its saved voxels for a fresh start). Drag voxels (Shift-drag lifts), nudge with arrow keys, delete with Delete, undo with Ctrl+Z. First-person guns and tools do not snap to the ground; the snap step includes 0.01 m and 0.02 m for fine sight moves. **Download JSON** saves your edits, and **Import JSON** loads them back. To give them to every player, save the exported file as `public/model-overrides.json` (a JSON object keyed by model group). Each browser loads it at start; an edit saved in that browser still wins.
 - **Gameplay tuning**: [`src/shared/tuning.ts`](src/shared/tuning.ts) holds the bot numbers tuned most often — role split, gun accuracy, defensive sorties and gun preferences. Weapon stats, build costs and vehicle specs stay in `src/shared/types.ts`; roster size, bot HP and bot blocks are server settings/env values.
 
 ---

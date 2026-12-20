@@ -138,13 +138,58 @@ test('editor occupancy marks only manned guns and vehicle seats', () => {
 
 test('every editor model is voxel based and lists every model family', () => {
   const categories = new Set(EDITOR_MODELS.map((model) => model.category));
-  for (const category of ['structures', 'guns', 'vehicles', 'characters']) {
+  for (const category of ['custom', 'structures', 'guns', 'vehicles', 'characters']) {
     assert.ok(categories.has(category), `editor has the ${category} category`);
   }
   for (const model of EDITOR_MODELS) {
     for (const group of model.groups) {
-      assertVoxelParts(group.defaults, `editor ${model.label} / ${group.label}`);
+      if (model.id === 'blank') {
+        assert.equal(group.defaults.length, 0, 'the blank starter has no default voxels');
+      } else {
+        assertVoxelParts(group.defaults, `editor ${model.label} / ${group.label}`);
+      }
       assertVoxelPart(group.makePart(), `editor ${model.label} / ${group.label} add voxel`);
+    }
+  }
+});
+
+test('the editor opens on a blank model that saves under its own key', () => {
+  const first = EDITOR_MODELS[0];
+  assert.equal(first.id, 'blank', 'the blank model is first, so the editor opens empty');
+  assert.equal(first.category, 'custom', 'the blank model sits in the Custom & Blank category');
+  assert.equal(first.groups.length, 1, 'the blank model has one group');
+  const group = first.groups[0];
+  assert.equal(group.overrideKey, 'custom:blank', 'the blank model has its own override key');
+  assert.equal(group.sourceFile, undefined, 'the blank model is not in the game source');
+  const part = group.makePart();
+  assertVoxelPart(part, 'blank model add voxel');
+  assert.equal(part.tint, 0x9aa3ad, 'the blank model voxel has the starter tint');
+
+  clearAllModelParts();
+  setModelParts(group.overrideKey, [part]);
+  const saved = getModelParts(group.overrideKey, group.defaults);
+  assert.equal(saved.length, 1, 'a blank model voxel saves under custom:blank');
+  assert.deepEqual(saved[0].at, part.at, 'the saved blank voxel keeps its position');
+  assert.deepEqual(saved[0].size, part.size, 'the saved blank voxel keeps its size');
+  assert.equal(saved[0].tint, part.tint, 'the saved blank voxel keeps its tint');
+  clearAllModelParts();
+  assert.deepEqual(getModelParts(group.overrideKey, group.defaults), [], 'a cleared blank model is empty');
+});
+
+test('held guns and tools do not snap to the ground plane', () => {
+  const held = new Set(['fp-rifle', 'fp-smg', 'fp-spade', 'fp-pickaxe', 'bot-tool-spade', 'bot-tool-buildBlock']);
+  const byId = new Map(EDITOR_MODELS.map((model) => [model.id, model]));
+  for (const id of held) {
+    const model = byId.get(id);
+    assert.ok(model, `${id} exists`);
+    for (const group of model.groups) {
+      assert.equal(group.groundSnap, false, `${id} / ${group.label} opts out of ground snap`);
+    }
+  }
+  for (const model of EDITOR_MODELS) {
+    if (held.has(model.id)) continue;
+    for (const group of model.groups) {
+      assert.notEqual(group.groundSnap, false, `${model.id} / ${group.label} keeps ground snap`);
     }
   }
 });

@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  BLANK_MODEL_ID,
+  BLANK_MODEL_OVERRIDE_KEY,
   EDITOR_CATEGORIES,
   EDITOR_MODELS,
   cloneParts,
@@ -211,6 +213,7 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
   const lastChangeRef = useRef<{ key: string; at: number } | null>(null);
 
   const palette = useMemo(() => Array.from(new Set(teamPalette(team))), [team]);
+  const savedParts = getAllModelParts();
   const savedKeys = new Set(getModelOverrideKeys());
   const savedCount = savedKeys.size;
   const filteredModels = useMemo(() => {
@@ -354,6 +357,22 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
     setStatus('Edits save automatically in this browser.');
   };
 
+  /** Start from an empty canvas: open the blank model and clear its parts. */
+  const startBlankModel = () => {
+    const saved = getAllModelParts()[BLANK_MODEL_OVERRIDE_KEY];
+    if (Array.isArray(saved) && saved.length > 0
+      && !window.confirm('Start a new blank model? This clears the blank model voxels saved in this browser.')) return;
+    recordHistory();
+    clearModelParts(BLANK_MODEL_OVERRIDE_KEY);
+    lastChangeRef.current = null;
+    setModelId(BLANK_MODEL_ID);
+    setGroupKey('parts');
+    setParts([]);
+    setSelected(null);
+    setReloadKey(value => value + 1);
+    setStatus('Blank model ready. Press Add voxel to place the first voxel.');
+  };
+
   const addPart = () => {
     const base = group.makePart();
     const nextPart = setField(base, 'at', placeNewVoxel(parts, selected, base));
@@ -378,7 +397,7 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
       localAt[2] + offset[2],
     ];
     const rootSnapped = snapEnabled
-      ? snapRootPosition(parts, index, rootTarget, snapStep)
+      ? snapRootPosition(parts, index, rootTarget, snapStep, undefined, { ground: group.groundSnap !== false })
       : rootTarget.map(round4) as Vec3;
     const local: Vec3 = [
       round4(rootSnapped[0] - offset[0]),
@@ -696,12 +715,19 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
             <code className="rounded bg-slate-950/70 px-1.5 py-0.5 font-mono text-slate-100">public/model-overrides.json</code>{' '}
             (a JSON object keyed by model group). Every player loads it at start; your own browser edits still win.
           </span>
+          {group.sourceFile && group.sourceTable && (
           <span className="whitespace-nowrap">
             Source edit route:{' '}
             <code className="rounded bg-slate-950/70 px-1.5 py-0.5 font-mono text-slate-100">{group.sourceFile}</code>
             {' → '}
             <code className="rounded bg-slate-950/70 px-1.5 py-0.5 font-mono text-slate-100">{group.sourceTable}</code>
           </span>
+          )}
+          {!group.sourceFile && (
+            <span className="text-amber-200">
+              This free model is not in the game source. Download JSON to keep it.
+            </span>
+          )}
           {modelId === 'body' && (
             <span className="text-amber-200">
               The body table takes design parts, not already-voxel parts: use the shared JSON file for body edits.
@@ -720,6 +746,14 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
                     : `${filteredModels.length} of ${EDITOR_MODELS.length}`}
                 </span>
               </div>
+              <button
+                type="button"
+                onClick={startBlankModel}
+                className="mb-1.5 w-full rounded border border-emerald-500/50 bg-emerald-500/10 px-2 py-1 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/20"
+                title="Start a new empty model"
+              >
+                + New blank model
+              </button>
               <input
                 type="search"
                 value={query}
@@ -737,7 +771,9 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
                     {filteredModels.filter(item => item.category === cat.id).map(item => {
                       const active = item.id === modelId;
                       const edited = item.groups.some(g => savedKeys.has(g.overrideKey));
-                      const count = item.groups[0].defaults.length;
+                      const firstGroup = item.groups[0];
+                      const savedFirst = savedParts[firstGroup.overrideKey];
+                      const count = Array.isArray(savedFirst) ? savedFirst.length : firstGroup.defaults.length;
                       const meta = item.groups.length > 1 ? `${item.groups.length} groups` : `${count} ${count === 1 ? 'voxel' : 'voxels'}`;
                       return (
                         <button
@@ -853,7 +889,7 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
                   onChange={event => setSnapStep(Number(event.target.value))}
                   className="rounded border border-slate-700 bg-slate-900 px-1 py-0.5 text-[11px] disabled:opacity-40"
                 >
-                  {[0.05, 0.1, 0.25, 0.5].map(step => (
+                  {[0.01, 0.02, 0.05, 0.1, 0.25, 0.5].map(step => (
                     <option key={step} value={step}>{step} m</option>
                   ))}
                 </select>

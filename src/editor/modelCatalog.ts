@@ -32,10 +32,11 @@ export interface EditorGroup {
   label: string;
   /** Key used by `getModelParts` in the game builders. */
   overrideKey: string;
-  /** Source file to edit so all players get the pasted parts. */
-  sourceFile: string;
+  /** Source file to edit so all players get the pasted parts. Missing for
+   *  free models (the blank starter) that are not in the game source yet. */
+  sourceFile?: string;
   /** Table/array in that file that holds the editable parts. */
-  sourceTable: string;
+  sourceTable?: string;
   defaults: EditorPart[];
   colorOf(part: EditorPart, team: EditorTeam): number;
   makePart(): EditorPart;
@@ -49,6 +50,9 @@ export interface EditorGroup {
   previewParent?: string;
   /** Repeated copies in the assembled preview (e.g. wheels at each wheel pivot). */
   previewPlacements?: Array<[number, number, number]>;
+  /** Snap a dragged voxel down to the ground plane (default true). Turn this
+   *  off for held models (first-person guns, tools): their floor is not y = 0. */
+  groundSnap?: boolean;
 }
 
 /** One place where a player or bot stands or sits on this model. */
@@ -71,7 +75,12 @@ export interface EditorModel {
   occupants?: EditorOccupant[];
 }
 
+/** Blank starter model: no parts, built from nothing. */
+export const BLANK_MODEL_ID = 'blank';
+export const BLANK_MODEL_OVERRIDE_KEY = 'custom:blank';
+
 export const EDITOR_CATEGORIES = [
+  { id: 'custom', label: 'Custom & Blank' },
   { id: 'structures', label: 'Structures & Blueprints' },
   { id: 'guns', label: 'Guns & Tools' },
   { id: 'vehicles', label: 'Vehicles' },
@@ -165,6 +174,26 @@ function vehicleGroup(
 function buildModels(): EditorModel[] {
   const models: EditorModel[] = [];
 
+  // Blank starter: no parts, so you can build a model from nothing.
+  models.push({
+    id: BLANK_MODEL_ID,
+    category: 'custom',
+    label: 'Blank model',
+    groups: [{
+      key: 'parts',
+      label: 'Voxel parts',
+      overrideKey: BLANK_MODEL_OVERRIDE_KEY,
+      defaults: [],
+      colorOf: part => (typeof part.tint === 'number' ? part.tint & 0xffffff : 0x9aa3ad),
+      makePart: () => ({
+        kind: `voxel-add-${++addCounter}`, shape: 'box', size: [0.25, 0.25, 0.25],
+        at: [0, 0.125, 0], tint: 0x9aa3ad,
+      }),
+      canDelete: () => true,
+      hint: 'Empty model: press Add voxel to place the first voxel. Download JSON keeps the model; the game does not use it yet.',
+    }],
+  });
+
   // Structures and the workshop / blueprint bench.
   models.push(
     structureGroup('mgNest', 'MG Nest'),
@@ -217,6 +246,7 @@ function buildModels(): EditorModel[] {
       }),
       canDelete: () => true,
       extras: 'gunMaterial',
+      groundSnap: false,
       hint: 'Iron sights stay on the aim line. Move the body freely; keep the sight parts clear.',
     }];
     if (type === 'rifle' || type === 'smg') {
@@ -233,7 +263,8 @@ function buildModels(): EditorModel[] {
         }),
         canDelete: () => true,
         extras: 'gunMaterial',
-        hint: 'Keep the front post tip and the rear notch or ring on the aim line (y = IRON_SIGHTS.sightY).',
+        groundSnap: false,
+        hint: 'Keep the front post tip and the rear notch or ring on the aim line (y = IRON_SIGHTS.sightY). Set Snap step to 0.01 m for fine sight moves.',
       });
     }
     models.push({
@@ -268,6 +299,7 @@ function buildModels(): EditorModel[] {
           at: [0, 0, -0.2], color: 0x777777,
         }),
         canDelete: () => true,
+        groundSnap: false,
       }],
     });
   }

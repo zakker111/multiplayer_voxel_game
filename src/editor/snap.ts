@@ -75,6 +75,7 @@ export function snapRootPosition(
   targetRoot: Vec3,
   step: number,
   threshold?: number,
+  options: { ground?: boolean } = {},
 ): Vec3 {
   const grid = Math.max(0.001, step || 0.05);
   const snapped: Vec3 = [
@@ -90,8 +91,9 @@ export function snapRootPosition(
   const limit = Math.max(0.01, threshold ?? Math.max(0.12, grid * 1.25));
   const proximity = Math.max(0.25, grid * 1.5);
   const candidates: [number[], number[], number[]] = [[], [], []];
-  // Rest on the ground plane (y = 0).
-  candidates[1].push(myHalf[1]);
+  // Rest on the ground plane (y = 0). Held models such as guns and tools have
+  // no ground under them, so they opt out: a sight would fall to the gun floor.
+  if (options.ground !== false) candidates[1].push(myHalf[1]);
 
   for (let otherIndex = 0; otherIndex < parts.length; otherIndex++) {
     if (otherIndex === index) continue;

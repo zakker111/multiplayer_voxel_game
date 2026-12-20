@@ -252,7 +252,26 @@ test('a bot crawling over rough ground turns onto the flattest heading', () => {
 
 test('the server crawl path is wired to the shared planner and spade', () => {
   assert.match(SOURCE, /const crawling = wanted > 1 && moved < wanted \* 0\.5;/, 'slow ground is a crawl, not progress');
-  assert.match(SOURCE, /if \(rough && this\.planRoughGround\(ctx, t\)\)/, 'the recovery asks the planner first');
+  assert.match(
+    SOURCE,
+    /if \(!rough && this\.planRoughGround\(ctx, t\)\)/,
+    'a body that stopped dead also asks the planner, after the dig probes',
+  );
+  assert.match(
+    SOURCE,
+    /const BASE_SUPPLY_PATIENCE_SECONDS = 20;/,
+    'a base engineer stops waiting for a supply trip that never comes',
+  );
+  assert.match(
+    SOURCE,
+    /private enemyFlagAway\(ctx: BotContext\): boolean \{[\s\S]*?cand\.team === this\.team && cand\.carryingFlag/,
+    'the away flag is the enemy flag our team carries, not our own flag in enemy hands',
+  );
+  assert.match(
+    SOURCE,
+    /this\.siteHoldSince = 0;\s*\n\s*this\.siteHoldStamp = '';/,
+    'leaving the site resets the hold stamp so the clock restarts on return',
+  );
   assert.match(SOURCE, /stepWallCell\(from, goal\.x - this\.position\.x/, 'and hands the spade the column that stops it');
 });
 

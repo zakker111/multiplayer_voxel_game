@@ -68,6 +68,26 @@ after(() => { server?.kill(); });
 
 const roster = async () => (await fetch(`${base}/api/status`).then((res) => res.json())).roster;
 
+/** Poll the roster until it matches, so a slow bot refill after a closed
+ *  session cannot race the next case's before/after check. */
+async function rosterUntil(predicate, ms = 5000) {
+  const deadline = Date.now() + ms;
+  let last = await roster();
+  while (!predicate(last) && Date.now() < deadline) {
+    await sleep(100);
+    last = await roster();
+  }
+  return last;
+}
+
+const FULL_BOT_ROSTER = {
+  red: BOTS_PER_TEAM,
+  blue: BOTS_PER_TEAM,
+  total: BOTS_PER_TEAM * 2,
+  humans: 0,
+  bots: BOTS_PER_TEAM * 2,
+};
+
 /** Open the SSE stream and read its `init` payload; the caller closes it. */
 async function openSession() {
   const controller = new AbortController();
@@ -163,7 +183,11 @@ test('the HTTP fallback echoes a ping as pong on the SSE stream', async () => {
 });
 
 test('joining adds exactly one human and retires one bot on that team', async () => {
-  const baseline = await roster();
+  // A previous case's closed stream may still be retiring its human and
+  // refilling the bot: wait for the clean full-bot roster before reading the
+  // baseline, or the baseline already holds the joined state.
+  const baseline = await rosterUntil((r) => r.humans === 0 && r.bots === BOTS_PER_TEAM * 2);
+  assert.deepEqual(baseline, FULL_BOT_ROSTER, 'the case starts from the full bot roster');
   const session = await openSession();
   assert.ok(session.init.sessionToken);
 
@@ -187,13 +211,7 @@ test('joining adds exactly one human and retires one bot on that team', async ()
   assert.notDeepEqual(joined, baseline);
 
   session.close();
-  await sleep(600);
   // Leaving backs a bot into the vacated slot: back to the starting roster.
-  assert.deepEqual(await roster(), {
-    red: BOTS_PER_TEAM,
-    blue: BOTS_PER_TEAM,
-    total: BOTS_PER_TEAM * 2,
-    humans: 0,
-    bots: BOTS_PER_TEAM * 2,
-  });
+  const left = await rosterUntil((r) => r.humans === 0 && r.bots === BOTS_PER_TEAM * 2);
+  assert.deepEqual(left, FULL_BOT_ROSTER);
 });

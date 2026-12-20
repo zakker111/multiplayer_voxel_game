@@ -202,6 +202,12 @@ const BASE_ENGINEER_HOME_RANGE = 34;
 // gets each next spot after a growing wait longer than the shared gun cooldown
 // (a failed attempt still stamps it), and after the last one the position stays
 // unarmed rather than holding the bot all match.
+/** How long a base engineer holds an empty site waiting for the next base
+ *  task before it finishes the position and rejoins the fight (seconds). */
+const BASE_SITE_HOLD_SECONDS = 55;
+/** How long a base engineer waits for a bench-supply trip before it gives
+ *  up on the gun and finishes the position unarmed (seconds). */
+const BASE_SUPPLY_PATIENCE_SECONDS = 20;
 const BASE_GUN_ATTEMPTS = [
   { dx: 0, back: 0, wait: 0 },
   { dx: -4, back: 2, wait: GUN_BUILD_COOLDOWN + 1 },
@@ -360,12 +366,19 @@ export class ServerBot extends ServerPlayer {
   private basePost: Position | null = null;
   /** The bench could not pay for the position's gun: a mining trip is due. */
   private benchSupplyDue: boolean = false;
+  /** When the bench-supply wait started, to bound it (0 = not waiting). */
+  private benchSupplySince: number = 0;
   /** Blocks the supply trip must raise the team stock to (the wanted gun). */
   private benchSupplyNeed: number = 0;
   /** Index into BASE_GUN_ATTEMPTS: how many base-gun spots have been refused. */
   private baseGunTries = 0;
   /** No base-gun retry before this time (bounded backoff). */
   private baseGunRetryAt = 0;
+  /** First tick the engineer stood on its site waiting for the next base
+   *  task (0 = it is not waiting). Bounds a wait that never ends. */
+  private siteHoldSince = 0;
+  /** Signature of the base task the last hold waited on. */
+  private siteHoldStamp = '';
   /** Last structure this bot started (for tests / diagnostics). */
   private lastStructureKind: StructureKind | null = null;
   // Stuck detection: sampled once per second, needs two strikes to act.
@@ -572,6 +585,7 @@ export class ServerBot extends ServerPlayer {
   noteBenchSupplyDelivered(): void {
     this.benchSupplyDue = false;
     this.benchSupplyNeed = 0;
+    this.benchSupplySince = 0;
     if (this.baseEngineer) this.benchSupplies += 1;
   }
 
@@ -784,9 +798,16 @@ export class ServerBot extends ServerPlayer {
       // The enemy flag is on the ground next to us: pick it up before it goes
       // home. Anything else (a duel, a wander) just delays the objective.
       if (this.botState !== 'GRABFLAG') this.transition('GRABFLAG', t, 20);
-    } else if (!this.carryingFlag && distToEnemyFlag <= FLAG_GRAB_RANGE && this.botState !== 'RETREAT') {
+    } else if (
+      !this.carryingFlag &&
+      distToEnemyFlag <= FLAG_GRAB_RANGE &&
+      this.botState !== 'RETREAT' &&
+      !this.enemyFlagAway(ctx)
+    ) {
       // The stand is inside touching distance: take it. A duel or an escort
-      // from here is how a runner ends up circling the flag it came for.
+      // from here is how a runner ends up circling the flag it came for. Only
+      // while the flag is actually on the stand: with a teammate carrying it
+      // the stand is empty, and camping it wastes the runner.
       if (this.botState !== 'GRABFLAG') this.transition('GRABFLAG', t, 10);
     } else if (
       this.escortCarrierPos &&
@@ -880,7 +901,10 @@ export class ServerBot extends ServerPlayer {
         break;
       case 'GRABFLAG':
         // A dropped enemy flag is the same objective, just lying on the ground.
-        this.doGrabFlag(ctx, this.nearbyEnemyDrop(ctx, 110) ?? enemyFlag, nearest, nearestDist, t);
+        // Any distance counts: the stand it came from is empty until it goes
+        // back, so a bot that only looked 110 m around itself ran to the stand
+        // and waited there instead.
+        this.doGrabFlag(ctx, ctx.enemyFlagDropPos ?? enemyFlag, nearest, nearestDist, t);
         break;
       case 'RETURN':
         this.doReturn(ctx, homeBase, nearest, nearestDist, t);
@@ -1061,6 +1085,18 @@ export class ServerBot extends ServerPlayer {
         if (this.benchSupplyDue && ctx.teamStock && ctx.teamStock(this) >= this.benchSupplyNeed) {
           this.benchSupplyDue = false;
           this.benchSupplyNeed = 0;
+          this.benchSupplySince = 0;
+        }
+        // A supply trip that never came must not hold the engineer forever: the
+        // trip goes to the team's two logistics bots, and when both are busy
+        // this bot stood at the empty site through the whole round (measured:
+        // 36-123 s still, three recoveries that could not move it). After this
+        // wait it finishes the position unarmed and joins the fight.
+        if (this.benchSupplyDue && t - this.benchSupplySince >= BASE_SUPPLY_PATIENCE_SECONDS) {
+          this.benchSupplyDue = false;
+          this.benchSupplyNeed = 0;
+          this.benchSupplySince = 0;
+          this.baseStage = 3;
         }
         if (this.benchSupplyDue) {
           // The bench cannot pay for the gun: the supply run comes first.
@@ -1292,14 +1328,36 @@ export class ServerBot extends ServerPlayer {
       const site = this.basePost ?? { x: home.x, y: GROUND_LEVEL, z: home.z + towardEnemy * 14 };
       const dSite = Math.hypot(site.x - this.position.x, site.z - this.position.z);
       if (dSite > 2) {
+        // Reset both the clock and its stamp: returning to the site with the
+        // old stamp left the clock at 0, so the first tick back expired a hold
+        // that had only just started.
+        this.siteHoldSince = 0;
+        this.siteHoldStamp = '';
         this.moveTo({ x: site.x, y: GROUND_LEVEL, z: site.z }, dtOf(ctx), ctx, true);
       } else {
-        // On the site: hold until the next decision starts the build.
-        this.velocity.x = 0;
-        this.velocity.z = 0;
-        this.snapToGround(ctx);
+        // On the site: hold until the next decision starts the build. A
+        // planned wait (the gun ladder's next spot, a supply request) changes
+        // the stamp below and restarts the clock, so only a wait that keeps
+        // re-deciding the same thing runs out of time.
+        const stamp = `${this.baseStage}:${this.baseGunTries}:${this.benchSupplyDue}:${Math.round(this.baseGunRetryAt)}`;
+        if (stamp !== this.siteHoldStamp) {
+          this.siteHoldStamp = stamp;
+          this.siteHoldSince = ctx.serverTime;
+        }
+        // A wait that keeps re-deciding into ADVANCE (a gun spot the bench
+        // cannot pay for, a retry the stage keeps deferring) left the engineer
+        // standing on an empty site for minutes. After this long the position
+        // finishes unarmed and the engineer goes back to the fight.
+        if (ctx.serverTime - this.siteHoldSince < BASE_SITE_HOLD_SECONDS) {
+          this.velocity.x = 0;
+          this.velocity.z = 0;
+          this.snapToGround(ctx);
+          return;
+        }
+        this.baseStage = 3;
+        this.siteHoldSince = 0;
       }
-      return;
+      if (this.baseStage < 3) return;
     }
 
     // Squad cohesion: a follower that has dropped behind its leader closes
@@ -1343,6 +1401,23 @@ export class ServerBot extends ServerPlayer {
     t: number,
   ): void {
     const startDist = Math.hypot(enemyFlag.x - this.position.x, enemyFlag.z - this.position.z);
+    // Our own team already has the flag, and this bot reached the empty stand:
+    // turn around at once instead of holding the timer out. Escort the carrier
+    // when one is in reach, otherwise push on with the attack.
+    if (
+      startDist <= FLAG_GRAB_RANGE &&
+      !ctx.enemyFlagDropPos &&
+      ctx.targets.some(cand => !cand.isDead && cand.team === this.team && cand.carryingFlag)
+    ) {
+      const escort = this.escortCarrierPos;
+      const escortNear = escort
+        ? Math.hypot(escort.x - this.position.x, escort.z - this.position.z) < 140
+        : false;
+      this.transition(escortNear ? 'ESCORT' : 'ADVANCE', t, 8);
+      this.velocity.x = 0;
+      this.velocity.z = 0;
+      return;
+    }
     // Close enough to touch it: no lane, no swing, no pause. A bot that has
     // reached the stand finishes the pickup before anything else.
     if (startDist <= FLAG_GRAB_RANGE) {
@@ -2003,8 +2078,14 @@ export class ServerBot extends ServerPlayer {
         return;
       }
       // No stock is a supply job, not a refused spot: the trip keeps the stage
-      // open and the gun is tried again once the bench can pay for it.
-      if (this.benchSupplyDue) return;
+      // open and the gun is tried again once the bench can pay for it. The wait
+      // is bounded for the same reason as above.
+      if (this.benchSupplyDue) {
+        if (t - this.benchSupplySince < BASE_SUPPLY_PATIENCE_SECONDS) return;
+        this.benchSupplyDue = false;
+        this.benchSupplyNeed = 0;
+        this.benchSupplySince = 0;
+      }
       this.baseGunTries += 1;
       const next = BASE_GUN_ATTEMPTS[this.baseGunTries];
       if (!next) {
@@ -2102,7 +2183,10 @@ export class ServerBot extends ServerPlayer {
         const wanted = this.chooseWantedKind(ctx, purpose);
         const cost = wanted ? (EMPLACEMENTS[wanted as keyof typeof EMPLACEMENTS]?.cost ?? 0) : 0;
         this.benchSupplyNeed = cost;
-        this.benchSupplyDue = cost > 0 && ctx.teamStock(this) < cost;
+        const due = cost > 0 && ctx.teamStock(this) < cost;
+        if (due && !this.benchSupplyDue) this.benchSupplySince = t;
+        this.benchSupplyDue = due;
+        if (!due) this.benchSupplySince = 0;
       }
       return false;
     }
@@ -2212,6 +2296,20 @@ export class ServerBot extends ServerPlayer {
       }
     }
     return best;
+  }
+
+  /** True when the flag we are attacking is not standing on its base: a
+   *  teammate (or this bot) is carrying it, or it is lying on the ground. A
+   *  GRABFLAG bot that walked to the empty stand then had nothing to pick up
+   *  and stood there for the rest of its state timer (measured: 18-36 s at
+   *  the stand). `carryingFlag` means the enemy flag, so a carrier on our own
+   *  team is the one who took the flag this bot came for; an enemy carrier
+   *  runs with our flag and does not empty their stand. */
+  private enemyFlagAway(ctx: BotContext): boolean {
+    if (ctx.enemyFlagDropPos || this.carryingFlag) return true;
+    return ctx.targets.some(cand =>
+      !cand.isDead && cand.team === this.team && cand.carryingFlag,
+    );
   }
 
   /** The enemy flag lying on the ground within `radius`, if any. */
@@ -2459,6 +2557,7 @@ export class ServerBot extends ServerPlayer {
     const objectiveStand = this.team === 'blue' ? RED_FLAG_POS : BLUE_FLAG_POS;
     const waitingAtStand =
       this.botState === 'GRABFLAG' &&
+      !this.enemyFlagAway(ctx) &&
       Math.hypot(objectiveStand.x - this.position.x, objectiveStand.z - this.position.z) < 4;
     // Standing at the rally point to let a wave form up is a decision, not a
     // stall. Without this the recovery fired 2.1s into the 2.5s pause and its
@@ -2566,10 +2665,10 @@ export class ServerBot extends ServerPlayer {
       return;
     }
 
-    // Not a hole, but a body that was crawling on rough ground: let the shared
-    // heading planner find the flattest way on before anything is cut, and hand
-    // the spade the column that stops the goal line when no heading is a step
-    // it can take. This is the open-ground twin of the pit escape above.
+    // Not a hole, but a body crawling on rough ground: let the shared heading
+    // planner find the flattest way on before anything is cut, and hand the
+    // spade the column that stops the goal line when no heading is a step it
+    // can take. This is the open-ground twin of the pit escape above.
     if (rough && this.planRoughGround(ctx, t)) {
       if (this.recoveryAttempts >= 4) this.abandonStalledTask(t);
       return;
@@ -2595,7 +2694,11 @@ export class ServerBot extends ServerPlayer {
     if (ctx.digBlock && (this.carryingFlag || this.recoveryAttempts <= 3)) {
       const probes = this.carryingFlag
         ? [[1.5, 0], [2.6, 0], [1.8, -1], [1.8, 1], [2.8, -1], [2.8, 1]]
-        : [[1.4, 0]];
+        // A three-block ridge stops the walker two metres out, and only the
+        // 1.4 m probe existed: it read the low ground in front of the ridge,
+        // found nothing to cut and let the body stand at the foot of it. The
+        // extra rings find the column that actually blocks the step.
+        : [[1.4, 0], [2.4, 0], [3.4, 0], [2.0, -1], [2.0, 1]];
       for (const [ahead, side] of probes) {
         const gx = Math.round(this.position.x + fwd.x * ahead - fwd.z * side);
         const gz = Math.round(this.position.z + fwd.z * ahead + fwd.x * side);
@@ -2611,6 +2714,15 @@ export class ServerBot extends ServerPlayer {
           }
         }
       }
+    }
+
+    // 1b. Nothing to cut on the facing line: moveTo refused every probe and
+    //     left the velocity at zero, which is not a crawl, so the planner above
+    //     never ran. Ask it now before the side shuffle: it reads the ground
+    //     around the body and digs the column on the goal line.
+    if (!rough && this.planRoughGround(ctx, t)) {
+      if (this.recoveryAttempts >= 4) this.abandonStalledTask(t);
+      return;
     }
 
     // 2. A carrier cannot hand control to ADVANCE (carrying the flag forces
