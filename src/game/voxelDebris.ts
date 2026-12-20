@@ -66,8 +66,11 @@ interface Debris {
 export class VoxelDebrisSystem {
   readonly mesh: THREE.InstancedMesh;
   private readonly items: Debris[] = [];
-  private next = 0;
   private activeCount = 0;
+  /** One past the highest live slot. `mesh.count` stops there, so a blast of
+   *  15 chips draws 15 instances instead of the whole 240-slot pool. Free
+   *  slots are filled from index 0 up, which keeps live slots packed low. */
+  private maxActive = 0;
   /** Camera position from the last update. A full pool keeps the chips
    *  nearest the viewer, so a far blast cannot recycle a closer one. */
   private viewX = 0;
@@ -91,6 +94,7 @@ export class VoxelDebrisSystem {
     this.mesh.receiveShadow = false;
     // Empty pool draws nothing until a block is thrown.
     this.mesh.visible = false;
+    this.mesh.count = 0;
     this.color.setHex(0xffffff);
     for (let i = 0; i < MAX_DEBRIS; i++) {
       this.mesh.setMatrixAt(i, this.hidden);
@@ -204,6 +208,8 @@ export class VoxelDebrisSystem {
     const item = this.items[index];
     if (!item.active) this.activeCount++;
     item.active = true;
+    if (index + 1 > this.maxActive) this.maxActive = index + 1;
+    this.mesh.count = this.maxActive;
     this.mesh.visible = true;
     return { index, item };
   }
@@ -214,12 +220,10 @@ export class VoxelDebrisSystem {
    *  ground and the camera height barely changes what is worth keeping. */
   private takeSlot(x: number, z: number): number {
     const count = this.items.length;
-    for (let step = 0; step < count; step++) {
-      const index = (this.next + step) % count;
-      if (!this.items[index].active) {
-        this.next = (index + 1) % count;
-        return index;
-      }
+    // Lowest free slot first: live chips stay packed near index 0, so the
+    // instanced draw count tracks the real chip count, not the peak.
+    for (let index = 0; index < count; index++) {
+      if (!this.items[index].active) return index;
     }
     const newDist2 = (x - this.viewX) ** 2 + (z - this.viewZ) ** 2;
     let farIndex = 0;
@@ -232,7 +236,6 @@ export class VoxelDebrisSystem {
       }
     }
     if (newDist2 >= farDist2) return -1;
-    this.next = (farIndex + 1) % count;
     return farIndex;
   }
 
@@ -251,6 +254,8 @@ export class VoxelDebrisSystem {
       this.mesh.setMatrixAt(i, this.hidden);
     }
     this.activeCount = 0;
+    this.maxActive = 0;
+    this.mesh.count = 0;
     this.mesh.visible = false;
     this.mesh.instanceMatrix.needsUpdate = true;
   }
@@ -308,6 +313,11 @@ export class VoxelDebrisSystem {
           this.activeCount--;
           this.mesh.setMatrixAt(i, this.hidden);
           this.dirty = true;
+          if (i + 1 === this.maxActive) {
+            let highest = i;
+            while (highest > 0 && !this.items[highest - 1].active) highest--;
+            this.maxActive = highest;
+          }
           continue;
         }
       }
@@ -318,7 +328,14 @@ export class VoxelDebrisSystem {
       this.writeMatrix(i, item);
     }
 
-    if (this.activeCount === 0) this.mesh.visible = false;
+    if (this.activeCount === 0) {
+      this.mesh.visible = false;
+      this.maxActive = 0;
+      this.mesh.count = 0;
+    } else {
+      this.mesh.count = this.maxActive;
+      this.mesh.visible = true;
+    }
     if (this.dirty) {
       this.mesh.instanceMatrix.needsUpdate = true;
       this.dirty = false;

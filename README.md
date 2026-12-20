@@ -2,16 +2,17 @@
 
 A high-performance, full-stack 3D voxel first-person shooter with Red vs Blue Capture the Flag gameplay, a fully destructible/buildable voxel world, vicious tactical AI bots (server-side), and real-time authoritative multiplayer. Built with React 18, Three.js, TypeScript, Vite, Express, and `ws`.
 
-![Version](https://img.shields.io/badge/version-2.13.2-blue.svg)
+![Version](https://img.shields.io/badge/version-2.14.0-blue.svg)
 ![License](https://img.shields.io/badge/license-MIT-green.svg)
 ![TypeScript](https://img.shields.io/badge/typescript-5.7+-blue.svg)
-![Tests](https://img.shields.io/badge/tests-982%20tests-brightgreen.svg)
+![Tests](https://img.shields.io/badge/tests-985%20tests-brightgreen.svg)
 
 ---
 
 ## ✨ Features
 
 - **🚩 Server-Authoritative Capture The Flag**: Full CTF loop on a 768-meter arena by default (host-selectable `mapSize`; solid down to a −36 bedrock floor, 44 blocks of mine depth) with base flags (±210m), rear spawns (±331–374m), pickup/drop/return timers, a 3-second escape window for a fresh carrier (so a steal at the enemy stand is not an automatic death — round telemetry showed most carrier deaths within seconds of the grab), carrier HUD tracking, and victory scoring. All flag logic is validated server-side (carrier identity + unified 7.0m capture radius) — clients can no longer fake captures. Online, the HUD flag badges and the carrier line read the server's carrier ids (the flag mesh stays hidden at its post while carried), so a bot running with a flag reads as taken under its own name instead of "At Base".
+- **🧊 Crisp Voxel Graphics**: Block faces carry a baked 16×16 pixel-art detail map: grass tops get speckled tufts, sides get strata and cracks, and every block has a bevel seam plus a green grass cap over brown soil. A taller sky gradient with a warm sun glow stays on at every view distance, contact shadows ground bodies, lighting has stronger sun/fill contrast, and adaptive quality stops at 0.5 pixel ratio instead of 0.35, and the upscaled image uses nearest-neighbour so block edges stay crisp instead of blurring. Wreck smoke is one batched draw for all burning hulls and debris draws only its live chips, paying for the sharper image.
 - **🛡️ Spawn Protection & Regeneration**: Every spawn grants 2.5s of immunity that your own first shot cancels (so it can't be used as an attack shield). Out of combat for 6s and you regenerate 6 HP/s instead of limping around at 12 HP until the next bullet. The server owns both rules online, and the offline bot matches run the same healing rule for the player and every bot.
 - **📣 Combat Feedback**: A killfeed naming killer, weapon and victim (headshots flagged), a damage-direction arc that tracks the shooter as you turn, and a live ping readout so you can tell a bad aim day from a bad connection.
 - **📊 Tab-Held Scoreboard**: Hold **Tab** for a per-team board of every combatant — rank, kills, deaths, flag captures and K/D, your own row marked **YOU** and 🏅 on the top flag capturer — with a scope line saying whether its rows are the round's or the server's session. Columns, sorting and the offline/online reset are detailed under [The Tab scoreboard](#the-tab-scoreboard).

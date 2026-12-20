@@ -146,6 +146,142 @@ interface Chunk {
   batch: number;
 }
 
+/** Side length of the pixel detail map: one texel is one pixel of a block
+ *  face, so a 16×16 tile reads as crisp block art at any distance. */
+const TERRAIN_DETAIL_SIZE = 16;
+
+/** Deterministic 2D hash in [0, 1) for the baked detail pattern. */
+function detailHash(x: number, y: number, seed: number): number {
+  let h = Math.imul(x + seed * 31, 374761393) ^ Math.imul(y + seed * 17, 668265263);
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+
+/** Tileable 16×16 pixel pattern shared by every terrain face. Red is the top
+ *  face pattern (grass/soil speckle) and green is the side pattern (strata and
+ *  cracks). Values encode brightness × 0.5: the shader multiplies by 2, so
+ *  128/255 is neutral. A dark one-texel rim draws a crisp block seam and the
+ *  inner highlight gives each block a small bevel. One texture fetch per
+ *  terrain pixel replaces flat, vertex-coloured faces. */
+function createTerrainDetailTexture(): THREE.DataTexture {
+  const size = TERRAIN_DETAIL_SIZE;
+  const data = new Uint8Array(size * size * 4);
+  const encode = (m: number): number => Math.max(0, Math.min(255, Math.round((m * 0.5) * 255)));
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const border = x === 0 || y === 0 || x === size - 1 || y === size - 1;
+      let top = 1.0;
+      let side = 1.0;
+      if (border) {
+        top -= 0.15;
+        side -= 0.14;
+      } else {
+        // Top: grass tufts / soil grains in 2×2 pixel clusters.
+        const cluster = detailHash(x >> 1, y >> 1, 7);
+        top += (detailHash(x, y, 1) - 0.5) * 0.10;
+        if (cluster < 0.13) top -= 0.085;
+        else if (cluster > 0.90) top += 0.065;
+        if (x === 1 || y === 1) top += 0.045;
+        if (x === size - 2 || y === size - 2) top -= 0.03;
+
+        // Side: horizontal strata with a few vertical cracks and a lit top lip.
+        const strata = y % 4 === 0 ? -0.03 : y % 4 === 1 ? 0.022 : y % 4 === 2 ? 0.0 : 0.012;
+        side += strata + (detailHash(x, y, 3) - 0.5) * 0.09;
+        if (detailHash(x, y >> 1, 5) < 0.075) side -= 0.10;
+        if (y === size - 2) side += 0.05;
+        if (y === 1) side -= 0.035;
+        if (x === 1) side += 0.025;
+        if (x === size - 2) side -= 0.02;
+      }
+      const i = (y * size + x) * 4;
+      data[i] = encode(top);
+      data[i + 1] = encode(side);
+      data[i + 2] = 255;
+      data[i + 3] = 255;
+    }
+  }
+  const texture = new THREE.DataTexture(data, size, size, THREE.RGBAFormat);
+  texture.name = 'terrainDetail';
+  texture.wrapS = THREE.RepeatWrapping;
+  texture.wrapT = THREE.RepeatWrapping;
+  texture.magFilter = THREE.NearestFilter;
+  texture.minFilter = THREE.NearestFilter;
+  texture.generateMipmaps = false;
+  texture.needsUpdate = true;
+  return texture;
+}
+
+const terrainDetailMap = { value: createTerrainDetailTexture() };
+/** Linear-space base colours used to swap the lower part of a grass side to
+ *  dirt, so grass blocks get a green cap over brown soil without another
+ *  geometry pass or a second material. */
+const terrainGrassColor = { value: new THREE.Color(0x4a8c3f) };
+const terrainDirtColor = { value: new THREE.Color(0x8b6914) };
+
+/**
+ * Give the shared terrain material its pixel detail and grass-block cap.
+ * The merged terrain geometry stays unchanged: face coordinates come from the
+ * interpolated world position and the axis-aligned normal, so a merged quad
+ * spanning many blocks still gets one crisp tile per block. The fragment work
+ * is one texture fetch and a couple of blends; draw calls stay the same.
+ */
+function applyTerrainDetail(material: THREE.MeshLambertMaterial): void {
+  const baseCompile = material.onBeforeCompile;
+  const baseKey = material.customProgramCacheKey;
+  material.onBeforeCompile = (shader, renderer) => {
+    baseCompile.call(material, shader, renderer);
+    shader.uniforms.uTerrainDetail = terrainDetailMap;
+    shader.uniforms.uGrassColor = terrainGrassColor;
+    shader.uniforms.uDirtColor = terrainDirtColor;
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+        varying vec3 vTerrainPos;
+        varying vec3 vTerrainNormal;`,
+      )
+      .replace(
+        '#include <begin_vertex>',
+        `#include <begin_vertex>
+        vTerrainPos = position;
+        vTerrainNormal = normal;`,
+      );
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+        varying vec3 vTerrainPos;
+        varying vec3 vTerrainNormal;
+        uniform sampler2D uTerrainDetail;
+        uniform vec3 uGrassColor;
+        uniform vec3 uDirtColor;`,
+      )
+      .replace(
+        '#include <color_fragment>',
+        `#include <color_fragment>
+        {
+          vec3 terrainAbsN = abs(vTerrainNormal);
+          vec2 terrainFaceUv = terrainAbsN.y > 0.5
+            ? vTerrainPos.xz
+            : (terrainAbsN.x > 0.5 ? vTerrainPos.zy : vTerrainPos.xy);
+          vec2 terrainUv = fract(terrainFaceUv + 0.5);
+          vec4 terrainSample = texture2D(uTerrainDetail, terrainUv);
+          float terrainTop = step(0.5, vTerrainNormal.y);
+          float terrainBottom = step(0.5, -vTerrainNormal.y);
+          // Grass tint has green far above red; dirt, stone and built wood do not.
+          float terrainGrass = step(diffuseColor.r * 1.6, diffuseColor.g);
+          float terrainLower = max(terrainBottom, step(terrainUv.y, 0.78));
+          float grassToDirt = terrainGrass * (1.0 - terrainTop) * terrainLower;
+          vec3 dirtTint = uDirtColor * (diffuseColor.g / max(uGrassColor.g, 0.0001));
+          diffuseColor.rgb = mix(diffuseColor.rgb, dirtTint, grassToDirt);
+          float terrainDetail = mix(terrainSample.g, terrainSample.r, terrainTop);
+          diffuseColor.rgb *= terrainDetail * 2.0;
+        }`,
+      );
+  };
+  material.customProgramCacheKey = () => `${baseKey.call(material)}|voxel-terrain-detail`;
+}
+
 export class VoxelWorld {
   mesh: THREE.Group;
   chunks: Map<number, Chunk> = new Map();
@@ -229,6 +365,9 @@ export class VoxelWorld {
       // Vertex colours carry the block tint, so the material itself stays
       // white. One shared material keeps every region in the same program.
       VoxelWorld.sharedMaterial = new THREE.MeshLambertMaterial({ color: 0xffffff, vertexColors: true });
+      // Crisp pixel blocks, grass caps and bevel seams: one shared 16x16
+      // detail fetch, then the drifting cloud shadows share the same shader.
+      applyTerrainDetail(VoxelWorld.sharedMaterial);
       // Drifting cloud shadows: one baked texture fetch per terrain pixel.
       applyCloudShadow(VoxelWorld.sharedMaterial);
     }

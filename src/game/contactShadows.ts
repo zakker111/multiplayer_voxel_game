@@ -62,7 +62,7 @@ const scratchMatrix = new THREE.Matrix4();
 
 export class ContactShadowBatch {
   readonly mesh: THREE.InstancedMesh;
-  /** Adaptive quality turns contact blobs off at the shortest view distance. */
+  /** Kept on at every adaptive level; this switch exists for test harnesses. */
   enabled = true;
   private used = 0;
 

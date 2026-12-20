@@ -414,11 +414,29 @@ export default function ModelPreview({
       );
     };
     const raycaster = new THREE.Raycaster();
-    const raycastPart = (clientX: number, clientY: number) => {
+    /** One exact pick at a screen point. */
+    const pickAt = (clientX: number, clientY: number) => {
       raycaster.setFromCamera(pointerFromEvent(clientX, clientY), camera);
-      content.updateMatrixWorld(true);
       const hits = raycaster.intersectObjects(content.children, true);
       return hits.find(item => typeof item.object.userData.partIndex === 'number');
+    };
+    // Gun and tool voxels are small boxes (often a few centimetres). A click
+    // that lands a pixel beside one would start an orbit instead of a select,
+    // which reads as "the gun cannot be edited". On a miss, sample a small
+    // ring of rays around the pointer and take the first part that is hit.
+    const PICK_RADII = [4, 8];
+    const raycastPart = (clientX: number, clientY: number) => {
+      content.updateMatrixWorld(true);
+      const exact = pickAt(clientX, clientY);
+      if (exact) return exact;
+      for (const radius of PICK_RADII) {
+        for (let step = 0; step < 8; step++) {
+          const angle = (step / 8) * Math.PI * 2;
+          const hit = pickAt(clientX + Math.cos(angle) * radius, clientY + Math.sin(angle) * radius);
+          if (hit) return hit;
+        }
+      }
+      return undefined;
     };
 
     // Drag moves are applied at most once per animation frame, so a 120 Hz
@@ -471,7 +489,10 @@ export default function ModelPreview({
       if (pointers.size > 2) return;
       if (event.button !== 0) return;
       const hit = raycastPart(event.clientX, event.clientY);
-      renderer.domElement.setPointerCapture(event.pointerId);
+      // Capture keeps a drag alive outside the canvas. It throws when the
+      // pointer is already gone (fast click, synthetic event), so guard it:
+      // picking a voxel must never be lost to a capture error.
+      try { renderer.domElement.setPointerCapture(event.pointerId); } catch { /* pointer not active */ }
       if (hit) {
         const index = hit.object.userData.partIndex as number;
         onSelectRef.current(index);

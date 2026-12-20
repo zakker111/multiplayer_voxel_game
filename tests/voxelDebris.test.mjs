@@ -115,3 +115,14 @@ test('the debris pool is bounded and reuses free slots', () => {
   assert.equal(system.items[0].active, true, 'the freed slot is reused');
   assert.equal(system.items.filter((item) => item.active).length, 240, 'and the pool is full again');
 });
+
+test('only live debris slots are submitted to the GPU', () => {
+  const system = new VoxelDebrisSystem(scene);
+  for (let i = 0; i < 24; i++) system.spawn(i % 4, 8, 0, 2, 8, { x: 0, z: 0 });
+  assert.equal(system.mesh.count, 24, 'the draw covers the 24 live chips, not the 240-slot pool');
+  runOn(system, 7);
+  assert.equal(system.mesh.count, 0, 'an expired pool submits no instances');
+  assert.equal(system.mesh.visible, false, 'and hides the draw');
+  system.spawn(0, 8, 0, 2, 8, { x: 0, z: 0 });
+  assert.equal(system.mesh.count, 1, 'a new chip reuses slot 0 and draws one instance');
+});

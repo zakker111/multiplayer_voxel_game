@@ -131,7 +131,7 @@ function showSeatFigure(id: string | null | undefined, localId: string, wreck: b
 }
 /** Fireball drawn where an abandoned jeep burns itself down. */
 const JEEP_SCUTTLE_BLAST_RADIUS = 2.6;
-import { WreckSmoke } from './wreckSmoke';
+import { WreckSmokeSystem } from './wreckSmoke';
 
 /** How long a killfeed row stays on screen. */
 const KILLFEED_SECONDS = 8;
@@ -140,14 +140,15 @@ const KILLFEED_SECONDS = 8;
 const MUZZLE_FLASH_SECONDS = 0.07;
 const MAX_MUZZLE_FLASHES = 32;
 /** Lowest render pixel ratio adaptive quality will use, in device pixels per
- *  CSS pixel. A 1x display can drop to 0.35 of its size (the adaptive probe
- *  showed the last step from 0.5 to 0.35 saves ~7 ms on an integrated GPU); a
- *  small window is limited by this ratio, a large one by the pixel cap below. */
-const MIN_ADAPTIVE_PIXEL_RATIO = 0.35;
+ *  CSS pixel. 0.5 keeps every block edge, weapon and label crisp instead of
+ *  letting slow frames smear a 0.35 image back up. A small window is limited
+ *  by this ratio, a large one by the pixel cap below. The headroom is paid for
+ *  by batching wreck smoke into one draw and drawing only live debris slots. */
+const MIN_ADAPTIVE_PIXEL_RATIO = 0.5;
 /** Large windows also cap the 3D backing store at this many pixels: a 1080p
- *  window settles near 0.35, a 4K window near 0.19, a small 502x788 window at
- *  0.35. */
-const MAX_ADAPTIVE_LOW_PIXELS = 260000;
+ *  window holds 0.5, a 1440p window settles near 0.42, a 4K window near 0.28,
+ *  a small 502x788 window stays at 0.5. */
+const MAX_ADAPTIVE_LOW_PIXELS = 640000;
 const ADAPTIVE_SCALE_STEP = 0.25;
 /** Average frame time over one adaptive window (seconds of sampled frames). */
 const ADAPTIVE_WINDOW_SECONDS = 0.75;
@@ -156,7 +157,10 @@ const ADAPTIVE_WINDOW_SECONDS = 0.75;
  *  sitting in the 30-45 fps band. */
 const ADAPTIVE_SLOW_SECONDS = 0.022;
 /** Average frame time that also shortens the terrain view distance. 32 ms is
- *  slower than 30 fps; below that, shortening the view is the biggest win. */
+ *  slower than 30 fps; below that, shortening the view is the biggest win.
+ *  At the minimum pixel ratio the same 22 ms limit also shortens the view:
+ *  with no more pixels to cut, this is the only way to get a weak GPU back
+ *  toward 60 fps without making the image blurry again. */
 const ADAPTIVE_VERY_SLOW_SECONDS = 0.032;
 /** Average frame time that counts as healthy and may raise the scale again.
  *  20 ms includes a 60 Hz vsync frame (~16.7 ms); the old 15 ms limit could
@@ -174,7 +178,7 @@ const ADAPTIVE_PROBATION = 20;
 /** Exposure for the filmic tone curve on lit surfaces. Unlit art (sky,
  *  clouds, effects, labels, contact blobs) opts out with `toneMapped: false`
  *  and keeps its authored palette, so this only tunes shaded colours. */
-const TONE_MAPPING_EXPOSURE = 1.15;
+const TONE_MAPPING_EXPOSURE = 1.12;
 /** Landing bursts alive at once; the oldest is retired to make room. The
  *  per-family caps for tracers and sparks live in `effectInstances.ts`, where
  *  the client render probe asserts them (`measureSustainedFire`). */
@@ -361,17 +365,15 @@ const BOT_JEEP_MAX_DRIVERS_PER_TEAM = 1;
  *  see: slow enough to keep the belt for the fight, often enough that a mortar
  *  is not scenery. */
 const BOT_AREA_FIRE_SECONDS = 8;
-/** Chunks farther than this from the camera are fully fogged, so they are not
- *  drawn at all. Matches `THREE.Fog(SKY_HORIZON_COLOR, 120, 400)` in the constructor. */
 /** Terrain view distance steps, longest first. Adaptive quality steps down
  *  this list on slow frames; the fog end follows the same number, so nothing
  *  pops at the edge of the drawn terrain. */
 const WORLD_DISTANCES = [400, 300, 220, 160, 120, 90, 65] as const;
 /** Fog starts at this fraction of the view distance. */
-const WORLD_FOG_START = 0.3;
-/** At this view distance and below, adaptive quality hides clouds and contact
- *  blobs: together they cost ~6 ms of GPU on an integrated adapter and matter
- *  least when the whole view is short and fogged. */
+const WORLD_FOG_START = 0.42;
+/** At this view distance and below, adaptive quality hides the cloud layer and
+ *  the name-tag mesh. The sky dome and contact shadows stay on at every level:
+ *  they are one cheap draw each and keep the horizon and bodies grounded. */
 const DECOR_HIDE_DISTANCE = 120;
 /** Bots (and corpses) beyond this camera distance are not baked into the part
  *  batches. They are only a few pixels tall at this range, and hiding them
@@ -1063,8 +1065,8 @@ export class Game {
   /** Local clock when each offline jeep last had nobody aboard, for the same
    *  five-minute idle removal the server applies. */
   private localJeepIdleAt = new Map<string, number>();
-  /** Rising smoke over every wreck currently on the map. */
-  private wreckSmoke = new Map<string, WreckSmoke>();
+  /** Rising smoke over every wreck currently on the map, one batched mesh. */
+  private wreckSmoke!: WreckSmokeSystem;
   /** Next beat of each abandoned jeep's pre-scuttle hiss, on the browser clock.
    *  Keyed by jeep id, so a rescue or a wreck stops the fuse sound at once. */
   private scuttleHissDue = new Map<string, number>();
@@ -1617,6 +1619,7 @@ export class Game {
     this.serverPassword = serverPassword ?? '';
 
     this.scene = new THREE.Scene();
+    this.wreckSmoke = new WreckSmokeSystem(this.scene);
     this.nameTags = new NameTagBatch(this.scene);
     // One instanced batch of ground-contact blobs under bodies and hardware;
     // the arena has no shadow map, so this is what keeps things from floating.
@@ -1640,6 +1643,7 @@ export class Game {
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: gpuWantsAntialias(), powerPreference: 'high-performance' });
     this.renderer.setSize(window.innerWidth, window.innerHeight);
     this.renderer.setPixelRatio(this.renderPixelRatio);
+    this.syncCanvasSharpness();
     this.applyWorldDistance();
     // Nothing in the arena casts a shadow (only the sun used to), so the shadow
     // pass has always rendered an empty map; leaving it on still cost a pass and
@@ -1654,10 +1658,10 @@ export class Game {
 
     // Sky-tinted fill plus a warm key light: same two light sources as the old
     // white ambient + sun, but faces now read with warmer tops and cooler sides.
-    const skyFill = new THREE.HemisphereLight(0xdff2ff, 0x7a7350, 0.85);
+    const skyFill = new THREE.HemisphereLight(0xdff2ff, 0x7a7350, 0.78);
     this.scene.add(skyFill);
 
-    const sun = new THREE.DirectionalLight(0xfff0d5, 1.0);
+    const sun = new THREE.DirectionalLight(0xfff0d5, 1.25);
     sun.position.copy(SUN_DIRECTION).multiplyScalar(62);
     this.scene.add(sun);
 
@@ -1710,8 +1714,8 @@ export class Game {
     this.weaponScene = new THREE.Scene();
     this.weaponCamera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.01, 10);
     this.weaponScene.add(this.weaponCamera);
-    this.weaponScene.add(new THREE.HemisphereLight(0xdff2ff, 0x7a7350, 0.85));
-    const weaponSun = new THREE.DirectionalLight(0xfff0d5, 1.0);
+    this.weaponScene.add(new THREE.HemisphereLight(0xdff2ff, 0x7a7350, 0.78));
+    const weaponSun = new THREE.DirectionalLight(0xfff0d5, 1.25);
     weaponSun.position.copy(SUN_DIRECTION).multiplyScalar(62);
     this.weaponScene.add(weaponSun);
     this.weaponCamera.add(this.weaponContainer);
@@ -2170,13 +2174,10 @@ export class Game {
    *  when the server removes the vehicle or build. */
   private syncWreckSmoke(key: string, position: Position | null): void {
     if (position) {
-      if (!this.wreckSmoke.has(key)) this.wreckSmoke.set(key, new WreckSmoke(this.scene, position));
+      this.wreckSmoke.add(key, position);
       return;
     }
-    const existing = this.wreckSmoke.get(key);
-    if (!existing) return;
-    existing.dispose();
-    this.wreckSmoke.delete(key);
+    this.wreckSmoke.remove(key);
   }
 
   /** Where a world event sits relative to the player's ears: the same
@@ -8367,6 +8368,15 @@ export class Game {
     this.adaptSinceRaise = 0;
     this.renderer.setPixelRatio(this.renderPixelRatio);
     this.renderer.setSize(window.innerWidth, window.innerHeight);
+    this.syncCanvasSharpness();
+  }
+
+  /** A low render scale is upscaled to the CSS size; nearest-neighbour keeps
+   *  block edges and weapon detail crisp instead of letting the browser blur
+   *  them. At a native or higher scale the normal smooth filter is better. */
+  private syncCanvasSharpness(): void {
+    const native = Math.min(typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1, 2);
+    this.canvas.style.imageRendering = this.renderPixelRatio + 1e-6 < native ? 'pixelated' : '';
   }
 
   /** Lowest render pixel ratio this display and window size allow. */
@@ -8392,8 +8402,10 @@ export class Game {
     }
     const decor = distance > DECOR_HIDE_DISTANCE;
     if (this.clouds) this.clouds.visible = decor;
-    if (this.contactShadows) this.contactShadows.enabled = decor;
-    if (this.skyDome) this.skyDome.visible = decor;
+    // The sky gradient and contact blobs stay on at every detail level: they
+    // are one cheap draw each and stop the horizon and bodies reading flat.
+    if (this.contactShadows) this.contactShadows.enabled = true;
+    if (this.skyDome) this.skyDome.visible = true;
     if (this.nameTags) this.nameTags.setVisible(decor);
   }
 
@@ -8448,6 +8460,9 @@ export class Game {
     this.adaptFrameCount = 0;
     const minRatio = this.minPixelRatio();
     const lastDetail = WORLD_DISTANCES.length - 1;
+    // Read this before the scale is lowered: a window that just dropped to
+    // the minimum ratio should not also lose a view step in the same window.
+    const atMinRatio = this.renderPixelRatio <= minRatio + 1e-6;
     if (average > ADAPTIVE_SLOW_SECONDS) {
       this.adaptGoodWindows = 0;
       if (this.renderPixelRatio > minRatio + 1e-6) {
@@ -8460,8 +8475,10 @@ export class Game {
         this.applyRenderPixelRatio(Math.max(minRatio, this.renderPixelRatio - ADAPTIVE_SCALE_STEP));
       }
       // Fill rate only explains part of a very slow frame; the terrain is
-      // mostly geometry, so a very slow window also shortens the view.
-      if (average > ADAPTIVE_VERY_SLOW_SECONDS && this.worldDetailIndex < lastDetail) {
+      // mostly geometry, so a very slow window also shortens the view. At the
+      // minimum ratio there is no cheaper pixel scale left, so a slow window
+      // shortens the view instead of leaving the player under 45 fps.
+      if ((average > ADAPTIVE_VERY_SLOW_SECONDS || atMinRatio) && this.worldDetailIndex < lastDetail) {
         this.worldDetailIndex++;
         this.applyWorldDistance();
         this.adaptRaiseCooldown = Math.max(this.adaptRaiseCooldown, this.adaptBackoff);
@@ -8487,6 +8504,7 @@ export class Game {
     if (ratio === this.renderPixelRatio) return;
     this.renderPixelRatio = ratio;
     this.renderer.setPixelRatio(ratio);
+    this.syncCanvasSharpness();
   }
 
   // ---------------- Blueprint placement (Phase 4 prototype) --------------
@@ -11323,7 +11341,7 @@ export class Game {
     const profileTerrainStart = profile ? profile.mark() : 0;
     this.world.update();
     const profileTerrainEnd = profile ? profile.mark() : 0;
-    for (const smoke of this.wreckSmoke.values()) smoke.update(dt);
+    this.wreckSmoke.update(dt);
     // An abandoned jeep in its last seconds hisses a warning before it blows.
     this.updateScuttleWarnings();
 
@@ -14153,8 +14171,7 @@ export class Game {
       this.animationFrame = null;
     }
     this.clearGhost();
-    for (const smoke of this.wreckSmoke.values()) smoke.dispose();
-    this.wreckSmoke.clear();
+    this.wreckSmoke?.dispose();
     this.scuttleHissDue.clear();
     if (this.networkClient) {
       this.networkClient.disconnect();

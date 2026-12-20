@@ -74,12 +74,12 @@ export function createSkyDome(radius = 560): THREE.Mesh {
   const geometry = new THREE.SphereGeometry(radius, 16, 12);
   const material = new THREE.ShaderMaterial({
     uniforms: {
-      uZenith: { value: new THREE.Color(0x3d7cc4) },
+      uZenith: { value: new THREE.Color(0x2f6bbb) },
       uHorizon: { value: new THREE.Color(SKY_HORIZON_COLOR) },
-      uGround: { value: new THREE.Color(0xb4ccda) },
-      uSunColor: { value: new THREE.Color(0xfff3d6) },
+      uGround: { value: new THREE.Color(0xaac4d6) },
+      uSunColor: { value: new THREE.Color(0xfff0cc) },
       uSunDir: { value: SUN_DIRECTION },
-      uSunGlow: { value: 1 },
+      uSunGlow: { value: 1.15 },
     },
     vertexShader: `
       varying vec3 vDirection;
