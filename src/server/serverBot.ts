@@ -1075,8 +1075,13 @@ export class ServerBot extends ServerPlayer {
     if (ctx.friendlyDroppedFlagPos) {
       const d = Math.hypot(ctx.friendlyDroppedFlagPos.x - this.position.x, ctx.friendlyDroppedFlagPos.z - this.position.z);
       if (d < 95 && Math.random() < 0.8) {
-        this.waypoint = { ...ctx.friendlyDroppedFlagPos };
         this.transition('ADVANCE', t, 8);
+        // Set the leg after the transition: a state change clears the waypoint,
+        // and a stale wanderUntil would replace the drop leg with a random one.
+        if (this.botState === 'ADVANCE') {
+          this.waypoint = { ...ctx.friendlyDroppedFlagPos };
+          this.wanderUntil = t + 8;
+        }
         return;
       }
     }
@@ -3507,11 +3512,24 @@ export class ServerBot extends ServerPlayer {
     this.isShooting = false;
     this.trenchPlan = null; // drop any half-built trench on death/respawn
     this.buildPlan = null; // ...and any unfinished bastion blueprint
+    this.digPlan = null;
+    this.assistingBuild = false;
+    this.trenchPaceTick = 0;
+    this.lastTrenchCell = 0;
+    this.lastStructureKind = null;
     this.structureBlocksPlaced = 0;
     this.fortifyStage = 0;
     this.stagingSince = null;
     this.trenchCenter = null;
     this.trenchDoneAt = null;
+    // A death ends the work state too: starting the next life still in TRENCH
+    // or BUILD ran the old job without a plan and lost the annex or gun job.
+    this.botState = 'ADVANCE';
+    this.stateUntil = 0;
+    this.waypoint = null;
+    this.campSpot = null;
+    this.flankPoint = null;
+    this.resetSuppression();
     this.gunCooldownUntil = -100;
     this.gunIdleAt = 0;
     // A fresh life starts with a clean stuck record: strikes and recovery

@@ -202,3 +202,10 @@ test('collapsed cells are flagged while they are removed, the dug cell is not', 
   }
   assert.strictEqual(w.isCollapsing, false, 'the flag is cleared when the collapse ends');
 });
+
+test('writing air above the surface does not lower the ground height', () => {
+  const w = freshWorld();
+  const before = w.getGroundHeight(20, 20);
+  w.setVoxel(20, before + 4, 20, 0);
+  assert.strictEqual(w.getGroundHeight(20, 20), before, 'empty air above the column top must not move the surface');
+});

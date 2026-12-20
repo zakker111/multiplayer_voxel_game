@@ -15,12 +15,15 @@ import {
   type EditorTeam,
 } from './modelCatalog';
 import ModelPreview from './ModelPreview';
+import { readImportedModel } from './modelFile';
 import { attachOffset, placeNewVoxel, round4, snapRootPosition, type Vec3 } from './snap';
 import {
   clearAllModelParts,
   clearModelParts,
   getAllModelParts,
   getModelOverrideKeys,
+  getModelParts,
+  restoreModelOverrides,
   setModelParts,
 } from '../game/modelOverrides';
 import { GUN_MATERIALS, type GunMaterialKey } from '../game/models/guns';
@@ -98,59 +101,6 @@ function partDetail(part: EditorPart): string {
   return pieces.join(' · ');
 }
 
-function importedPartList(value: unknown, label: string): EditorPart[] {
-  if (!Array.isArray(value)) throw new Error(`${label} is not a list of parts.`);
-  return value.map(item => {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) {
-      throw new Error(`${label} has a part that is not an object.`);
-    }
-    return item as EditorPart;
-  });
-}
-
-/** Read a downloaded model JSON file: grouped model parts and/or overrides. */
-function readImportedModel(
-  raw: unknown,
-  activeOverrideKey: string,
-): { entries: Map<string, EditorPart[]>; modelId?: string; preferredKeys: string[] } {
-  if (Array.isArray(raw)) {
-    return {
-      entries: new Map([[activeOverrideKey, importedPartList(raw, 'File')]]),
-      preferredKeys: [activeOverrideKey],
-    };
-  }
-  if (!raw || typeof raw !== 'object') {
-    throw new Error('The file must contain a JSON object.');
-  }
-  const data = raw as Record<string, unknown>;
-  const entries = new Map<string, EditorPart[]>();
-  const preferredKeys: string[] = [];
-
-  if (Array.isArray(data.groups)) {
-    for (const item of data.groups) {
-      if (!item || typeof item !== 'object' || Array.isArray(item)) {
-        throw new Error('The file has an invalid group.');
-      }
-      const groupData = item as Record<string, unknown>;
-      if (typeof groupData.overrideKey !== 'string' || !groupData.overrideKey) continue;
-      entries.set(groupData.overrideKey, importedPartList(groupData.parts, `Group "${groupData.overrideKey}"`));
-    }
-  }
-  if (data.overrides && typeof data.overrides === 'object' && !Array.isArray(data.overrides)) {
-    for (const [key, value] of Object.entries(data.overrides as Record<string, unknown>)) {
-      entries.set(key, importedPartList(value, `Override "${key}"`));
-      preferredKeys.push(key);
-    }
-  }
-
-  let modelId: string | undefined;
-  if (data.model && typeof data.model === 'object' && !Array.isArray(data.model)) {
-    const id = (data.model as Record<string, unknown>).id;
-    if (typeof id === 'string') modelId = id;
-  }
-  return { entries, modelId, preferredKeys };
-}
-
 interface EditorSnapshot {
   modelId: string;
   groupKey: string;
@@ -213,7 +163,6 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
   const lastChangeRef = useRef<{ key: string; at: number } | null>(null);
 
   const palette = useMemo(() => Array.from(new Set(teamPalette(team))), [team]);
-  const savedParts = getAllModelParts();
   const savedKeys = new Set(getModelOverrideKeys());
   const savedCount = savedKeys.size;
   const filteredModels = useMemo(() => {
@@ -226,21 +175,25 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
   // Other groups stay visible around the active group so a tank shows its
   // turret, cannon and wheels while you edit the hull, and so on.
   const previewContext = useMemo(() => {
-    if (model.groups.length <= 1 || group.key === 'crew') return [];
-    const saved = getAllModelParts();
+    if (model.groups.length <= 1) return [];
     return model.groups
-      .filter(item => item.key !== group.key && item.key !== 'crew')
+      .filter(item => item.key !== group.key)
       .map(item => ({
         group: item,
-        parts: (Array.isArray(saved[item.overrideKey]) ? saved[item.overrideKey] : item.defaults) as EditorPart[],
+        parts: getModelParts<EditorPart>(item.overrideKey, item.defaults),
       }));
   }, [model, group.key, reloadKey]);
 
+  // Vehicle crew are real editable voxels shown on their seats, so only
+  // standing occupants (manned guns) need the translucent marker figure.
+  const previewOccupants = useMemo(
+    () => (model.occupants ?? []).filter(item => item.pose !== 'seat'),
+    [model],
+  );
+
   useEffect(() => {
-    const saved = getAllModelParts()[group.overrideKey];
-    const next = Array.isArray(saved)
-      ? cloneParts(saved as EditorPart[])
-      : cloneParts(group.defaults);
+    const saved = getModelParts<EditorPart>(group.overrideKey, group.defaults);
+    const next = cloneParts(saved);
     setParts(next);
     setSelected(current => {
       if (next.length === 0) return null;
@@ -273,10 +226,7 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
   };
 
   const restoreSnapshot = (snapshot: EditorSnapshot) => {
-    clearAllModelParts();
-    for (const [key, value] of Object.entries(snapshot.overrides)) {
-      setModelParts(key, value);
-    }
+    restoreModelOverrides(snapshot.overrides);
     const restoredModel = findEditorModel(snapshot.modelId);
     const restoredGroup = restoredModel.groups.find(item => item.key === snapshot.groupKey) ?? restoredModel.groups[0];
     const saved = snapshot.overrides[restoredGroup.overrideKey];
@@ -329,10 +279,7 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
   };
 
   const loadPartsFor = (targetGroup: EditorGroup): EditorPart[] => {
-    const saved = getAllModelParts()[targetGroup.overrideKey];
-    return Array.isArray(saved)
-      ? cloneParts(saved as EditorPart[])
-      : cloneParts(targetGroup.defaults);
+    return cloneParts(getModelParts<EditorPart>(targetGroup.overrideKey, targetGroup.defaults));
   };
 
   const chooseModel = (id: string) => {
@@ -347,20 +294,23 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
     setStatus('Edits save automatically in this browser.');
   };
 
-  const chooseGroup = (key: string) => {
+  const chooseGroup = (key: string, pickIndex: number | null = null) => {
     const targetGroup = model.groups.find(item => item.key === key) ?? model.groups[0];
     const nextParts = loadPartsFor(targetGroup);
     lastChangeRef.current = null;
-    setGroupKey(key);
+    setGroupKey(targetGroup.key);
     setParts(nextParts);
-    setSelected(nextParts.length > 0 ? 0 : null);
-    setStatus('Edits save automatically in this browser.');
+    const picked = pickIndex !== null && pickIndex >= 0 && pickIndex < nextParts.length;
+    setSelected(picked ? pickIndex : nextParts.length > 0 ? 0 : null);
+    setStatus(picked
+      ? `Switched to ${targetGroup.label}. Drag the voxel to move it.`
+      : 'Edits save automatically in this browser.');
   };
 
   /** Start from an empty canvas: open the blank model and clear its parts. */
   const startBlankModel = () => {
-    const saved = getAllModelParts()[BLANK_MODEL_OVERRIDE_KEY];
-    if (Array.isArray(saved) && saved.length > 0
+    const saved = getModelParts<EditorPart>(BLANK_MODEL_OVERRIDE_KEY, []);
+    if (saved.length > 0
       && !window.confirm('Start a new blank model? This clears the blank model voxels saved in this browser.')) return;
     recordHistory();
     clearModelParts(BLANK_MODEL_OVERRIDE_KEY);
@@ -623,8 +573,8 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
 
       recordHistory();
       for (const [key, importedParts] of toApply) setModelParts(key, importedParts);
-      const saved = getAllModelParts()[target.group.overrideKey];
-      const nextParts = cloneParts(Array.isArray(saved) ? saved as EditorPart[] : target.group.defaults);
+      const saved = getModelParts<EditorPart>(target.group.overrideKey, target.group.defaults);
+      const nextParts = cloneParts(saved);
       setModelId(target.model.id);
       setGroupKey(target.group.key);
       setParts(nextParts);
@@ -713,7 +663,7 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
           <span>
             <strong>Download JSON</strong>, then save the file as{' '}
             <code className="rounded bg-slate-950/70 px-1.5 py-0.5 font-mono text-slate-100">public/model-overrides.json</code>{' '}
-            (a JSON object keyed by model group). Every player loads it at start; your own browser edits still win.
+            (the downloaded envelope, or a JSON object keyed by model group). Every player loads it at start; your own browser edits still win.
           </span>
           {group.sourceFile && group.sourceTable && (
           <span className="whitespace-nowrap">
@@ -772,8 +722,7 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
                       const active = item.id === modelId;
                       const edited = item.groups.some(g => savedKeys.has(g.overrideKey));
                       const firstGroup = item.groups[0];
-                      const savedFirst = savedParts[firstGroup.overrideKey];
-                      const count = Array.isArray(savedFirst) ? savedFirst.length : firstGroup.defaults.length;
+                      const count = getModelParts<EditorPart>(firstGroup.overrideKey, firstGroup.defaults).length;
                       const meta = item.groups.length > 1 ? `${item.groups.length} groups` : `${count} ${count === 1 ? 'voxel' : 'voxels'}`;
                       return (
                         <button
@@ -838,8 +787,9 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
                   snapStep={snapStep}
                   onSelect={index => setSelected(index)}
                   onMove={movePartTo}
+                  onPickContext={chooseGroup}
                   context={previewContext}
-                  occupants={model.occupants}
+                  occupants={previewOccupants}
                   showOccupancy={showOccupancy}
                 />
               </div>
@@ -848,9 +798,9 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
                   {model.label}{model.groups.length > 1 ? ` · ${group.label}` : ''}
                 </span>
                 <span className="block">Drag a voxel to move it · Arrow keys nudge · Shift+↑/↓ lift · Ctrl+Z undo · Drag empty space to turn</span>
-                {showOccupancy && model.occupants && model.occupants.length > 0 && (
+                {showOccupancy && previewOccupants.length > 0 && (
                   <span className="block text-sky-300">
-                    {model.occupants
+                    {previewOccupants
                       .map(occupant => `${occupant.label} ${occupant.pose === 'seat' ? 'sits' : 'stands'} at [${occupant.at.map(value => fmtNum(value)).join(', ')}]`)
                       .join(' · ')}
                   </span>
@@ -893,7 +843,7 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
                     <option key={step} value={step}>{step} m</option>
                   ))}
                 </select>
-                {model.occupants && model.occupants.length > 0 && (
+                {previewOccupants.length > 0 && (
                   <label
                     className="flex cursor-pointer select-none items-center gap-1 border-l border-slate-700 pl-2"
                     title="Show where the player or bot stands or sits when using this model"

@@ -297,3 +297,21 @@ test('a body on ground higher than the base flag can pick up a dropped flag', ()
   assert.equal(player.carryingFlag, true, 'the flag is carried');
   assert.equal(game.redFlagCarrier, id, 'the server tracks the new carrier');
 });
+
+test('a carrier who walks over their own dropped flag is credited with the return', () => {
+  const { game, id, player } = carrierHoldingEnemyFlag();
+  player.position = { x: 30, y: types.GROUND_LEVEL, z: 30 };
+  const dropPos = { x: 30.5, y: types.GROUND_LEVEL, z: 30 };
+  game.blueFlagAtBase = false;
+  game.droppedFlags.push({ position: dropPos, team: 'blue', respawnTimer: 30 });
+  const before = game.flagReturns.blue;
+  game.roundPhase = 'live';
+
+  game.checkFlagCaptures();
+
+  assert.strictEqual(game.droppedFlags.filter((flag) => flag.team === 'blue').length, 0,
+    'the friendly dropped flag goes back to base');
+  assert.strictEqual(game.blueFlagAtBase, true);
+  assert.strictEqual(game.redFlagCarrier, id, 'the carrier keeps the enemy flag');
+  assert.strictEqual(game.flagReturns.blue, before + 1, 'the return counts toward the round tiebreak');
+});

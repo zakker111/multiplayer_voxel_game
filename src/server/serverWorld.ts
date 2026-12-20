@@ -156,11 +156,12 @@ export class ServerWorld {
     const col = (z + WORLD_HALF) * WORLD_SIZE + (x + WORLD_HALF);
     if (type !== VOXEL_AIR) {
       if (y > this.columnTop[col]) this.columnTop[col] = y;
-    } else if (y >= this.columnTop[col]) {
+    } else if (y === this.columnTop[col]) {
+      // Only the top solid cell can lower the column top: writing air into an
+      // empty cell above it must leave the real surface height alone.
       const stride = WORLD_SIZE * WORLD_SIZE;
-      const row = col;
-      let top = Math.min(y - 1, this.columnTop[col] - 1);
-      while (top >= WORLD_MIN_Y && this.types[(top - WORLD_MIN_Y) * stride + row] === VOXEL_AIR) top--;
+      let top = y - 1;
+      while (top >= WORLD_MIN_Y && this.types[(top - WORLD_MIN_Y) * stride + col] === VOXEL_AIR) top--;
       this.columnTop[col] = top;
     }
     // Terrain and workshop leveling run before anyone can hold a voxel handle,

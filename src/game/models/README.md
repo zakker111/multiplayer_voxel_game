@@ -278,10 +278,12 @@ builders.
 
 The in-game Voxel Model Editor saves edits in your browser. To share them:
 
-1. Click **Download JSON** in the editor. The file is a JSON object keyed by
-   model group (`body`, `structure:mgNest`, `vehicle:tank:hull`, ...).
-2. Save it as `public/model-overrides.json` in the project. Keep `{}` when there
-   are no shared edits.
+1. Click **Download JSON** in the editor. Save the downloaded file as
+   `public/model-overrides.json` as-is: it is an envelope with `overrides` and
+   `groups`, and the loader reads its `overrides`. A plain JSON object keyed by
+   model group (`body`, `structure:mgNest`, `vehicle:tank:hull`, ...) is also
+   accepted. Keep `{}` when there are no shared edits.
+2. Put it at `public/model-overrides.json` in the project.
 3. Rebuild or restart the server. Every player loads this file before the first
    model is built; a player's own browser edits still win over the shared file.
    **Reset model** in the editor brings the shared edit back for that group.

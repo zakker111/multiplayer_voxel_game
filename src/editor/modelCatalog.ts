@@ -373,6 +373,7 @@ function buildModels(): EditorModel[] {
         shape: 'box', size: [0.5, 0.5, 0.5], at: [0, 2, 0], color: 'crewTorso', material: 'crewBody',
       }),
       canDelete: () => true,
+      previewPlacements: [base.seats.driver, base.seats.passenger],
       hint: 'Seated crew are shared by jeep and tank.',
     });
     models.push(model);

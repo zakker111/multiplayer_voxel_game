@@ -25,7 +25,9 @@ interface ModelPreviewProps {
   snapStep: number;
   onSelect: (index: number) => void;
   onMove: (index: number, localAt: [number, number, number]) => void;
-  /** Read-only other groups drawn around the active group (e.g. tank turret and cannon). */
+  /** Clicking a voxel in another group switches to that group and selects it. */
+  onPickContext?: (groupKey: string, index: number) => void;
+  /** Other groups drawn around the active group (e.g. tank turret and cannon). */
   context?: PreviewContextGroup[];
   /** Where a player or bot stands/sits on this model. */
   occupants?: EditorOccupant[];
@@ -181,7 +183,8 @@ function buildPreviewContent(
         (Number(step[1]) || 0) * copy,
         (Number(step[2]) || 0) * copy,
       );
-      if (selectable) mesh.userData.partIndex = index;
+      mesh.userData.partIndex = index;
+      if (!selectable) mesh.userData.contextGroupKey = group.key;
       holder.add(mesh);
       meshes.push(mesh);
     }
@@ -323,6 +326,7 @@ export default function ModelPreview({
   snapStep,
   onSelect,
   onMove,
+  onPickContext,
   context = EMPTY_CONTEXT,
   occupants,
   showOccupancy = false,
@@ -334,7 +338,18 @@ export default function ModelPreview({
   const needsRenderRef = useRef(true);
   const onSelectRef = useRef(onSelect);
   const onMoveRef = useRef(onMove);
+  const onPickContextRef = useRef(onPickContext);
   const partsRef = useRef(parts);
+  const modelIdRef = useRef(modelId);
+  const groupKeyRef = useRef(group.key);
+  const pendingContextRef = useRef<{
+    pointerId: number;
+    groupKey: string;
+    index: number;
+    x: number;
+    y: number;
+    mode: 'ground' | 'up';
+  } | null>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
   const fitKeyRef = useRef('');
   const moveRef = useRef<MoveDrag | null>(null);
@@ -349,7 +364,10 @@ export default function ModelPreview({
 
   onSelectRef.current = onSelect;
   onMoveRef.current = onMove;
+  onPickContextRef.current = onPickContext;
   partsRef.current = parts;
+  modelIdRef.current = modelId;
+  groupKeyRef.current = group.key;
 
   const contextSignature = (): string => {
     const cached = contextCacheRef.current;
@@ -495,6 +513,22 @@ export default function ModelPreview({
       try { renderer.domElement.setPointerCapture(event.pointerId); } catch { /* pointer not active */ }
       if (hit) {
         const index = hit.object.userData.partIndex as number;
+        const contextGroupKey = hit.object.userData.contextGroupKey;
+        if (typeof contextGroupKey === 'string') {
+          // Switch to the clicked part group here and start the drag there once
+          // its preview is rebuilt, so another group's voxel moves in one pull.
+          pendingContextRef.current = {
+            pointerId: event.pointerId,
+            groupKey: contextGroupKey,
+            index,
+            x: event.clientX,
+            y: event.clientY,
+            mode: event.shiftKey ? 'up' : 'ground',
+          };
+          onPickContextRef.current?.(contextGroupKey, index);
+          renderer.domElement.style.cursor = 'move';
+          return;
+        }
         onSelectRef.current(index);
         const holder = hit.object.parent;
         if (!holder) {
@@ -563,6 +597,47 @@ export default function ModelPreview({
         pinchDistance = distance;
         return;
       }
+      const pending = pendingContextRef.current;
+      if (pending && event.pointerId === pending.pointerId) {
+        const ready = groupKeyRef.current === pending.groupKey
+          && builtRef.current?.fitKey === `${modelIdRef.current}:${groupKeyRef.current}`;
+        if (!ready) return;
+        pendingContextRef.current = null;
+        const entry = builtRef.current?.entries[pending.index];
+        const holder = entry?.holders[0];
+        if (holder) {
+          const parent = holder.parent ?? content;
+          holder.updateWorldMatrix(true, false);
+          const startWorld = holder.getWorldPosition(new THREE.Vector3());
+          const startRaycaster = new THREE.Raycaster();
+          startRaycaster.setFromCamera(pointerFromEvent(pending.x, pending.y), camera);
+          const normal: THREE.Vector3 = new THREE.Vector3(0, 1, 0);
+          if (pending.mode === 'up') {
+            camera.getWorldDirection(normal);
+            normal.y = 0;
+            if (normal.lengthSq() < 0.0001) normal.set(0, 0, -1);
+            normal.normalize();
+          }
+          const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(normal, startWorld);
+          const startHit = new THREE.Vector3();
+          if (startRaycaster.ray.intersectPlane(plane, startHit)) {
+            const sourceAt = Array.isArray(partsRef.current[pending.index]?.at) ? partsRef.current[pending.index].at : [0, 0, 0];
+            moveRef.current = {
+              pointerId: pending.pointerId,
+              index: pending.index,
+              parent,
+              plane,
+              startWorld,
+              startHit,
+              startX: pending.x,
+              startY: pending.y,
+              mode: pending.mode,
+              last: [Number(sourceAt[0]) || 0, Number(sourceAt[1]) || 0, Number(sourceAt[2]) || 0],
+            };
+          }
+        }
+        if (!moveRef.current) return;
+      }
       const move = moveRef.current;
       if (move && event.pointerId === move.pointerId) {
         if (Math.abs(event.clientX - move.startX) + Math.abs(event.clientY - move.startY) > 1) {
@@ -616,6 +691,13 @@ export default function ModelPreview({
           renderer.domElement.style.cursor = 'grab';
           return;
         }
+      }
+      const pending = pendingContextRef.current;
+      if (pending && event.pointerId === pending.pointerId) {
+        pendingContextRef.current = null;
+        try { renderer.domElement.releasePointerCapture(event.pointerId); } catch { /* already released */ }
+        renderer.domElement.style.cursor = 'grab';
+        return;
       }
       const move = moveRef.current;
       if (move && event.pointerId === move.pointerId) {

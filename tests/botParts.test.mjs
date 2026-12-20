@@ -530,3 +530,57 @@ test('the emissive injection still finds its anchors in three\'s own lambert sha
   assert.match(shader.fragmentShader, /varying vec3 vInstanceEmissive;/);
   assert.match(shader.fragmentShader, /totalEmissiveRadiance = emissive \+ vInstanceEmissive;/);
 });
+
+// The bake skips a part's normal pass when its world rotation is unchanged
+// (translation-only frames), so the normals must stay in the buffer and only an
+// actual rotation may mark them for upload.
+test('the part bake keeps normals on translation-only frames and refreshes them on rotation', () => {
+  const batches = new Map();
+  const batch = createPartBatch(
+    batches, 'norm-kind',
+    () => new THREE.BoxGeometry(2, 2, 2),
+    () => new THREE.MeshLambertMaterial(),
+    4,
+  );
+  const scene = new THREE.Group();
+  const group = new THREE.Group();
+  scene.add(group);
+  const mesh = new THREE.Mesh(new THREE.BoxGeometry(2, 2, 2), new THREE.MeshLambertMaterial());
+  mesh.userData.botPartKind = 'norm-kind';
+  group.add(mesh);
+  const sources = [{ group, entries: collectPartEntries(group) }];
+  bakePartSources(sources, batches);
+  const normals = batch.normalAttribute.array;
+  const baseNormals = batch.baseNormals;
+  let plusX = -1;
+  for (let i = 0; i < baseNormals.length; i += 3) {
+    if (Math.abs(baseNormals[i] - 1) < 1e-6 && Math.abs(baseNormals[i + 1]) < 1e-6
+      && Math.abs(baseNormals[i + 2]) < 1e-6) { plusX = i; break; }
+  }
+  assert.ok(plusX >= 0, 'the box geometry needs a +X face normal');
+  closeTo([normals[plusX], normals[plusX + 1], normals[plusX + 2]], [1, 0, 0], 'first bake normal');
+
+  // Uploads clear updateRanges; a translation must not mark the normal buffer again.
+  batch.normalAttribute.updateRanges.length = 0;
+  group.position.x = 5;
+  bakePartSources(sources, batches);
+  assert.equal(batch.normalsDirty, false, 'translation-only frame rewrote normals');
+  assert.equal(batch.normalAttribute.updateRanges.length, 0,
+    'translation-only frame marked normals for upload');
+  closeTo([normals[plusX], normals[plusX + 1], normals[plusX + 2]], [1, 0, 0], 'normal after translation');
+
+  group.rotation.z = Math.PI / 2;
+  bakePartSources(sources, batches);
+  assert.equal(batch.normalsDirty, true, 'rotated frame did not refresh normals');
+  assert.equal(batch.normalAttribute.updateRanges.length, 1,
+    'rotated frame did not mark normals for upload');
+  closeTo([normals[plusX], normals[plusX + 1], normals[plusX + 2]], [0, 1, 0], 'normal after 90 deg Z rotation');
+
+  // A rotated part that only translates keeps the same non-trivial rotation.
+  batch.normalAttribute.updateRanges.length = 0;
+  group.position.z = 5;
+  bakePartSources(sources, batches);
+  assert.equal(batch.normalsDirty, false, 'translation after a rotation rewrote normals');
+  assert.equal(batch.normalAttribute.updateRanges.length, 0,
+    'translation after a rotation marked normals for upload');
+});

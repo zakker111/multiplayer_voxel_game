@@ -241,6 +241,11 @@ const BOT_LOGISTICS_CAPACITY = 12;
 // mining trips on stock the bots cannot spend on their own.
 const BOT_LOGISTICS_MIN_STOCK = 110;
 const BOT_LOGISTICS_MINE_RADIUS = 8;
+// How long a logistics bot may stand still on the way to its target before the
+// task hands the body back to the bot AI (which can dig itself out), and how
+// long the bot stays off supply duty so that recovery gets time to work.
+const BOT_LOGISTICS_STUCK_SECONDS = 4;
+const BOT_LOGISTICS_COOLDOWN = 10;
 
 // Emplacement placement rules (Phase 4). Your own base may be fortified, but
 // nothing goes near the enemy base, on the flag stand or on the workshop pad.
@@ -468,7 +473,16 @@ export class ServerGame {
   private botTankTasks = new Map<string, BotTankTask>();
   private botTankGunners = new Map<string, BotTankGunnerTask>();
   private botTankCooldown = new Map<string, number>();
-  private botLogisticsTasks = new Map<string, { target: Position | null; phase: 'gather' | 'return'; nextMineAt: number }>();
+  private botLogisticsTasks = new Map<string, {
+    target: Position | null;
+    phase: 'gather' | 'return';
+    nextMineAt: number;
+    still: number;
+    anchorX: number;
+    anchorZ: number;
+  }>();
+  /** Bots that just lost a supply task to being stuck; no new task until then. */
+  private botLogisticsCooldown = new Map<string, number>();
   /** Columns a miner has already skimmed this round. Re-mining one digs a
    *  shaft one block at a time, and a shaft is where a body falls in and stays,
    *  so the second layer of a column is never taken. */
@@ -2946,8 +2960,12 @@ export class ServerGame {
     log.info(`player ${player.id} left spectator mode — retired its stand-in${standIn ? ` ${standIn}` : ''}`);
   }
 
-  addBot(team: 'red' | 'blue', name: string): string {
-    const botId = `bot_${Date.now().toString(36)}_${randomBytes(4).toString('hex')}`;
+  addBot(team: 'red' | 'blue', name: string, idOverride?: string): string {
+    // A caller (the battle simulator) may pass a fixed id so a seeded run
+    // reproduces the same per-bot role, skill and lane hash every time.
+    const botId = idOverride && !this.players.has(idOverride)
+      ? idOverride
+      : `bot_${Date.now().toString(36)}_${randomBytes(4).toString('hex')}`;
     const spawnPos = this.getSpawnPosition(team);
     const teamBots = [...this.players.values()].filter(
       (p): p is ServerBot => p instanceof ServerBot && p.team === team,
@@ -3007,6 +3025,7 @@ export class ServerGame {
     this.botJeepTasks.delete(botId);
     this.botJeepCooldown.delete(botId);
     this.botLogisticsTasks.delete(botId);
+    this.botLogisticsCooldown.delete(botId);
     this.botRideTasks.delete(botId);
     this.botTankTasks.delete(botId);
     this.botTankGunners.delete(botId);
@@ -3723,6 +3742,7 @@ export class ServerGame {
     this.resetFlags();
     this.botJeepTasks.clear();
     this.botJeepCooldown.clear();
+    this.botLogisticsCooldown.clear();
     this.botJeepVehicleCooldown.clear();
     this.botTankTasks.clear();
     this.botTankGunners.clear();
@@ -4413,6 +4433,7 @@ export class ServerGame {
       const free = (p: ServerPlayer) =>
         p instanceof ServerBot && !p.isDead && !p.isSpectating &&
         !p.carryingFlag && !this.botJeepTasks.has(p.id) && !this.botLogisticsTasks.has(p.id) && !this.jeepOf(p.id) &&
+        this.world.serverTime >= (this.botLogisticsCooldown.get(p.id) ?? 0) &&
         !((p.stateName === 'TRENCH' || p.stateName === 'BUILD') && p.hasPendingWork) &&
         !p.stateName.match(/^(RETURN|RETREAT|ESCORT)$/);
       const teamBots = [...this.players.values()].filter(p => p.team === team);
@@ -4421,7 +4442,16 @@ export class ServerGame {
       // waiting on the dedicated miners' general trickle.
       const candidate = teamBots.find((p): p is ServerBot => free(p) && (p as ServerBot).wantsBenchSupply)
         ?? teamBots.find((p): p is ServerBot => free(p) && (p as ServerBot).isLogistics);
-      if (candidate) this.botLogisticsTasks.set(candidate.id, { target: null, phase: 'gather', nextMineAt: 0 });
+      if (candidate) {
+        this.botLogisticsTasks.set(candidate.id, {
+          target: null,
+          phase: 'gather',
+          nextMineAt: 0,
+          still: 0,
+          anchorX: candidate.position.x,
+          anchorZ: candidate.position.z,
+        });
+      }
     }
   }
 
@@ -4439,6 +4469,27 @@ export class ServerGame {
     const stock = this.workshopStock[bot.team];
     const carried = this.depositableBlocks.get(bot.id) ?? 0;
     const workshop = this.getWorkshops()[bot.team].position;
+    const walkTo = (goal: Position): boolean => {
+      const moved = Math.hypot(bot.position.x - task.anchorX, bot.position.z - task.anchorZ);
+      if (moved > 0.6) {
+        task.still = 0;
+        task.anchorX = bot.position.x;
+        task.anchorZ = bot.position.z;
+      } else {
+        task.still += this.tickDt;
+      }
+      if (task.still >= BOT_LOGISTICS_STUCK_SECONDS) {
+        // A miner pinned on the way (a hole, or a wall the walk probe cannot
+        // pass) used to stand there for the rest of the match: the task owned
+        // the body, so botUpdate's stuck recovery never ran. Hand the body back
+        // and keep the bot off supply duty long enough to climb out.
+        this.endBotLogisticsTask(bot);
+        this.botLogisticsCooldown.set(bot.id, this.world.serverTime + BOT_LOGISTICS_COOLDOWN);
+        return false;
+      }
+      bot.approachJeep(goal, ctx, this.tickDt);
+      return true;
+    };
     let threat = false;
     for (const enemy of ctx.targets) {
       if (enemy.isDead || enemy.team === bot.team) continue;
@@ -4454,20 +4505,20 @@ export class ServerGame {
       this.endBotLogisticsTask(bot);
       return false;
     }
-    if (carried >= BOT_LOGISTICS_CAPACITY || stock >= BOT_LOGISTICS_MIN_STOCK) task.phase = 'return';
+    if (task.phase === 'gather' && carried > 0 && (
+      carried >= BOT_LOGISTICS_CAPACITY ||
+      stock >= BOT_LOGISTICS_MIN_STOCK - 1
+    )) {
+      // Head for the workshop, not the old dig spot: a full load must not pull
+      // the miner back to the column it already finished.
+      task.phase = 'return';
+      task.target = { ...workshop };
+    }
     if (stock >= WORKSHOP_CAPACITY) {
       this.endBotLogisticsTask(bot);
       return false;
     }
     if (task.phase === 'return' && !task.target) task.target = { ...workshop };
-    if (task.phase === 'gather' && carried >= BOT_LOGISTICS_CAPACITY) {
-      task.phase = 'return';
-      task.target = { ...workshop };
-    }
-    if (task.phase === 'gather' && carried > 0 && this.workshopStock[bot.team] >= BOT_LOGISTICS_MIN_STOCK - 1) {
-      task.phase = 'return';
-      task.target = { ...workshop };
-    }
     if (!task.target) {
       const bx = Math.round(bot.position.x), bz = Math.round(bot.position.z);
       let best: Position | null = null, bestDistance = Infinity;
@@ -4499,13 +4550,11 @@ export class ServerGame {
       }
     }
     if (Math.hypot(target.x - bot.position.x, target.z - bot.position.z) > 2.8) {
-      bot.approachJeep(target, ctx, this.tickDt);
-      return true;
+      return walkTo(target);
     }
     if (task.phase === 'return') {
       if (Math.hypot(bot.position.x - workshop.x, bot.position.y - workshop.y, bot.position.z - workshop.z) > WORKSHOP_REACH) {
-        bot.approachJeep(workshop, ctx, this.tickDt);
-        return true;
+        return walkTo(workshop);
       }
       this.depositableBlocks.set(bot.id, carried);
       let deposited = 0;
@@ -4520,6 +4569,10 @@ export class ServerGame {
       this.endBotLogisticsTask(bot, deposited > 0);
       return false;
     }
+    // Standing at the face to mine is the job, not a stall.
+    task.still = 0;
+    task.anchorX = bot.position.x;
+    task.anchorZ = bot.position.z;
     if (this.world.serverTime >= task.nextMineAt) {
       const voxel = this.world.getVoxel(target.x, target.y, target.z);
       if (voxel && voxel.type !== VOXEL_BUILT && !isWorkshopProtectedCell(target.x, target.z)) {
@@ -4774,6 +4827,7 @@ export class ServerGame {
     this.botTankGunners.delete(playerId);
     this.botTankCooldown.delete(playerId);
     this.botLogisticsTasks.delete(playerId);
+    this.botLogisticsCooldown.delete(playerId);
     this.dismantles.delete(playerId);
     this.emplacementPreviewAt.delete(playerId);
     this.buildRefusalAt.delete(playerId);
@@ -6509,6 +6563,7 @@ export class ServerGame {
           if (Math.hypot(dx, dz) < 3.5
             && Math.abs(player.position.y - droppedFlag.position.y) <= 2.5) {
             this.droppedFlags.splice(i, 1);
+            this.flagReturns[friendlyTeam]++;
             if (friendlyTeam === 'blue') this.blueFlagAtBase = true;
             else this.redFlagAtBase = true;
 

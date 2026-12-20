@@ -128,7 +128,11 @@ function runMatch(index) {
   game.roundTimeLeft = ROUND_SECONDS;
 
   for (const team of ['blue', 'red']) {
-    for (let i = 0; i < BOTS_PER_TEAM; i++) game.addBot(team, `${team === 'blue' ? 'Blue' : 'Red'}-${i}`);
+    for (let i = 0; i < BOTS_PER_TEAM; i++) {
+      // Fixed ids keep the role/skill/lane hash the same on every run, so the
+      // seed alone reproduces the whole report.
+      game.addBot(team, `${team === 'blue' ? 'Blue' : 'Red'}-${i}`, `bot_sim_${team}_${i}`);
+    }
   }
 
   // ---- objective / combat counters ----
@@ -391,8 +395,13 @@ function runMatch(index) {
         roundFlagOutSeconds = 0;
       }
 
-      const drivingBots = new Set();
-      for (const vehicle of game.jeeps.values()) if (vehicle.driverId) drivingBots.add(vehicle.driverId);
+      // A driver or a passenger is moved by the jeep, not by its own AI, and
+      // the bot AI is skipped for both seats while seated.
+      const seatedBots = new Set();
+      for (const vehicle of game.jeeps.values()) {
+        if (vehicle.driverId) seatedBots.add(vehicle.driverId);
+        if (vehicle.passengerId) seatedBots.add(vehicle.passengerId);
+      }
       const gunningBots = new Set();
       for (const emplacement of game.emplacements.values()) if (emplacement.gunnerId) gunningBots.add(emplacement.gunnerId);
 
@@ -405,7 +414,7 @@ function runMatch(index) {
         if (toFlag < 25) closeToFlag.add(`${player.team}:${player.id}`);
         closestDistance = Math.min(closestDistance, toFlag);
 
-        const eligible = MOBILE_STATES.has(player.stateName) && !drivingBots.has(player.id) && !gunningBots.has(player.id);
+        const eligible = MOBILE_STATES.has(player.stateName) && !seatedBots.has(player.id) && !gunningBots.has(player.id);
         const sample = stuck.get(player.id) ?? { last: null, still: 0, max: 0, episodes: 0, state: '', at: '' };
         if (!eligible) {
           sample.still = 0;

@@ -410,3 +410,62 @@ test('repeated recovery failures do not cancel a retreat or a duel', () => {
   assert.strictEqual(duel.stateName, 'ENGAGE', 'a stalled duel is not turned into a flag run');
   assert.strictEqual(duel.waypoint, null);
 });
+
+test('a bot answering a dropped friendly flag keeps the drop leg after the state change', () => {
+  const world = new ServerWorld();
+  const bot = new ServerBot('drop-return', { x: 0, y: GROUND_Y, z: 0 }, 'blue', 'Guard');
+  bot.role = 'support';
+  bot.botState = 'DEFEND';
+  bot.stateUntil = 0;
+  bot.wanderUntil = 1; // stale leg clock from an older run
+  const drop = { x: 25, y: GROUND_Y, z: -40 };
+  const ctx = ctxFor(world, []);
+  ctx.friendlyDroppedFlagPos = drop;
+  ctx.serverTime = 10;
+  const random = Math.random;
+  Math.random = () => 0.1; // under the 0.8 return chance
+  try {
+    bot.chooseObjective(ctx, ctx.serverTime, { x: 0, z: -100 });
+  } finally {
+    Math.random = random;
+  }
+  assert.strictEqual(bot.stateName, 'ADVANCE');
+  assert.deepStrictEqual(bot.waypoint, drop, 'the waypoint is the dropped flag, not a random wander leg');
+  assert.ok(bot.wanderUntil >= ctx.serverTime + 8, 'the leg clock belongs to the new drop leg');
+});
+
+test('a bot that dies mid-build starts the next life with a clean state', () => {
+  const bot = new ServerBot('respawn-clean', { x: 0, y: GROUND_Y, z: 0 }, 'blue', 'Engineer');
+  bot.role = 'support';
+  bot.engineer = true;
+  bot.botState = 'TRENCH';
+  bot.stateUntil = 500;
+  bot.assistingBuild = true;
+  bot.trenchPlan = [{ x: 1, y: GROUND_Y, z: 1 }];
+  bot.digPlan = [{ x: 1, y: GROUND_Y - 1, z: 1 }];
+  bot.trenchCenter = { x: 1, y: GROUND_Y, z: 1 };
+  bot.trenchDoneAt = 10;
+  bot.trenchPaceTick = 1.2;
+  bot.lastTrenchCell = 4;
+  bot.fortifyStage = 1;
+  bot.lastStructureKind = 'trench';
+  bot.waypoint = { x: 10, y: GROUND_Y, z: 10 };
+  bot.suppressTargetId = 'gun-1';
+  bot.suppressSince = 42;
+
+  bot.refillBlocks();
+
+  assert.strictEqual(bot.botState, 'ADVANCE', 'the work state does not survive death');
+  assert.strictEqual(bot.stateUntil, 0);
+  assert.strictEqual(bot.assistingBuild, false, 'a squad helper flag does not carry into the next life');
+  assert.strictEqual(bot.trenchPlan, null);
+  assert.strictEqual(bot.buildPlan, null);
+  assert.strictEqual(bot.digPlan, null);
+  assert.strictEqual(bot.trenchCenter, null);
+  assert.strictEqual(bot.trenchDoneAt, null);
+  assert.strictEqual(bot.fortifyStage, 0);
+  assert.strictEqual(bot.lastStructureKind, null);
+  assert.strictEqual(bot.waypoint, null);
+  assert.strictEqual(bot.suppressTargetId, null);
+  assert.strictEqual(bot.suppressSince, 0);
+});

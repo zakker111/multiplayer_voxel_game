@@ -66,7 +66,10 @@ test('a miner skims the top layer and never re-opens a column into a shaft', () 
   const surface = Math.round(game.world.getGroundHeight(x, z)) - 1;
   assert.ok(game.world.isSolid(x, surface, z), 'precondition: a surface block');
   bot.position = { x, y: Math.round(game.world.getGroundHeight(x, z)), z: z + 1.2 };
-  game.botLogisticsTasks.set(id, { target: { x, y: surface, z }, phase: 'gather', nextMineAt: 0 });
+  game.botLogisticsTasks.set(id, {
+    target: { x, y: surface, z }, phase: 'gather', nextMineAt: 0,
+    still: 0, anchorX: bot.position.x, anchorZ: bot.position.z,
+  });
 
   for (let i = 0; i < 40 && game.world.isSolid(x, surface, z); i++) game.update(0.05);
   assert.strictEqual(game.world.isSolid(x, surface, z), false, 'the top block is taken');
@@ -79,7 +82,10 @@ test('a miner skims the top layer and never re-opens a column into a shaft', () 
   const skimmedBefore = game.botSkimmedColumns.size;
   game.botLogisticsTasks.delete(id);
   bot.position = { x, y: Math.round(game.world.getGroundHeight(x, z)), z: z + 1.2 };
-  game.botLogisticsTasks.set(id, { target: null, phase: 'gather', nextMineAt: 0 });
+  game.botLogisticsTasks.set(id, {
+    target: null, phase: 'gather', nextMineAt: 0,
+    still: 0, anchorX: bot.position.x, anchorZ: bot.position.z,
+  });
   game.update(0.05);
   assert.ok(game.botSkimmedColumns.size > skimmedBefore,
     'the next trip skims a fresh column instead of the closed one');
@@ -115,7 +121,10 @@ test('a miner that takes the block under a tower drops the tower', () => {
 
   game.workshopStock.blue = 0; // low stock keeps the supply trip running
   bot.position = { x, y: Math.round(game.world.getGroundHeight(x, z)), z: z + 1.2 };
-  game.botLogisticsTasks.set(id, { target: { x, y: surface, z }, phase: 'gather', nextMineAt: 0 });
+  game.botLogisticsTasks.set(id, {
+    target: { x, y: surface, z }, phase: 'gather', nextMineAt: 0,
+    still: 0, anchorX: bot.position.x, anchorZ: bot.position.z,
+  });
 
   for (let i = 0; i < 40 && game.world.isSolid(x, surface, z); i++) game.update(0.05);
 
@@ -129,4 +138,63 @@ test('a miner that takes the block under a tower drops the tower', () => {
   const fell = sent.find((m) => m.type === 'voxelChanged' && m.change && m.change.x === x && m.change.y === surface + 2 && m.change.z === z);
   assert.ok(fell, 'the fall is broadcast so every client draws it');
   assert.strictEqual(fell.change.by, undefined, 'a collapsing block is not a silent dig');
+});
+
+// A supply task owns the bot body (updateBots skips botUpdate while the task
+// runs). A miner that fell into a crater or pressed against a wall used to
+// stand there for the rest of the match because the stuck recovery never ran.
+test('a blocked logistics bot hands the body back to the bot AI and cools down', () => {
+  const game = new ServerGame();
+  game.workshopIncomeRate = 0;
+  for (const id of [...game.players.keys()]) game.removeBot(id);
+  game.addBot('blue', 'Engineer one');
+  game.addBot('blue', 'Engineer two');
+  const id = game.addBot('blue', 'Logistics');
+  const bot = game.players.get(id);
+  assert.ok(bot.isLogistics, 'precondition: this bot is a workshop miner');
+  game.roundPhase = 'live';
+  game.workshopStock.blue = 0;
+  const workshop = WORKSHOP_CENTERS.blue;
+  bot.position = { x: workshop.x, y: game.world.getGroundHeight(workshop.x, workshop.z), z: workshop.z + 9 };
+  game.botLogisticsTasks.set(id, {
+    target: { x: workshop.x + 20, y: GROUND_LEVEL, z: workshop.z + 20 },
+    phase: 'gather', nextMineAt: 0, still: 0, anchorX: bot.position.x, anchorZ: bot.position.z,
+  });
+  // Simulate a bot pinned on the way: the walk probe cannot move it.
+  bot.approachJeep = () => {};
+  for (let i = 0; i < 100 && game.botLogisticsTasks.has(id); i++) game.update(0.05);
+
+  assert.strictEqual(game.botLogisticsTasks.has(id), false, 'the pinned miner drops the supply task');
+  assert.ok((game.botLogisticsCooldown.get(id) ?? 0) > game.world.serverTime,
+    'and stays off supply duty for a recovery window');
+  for (let i = 0; i < 20; i++) game.update(0.05);
+  assert.strictEqual(game.botLogisticsTasks.has(id), false, 'the cooldown keeps the task from snapping back');
+});
+
+test('a miner that fills its load walks to the workshop, not the old dig spot', () => {
+  const game = new ServerGame();
+  game.workshopIncomeRate = 0;
+  for (const id of [...game.players.keys()]) game.removeBot(id);
+  game.addBot('blue', 'Engineer one');
+  game.addBot('blue', 'Engineer two');
+  const id = game.addBot('blue', 'Logistics');
+  const bot = game.players.get(id);
+  assert.ok(bot.isLogistics, 'precondition: this bot is a workshop miner');
+  game.roundPhase = 'live';
+  const workshop = WORKSHOP_CENTERS.blue;
+  game.workshopStock.blue = 110; // the stock watermark: the trip turns for home
+  game.depositableBlocks.set(id, 12); // a full load
+  bot.position = { x: workshop.x + 12, y: GROUND_LEVEL, z: workshop.z + 12 };
+  game.botLogisticsTasks.set(id, {
+    target: { x: workshop.x + 14, y: GROUND_LEVEL, z: workshop.z + 14 },
+    phase: 'gather', nextMineAt: 0, still: 0, anchorX: bot.position.x, anchorZ: bot.position.z,
+  });
+  bot.approachJeep = () => {};
+  game.update(0.05);
+
+  const task = game.botLogisticsTasks.get(id);
+  assert.ok(task, 'the task is still active on the way home');
+  assert.strictEqual(task.phase, 'return');
+  assert.strictEqual(task.target.x, workshop.x, 'the return target is the workshop x');
+  assert.strictEqual(task.target.z, workshop.z, 'the return target is the workshop z');
 });

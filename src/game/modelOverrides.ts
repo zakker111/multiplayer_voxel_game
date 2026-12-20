@@ -25,12 +25,35 @@ let localKeys = new Set<string>();
 /** Shared edits from MODEL_OVERRIDE_SEED_URL; local edits win over them. */
 let shared: Record<string, unknown[]> = {};
 
-function normalizeOverrideMap(raw: unknown): Record<string, unknown[]> {
+/** Accept every override file shape: a flat object keyed by override key
+ *  (localStorage and the documented shared file), or the editor's Download
+ *  JSON envelope (`overrides` map and `groups` list). Unknown or malformed
+ *  entries are skipped. */
+export function normalizeOverrideMap(raw: unknown): Record<string, unknown[]> {
   const out: Record<string, unknown[]> = {};
-  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-    for (const [key, value] of Object.entries(raw)) {
-      if (Array.isArray(value)) out[key] = normalizeVoxelParts(value as Record<string, any>[]) as unknown[];
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  const data = raw as Record<string, unknown>;
+  const add = (key: unknown, value: unknown): void => {
+    if (typeof key !== 'string' || key.length === 0 || !Array.isArray(value)) return;
+    out[key] = normalizeVoxelParts(value as Record<string, any>[]) as unknown[];
+  };
+  // Editor export envelope: `overrides` holds the edited groups and `groups`
+  // holds every group of the exported model. `overrides` wins on a shared key.
+  if (data.overrides && typeof data.overrides === 'object' && !Array.isArray(data.overrides)) {
+    for (const [key, value] of Object.entries(data.overrides as Record<string, unknown>)) add(key, value);
+  }
+  if (Array.isArray(data.groups)) {
+    for (const group of data.groups) {
+      if (!group || typeof group !== 'object' || Array.isArray(group)) continue;
+      const entry = group as Record<string, unknown>;
+      if (typeof entry.overrideKey === 'string' && !(entry.overrideKey in out)) {
+        add(entry.overrideKey, entry.parts);
+      }
     }
+  }
+  for (const [key, value] of Object.entries(data)) {
+    if (key === 'overrides' || key === 'groups') continue;
+    add(key, value);
   }
   return out;
 }
@@ -134,15 +157,33 @@ export function clearAllModelParts(): void {
   writeStore();
 }
 
-/** Load shared model edits before the first model is built. Put a JSON object
- *  keyed by override key (as exported by the model editor) in
+/** Replace the local edits with a snapshot (undo / redo). A key whose parts
+ *  match the shared edit stays shared, so a later shared-file update still
+ *  reaches this browser instead of being pinned as a local copy. */
+export function restoreModelOverrides(snapshot: Record<string, unknown[]>): void {
+  const store = readStore();
+  for (const key of Object.keys(store)) delete store[key];
+  for (const [key, value] of Object.entries(shared)) store[key] = value;
+  localKeys.clear();
+  for (const [key, value] of Object.entries(snapshot)) {
+    if (!Array.isArray(value)) continue;
+    if (key in shared && JSON.stringify(shared[key]) === JSON.stringify(value)) continue;
+    store[key] = value;
+    localKeys.add(key);
+  }
+  writeStore();
+}
+
+/** Load shared model edits before the first model is built. Put the editor's
+ *  Download JSON file (or a flat JSON object keyed by override key) in
  *  `public/model-overrides.json` to share edits with every player; an edit
  *  saved in a browser still wins over the shared one. A missing file keeps the
- *  source models, so this never blocks the game. */
+ *  source models, and the fetch gives up after 3 s so a stalled file cannot
+ *  hold the game on a blank page. */
 export async function loadSharedModelOverrides(url: string = MODEL_OVERRIDE_SEED_URL): Promise<number> {
   try {
     if (typeof fetch !== 'function') return 0;
-    const response = await fetch(url, { cache: 'no-cache' });
+    const response = await fetch(url, { cache: 'no-cache', signal: AbortSignal.timeout(3000) });
     if (!response.ok) return 0;
     shared = normalizeOverrideMap(JSON.parse(await response.text()));
     if (memory) {

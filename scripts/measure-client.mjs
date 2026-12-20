@@ -136,7 +136,7 @@ if (JSON_OUT) {
 
   console.log('\n=== per-frame part bake (syncBotPartBatches) ===');
   console.log(`  p50 ${scene.bakeMs.p50} ms   p95 ${scene.bakeMs.p95} ms   p99 ${scene.bakeMs.p99} ms   max ${scene.bakeMs.max} ms   mean ${scene.bakeMs.mean} ms`);
-  console.log(`  ${scene.frames} frames`);
+  console.log(`  ${scene.frames} frames, best of 3 timed trials`);
   console.log('\n  terrain and body counts are analysed from the scene graph, not from a GPU;');
   console.log('  framebuffer and HUD costs do not exist outside a browser and are not measured.');
 }

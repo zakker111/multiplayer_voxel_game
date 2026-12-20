@@ -62,8 +62,12 @@ export interface PartBatch {
   /** Last tint/emissive written to each part slot, so unchanged buffers skip uploads. */
   slotColors: Float32Array;
   slotEmissive: Float32Array;
+  /** Last world rotation (upper 3x3) written to each part slot, so a part that
+   *  only translates (or keeps its pose) skips the normal pass and its upload. */
+  slotRot: Float64Array;
   colorDirty: boolean;
   emissiveDirty: boolean;
+  normalsDirty: boolean;
   positionAttribute: THREE.BufferAttribute;
   normalAttribute: THREE.BufferAttribute;
   colorAttribute: THREE.BufferAttribute;
@@ -193,11 +197,12 @@ export function createPartBatch(
   const slotColors = new Float32Array(capacity * 3);
   slotColors.fill(1);
   const slotEmissive = new Float32Array(capacity * 3);
+  const slotRot = new Float64Array(capacity * 9);
   const batch: PartBatch = {
     mesh, used: 0, capacity, vertexCount, indexCount,
     positions, normals, colors, emissive,
-    basePositions, baseNormals, slotColors, slotEmissive,
-    colorDirty: false, emissiveDirty: false,
+    basePositions, baseNormals, slotColors, slotEmissive, slotRot,
+    colorDirty: false, emissiveDirty: false, normalsDirty: false,
     positionAttribute, normalAttribute, colorAttribute, emissiveAttribute,
   };
   batches.set(kind, batch);
@@ -254,7 +259,7 @@ function writeBatchPart(
   world: THREE.Matrix4,
   userData: Record<string, unknown>,
 ): void {
-  const { positions, normals, basePositions, baseNormals, vertexCount } = batch;
+  const { positions, normals, basePositions, baseNormals, vertexCount, slotRot } = batch;
   const out = slot * vertexCount * 3;
   const e = world.elements;
   const e0 = e[0], e1 = e[1], e2 = e[2];
@@ -266,15 +271,27 @@ function writeBatchPart(
     positions[o] = e0 * x + e4 * y + e8 * z + tx;
     positions[o + 1] = e1 * x + e5 * y + e9 * z + ty;
     positions[o + 2] = e2 * x + e6 * y + e10 * z + tz;
-    const nx = baseNormals[i], ny = baseNormals[i + 1], nz = baseNormals[i + 2];
-    const wx = e0 * nx + e4 * ny + e8 * nz;
-    const wy = e1 * nx + e5 * ny + e9 * nz;
-    const wz = e2 * nx + e6 * ny + e10 * nz;
-    const len = Math.sqrt(wx * wx + wy * wy + wz * wz);
-    const inv = len > 0 ? 1 / len : 0;
-    normals[o] = wx * inv;
-    normals[o + 1] = wy * inv;
-    normals[o + 2] = wz * inv;
+  }
+  const rot = slot * 9;
+  const sameRot = slotRot[rot] === e0 && slotRot[rot + 1] === e1 && slotRot[rot + 2] === e2
+    && slotRot[rot + 3] === e4 && slotRot[rot + 4] === e5 && slotRot[rot + 5] === e6
+    && slotRot[rot + 6] === e8 && slotRot[rot + 7] === e9 && slotRot[rot + 8] === e10;
+  if (!sameRot) {
+    slotRot[rot] = e0; slotRot[rot + 1] = e1; slotRot[rot + 2] = e2;
+    slotRot[rot + 3] = e4; slotRot[rot + 4] = e5; slotRot[rot + 5] = e6;
+    slotRot[rot + 6] = e8; slotRot[rot + 7] = e9; slotRot[rot + 8] = e10;
+    batch.normalsDirty = true;
+    for (let i = 0, o = out; i < vertexCount * 3; i += 3, o += 3) {
+      const nx = baseNormals[i], ny = baseNormals[i + 1], nz = baseNormals[i + 2];
+      const wx = e0 * nx + e4 * ny + e8 * nz;
+      const wy = e1 * nx + e5 * ny + e9 * nz;
+      const wz = e2 * nx + e6 * ny + e10 * nz;
+      const len = Math.sqrt(wx * wx + wy * wy + wz * wz);
+      const inv = len > 0 ? 1 / len : 0;
+      normals[o] = wx * inv;
+      normals[o + 1] = wy * inv;
+      normals[o + 2] = wz * inv;
+    }
   }
 
   const slotOffset = slot * 3;
@@ -338,6 +355,7 @@ export function bakePartSources(
     batch.used = 0;
     batch.colorDirty = false;
     batch.emissiveDirty = false;
+    batch.normalsDirty = false;
   }
   for (let i = sources.length - 1; i >= 0; i--) {
     const source = sources[i];
@@ -379,7 +397,7 @@ export function bakePartSources(
     if (used === 0) continue;
     const range = used * batch.vertexCount * 3;
     markFullRange(batch.positionAttribute, range);
-    markFullRange(batch.normalAttribute, range);
+    if (batch.normalsDirty) markFullRange(batch.normalAttribute, range);
     if (batch.colorDirty) markFullRange(batch.colorAttribute, range);
     if (batch.emissiveDirty) markFullRange(batch.emissiveAttribute, range);
   }
