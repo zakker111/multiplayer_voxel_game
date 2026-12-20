@@ -95,11 +95,7 @@ function hexColor(value: unknown, fallback = 0xffffff): number {
 }
 
 function safeBodyColor(team: EditorTeam, slot: unknown): number {
-  try {
-    return bodyColor(team, slot as any);
-  } catch {
-    return BODY_COLORS.skin;
-  }
+  return bodyColor(team, typeof slot === 'string' ? slot : undefined);
 }
 
 function safeVehicleColor(team: EditorTeam, slot: unknown): number {
@@ -231,8 +227,8 @@ function buildModels(): EditorModel[] {
   };
   for (const type of Object.keys(FIRST_PERSON_MODELS) as EquipmentId[]) {
     const gunColor = (part: EditorPart) => hexColor(GUN_MATERIALS[part.mat as GunMaterialKey]?.color);
-    const gunSourceFile = (type === 'rifle' || type === 'smg') ? `models/fp-${type}.json` : 'src/game/models/guns.ts';
-    const gunSourceTable = (type === 'rifle' || type === 'smg') ? 'parts' : `FIRST_PERSON_DESIGN.${type}.parts`;
+    const gunSourceFile = `models/fp-${type}.json`;
+    const gunSourceTable = 'parts';
     const groups: EditorGroup[] = [{
       key: 'parts',
       label: 'Voxel parts',

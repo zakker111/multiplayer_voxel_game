@@ -51,13 +51,26 @@ export function createBotRig(
   const named = new Map<string, THREE.Object3D>();
   const bodyGroups = new Map<string, THREE.Group>();
   const bodyParts = getModelParts('body', BODY_MODEL);
-  const bodyEdited = bodyParts !== BODY_MODEL;
+  const kindSignatures = new Map<string, string>();
   for (const spec of bodyParts) {
-    const baseKind = spec.kind.split('${team}').join(team);
-    const color = spec.tint ?? bodyColor(team, spec.color);
-    // An edited body can reshape or recolour one of two same-kind parts; give
-    // every part its own batch key so shared batches never mix geometries.
-    const kind = bodyEdited ? `${baseKind}-${geometryKey(spec)}-${color.toString(16)}` : baseKind;
+    const kindName = typeof spec.kind === 'string' && spec.kind ? spec.kind : 'body-${team}';
+    const baseKind = kindName.split('${team}').join(team);
+    // A missing or unknown colour slot must still draw as a visible box.
+    const color = typeof spec.tint === 'number' && Number.isFinite(spec.tint)
+      ? spec.tint & 0xffffff
+      : bodyColor(team, spec.color);
+    // Two boxes that share a kind but differ in size or colour each get their
+    // own batch key. The game caches a kind's geometry, scale and paint from
+    // its first box, so sharing a key would make the later boxes borrow the
+    // first box's size or colour. Master's body has lower legs 0.2x0.3x0.25
+    // and upper legs 0.16x0.46x0.25, both kind leg-${team}: without this split
+    // the upper legs drew with the lower-leg size instead of their export.
+    const signature = `${geometryKey(spec)}-${color.toString(16)}`;
+    const firstSignature = kindSignatures.get(baseKind);
+    if (firstSignature === undefined) kindSignatures.set(baseKind, signature);
+    const kind = firstSignature === undefined || firstSignature === signature
+      ? baseKind
+      : `${baseKind}-${signature}`;
     const object = part(kind, () => geometryOf(spec), () => new THREE.MeshLambertMaterial({ color }));
     if (typeof spec.group === 'string' && spec.group) {
       // Voxel group: every voxel of a named part turns around one joint holder.

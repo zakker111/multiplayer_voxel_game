@@ -1,5 +1,4 @@
 import type { GeometrySpec, Placement, Vec3 } from './kit';
-import { voxelizePart } from './voxel';
 
 /**
  * BODY MODELS
@@ -17,21 +16,24 @@ import { voxelizePart } from './voxel';
  * - Fixed slots: 'skin' (head) and 'eye'. They read BODY_COLORS.
  * Edit TEAM_COLORS to change the blue or red paint. Add a key to both teams to
  * make a new team slot, or a key to BODY_COLORS to make a new fixed slot.
+ * An unknown or missing colour slot falls back to the visible skin colour so
+ * a bad edit never leaves a box invisible.
  *
  * The game animates the parts named 'head', 'helmet', 'leftArm', 'rightArm',
  * 'leftLeg' and 'rightLeg', so keep those six names. A part with
  * `attach: '<name>'` moves with that parent part (eyes follow the head, the
  * brim follows the helmet); a part without `attach` sits on the body root.
+ * The exported voxel body uses `group` + `pivot` for the same joints.
  *
- * `kind` picks the shared draw batch. Parts with the same kind share one
- * shape and colour, so give each new shape or colour its own kind. Use
- * `${team}` in a kind to keep blue and red in separate batches.
+ * `kind` picks the shared draw batch. The rig adds a geometry/colour suffix
+ * when two boxes with the same kind differ, so differently sized or coloured
+ * boxes never borrow each other's size or paint. Use `${team}` in a kind to
+ * keep blue and red in separate batches.
  *
- * The body is built from box voxels (0.25 m grid). Voxels of one animated part
- * share `group` and `pivot`; the rig groups them so the head, helmet, arms and
- * legs still turn around the same joint. The body has 36 voxels by default.
- * `tests/botParts.test.mjs` counts the body parts, so update PARTS_PER_BODY
- * there if you add or remove parts on purpose.
+ * The body is built from box voxels. The default below is the exported body
+ * with 37 voxels (12 torso, 8 head, 2 eyes, 4 helmet, 2 brim, 4 arm, 4 leg and
+ * 1 top torso voxel). `tests/botParts.test.mjs` counts the body parts, so
+ * update PARTS_PER_BODY there if you add or remove parts on purpose.
  */
 
 /** The two sides a body can belong to ("red" | "blue" in shared/types). */
@@ -54,19 +56,26 @@ export const BODY_COLORS = {
 
 export type BodyColorSlot = TeamColorSlot | keyof typeof BODY_COLORS;
 
-/** Resolve a colour slot for one team to a hex colour. */
-export function bodyColor(team: Team, slot: BodyColorSlot): number {
-  const teamColors = TEAM_COLORS[team] as Record<string, unknown>;
-  if (typeof teamColors[slot] === 'number') return teamColors[slot] as number;
-  const fixed = BODY_COLORS[slot as keyof typeof BODY_COLORS];
+/** Visible paint used when an edit names a colour slot that does not exist. */
+export const BODY_FALLBACK_COLOR = BODY_COLORS.skin;
+
+/** Resolve a colour slot for one team to a hex colour. Unknown or missing
+ *  slots return a visible fallback instead of throwing, so one bad edit cannot
+ *  stop a body or weapon from building. */
+export function bodyColor(team: Team, slot: BodyColorSlot | string | undefined): number {
+  const teamColors = TEAM_COLORS[team] as Record<string, unknown> | undefined;
+  if (teamColors && typeof slot === 'string' && typeof teamColors[slot] === 'number') {
+    return teamColors[slot] as number;
+  }
+  const fixed = typeof slot === 'string' ? BODY_COLORS[slot as keyof typeof BODY_COLORS] : undefined;
   if (typeof fixed === 'number') return fixed;
-  throw new Error(`Unknown body colour slot "${slot}"`);
+  return BODY_FALLBACK_COLOR;
 }
 
 export type BodyPart = GeometrySpec & Placement & {
   /** Name the game uses to animate this part. Keep the six required names. */
   name?: string;
-  /** Batch kind; `${team}` becomes blue or red. Keep one kind per shape and colour. */
+  /** Batch kind; `${team}` becomes blue or red. */
   kind: string;
   /** Colour slot from TEAM_COLORS or BODY_COLORS. */
   color: BodyColorSlot;
@@ -82,72 +91,59 @@ export type BodyPart = GeometrySpec & Placement & {
 
 /**
  * Shared body for blue and red players, bots, remote players and corpses.
- * Copy a line to add a part; delete a line to remove one.
+ * This is the exported default body (all boxes, original sizes, positions and
+ * pivots kept). Copy a line to add a part; delete a line to remove one.
  */
-const BODY_VOXEL_SIZE = 0.25;
-
-const BODY_DESIGN: BodyPart[] = [
-  // Torso
-  { name: 'body', kind: 'body-${team}', shape: 'box', size: [0.6, 0.8, 0.4], at: [0, 1.1, 0], color: 'body' },
+export const BODY_DESIGN: BodyPart[] = [
+  // Torso (12 voxels, 3 rows x 2 columns x 2 depth)
+  { name: 'body', kind: 'body-${team}', shape: 'box', size: [0.3, 0.266667, 0.2], at: [-0.15, 0.833333, -0.1], color: 'body', group: 'body', pivot: [0, 1.1, 0] },
+  { kind: 'body-${team}', shape: 'box', size: [0.3, 0.266667, 0.2], at: [-0.15, 0.833333, 0.1], color: 'body', group: 'body', pivot: [0, 1.1, 0], name: 'body' },
+  { kind: 'body-${team}', shape: 'box', size: [0.3, 0.266667, 0.2], at: [-0.15, 1.1, -0.1], color: 'body', group: 'body', pivot: [0, 1.1, 0], name: 'body' },
+  { kind: 'body-${team}', shape: 'box', size: [0.3, 0.266667, 0.2], at: [-0.15, 1.1, 0.1], color: 'body', group: 'body', pivot: [0, 1.1, 0], name: 'body' },
+  { kind: 'body-${team}', shape: 'box', size: [0.3, 0.266667, 0.2], at: [-0.15, 1.366667, -0.1], color: 'body', group: 'body', pivot: [0, 1.1, 0], name: 'body' },
+  { kind: 'body-${team}', shape: 'box', size: [0.3, 0.266667, 0.2], at: [-0.15, 1.366667, 0.1], color: 'body', group: 'body', pivot: [0, 1.1, 0], name: 'body' },
+  { kind: 'body-${team}', shape: 'box', size: [0.3, 0.266667, 0.2], at: [0.15, 0.833333, -0.1], color: 'body', group: 'body', pivot: [0, 1.1, 0], name: 'body' },
+  { kind: 'body-${team}', shape: 'box', size: [0.3, 0.266667, 0.2], at: [0.15, 0.833333, 0.1], color: 'body', group: 'body', pivot: [0, 1.1, 0], name: 'body' },
+  { kind: 'body-${team}', shape: 'box', size: [0.3, 0.266667, 0.2], at: [0.15, 1.1, -0.1], color: 'body', group: 'body', pivot: [0, 1.1, 0], name: 'body' },
+  { kind: 'body-${team}', shape: 'box', size: [0.3, 0.266667, 0.2], at: [0.15, 1.1, 0.1], color: 'body', group: 'body', pivot: [0, 1.1, 0], name: 'body' },
+  { kind: 'body-${team}', shape: 'box', size: [0.3, 0.266667, 0.2], at: [0.15, 1.366667, -0.1], color: 'body', group: 'body', pivot: [0, 1.1, 0], name: 'body' },
+  { kind: 'body-${team}', shape: 'box', size: [0.3, 0.266667, 0.2], at: [0.15, 1.366667, 0.1], color: 'body', group: 'body', pivot: [0, 1.1, 0], name: 'body' },
 
   // Head and tactical eyes / goggles facing forward along -Z
-  { name: 'head', kind: 'head', shape: 'box', size: [0.4, 0.4, 0.4], at: [0, 1.8, 0], color: 'skin' },
-  { kind: 'eye', shape: 'box', size: [0.08, 0.05, 0.03], at: [-0.09, 0.03, -0.205], color: 'eye', attach: 'head' },
-  { kind: 'eye', shape: 'box', size: [0.08, 0.05, 0.03], at: [0.09, 0.03, -0.205], color: 'eye', attach: 'head' },
+  { name: 'head', kind: 'head', shape: 'box', size: [0.2, 0.2, 0.2], at: [-0.1, 1.7, -0.1], color: 'skin', group: 'head', pivot: [0, 1.8, 0] },
+  { kind: 'head', shape: 'box', size: [0.2, 0.2, 0.2], at: [-0.1, 1.7, 0.1], color: 'skin', group: 'head', pivot: [0, 1.8, 0], name: 'head' },
+  { kind: 'head', shape: 'box', size: [0.2, 0.2, 0.2], at: [-0.1, 1.9, -0.1], color: 'skin', group: 'head', pivot: [0, 1.8, 0], name: 'head' },
+  { kind: 'head', shape: 'box', size: [0.2, 0.2, 0.2], at: [-0.1, 1.9, 0.1], color: 'skin', group: 'head', pivot: [0, 1.8, 0], name: 'head' },
+  { kind: 'head', shape: 'box', size: [0.2, 0.2, 0.2], at: [0.1, 1.7, -0.1], color: 'skin', group: 'head', pivot: [0, 1.8, 0], name: 'head' },
+  { kind: 'head', shape: 'box', size: [0.2, 0.2, 0.2], at: [0.1, 1.7, 0.1], color: 'skin', group: 'head', pivot: [0, 1.8, 0], name: 'head' },
+  { kind: 'head', shape: 'box', size: [0.2, 0.2, 0.2], at: [0.1, 1.9, -0.1], color: 'skin', group: 'head', pivot: [0, 1.8, 0], name: 'head' },
+  { kind: 'head', shape: 'box', size: [0.2, 0.2, 0.2], at: [0.1, 1.9, 0.1], color: 'skin', group: 'head', pivot: [0, 1.8, 0], name: 'head' },
+  { kind: 'eye', shape: 'box', size: [0.08, 0.05, 0.03], at: [-0.09, 1.83, -0.205], color: 'eye', group: 'head', pivot: [0, 1.8, 0] },
+  { kind: 'eye', shape: 'box', size: [0.08, 0.05, 0.03], at: [0.09, 1.83, -0.205], color: 'eye', group: 'head', pivot: [0, 1.8, 0] },
 
   // Helmet with a forward visor brim extending along -Z
-  { name: 'helmet', kind: 'helmet-${team}', shape: 'box', size: [0.46, 0.2, 0.46], at: [0, 2.05, 0], color: 'accent' },
-  { kind: 'brim-${team}', shape: 'box', size: [0.46, 0.04, 0.1], at: [0, -0.07, -0.26], color: 'accent', attach: 'helmet' },
+  { name: 'helmet', kind: 'helmet-${team}', shape: 'box', size: [0.23, 0.2, 0.23], at: [-0.115, 2.05, -0.115], color: 'accent', group: 'helmet', pivot: [0, 2.05, 0] },
+  { kind: 'helmet-${team}', shape: 'box', size: [0.23, 0.2, 0.23], at: [-0.115, 2.05, 0.115], color: 'accent', group: 'helmet', pivot: [0, 2.05, 0], name: 'helmet' },
+  { kind: 'helmet-${team}', shape: 'box', size: [0.23, 0.2, 0.23], at: [0.115, 2.05, -0.115], color: 'accent', group: 'helmet', pivot: [0, 2.05, 0], name: 'helmet' },
+  { kind: 'helmet-${team}', shape: 'box', size: [0.23, 0.2, 0.23], at: [0.115, 2.05, 0.115], color: 'accent', group: 'helmet', pivot: [0, 2.05, 0], name: 'helmet' },
+  { kind: 'brim-${team}', shape: 'box', size: [0.23, 0.04, 0.1], at: [-0.115, 1.98, -0.26], color: 'accent', group: 'helmet', pivot: [0, 2.05, 0] },
+  { kind: 'brim-${team}', shape: 'box', size: [0.23, 0.04, 0.1], at: [0.115, 1.98, -0.26], color: 'accent', group: 'helmet', pivot: [0, 2.05, 0] },
 
-  // Arms
-  { name: 'leftArm', kind: 'arm-${team}', shape: 'box', size: [0.18, 0.6, 0.2], at: [-0.4, 1.1, 0], color: 'body' },
-  { name: 'rightArm', kind: 'arm-${team}', shape: 'box', size: [0.18, 0.6, 0.2], at: [0.4, 1.1, 0], color: 'body' },
+  // Arms (2 voxels each: lower and upper)
+  { name: 'leftArm', kind: 'arm-${team}', shape: 'box', size: [0.18, 0.3, 0.2], at: [-0.4, 0.95, 0], color: 'body', group: 'leftArm', pivot: [-0.4, 1.1, 0] },
+  { kind: 'arm-${team}', shape: 'box', size: [0.18, 0.3, 0.2], at: [-0.4, 1.25, 0], color: 'body', group: 'leftArm', pivot: [-0.4, 1.1, 0], name: 'leftArm' },
+  { name: 'rightArm', kind: 'arm-${team}', shape: 'box', size: [0.18, 0.3, 0.2], at: [0.4, 0.95, 0], color: 'body', group: 'rightArm', pivot: [0.4, 1.1, 0] },
+  { kind: 'arm-${team}', shape: 'box', size: [0.18, 0.3, 0.2], at: [0.4, 1.25, 0], color: 'body', group: 'rightArm', pivot: [0.4, 1.1, 0], name: 'rightArm' },
 
-  // Legs
-  { name: 'leftLeg', kind: 'leg-${team}', shape: 'box', size: [0.2, 0.6, 0.25], at: [-0.15, 0.3, 0], color: 'legs' },
-  { name: 'rightLeg', kind: 'leg-${team}', shape: 'box', size: [0.2, 0.6, 0.25], at: [0.15, 0.3, 0], color: 'legs' },
+  // Legs (lower and upper voxels; the upper voxels are taller and slimmer)
+  { name: 'leftLeg', kind: 'leg-${team}', shape: 'box', size: [0.2, 0.3, 0.25], at: [-0.15, 0.15, 0], color: 'legs', group: 'leftLeg', pivot: [-0.15, 0.3, 0] },
+  { kind: 'leg-${team}', shape: 'box', size: [0.16, 0.46, 0.25], at: [-0.15, 0.45, 0], color: 'legs', group: 'leftLeg', pivot: [-0.15, 0.3, 0], name: 'leftLeg' },
+  { name: 'rightLeg', kind: 'leg-${team}', shape: 'box', size: [0.2, 0.3, 0.25], at: [0.15, 0.15, 0], color: 'legs', group: 'rightLeg', pivot: [0.15, 0.3, 0] },
+  { kind: 'leg-${team}', shape: 'box', size: [0.16, 0.46, 0.25], at: [0.15, 0.45, 0], color: 'legs', group: 'rightLeg', pivot: [0.15, 0.3, 0], name: 'rightLeg' },
+
+  // Top torso voxel (neck plate)
+  { kind: 'body-${team}', shape: 'box', size: [0.3, 0.266667, 0.2], at: [0, 1.5, 0], color: 'body', group: 'body', pivot: [0, 1.1, 0] },
 ];
 
-function round6(value: number): number {
-  return Math.round(value * 1000000) / 1000000;
-}
-
-/**
- * Convert the body design into box voxels. Root voxels stay in body space.
- * Attached parts (eyes, brim) are flattened to body space so the editor and
- * preview draw every voxel directly; the rig groups them by `group` and moves
- * them with the joint at `pivot`.
- */
-function voxelizeBody(design: BodyPart[]): BodyPart[] {
-  const pivots = new Map<string, Vec3>();
-  for (const part of design) {
-    if (part.name) pivots.set(part.name, part.at);
-  }
-  const out: BodyPart[] = [];
-  for (const part of design) {
-    const groupName = part.name ?? part.attach;
-    const pivot = groupName ? pivots.get(groupName) : undefined;
-    for (const voxel of voxelizePart(part, BODY_VOXEL_SIZE)) {
-      const next = { ...voxel } as BodyPart;
-      if (groupName && pivot) {
-        next.group = groupName;
-        next.pivot = pivot;
-      }
-      if (part.name) {
-        next.name = part.name;
-      } else if (pivot) {
-        next.at = [
-          round6(voxel.at[0] + pivot[0]),
-          round6(voxel.at[1] + pivot[1]),
-          round6(voxel.at[2] + pivot[2]),
-        ];
-        delete next.attach;
-      }
-      out.push(next);
-    }
-  }
-  return out;
-}
-
 /** Shared voxel body for blue and red players, bots, remote players and corpses. */
-export const BODY_MODEL: BodyPart[] = voxelizeBody(BODY_DESIGN);
+export const BODY_MODEL: BodyPart[] = BODY_DESIGN;

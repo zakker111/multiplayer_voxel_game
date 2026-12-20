@@ -70,7 +70,8 @@ export function vehicleColor(team: Team, slot: VehicleColorSlot): number {
   if (typeof teamValue === 'number') return teamValue;
   const shared = VEHICLE_COLORS[slot as keyof typeof VEHICLE_COLORS] as unknown;
   if (typeof shared === 'number') return shared;
-  throw new Error(`Unknown vehicle colour slot "${slot}"`);
+  // A typo or missing slot must still draw a visible part.
+  return VEHICLE_COLORS.midMetal;
 }
 
 export interface VehicleMaterialDef {
@@ -95,9 +96,8 @@ export type VehicleMaterialKey = keyof typeof VEHICLE_MATERIALS;
 
 /** Resolve a material slot; throw on an unknown slot. */
 export function vehicleMaterial(slot: VehicleMaterialKey): VehicleMaterialDef {
-  const finish = VEHICLE_MATERIALS[slot] as unknown as VehicleMaterialDef | undefined;
-  if (!finish) throw new Error(`Unknown vehicle material slot "${slot}"`);
-  return finish;
+  // Missing or unknown finishes fall back to paint so the box stays visible.
+  return (VEHICLE_MATERIALS[slot] as VehicleMaterialDef | undefined) ?? VEHICLE_MATERIALS.paint;
 }
 
 export type VehiclePart = GeometrySpec & Placement & {

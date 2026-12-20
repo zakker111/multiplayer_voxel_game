@@ -98,7 +98,7 @@ export function structureTints(team: Team): StructureTints {
   return { team: STRUCTURE_COLORS.team[team], gun: STRUCTURE_COLORS.gun };
 }
 
-const STRUCTURE_DESIGN: Record<EmplacementKind, StructureModel> = {
+export const STRUCTURE_DESIGN: Record<EmplacementKind, StructureModel> = {
   // Pintle-mounted MG on a post and base plate.
   mgNest: {
     parts: [
@@ -110,7 +110,7 @@ const STRUCTURE_DESIGN: Record<EmplacementKind, StructureModel> = {
       { shape: 'box', size: [0.3, 0.3, 0.55], at: [0, 1.23, -1.47], role: 'gun', pivot: true },
       { shape: 'box', size: [0.16, 0.16, 1.31], at: [0, 1.23, -2.2167], role: 'gun', pivot: true, tint: 0x111111 },
       { shape: 'box', size: [0.42, 0.34, 0.4], at: [0.42, 1.07, -0.67], role: 'gun', pivot: true },
-      { shape: 'box', size: [0.21, 1.41, 0.16], at: [0.045, 0.705, -0.8667], role: 'base', tint: 0x555f63 },
+      { shape: 'box', size: [0.21, 1.41, 0.16], at: [0.045, 0.705, -0.8667], role: 'base', tint: 0x555b63 },
       { shape: 'box', size: [0.81, 0.06, 0.71], at: [0.045, 0.01, -0.8667], role: 'base' },
     ],
     muzzle: [0, 1.23, -2.872],
@@ -183,12 +183,19 @@ const STRUCTURE_DESIGN: Record<EmplacementKind, StructureModel> = {
   },
 };
 
-/** Voxel build of every placeable structure: same outer size, 0.4 m blocks. */
+/**
+ * Voxel build of every placeable structure: same outer size, 0.4 m blocks.
+ * The MG Nest keeps the exported 10 boxes exactly (the export merged the
+ * 0.4 m blocks back into whole plates), so do not split it again.
+ */
 export const STRUCTURE_MODELS: Record<EmplacementKind, StructureModel> = Object.fromEntries(
-  (Object.keys(STRUCTURE_DESIGN) as EmplacementKind[]).map(kind => [
-    kind,
-    { ...STRUCTURE_DESIGN[kind], parts: voxelizeParts(STRUCTURE_DESIGN[kind].parts, 0.4) },
-  ]),
+  (Object.keys(STRUCTURE_DESIGN) as EmplacementKind[]).map(kind => {
+    const design = STRUCTURE_DESIGN[kind];
+    const parts = kind === 'mgNest'
+      ? design.parts.map(part => ({ ...part }))
+      : voxelizeParts(design.parts, 0.4);
+    return [kind, { ...design, parts }];
+  }),
 ) as Record<EmplacementKind, StructureModel>;
 
 /** Batched builds get a shared instanced part; ghosts get a plain mesh. */

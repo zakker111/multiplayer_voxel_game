@@ -3,9 +3,9 @@
 // The scene check that would catch it is a screenshot somebody has to remember to
 // take, so these tests count the real rig against the real bake instead:
 //
-//   - a living body is 92 entries (36 body voxels + 46 player rifle voxels with
+//   - a living body is 93 entries (37 body voxels + 46 player rifle voxels with
 //     sights + 9 spade voxels + 1 build block); 10 tool entries start hidden,
-//     so 30 bodies (a dev-mode match) bake 30 * 82 = 2460 merged parts,
+//     so 30 bodies (a dev-mode match) bake 30 * 83 = 2490 merged parts,
 //   - the death path (hide the body, hand its parts to a corpse clone) moves
 //     those 82 visible parts to the corpse instead of losing them,
 //   - a body that leaves the scene is pruned, and
@@ -20,9 +20,16 @@ const {
   THREE,
   FIRST_PERSON_MODELS,
   BOT_GUN_MODELS,
+  GUN_MATERIALS,
   ironSightParts,
   getBotGunParts,
+  buildFirstPersonWeapon,
+  BODY_MODEL,
+  BODY_COLORS,
+  BODY_FALLBACK_COLOR,
+  bodyColor,
   setModelParts,
+  getModelParts,
   clearAllModelParts,
   createBotRig,
   bakePartSources,
@@ -35,15 +42,15 @@ const {
   markFullRange,
 } = require('../dist/tests/bodyParts.cjs');
 
-/** Parts in one rifle body (createBotRig): 36 body voxels (12 torso, 8 head,
+/** Parts in one rifle body (createBotRig): 37 body voxels (13 torso, 8 head,
  *  2 eyes, 4 helmet, 2 brim, 4 arm, 4 leg), 46 player rifle voxels (40 gun
  *  voxels + 6 iron-sight voxels), 9 voxel spade parts and 1 build block. */
-const PARTS_PER_BODY = 92;
+const PARTS_PER_BODY = 93;
 /** Spade (9 voxels) and build block (1 voxel) start hidden; merged geometry
  *  skips hidden parts instead of writing a zero-scale instance. */
 const HIDDEN_TOOL_PARTS = 10;
 const VISIBLE_PARTS_PER_BODY = PARTS_PER_BODY - HIDDEN_TOOL_PARTS;
-const TORSO_VOXELS = 12;
+const TORSO_VOXELS = 13;
 const HEAD_VOXELS = 8;
 const ARM_VOXELS = 4;
 /** `MAX_RAGDOLLS` in src/game/ragdoll.ts is 14. */
@@ -160,13 +167,15 @@ test('body voxels keep the original body size and animation joints', () => {
     rightLeg: [0.15, 0.3, 0],
   };
   const localSizes = {
-    body: [[-0.3, -0.4, -0.2], [0.3, 0.4, 0.2]],
+    // The exported top torso voxel reaches 1.6 m, so local y reaches 0.5 m.
+    body: [[-0.3, -0.4, -0.2], [0.3, 0.533334, 0.2]],
     head: [[-0.2, -0.2, -0.22], [0.2, 0.2, 0.2]],
     helmet: [[-0.23, -0.1, -0.31], [0.23, 0.1, 0.23]],
     leftArm: [[-0.09, -0.3, -0.1], [0.09, 0.3, 0.1]],
     rightArm: [[-0.09, -0.3, -0.1], [0.09, 0.3, 0.1]],
-    leftLeg: [[-0.1, -0.3, -0.125], [0.1, 0.3, 0.125]],
-    rightLeg: [[-0.1, -0.3, -0.125], [0.1, 0.3, 0.125]],
+    // The exported upper leg voxels are taller: y = 0.45 +/- 0.23 around the 0.3 pivot.
+    leftLeg: [[-0.1, -0.3, -0.125], [0.1, 0.38, 0.125]],
+    rightLeg: [[-0.1, -0.3, -0.125], [0.1, 0.38, 0.125]],
   };
   const whole = new THREE.Box3();
   for (const [name, pivot] of Object.entries(pivots)) {
@@ -204,6 +213,69 @@ test('body voxels keep the original body size and animation joints', () => {
   assert.ok(Math.abs(turnedEye.y - 1.925) < 0.002, 'eye keeps the head pivot');
 });
 
+test('different body box sizes under one kind get their own batch', () => {
+  const part = (kind, geometry, material) => {
+    const mesh = new THREE.Mesh(geometry(), material());
+    mesh.layers.set(1);
+    mesh.userData.botPartKind = kind;
+    return mesh;
+  };
+  const rig = createBotRig(part, 'blue', 'rifle');
+  const entries = collectPartEntries(rig.group);
+  const lower = entries.filter(entry => entry.kind === 'leg-blue');
+  const upper = entries.filter(entry => entry.kind === 'leg-blue-0.16x0.46x0.25-112266');
+  assert.equal(lower.length, 2, 'both lower leg boxes keep the shared leg kind');
+  assert.equal(upper.length, 2, 'the taller upper leg boxes get a separate kind');
+  closeTo(upper[0].object.position.toArray(), [0, 0.15, 0], 'upper leg keeps its exported offset');
+  const bodyHolder = rig.group.getObjectByName('body');
+  assert.ok(bodyHolder, 'body holder exists');
+  const box = localBounds(bodyHolder);
+  assert.ok(Math.abs(box.max.y - 0.533333) < 0.001, 'the exported top torso voxel reaches 1.63 m');
+});
+
+test('a missing or unknown body colour draws a visible box', () => {
+  assert.equal(bodyColor('blue', 'no-such-slot'), BODY_FALLBACK_COLOR, 'unknown slot falls back to skin');
+  assert.equal(bodyColor('blue', undefined), BODY_FALLBACK_COLOR, 'missing slot falls back to skin');
+  const saved = getModelParts('body', BODY_MODEL);
+  const copy = saved.map(part => ({ ...part }));
+  copy[0] = { ...copy[0], color: 'no-such-slot' };
+  setModelParts('body', copy);
+  try {
+    const materials = new Map();
+    const part = (kind, geometry, material) => {
+      materials.set(kind, material());
+      const mesh = new THREE.Mesh(geometry(), materials.get(kind));
+      mesh.layers.set(1);
+      mesh.userData.botPartKind = kind;
+      return mesh;
+    };
+    const rig = createBotRig(part, 'blue', 'rifle');
+    assert.equal(collectPartEntries(rig.group).length, PARTS_PER_BODY, 'every body box still builds');
+    const color = materials.get('body-blue').color.getHex();
+    assert.equal(color, BODY_FALLBACK_COLOR, 'the bad colour box uses the visible fallback');
+  } finally {
+    clearAllModelParts();
+  }
+});
+
+test('a missing or unknown gun material draws a visible part', () => {
+  setModelParts('fp:spade', [
+    { shape: 'box', size: [0.1, 0.1, 0.1], at: [0, 0, 0], mat: 'noSuchMaterial' },
+    { shape: 'box', size: [0.1, 0.1, 0.1], at: [0, 0.2, 0] },
+  ]);
+  try {
+    const group = buildFirstPersonWeapon('spade');
+    const meshes = group.children.filter(child => child.isMesh);
+    assert.equal(meshes.length, 2, 'both tool boxes build');
+    for (const mesh of meshes) {
+      assert.equal(mesh.material.color.getHex(), GUN_MATERIALS.gunMetal.color, 'unknown material uses visible gun metal');
+      assert.ok(mesh.material.visible !== false, 'material is visible');
+    }
+  } finally {
+    clearAllModelParts();
+  }
+});
+
 test('every visible part of every living body is in a merged batch', () => {
   const h = harness();
   const rigs = [];
@@ -213,7 +285,7 @@ test('every visible part of every living body is in a merged batch', () => {
   for (const [index, rig] of rigs.entries()) {
     assert.equal(collectPartEntries(rig.group).length, PARTS_PER_BODY, `body ${index} parts`);
   }
-  assert.equal(h.baked(), 30 * VISIBLE_PARTS_PER_BODY, '30 bodies bake 2460 visible parts');
+  assert.equal(h.baked(), 30 * VISIBLE_PARTS_PER_BODY, '30 bodies bake 2490 visible parts');
   assert.equal(h.kindCount('head'), 30 * HEAD_VOXELS, 'eight head voxels per body');
   assert.equal(h.kindCount('body-blue') + h.kindCount('body-red'), 30 * TORSO_VOXELS, 'twelve torso voxels per body');
   for (const [kind, batch] of h.batches) {

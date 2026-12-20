@@ -5,6 +5,8 @@ import { getModelParts } from '../modelOverrides';
 import { voxelizeParts } from './voxel';
 import rifleBodyParts from '../../../models/fp-rifle.json';
 import smgBodyParts from '../../../models/fp-smg.json';
+import spadeBodyParts from '../../../models/fp-spade.json';
+import pickaxeBodyParts from '../../../models/fp-pickaxe.json';
 import rifleSightPartsJson from '../../../models/fp-rifle-sights.json';
 import smgSightPartsJson from '../../../models/fp-smg-sights.json';
 
@@ -110,23 +112,10 @@ export interface GunModel {
  * First-person gun models. Change a part's `size`, `at`, `mat` or `rot`, add a
  * new part to `parts`, or add a socket marker to `sockets`.
  */
-const TOOL_DESIGN: Record<'spade' | 'pickaxe', GunModel> = {
-  spade: {
-    parts: [
-      { shape: 'cylinder', radius: 0.02, height: 0.5, segments: 8, at: [0, 0, -0.2], mat: 'toolWood' },
-      { shape: 'box', size: [0.15, 0.02, 0.2], at: [0, -0.25, -0.45], mat: 'toolSteel' },
-    ],
-  },
-
-  pickaxe: {
-    parts: [
-      { shape: 'cylinder', radius: 0.02, height: 0.5, segments: 8, at: [0, 0, -0.2], mat: 'toolWood' },
-      { shape: 'box', size: [0.25, 0.04, 0.04], at: [0, 0.25, -0.45], mat: 'toolSteel' },
-    ],
-  },
-};
-
-/** Voxel build of the first-person guns and tools: 0.05 m blocks, same size. */
+/**
+ * First-person gun and tool models. Change a part's `size`, `at`, `mat` or
+ * `rot`, add a new part to `parts`, or add a socket marker to `sockets`.
+ */
 export const FIRST_PERSON_MODELS: Record<EquipmentId, GunModel> = {
   rifle: {
     parts: rifleBodyParts as unknown as GunPart[],
@@ -144,22 +133,26 @@ export const FIRST_PERSON_MODELS: Record<EquipmentId, GunModel> = {
       ejectionPort: [0.04, 0.02, -0.08],
     },
   },
-  ...Object.fromEntries(
-    (['spade', 'pickaxe'] as const).map(type => [
-      type,
-      { ...TOOL_DESIGN[type], parts: voxelizeParts(TOOL_DESIGN[type].parts, 0.05) },
-    ]),
-  ),
+  spade: {
+    parts: spadeBodyParts as unknown as GunPart[],
+  },
+  pickaxe: {
+    parts: pickaxeBodyParts as unknown as GunPart[],
+  },
 } as unknown as Record<EquipmentId, GunModel>;
 
 const firstPersonMaterials = new Map<string, THREE.Material>();
 
-function firstPersonMaterial(key: GunMaterialKey, tint?: number): THREE.Material {
-  const cacheKey = tint === undefined ? key : `${key}:${tint}`;
+function firstPersonMaterial(key: GunMaterialKey | string | undefined, tint?: number): THREE.Material {
+  const safeKey = (key && key in GUN_MATERIALS) ? key as GunMaterialKey : 'gunMetal';
+  const safeTint = typeof tint === 'number' && Number.isFinite(tint) ? tint & 0xffffff : undefined;
+  const cacheKey = safeTint === undefined ? safeKey : `${safeKey}:${safeTint}`;
   let material = firstPersonMaterials.get(cacheKey);
   if (!material) {
-    const def = GUN_MATERIALS[key];
-    const color = tint ?? def.color;
+    // Unknown or missing materials get the visible gun-metal paint, never a
+    // thrown build that leaves the rest of the tool or gun undrawn.
+    const def = GUN_MATERIALS[safeKey] ?? GUN_MATERIALS.gunMetal;
+    const color = safeTint ?? def.color;
     material = def.lambert
       ? new THREE.MeshLambertMaterial({ color })
       : new THREE.MeshStandardMaterial({ color, metalness: def.metalness, roughness: def.roughness });
@@ -255,8 +248,8 @@ function playerGunBase(type: WeaponId): GunPart[] {
 
 /** Convert one player gun part to a flat-colour bot part, batched by look. */
 function botPartFromGun(type: WeaponId, part: GunPart): BotGunPart {
-  const material = GUN_MATERIALS[part.mat as GunMaterialKey];
-  const color = typeof part.tint === 'number' ? part.tint & 0xffffff : (material?.color ?? 0x888888);
+  const material = GUN_MATERIALS[part.mat as GunMaterialKey] ?? GUN_MATERIALS.gunMetal;
+  const color = typeof part.tint === 'number' ? part.tint & 0xffffff : material.color;
   const base = {
     ...part,
     kind: `fp-${type}-${part.mat}-${geometryKey(part)}-${color.toString(16)}`,

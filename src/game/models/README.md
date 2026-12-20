@@ -16,19 +16,19 @@ all models and for the editor catalog.
 
 | What you want to change | File | Table |
 | :--- | :--- | :--- |
-| Blue and red player bodies (torso, head, eyes, helmet, arms, legs) | `body.ts` | `BODY_DESIGN` -> `BODY_MODEL` (0.25 m voxels) |
+| Blue and red player bodies (torso, head, eyes, helmet, arms, legs) | `body.ts` | `BODY_DESIGN` -> `BODY_MODEL` (37 exported boxes) |
 | Blue and red team body paint | `body.ts` | `TEAM_COLORS` |
 | Body colours that are the same for both teams (skin, eyes) | `body.ts` | `BODY_COLORS` |
 | Player and bot rifle, SMG (shared) | `models/fp-rifle.json`, `models/fp-smg.json` | parts array (0.05 m voxels) |
 | Iron-sight line and ADS distance | `guns.ts` | `IRON_SIGHTS` |
-| Spade and pickaxe | `guns.ts` | `FIRST_PERSON_DESIGN` -> `FIRST_PERSON_MODELS` (0.05 m voxels) |
+| Spade and pickaxe | `models/fp-spade.json`, `models/fp-pickaxe.json` | parts array |
 | Bot/remote-player spade and build block | `guns.ts` | `BOT_TOOL_DESIGN` -> `BOT_TOOL_MODELS` (0.12 m voxels) |
 | Gun/tool colours and finishes | `guns.ts` | `GUN_MATERIALS` |
 | Jeep and tank body, turret, guns, wheels, crew | `vehicles.ts` | `VEHICLE_DESIGN` -> `VEHICLE_MODELS` (0.5 m / 0.75 m voxels), `CREW_DESIGN` -> `CREW_MODEL` (0.5 m voxels) |
 | Vehicle team paint and seated crew colours | `vehicles.ts` | `VEHICLE_TEAM_COLORS` |
 | Vehicle colours that are the same for both teams | `vehicles.ts` | `VEHICLE_COLORS` |
 | Vehicle roughness / flat shading | `vehicles.ts` | `VEHICLE_MATERIALS` |
-| Placeable structures (emplacements) | `structures.ts` | `STRUCTURE_DESIGN` -> `STRUCTURE_MODELS` (0.4 m voxels) |
+| Placeable structures (emplacements) | `structures.ts` | `STRUCTURE_DESIGN` -> `STRUCTURE_MODELS` (0.4 m voxels; MG Nest keeps its 10 exported boxes) |
 | Structure team paint, gun tint and finishes | `structures.ts` | `STRUCTURE_COLORS`, `STRUCTURE_MATERIALS` |
 | Team workshop and blueprint bench props | `structures.ts` | `WORKSHOP_DESIGN` -> `WORKSHOP_MODEL` (1.5 m voxels), `WORKSHOP_COLORS` |
 
@@ -67,9 +67,10 @@ Colours:
 
 ## Bodies (blue and red players)
 
-Edit `BODY_DESIGN` in `body.ts`; it is voxelized on a 0.25 m grid into
-`BODY_MODEL`. The same exported voxels draw bots, remote players, your own body
-and corpses, so blue and red always match.
+Edit `BODY_DESIGN` in `body.ts`; it is the exported default body and is used
+directly as `BODY_MODEL` (37 boxes, no second voxel pass). The same exported
+voxels draw bots, remote players, your own body and corpses, so blue and red
+always match.
 
 ```ts
 { name: 'helmet', kind: 'helmet-${team}', shape: 'box', size: [0.46, 0.2, 0.46], at: [0, 2.05, 0], color: 'accent' },
@@ -93,19 +94,22 @@ and corpses, so blue and red always match.
   voxels; do not leave `attach` on exported voxels.
 - Keep the seven names the game needs: `body`, `head`, `helmet`, `leftArm`,
   `rightArm`, `leftLeg`, `rightLeg`.
-- `kind` picks the shared draw batch. Parts with the same kind share one shape
-  and colour, so give each new shape or colour its own kind. Use `${team}` in
-  a kind to keep blue and red in separate batches.
-- `BODY_MODEL` has 36 voxels by default. If you add or remove voxels on
-  purpose, update `PARTS_PER_BODY` in `tests/botParts.test.mjs`.
+- `kind` picks the shared draw batch. Parts with the same kind must share one
+  shape and colour; the rig gives a later box its own batch key when its size
+  or colour differs from the first box of that kind. Use `${team}` in a kind
+  to keep blue and red in separate batches.
+- A missing or unknown `color` slot draws with the visible skin fallback, and
+  an unknown `shape` draws a visible 0.25 m box, so a typo never hides a part.
+- `BODY_MODEL` has 37 boxes by default (the exported body). If you add or
+  remove boxes on purpose, update `PARTS_PER_BODY` in `tests/botParts.test.mjs`.
 
 Example: give both teams a small backpack:
 ```ts
 { kind: 'pack-${team}', shape: 'box', size: [0.34, 0.4, 0.16], at: [0, 1.15, 0.27], color: 'legs' },
 ```
 
-This is voxelized into two voxels per body, so also change `PARTS_PER_BODY`
-from 56 to 58.
+This is one extra box per body, so also raise `PARTS_PER_BODY` in
+`tests/botParts.test.mjs` by one (93 to 94).
 
 ## Guns
 
@@ -149,9 +153,10 @@ apply to bots and remote players too. `BOT_TOOL_MODELS`
 (from `BOT_TOOL_DESIGN`) holds the separate spade and build-block props shown
 during digging and cover building. Each bot tool entry has a `kind` (its batch
 name; keep kinds unique per look) and a flat `color`. Adding or removing a gun
-part changes the body part count: `tests/botParts.test.mjs` expects 92 parts per
-body (36 body + 46 rifle with sights + 9 spade + 1 block). Update
-`PARTS_PER_BODY` there if you change that count on purpose.
+part changes the body part count: `tests/botParts.test.mjs` expects 93 parts per
+body (37 body + 46 rifle with sights + 9 spade + 1 block). Update
+`PARTS_PER_BODY` there if you change that count on purpose. An unknown or
+missing `mat` falls back to the visible `gunMetal` finish.
 
 ## Vehicles
 
@@ -211,8 +216,9 @@ wheels to spin or seats to show.
 ## Structures (emplacements)
 
 Edit `STRUCTURE_DESIGN` in `structures.ts` (exported as `STRUCTURE_MODELS` on
-a 0.4 m voxel grid). The keys are the six placeable builds: `mgNest`,
-`cannon`, `mortar`, `supplyCrate`, `ammoCache`, `spottingPost`.
+a 0.4 m voxel grid; the `mgNest` keeps its 10 exported boxes unpacked). The keys
+are the six placeable builds: `mgNest`, `cannon`, `mortar`, `supplyCrate`,
+`ammoCache`, `spottingPost`.
 
 - Parts default to `role: 'base'` (team paint tint). Use `role: 'gun'` for
   metal gun parts and dark trim.
