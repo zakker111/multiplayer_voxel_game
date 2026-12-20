@@ -251,7 +251,7 @@ test('a bot crawling over rough ground turns onto the flattest heading', () => {
 });
 
 test('the server crawl path is wired to the shared planner and spade', () => {
-  assert.match(SOURCE, /const crawling = wanted > 1 && moved < wanted \* 0\.5;/, 'slow ground is a crawl, not progress');
+  assert.match(SOURCE, /const crawling = this\.botState !== 'ENGAGE' && wanted > 1 && moved < wanted \* 0\.5;/, 'slow ground is a crawl, not progress; a strafing duelist is not');
   assert.match(
     SOURCE,
     /if \(!rough && this\.planRoughGround\(ctx, t\)\)/,

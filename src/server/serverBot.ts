@@ -233,6 +233,9 @@ const OBJECTIVE_PUSH_RANGE = 45;
 // its lane and its anti-defender swing right up to the flag, so a runner 12m out
 // with a defender nearby curved 14-34m off the stand and never touched it.
 const FLAG_GRAB_RANGE = 14;
+// How close a bot must be to the enemy carrying our flag before it breaks off
+// to chase the carrier down. Humans hear the "flag taken" call and react.
+const CARRIER_HUNT_RANGE = 85;
 // A flag runner only abandons the run at this fraction of max HP (normal bots
 // retreat at 25%). Giving up at 25% near the enemy base meant nobody ever
 // arrived with the flag.
@@ -381,6 +384,8 @@ export class ServerBot extends ServerPlayer {
   private siteHoldStamp = '';
   /** Last structure this bot started (for tests / diagnostics). */
   private lastStructureKind: StructureKind | null = null;
+  /** True while this bot builds only a squad mate's half of a structure. */
+  private assistingBuild = false;
   // Stuck detection: sampled once per second, needs two strikes to act.
   private lastProgressCheckAt: number = 0;
   private progressPos: Position = { x: 0, y: 0, z: 0 };
@@ -683,10 +688,14 @@ export class ServerBot extends ServerPlayer {
     const revengeActive = t - this.lastAttackedAt < 8;
     // Own flag carrier: first living teammate (or self) carrying, in list order.
     let friendlyCarrier: BotTargetInfo | null = null;
+    let enemyCarrier: BotTargetInfo | null = null;
     const selfX = this.position.x, selfY = this.position.y, selfZ = this.position.z;
     for (const cand of ctx.targets) {
       if (friendlyCarrier === null && !cand.isDead && cand.team === this.team && cand.carryingFlag) {
         friendlyCarrier = cand;
+      }
+      if (enemyCarrier === null && !cand.isDead && cand.team !== this.team && cand.carryingFlag) {
+        enemyCarrier = cand;
       }
       if (cand.id === this.id || cand.isDead || cand.team === this.team) continue;
       const dx = cand.position.x - selfX, dy = cand.position.y - selfY, dz = cand.position.z - selfZ;
@@ -877,6 +886,21 @@ export class ServerBot extends ServerPlayer {
           this.botState === 'GRABFLAG' && nearestDist > OBJECTIVE_COMMIT_RANGE;
         if (!committedToRun) this.combatReaction(nearest, nearestDist, ctx, t);
       }
+    } else if (
+      enemyCarrier &&
+      Math.hypot(enemyCarrier.position.x - selfX, enemyCarrier.position.z - selfZ) < CARRIER_HUNT_RANGE &&
+      this.botState !== 'RETREAT' &&
+      this.botState !== 'RETURN' &&
+      this.botState !== 'MAN_GUN' &&
+      !this.carryingFlag
+    ) {
+      // Our flag is on the move: cut the carrier off even before it is in
+      // sight. Humans hear the "flag taken" call and chase; bots kept running
+      // the other way while a carrier walked home behind them.
+      this.lastSeenEnemy = { ...enemyCarrier.position };
+      if (this.botState !== 'ENGAGE' && this.botState !== 'FLANK') {
+        this.transition('ENGAGE', t, 4);
+      }
     } else if (nearestEmplacement && nearestEmplacementDist < 40 && this.botState !== 'RETREAT') {
       // A manned enemy nest in range is worth abandoning a wander for: it
       // outguns a rifle and is a proper thing to fight over.
@@ -1050,7 +1074,7 @@ export class ServerBot extends ServerPlayer {
     // Priority 1: return a friendly dropped flag if one exists nearby-ish
     if (ctx.friendlyDroppedFlagPos) {
       const d = Math.hypot(ctx.friendlyDroppedFlagPos.x - this.position.x, ctx.friendlyDroppedFlagPos.z - this.position.z);
-      if (d < 60 && Math.random() < 0.7) {
+      if (d < 95 && Math.random() < 0.8) {
         this.waypoint = { ...ctx.friendlyDroppedFlagPos };
         this.transition('ADVANCE', t, 8);
         return;
@@ -1621,10 +1645,20 @@ export class ServerBot extends ServerPlayer {
     }
     const post = this.defendPost;
 
-    // A carrier heading for our flag outranks the post: cut it off.
-    if (enemy?.carryingFlag) {
-      this.moveTo(enemy.position, dtOf(ctx), ctx, true);
-      if (dist < 45) this.aimAndShoot(enemy, ctx, t);
+    // A carrier heading for our flag outranks the post: cut it off. It need
+    // not be the nearest visible enemy: the flag is the objective, not the
+    // rifleman standing beside the runner.
+    const carrier = enemy?.carryingFlag
+      ? enemy
+      : ctx.targets.find((p) =>
+          !p.isDead && p.team !== this.team && p.carryingFlag &&
+          Math.hypot(p.position.x - this.position.x, p.position.z - this.position.z) < CARRIER_HUNT_RANGE,
+        );
+    if (carrier) {
+      const carrierDist = Math.hypot(carrier.position.x - this.position.x, carrier.position.z - this.position.z);
+      this.moveTo(carrier.position, dtOf(ctx), ctx, true);
+      // aimAndShoot turns the body toward the target and checks line of sight.
+      if (carrierDist < 50) this.aimAndShoot(carrier, ctx, t);
       return;
     }
 
@@ -1960,8 +1994,15 @@ export class ServerBot extends ServerPlayer {
       const attacker = ctx.targets.find((target) => target.id === this.lastAttackerId);
       if (attacker) this.buildPanicCover(attacker.position, ctx, t);
     }
-    const wp: Position = { x: homeBase.x, y: GROUND_LEVEL, z: homeBase.z + (this.team === 'blue' ? -18 : 18) };
-    this.moveTo(wp, step, ctx, true);
+    // A recovery leg owns the withdrawal only until the body reaches it:
+    // standing on the leg for the rest of its timer wasted the retreat window.
+    const leg = this.waypoint;
+    const reachedLeg = !leg || t >= this.wanderUntil ||
+      Math.hypot(leg.x - this.position.x, leg.z - this.position.z) <= 2;
+    const retreatGoal: Position = reachedLeg
+      ? { x: homeBase.x, y: GROUND_LEVEL, z: homeBase.z + (this.team === 'blue' ? -18 : 18) }
+      : leg;
+    this.moveTo(retreatGoal, step, ctx, true);
     // The withdrawal is time-boxed rather than waiting for health: a bot under
     // fire does not heal, so a "leave once hp > 45" gate never came true and
     // low-HP bots sat at the rear for the rest of the round. Rejoin when the
@@ -2022,6 +2063,7 @@ export class ServerBot extends ServerPlayer {
     const shared = ctx.squadAssist?.(this, plan.cells, center, ctx.serverTime) ?? null;
     if (shared && shared.length > 0) plan.cells = shared;
     this.lastStructureKind = plan.kind;
+    this.assistingBuild = false;
     this.structuresStarted[plan.kind]++;
     this.structureBlocksPlaced = 0;
     this.trenchPlan = plan.cells;
@@ -2325,12 +2367,16 @@ export class ServerBot extends ServerPlayer {
     if (this.remainingBlocks < 3) return false;
     return this.botState !== 'RETREAT' && this.botState !== 'MAN_GUN'
       && this.botState !== 'GRABFLAG' && this.botState !== 'RETURN'
-      && this.botState !== 'ESCORT' && this.botState !== 'TRENCH';
+      && this.botState !== 'ESCORT' && this.botState !== 'TRENCH'
+      // A pending blueprint locks BUILD, so a helper there cannot be switched.
+      && this.botState !== 'BUILD';
   }
 
   /** Join a squad leader's structure, building the cells assigned to this bot. */
   assistSquadBuild(cells: TrenchCell[], center: { x: number; z: number }, t: number): void {
     if (cells.length === 0) return;
+    this.assistingBuild = true;
+    this.structureBlocksPlaced = 0;
     this.trenchPlan = cells;
     this.digPlan = null;
     this.lastTrenchCell = 0;
@@ -2581,7 +2627,12 @@ export class ServerBot extends ServerPlayer {
     // a body deliberately holding position has none, which keeps posts and
     // duels out of this test.
     const wanted = Math.hypot(this.velocity.x, this.velocity.z);
-    const crawling = wanted > 1 && moved < wanted * 0.5;
+    // A duelist strafes sideways and swaps sides, so its net step is small
+    // while it moves at full speed. An ENGAGE bot is never called a crawler:
+    // counting strafing as a crawl sent fighters into stuck recovery
+    // (measured: 63 ENGAGE recoveries in 5 minutes), which re-planned them out
+    // of the fight. One that truly stops still recovers below.
+    const crawling = this.botState !== 'ENGAGE' && wanted > 1 && moved < wanted * 0.5;
     if (moved > 0.6 && !crawling) {
       this.stuckStrikes = 0;
       this.recoveryAttempts = 0;
@@ -2658,7 +2709,11 @@ export class ServerBot extends ServerPlayer {
       const out = { x: this.position.x + pit.dirX * 4, y: GROUND_LEVEL, z: this.position.z + pit.dirZ * 4 };
       // Transition first: it clears the waypoint when the state changes, so
       // setting the waypoint before it threw the fresh escape heading away.
-      this.transition('ADVANCE', t, 4);
+      // A retreat or a duel keeps its state here too: the spade gets the body
+      // out without cancelling the withdrawal or breaking off the fight.
+      if (this.botState !== 'RETREAT' && this.botState !== 'ENGAGE') {
+        this.transition('ADVANCE', t, 4);
+      }
       this.waypoint = out;
       this.wanderUntil = t + 4;
       this.moveTo(out, dtOf(ctx), ctx, false);
@@ -2739,7 +2794,9 @@ export class ServerBot extends ServerPlayer {
     const side = this.detourDir;
     const wx = this.position.x + -fwd.z * side * 10 + fwd.x * 4;
     const wz = this.position.z + fwd.x * side * 10 + fwd.z * 4;
-    this.transition('ADVANCE', t, 4);
+    if (this.botState !== 'RETREAT' && this.botState !== 'ENGAGE') {
+      this.transition('ADVANCE', t, 4);
+    }
     this.waypoint = { x: wx, y: GROUND_LEVEL, z: wz };
     this.wanderUntil = t + 4;
 
@@ -2753,7 +2810,11 @@ export class ServerBot extends ServerPlayer {
     this.trenchPlan = null;
     this.buildPlan = null;
     this.defendPost = null;
-    this.botState = 'ADVANCE';
+    // A retreat or a duel keeps its state: switching it to ADVANCE sent a
+    // withdrawn bot back toward the enemy flag after a run of failed escapes.
+    if (this.botState !== 'RETREAT' && this.botState !== 'ENGAGE') {
+      this.botState = 'ADVANCE';
+    }
     this.stateUntil = t + 5;
     this.waypoint = null;
   }
@@ -2768,7 +2829,9 @@ export class ServerBot extends ServerPlayer {
     const home = this.team === 'blue' ? BLUE_FLAG_POS : RED_FLAG_POS;
     const goal = this.carryingFlag
       ? (this.returnWaypoint ?? home)
-      : (this.waypoint ?? (this.team === 'blue' ? RED_FLAG_POS : BLUE_FLAG_POS));
+      : this.botState === 'RETREAT'
+        ? home
+        : (this.waypoint ?? (this.team === 'blue' ? RED_FLAG_POS : BLUE_FLAG_POS));
     // Half-block shift to the client ground convention the shared planner uses.
     const groundAt = (x: number, z: number) => ctx.world.getGroundHeight(x, z) - 0.5;
     const from = { x: this.position.x, y: this.position.y - 0.5, z: this.position.z };
@@ -2777,8 +2840,12 @@ export class ServerBot extends ServerPlayer {
     const heading = chooseHeading(from, goal, groundAt, blocked);
     if (heading && !heading.blocked && heading.rise <= BOT_STEP_UP) {
       // Commit a fresh leg along the chosen heading: keeping the old waypoint
-      // would steer straight back into the ridge that stopped the body.
-      this.transition('ADVANCE', t, 4);
+      // would steer straight back into the ridge that stopped the body. A
+      // retreat (or a duel) keeps its state: switching it to ADVANCE sent a
+      // withdrawn bot back toward the enemy flag.
+      if (this.botState !== 'RETREAT' && this.botState !== 'ENGAGE') {
+        this.transition('ADVANCE', t, 4);
+      }
       this.waypoint = {
         x: this.position.x + heading.x * 6,
         y: GROUND_LEVEL,
@@ -2867,7 +2934,8 @@ export class ServerBot extends ServerPlayer {
       // so waiting on that timer could postpone the exit forever.
       if (this.trenchDoneAt === null) {
         this.trenchDoneAt = t;
-        if (this.structureBlocksPlaced > 0 && this.lastStructureKind) {
+        // A squad helper does not own the plan: no completion credit for it.
+        if (!this.assistingBuild && this.structureBlocksPlaced > 0 && this.lastStructureKind) {
           this.structuresCompleted[this.lastStructureKind]++;
         }
         // The dug position is a firebase: put a gun behind its parapet. A base
@@ -2877,7 +2945,7 @@ export class ServerBot extends ServerPlayer {
         // nest was never placed (measured in a 10-minute 12v12 match: a
         // spotting post, or nothing at all).
         const baseDig = this.baseEngineer && this.baseStage > 0 && this.baseStage < 3;
-        if (this.trenchCenter && !baseDig) {
+        if (!this.assistingBuild && this.trenchCenter && !baseDig) {
           this.tryGunBuild(ctx, { x: Math.round(this.trenchCenter.x), z: Math.round(this.trenchCenter.z) }, t);
         }
       }
@@ -2889,6 +2957,8 @@ export class ServerBot extends ServerPlayer {
 
   /** Cleanly exit the dig: clear the plan and transition onward. */
   private finishTrench(ctx: BotContext, t: number): void {
+    const assisted = this.assistingBuild;
+    this.assistingBuild = false;
     this.trenchPlan = null;
     this.digPlan = null;
     this.trenchCenter = null;
@@ -2907,6 +2977,7 @@ export class ServerBot extends ServerPlayer {
     // the side using the remaining blocks. This turns a single small wall
     // into a real two-part firebase instead of one shed.
     if (
+      !assisted &&
       this.engineer &&
       this.role === 'support' &&
       this.fortifyStage === 0 &&

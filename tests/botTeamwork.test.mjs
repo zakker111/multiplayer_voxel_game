@@ -111,6 +111,47 @@ test('server squads share a structure and put two builders on it', () => {
     `both builders place blocks (lead ${lead.blocksPlaced}, wing ${wing.blocksPlaced})`);
 });
 
+test('a squad helper keeps its own blueprint and does not own the shared plan', () => {
+  const game = serverGame();
+  const ids = [game.addBot('blue', 'Lead'), game.addBot('blue', 'Wing')];
+  const [lead, wing] = ids.map((id) => game.players.get(id));
+  const post = { x: 8, y: GROUND_Y, z: types.BLUE_FLAG_POS.z + 26 };
+  for (const bot of [lead, wing]) bot.position = { ...post };
+  game.world.serverTime = 0;
+  const ctx = game.getBotContext();
+
+  // A follower with a pending blueprint cannot be switched out of BUILD.
+  wing.botState = 'BUILD';
+  wing.buildPlan = [{ x: post.x + 12, y: GROUND_Y + 2, z: post.z }];
+  lead.startStructure(ctx, 'trench');
+  assert.strictEqual(wing.stateName, 'BUILD', 'a follower mid-blueprint is not free to help');
+  assert.strictEqual(wing.buildPlan.length, 1, 'its own blueprint is untouched');
+  assert.ok(!wing.trenchPlan || wing.trenchPlan.length === 0, 'it is not handed trench cells');
+
+  // A free follower that helps finishes the shared half: no credit, no annex.
+  wing.botState = 'ADVANCE';
+  wing.buildPlan = null;
+  wing.baseEngineer = false;
+  wing.engineer = true;
+  wing.role = 'support';
+  wing.fortifyStage = 0;
+  wing.botBlocks = 40;
+  wing.structuresCompleted.bunker = 0;
+  wing.structuresCompleted.trench = 0;
+  wing.lastStructureKind = 'bunker';
+  wing.assistSquadBuild([{ x: post.x, y: GROUND_Y + 1, z: post.z }], post, 0);
+  assert.strictEqual(wing.stateName, 'TRENCH');
+  wing.lastTrenchCell = wing.trenchPlan.length;
+  wing.structureBlocksPlaced = 1;
+  wing.doTrench(ctx, 5);
+  assert.strictEqual(wing.trenchDoneAt, 5, 'the shared half is done');
+  assert.strictEqual(wing.structuresCompleted.bunker, 0, 'the helper does not credit its old kind');
+  assert.strictEqual(wing.structuresCompleted.trench, 0, 'the helper does not credit the shared structure');
+  wing.finishTrench(ctx, 8);
+  assert.notStrictEqual(wing.stateName, 'TRENCH', 'the helper does not start an annex of its own');
+  assert.ok(!wing.trenchPlan || wing.trenchPlan.length === 0, 'no new plan is started');
+});
+
 test('server squad follower far from the site is not pulled into the build', () => {
   const game = serverGame();
   const ids = [game.addBot('blue', 'Lead'), game.addBot('blue', 'Near'), game.addBot('blue', 'Far')];

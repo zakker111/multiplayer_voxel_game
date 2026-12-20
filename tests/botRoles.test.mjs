@@ -215,3 +215,198 @@ test('a teammate carrying our flag pulls nearby bots into ESCORT', () => {
 
   assert.strictEqual(bot.stateName, 'ESCORT', 'support bots screen their carrier');
 });
+
+test('a duellist changing strafe side is not treated as stuck', () => {
+  const world = new ServerWorld();
+  const bot = new ServerBot('strafe-stuck', { x: 0, y: GROUND_Y, z: 0 }, 'blue', 'Duellist');
+  const ctx = ctxFor(world, []);
+  bot.botState = 'ENGAGE';
+  bot.progressPos = { x: 0, y: GROUND_Y, z: 0 };
+  bot.lastProgressCheckAt = 0;
+  bot.velocity = { x: 4.5, y: 0, z: 0 };
+  bot.position.x = 1.0; // one metre of net travel at full strafe speed
+  ctx.serverTime = 1;
+  bot.checkProgress(ctx);
+  assert.strictEqual(bot.stuckStrikes, 0, 'a strafing duelist is not crawling');
+
+  bot.botState = 'ADVANCE';
+  bot.lastProgressCheckAt = 0;
+  bot.progressPos = { x: bot.position.x - 1.0, y: GROUND_Y, z: bot.position.z };
+  ctx.serverTime = 2;
+  bot.checkProgress(ctx);
+  assert.ok(bot.stuckStrikes >= 1, 'a walker covering 1 m of an 8 m sprint is stuck');
+});
+
+test('a rough-ground recovery keeps a retreat heading home, not to the enemy flag', () => {
+  const flat = { getGroundHeight: () => GROUND_Y, getGroundHeightBelow: () => GROUND_Y, isSolid: () => false };
+  const bot = new ServerBot('retreat-recover', { x: 0, y: GROUND_Y, z: 0 }, 'blue', 'Wounded');
+  bot.role = 'assault';
+  bot.botState = 'RETREAT';
+  bot.stateUntil = 100;
+  bot.hp = 30;
+  const ctx = {
+    world: flat,
+    serverTime: 10,
+    targets: [],
+    friendlyDroppedFlagPos: null,
+    canSee: () => true,
+    fireWeapon: () => {},
+    buildBlock: () => {},
+  };
+
+  const planned = bot.planRoughGround(ctx, 10);
+
+  assert.strictEqual(planned, true, 'the flat field has a heading toward home');
+  assert.strictEqual(bot.stateName, 'RETREAT', 'a recovery does not cancel the withdrawal');
+  assert.ok(bot.waypoint, 'the recovery sets a fresh leg');
+  assert.ok(bot.waypoint.z < 0, `the leg heads toward home, not the enemy stand (z ${bot.waypoint.z.toFixed(1)})`);
+});
+
+test('a bot near an enemy carrying our flag turns to chase the carrier', () => {
+  const world = new ServerWorld();
+  const bot = new ServerBot('carrier-hunt', { x: 0, y: GROUND_Y, z: 0 }, 'blue', 'Hunter');
+  bot.role = 'assault';
+  bot.stateUntil = 999;
+  // 80 m away: past sight range (75 m), inside the 85 m flag-taken call.
+  const carrier = { id: 'e-carrier', position: { x: 0, y: GROUND_Y, z: 80 }, team: 'red', isDead: false, carryingFlag: true };
+  const ctx = ctxFor(world, [carrier]);
+
+  run(bot, ctx, 20);
+
+  assert.strictEqual(bot.stateName, 'ENGAGE', 'the stolen flag pulls the bot into a chase');
+  assert.ok(bot.lastSeenEnemy && Math.abs(bot.lastSeenEnemy.z - carrier.position.z) < 1, 'the chase heads for the carrier');
+  assert.ok(bot.position.z > 3, `the body moves toward the carrier (z ${bot.position.z.toFixed(1)})`);
+});
+
+test('a carrier across the map does not pull a defender off its post', () => {
+  const world = new ServerWorld();
+  const bot = new ServerBot('post-holder', { x: 0, y: GROUND_Y, z: 0 }, 'blue', 'Watcher');
+  bot.role = 'support';
+  bot.botState = 'DEFEND';
+  bot.stateUntil = 999;
+  bot.defendPost = { x: 0, y: GROUND_Y, z: 0 };
+  const farCarrier = { id: 'e-far', position: { x: 0, y: GROUND_Y, z: 300 }, team: 'red', isDead: false, carryingFlag: true };
+  const ctx = ctxFor(world, [farCarrier]);
+
+  run(bot, ctx, 10);
+
+  assert.strictEqual(bot.stateName, 'DEFEND');
+  assert.ok(Math.hypot(bot.position.x, bot.position.z) < 1.5, 'the guard stays on its post');
+});
+
+test('a defender walks to cut off a carrier even when another enemy is closer', () => {
+  const world = new ServerWorld();
+  const bot = new ServerBot('cutoff-test', { x: 0, y: GROUND_Y, z: 0 }, 'blue', 'Guard');
+  bot.role = 'support';
+  bot.botState = 'DEFEND';
+  bot.stateUntil = 999;
+  const rifleman = { id: 'e-rifle', position: { x: 0, y: GROUND_Y, z: 30 }, team: 'red', isDead: false, carryingFlag: false };
+  const carrier = { id: 'e-carrier', position: { x: 60, y: GROUND_Y, z: 10 }, team: 'red', isDead: false, carryingFlag: true };
+  const ctx = ctxFor(world, [rifleman, carrier]);
+  const before = Math.hypot(carrier.position.x - bot.position.x, carrier.position.z - bot.position.z);
+
+  for (let i = 0; i < 20; i++) {
+    ctx.serverTime += 0.05;
+    bot.doDefend(ctx, { x: 0, z: types.BLUE_FLAG_POS.z }, rifleman, 30, ctx.serverTime);
+  }
+
+  const after = Math.hypot(carrier.position.x - bot.position.x, carrier.position.z - bot.position.z);
+  assert.ok(after < before - 3, `the guard closes on the carrier (${before.toFixed(1)} -> ${after.toFixed(1)})`);
+});
+
+test('a duellist that truly stops still recovers', () => {
+  const world = new ServerWorld();
+  const bot = new ServerBot('strafe-stop', { x: 0, y: GROUND_Y, z: 0 }, 'blue', 'Duellist');
+  const ctx = ctxFor(world, []);
+  bot.botState = 'ENGAGE';
+  bot.stateUntil = 999;
+  bot.progressPos = { x: 0, y: GROUND_Y, z: 0 };
+  bot.velocity = { x: 4.5, y: 0, z: 0 };
+  ctx.serverTime = 1;
+  bot.checkProgress(ctx);
+  bot.lastProgressCheckAt = 0;
+  ctx.serverTime = 2;
+  bot.checkProgress(ctx);
+  assert.ok(bot.recoveryAttempts >= 1, 'a duelist covering no ground is recovered');
+  assert.strictEqual(bot.stateName, 'ENGAGE', 'the recovery does not break off the duel');
+});
+
+test('a retreat walks home after it reaches a recovery leg', () => {
+  const world = new ServerWorld();
+  const bot = new ServerBot('retreat-leg', { x: 0, y: GROUND_Y, z: 0 }, 'blue', 'Wounded');
+  bot.botState = 'RETREAT';
+  bot.stateUntil = 100;
+  bot.waypoint = { x: 0.5, y: GROUND_Y, z: 0.5 }; // the fresh leg is already underfoot
+  bot.wanderUntil = 100;
+  bot.hp = 30;
+  const ctx = ctxFor(world, []);
+  ctx.serverTime = 1;
+  for (let i = 0; i < 10; i++) {
+    bot.doRetreat(ctx, { x: 0, z: types.BLUE_FLAG_POS.z }, ctx.serverTime);
+    ctx.serverTime += 1 / 20;
+  }
+  assert.ok(bot.position.z < -0.5, `the body walks home instead of standing on the leg (z ${bot.position.z.toFixed(2)})`);
+});
+
+test('a carrier or a falling-back bot does not turn to chase the enemy carrier', () => {
+  const world = new ServerWorld();
+  const carrier = { id: 'e-carrier', position: { x: 0, y: GROUND_Y, z: 20 }, team: 'red', isDead: false, carryingFlag: true };
+
+  const runner = new ServerBot('flag-runner', { x: 0, y: GROUND_Y, z: 0 }, 'blue', 'Runner');
+  runner.role = 'assault';
+  runner.carryingFlag = true;
+  runner.stateUntil = 999;
+  run(runner, ctxFor(world, [carrier]), 4);
+  assert.strictEqual(runner.stateName, 'RETURN', 'a carrier with our flag runs home');
+
+  const hurt = new ServerBot('falling-back', { x: 0, y: GROUND_Y, z: 0 }, 'blue', 'Wounded');
+  hurt.role = 'assault';
+  hurt.botState = 'RETREAT';
+  hurt.stateUntil = 999;
+  hurt.hp = 30;
+  run(hurt, ctxFor(world, [carrier]), 4);
+  assert.strictEqual(hurt.stateName, 'RETREAT', 'a bot falling back does not turn on the carrier');
+});
+
+test('a retreating bot in a hole keeps its withdrawal', () => {
+  const bowl = (x, z) => (Math.abs(x) <= 3 && Math.abs(z) <= 3 ? 4 : 9);
+  const world = { getGroundHeight: bowl, getGroundHeightBelow: bowl, isSolid: () => false };
+  const bot = new ServerBot('retreat-pit', { x: 0, y: 4.5, z: 0 }, 'blue', 'Wounded');
+  bot.botState = 'RETREAT';
+  bot.stateUntil = 100;
+  bot.hp = 30;
+  bot.progressPos = { x: 0, y: 4.5, z: 0 };
+  const ctx = {
+    world,
+    serverTime: 1,
+    targets: [],
+    friendlyDroppedFlagPos: null,
+    canSee: () => true,
+    fireWeapon: () => {},
+    buildBlock: () => {},
+  };
+  bot.checkProgress(ctx);
+  bot.lastProgressCheckAt = 0;
+  ctx.serverTime = 2;
+  bot.checkProgress(ctx);
+
+  assert.strictEqual(bot.recoveryAttempts, 1, 'the hole woke the recovery');
+  assert.strictEqual(bot.stateName, 'RETREAT', 'the spade gets the bot out without cancelling the withdrawal');
+  assert.ok(bot.waypoint, 'the escape leg is set');
+});
+
+test('repeated recovery failures do not cancel a retreat or a duel', () => {
+  const retreat = new ServerBot('stalled-retreat', { x: 0, y: GROUND_Y, z: 0 }, 'blue', 'Wounded');
+  retreat.botState = 'RETREAT';
+  retreat.waypoint = { x: 10, y: GROUND_Y, z: 0 };
+  retreat.abandonStalledTask(20);
+  assert.strictEqual(retreat.stateName, 'RETREAT', 'a stalled retreat still walks home');
+  assert.strictEqual(retreat.waypoint, null, 'the stalled leg is dropped so home is the goal again');
+
+  const duel = new ServerBot('stalled-duel', { x: 0, y: GROUND_Y, z: 0 }, 'blue', 'Fighter');
+  duel.botState = 'ENGAGE';
+  duel.waypoint = { x: 10, y: GROUND_Y, z: 0 };
+  duel.abandonStalledTask(20);
+  assert.strictEqual(duel.stateName, 'ENGAGE', 'a stalled duel is not turned into a flag run');
+  assert.strictEqual(duel.waypoint, null);
+});
