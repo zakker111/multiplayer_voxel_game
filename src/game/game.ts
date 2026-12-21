@@ -2107,6 +2107,8 @@ export class Game {
     }
     for (const state of states) {
       const priorHp = this.jeeps.get(state.id)?.state.hp;
+      const isNewJeep = !this.jeeps.get(state.id);
+      const previouslyWreck = this.jeeps.get(state.id)?.state.wreck ?? false;
       let jeep = this.jeeps.get(state.id);
       if (!jeep) {
         // Vehicles draw through the instanced batches: one shared geometry and
@@ -2137,7 +2139,17 @@ export class Game {
       jeep.seats.passenger.visible = !seatedHere && showSeatFigure(state.passengerId, localId, state.wreck);
       if (state.wreck) {
         this.syncWreckSmoke(`jeep:${state.id}`, state.position);
-        if (!jeep.charred) { jeep.charred = true; this.charMesh(jeep.mesh); }
+        if (!jeep.charred) {
+          jeep.charred = true;
+          this.charMesh(jeep.mesh);
+          // Voxels chip off the hull only when it is destroyed, and only the
+          // first time the wreck is seen (not on a late join).
+          if (!isNewJeep && !previouslyWreck) {
+            const pos = new THREE.Vector3(state.position.x, state.position.y, state.position.z);
+            this.spawnHitVoxels(jeep.mesh, pos.clone().setY(pos.y + 0.8), new THREE.Vector3(), 'vehicle');
+            this.spawnHitVoxels(jeep.mesh, pos.clone().setY(pos.y + 1.6), new THREE.Vector3(), 'vehicle');
+          }
+        }
       }
     }
     // A wreck has no seats: the hull is a smoking husk and the seat figures
@@ -7471,20 +7483,8 @@ export class Game {
       // A round ringing off the hull has to read on screen as well as in the
       // crew's HP line: a burst at the armour is where the eye is looking.
       this.burstHullSparks(msg.jeepId, msg.position);
-      // Voxel chips off the hull for every attributed hit (jeep and tank).
-      // The local shooter's own round already threw exact-impact voxels in
-      // shoot(), so skip that one unless it was a gun nest shot.
-      const nowHit = performance.now();
-      const ownHitAt = this.localVehicleHitFxAt.get(msg.jeepId);
-      const spawnedHere = msg.shooterId === this.localPlayerId
-        && ownHitAt !== undefined && nowHit - ownHitAt < 400;
-      if (!spawnedHere) {
-        const entry = this.jeeps.get(msg.jeepId);
-        if (entry && !entry.state.wreck) {
-          const point = new THREE.Vector3(msg.position.x, msg.position.y, msg.position.z);
-          this.spawnHitVoxels(entry.mesh, point, new THREE.Vector3(), 'vehicle');
-        }
-      }
+      // Voxels chip off a vehicle only when it is destroyed; see the wreck
+      // transition in applyJeeps. Non-lethal hits keep sparks/hit marker only.
       // The shooter still gets the body-style hit marker, but through this
       // dedicated vehicle event rather than a fake player hit.
       if (msg.shooterId === this.localPlayerId) {
@@ -9019,6 +9019,9 @@ export class Game {
     const seen = new Set<string>();
     for (const snapshot of list) {
       seen.add(snapshot.id);
+      const priorSnapshot = this.emplacedSnapshots.get(snapshot.id);
+      const previouslyWreck = priorSnapshot?.wreck ?? false;
+      const isNewBuild = !this.emplacementMeshes.get(snapshot.id);
       this.emplacedSnapshots.set(snapshot.id, snapshot);
       this.emplacementGrid.set(snapshot.id, snapshot.position.x, snapshot.position.z, snapshot);
       let mesh = this.emplacementMeshes.get(snapshot.id);
@@ -9056,6 +9059,13 @@ export class Game {
       if (snapshot.wreck && mesh.userData.charred !== true) {
         mesh.userData.charred = true;
         this.charMesh(mesh);
+        // Voxels chip off a structure only when it is destroyed, and only the
+        // first time the wreck is seen (not on a late join).
+        if (!isNewBuild && !previouslyWreck) {
+          const pos = new THREE.Vector3(snapshot.position.x, snapshot.position.y, snapshot.position.z);
+          this.spawnHitVoxels(mesh, pos.clone().setY(pos.y + 0.6), new THREE.Vector3(), 'structure');
+          this.spawnHitVoxels(mesh, pos.clone().setY(pos.y + 1.2), new THREE.Vector3(), 'structure');
+        }
       }
       // A wreck has no health bar: it is already past zero and only smoking out.
       const maxHp = emplacementSpec(snapshot.kind)?.maxHp ?? 0;
@@ -10174,10 +10184,8 @@ export class Game {
       this.hitMarkerTimer = 0.25;
       this.sounds.hitMarker();
       this.createImpactSparks(actualImpactPoint);
-      const structMesh = this.emplacementMeshes.get(structureHit.build.id);
-      if (structMesh) {
-        this.spawnHitVoxels(structMesh, actualImpactPoint, dir, 'structure');
-      }
+      // Voxels chip off a structure only when it is destroyed; see the wreck
+      // transition in applyEmplacements.
     }
 
     // An enemy workshop jeep takes the round too, crewed or not: every build
@@ -10208,11 +10216,8 @@ export class Game {
       this.hitMarkerTimer = 0.25;
       this.sounds.hitMarker();
       this.createImpactSparks(actualImpactPoint);
-      const jeepEntry = this.jeeps.get(hitLocalJeep.id);
-      if (jeepEntry) {
-        this.spawnHitVoxels(jeepEntry.mesh, actualImpactPoint, dir, 'vehicle');
-        this.localVehicleHitFxAt.set(hitLocalJeep.id, performance.now());
-      }
+      // Voxels chip off a vehicle only when it is destroyed; see the wreck
+      // transition in applyJeeps.
     }
 
     // Online, server-owned structures and vehicles are not in the local arrays
@@ -10235,20 +10240,8 @@ export class Game {
         onlineVehicleDist = near;
         onlineVehicleId = id;
       }
-      if (onlineStructure && (onlineVehicleDist === null || onlineStructure.distance <= onlineVehicleDist)) {
-        const structMesh = this.emplacementMeshes.get(onlineStructure.build.id);
-        if (structMesh) {
-          const point = cameraPos.clone().add(dir.clone().multiplyScalar(onlineStructure.distance));
-          this.spawnHitVoxels(structMesh, point, dir, 'structure');
-        }
-      } else if (onlineVehicleId !== null && onlineVehicleDist !== null) {
-        const entry = this.jeeps.get(onlineVehicleId);
-        if (entry) {
-          const point = cameraPos.clone().add(dir.clone().multiplyScalar(onlineVehicleDist));
-          this.spawnHitVoxels(entry.mesh, point, dir, 'vehicle');
-          this.localVehicleHitFxAt.set(onlineVehicleId, performance.now());
-        }
-      }
+      // Voxels chip off online targets only when they are destroyed; see the
+      // wreck transitions in applyJeeps/applyEmplacements. No per-hit chips.
     }
 
     if (hitRemoteId) {
@@ -10778,10 +10771,11 @@ export class Game {
     while (this.impactBursts.length > MAX_IMPACT_BURSTS) this.impactBursts.shift();
   }
 
-  /** Tiny voxels fly off a hit vehicle or structure. Purely visual: the
-   *  picked parts are hidden to read as chipped armour or masonry, and small
-   *  debris chips fall with the shared debris physics. Damage never reads it.
-   *  Living bodies never lose voxels on a wound; see spawnDeathVoxels. */
+  /** Tiny voxels fly off a destroyed vehicle or structure. Purely visual:
+   *  the picked parts are hidden to read as broken armour or masonry, and
+   *  small debris chips fall with the shared debris physics. Damage never
+   *  reads it. Living bodies never lose voxels on a wound; see
+   *  spawnDeathVoxels. */
   private spawnHitVoxels(
     mesh: THREE.Group,
     hitPoint: THREE.Vector3,

@@ -2,8 +2,8 @@ import * as THREE from 'three';
 import { INSTANCE_COLOR_KEY, collectPartEntries, partVisible } from './bodyParts';
 
 /**
- * Visual hit voxels: which parts of a vehicle or structure chip off when a
- * round lands, and which body parts fly off when a player or bot dies. Purely
+ * Visual hit voxels: which parts of a destroyed vehicle or structure chip
+ * off, and which body parts fly off when a player or bot dies. Purely
  * cosmetic — the caller hides the picked parts and throws the tiny debris
  * chips; no hitbox or damage code reads anything from here.
  *
