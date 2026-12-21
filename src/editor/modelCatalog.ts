@@ -22,6 +22,14 @@ import {
   vehicleColor,
 } from '../game/models/vehicles';
 import { MANNED_EMPLACEMENTS, type EmplacementKind, type EquipmentId, type VehicleKind } from '../shared/types';
+import type { ModelRigOverride } from '../game/modelOverrides';
+import {
+  structureJointTree,
+  structureRigDefaults,
+  vehicleJointTree,
+  vehicleRigDefaults,
+  type JointTree,
+} from '../game/models/rig';
 
 export type EditorTeam = 'blue' | 'red';
 export type EditorPart = Record<string, any>;
@@ -78,6 +86,14 @@ export interface EditorModel {
   groups: EditorGroup[];
   /** Where a player or bot occupies this model, shown by the Occupancy toggle. */
   occupants?: EditorOccupant[];
+  /** Override key for editable pivots and muzzle values. */
+  rigKey?: string;
+  /** Source pivot and muzzle values shown before any edit. */
+  rigDefaults?: ModelRigOverride;
+  /** Named joint tree with the source pivots, for inspection and tests. */
+  jointTree?: JointTree;
+  /** Resolve the named joint tree for a live or saved rig. */
+  jointTreeFor?: (rig: ModelRigOverride) => JointTree;
 }
 
 /** Blank starter model: no parts, built from nothing. */
@@ -110,14 +126,23 @@ function safeVehicleColor(team: EditorTeam, slot: unknown): number {
 function structureGroup(kind: EmplacementKind, label: string): EditorModel {
   // Every manned gun pins its gunner to the build origin, facing -Z (the model
   // front). Non-manned builds (crates, spotting post) have no occupant.
-  const occupants: EditorOccupant[] | undefined = MANNED_EMPLACEMENTS.includes(kind)
+  const armed = MANNED_EMPLACEMENTS.includes(kind);
+  const occupants: EditorOccupant[] | undefined = armed
     ? [{ label: 'Gunner', at: [0, 0, 0], pose: 'stand' }]
+    : undefined;
+  const muzzle = STRUCTURE_MODELS[kind].muzzle;
+  const rigDefaults: ModelRigOverride | undefined = armed
+    ? structureRigDefaults(muzzle)
     : undefined;
   return {
     id: `structure-${kind}`,
     category: 'structures',
     label,
     occupants,
+    rigKey: armed ? `structure:${kind}` : undefined,
+    rigDefaults,
+    jointTree: armed ? structureJointTree(kind, {}) : undefined,
+    jointTreeFor: armed ? rigValue => structureJointTree(kind, rigValue) : undefined,
     groups: [{
       key: 'parts',
       label: 'Voxel parts',
@@ -129,7 +154,7 @@ function structureGroup(kind: EmplacementKind, label: string): EditorModel {
       makePart: () => ({ shape: 'box', size: [0.4, 0.4, 0.4], at: [0, 1, 0], role: 'base' }),
       canDelete: () => true,
       extras: 'structure',
-      hint: 'Gun parts turn with the gun pivot. Keep the barrel and muzzle line if you move a barrel. Turn on Show player/bot to see where the gunner stands.',
+      hint: 'Parts with Turns with aim rotate around the pivot marker. Use Aim test to turn the gun and see the full swing. Keep the muzzle marker on the barrel tip.',
     }],
   };
 }
@@ -291,6 +316,7 @@ function buildModels(): EditorModel[] {
   // Vehicles: hull, moving groups and wheels are separate editable groups.
   for (const kind of Object.keys(VEHICLE_MODELS) as VehicleKind[]) {
     const base = VEHICLE_MODELS[kind];
+    const rigDefaults: ModelRigOverride = vehicleRigDefaults(base);
     const model: EditorModel = {
       id: `vehicle-${kind}`,
       category: 'vehicles',
@@ -300,6 +326,10 @@ function buildModels(): EditorModel[] {
         { label: 'Driver', at: [...base.seats.driver] as [number, number, number], pose: 'seat' },
         { label: 'Passenger', at: [...base.seats.passenger] as [number, number, number], pose: 'seat' },
       ],
+      rigKey: `vehicle:${kind}`,
+      rigDefaults,
+      jointTree: vehicleJointTree(kind, base, {}),
+      jointTreeFor: rigValue => vehicleJointTree(kind, base, rigValue),
       groups: [],
     };
     const voxel = kind === 'tank' ? 0.75 : 0.5;

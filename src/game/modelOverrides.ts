@@ -11,19 +11,50 @@
  * Saved parts are normalized to box voxels once, when they enter the store, so
  * a builder that asks for the same override hundreds of times (every bot rig,
  * every vehicle, every frame of the editor) does not re-walk every part.
+ *
+ * Moving pivots and the muzzle point live in a second store with the same key
+ * style. A structure rig is keyed `structure:<kind>` and a vehicle rig is
+ * keyed `vehicle:<kind>`. Both stores accept the editor's Download JSON
+ * envelope, so one file shares parts and rigs together.
  */
 
 import { normalizeVoxelParts } from './models/voxel';
 
 export const MODEL_OVERRIDE_STORAGE_KEY = 'voxelModelOverridesV1';
+export const MODEL_RIG_STORAGE_KEY = 'voxelModelRigOverridesV1';
 /** Shared edits every player gets (public/model-overrides.json). */
 export const MODEL_OVERRIDE_SEED_URL = 'model-overrides.json';
+
+export type RigVec3 = [number, number, number];
+
+/** Editable pivot and muzzle values for a model. Every field is optional:
+ *  a missing field keeps the source model's value. */
+export interface ModelRigOverride {
+  /** Named joint pivots, in parent joint space. New models use this map only. */
+  joints?: Record<string, RigVec3>;
+  /** Structure gun pivot in model space. Legacy flat field. */
+  pivot?: RigVec3;
+  /** Structure muzzle point in model space. */
+  muzzle?: RigVec3;
+  /** Vehicle turret pivot in vehicle space. Legacy flat field. */
+  turretAt?: RigVec3;
+  /** Vehicle main-gun pivot in turret space. Legacy flat field. */
+  gunAt?: RigVec3;
+  /** Vehicle cupola-MG pivot in turret space. Legacy flat field. */
+  mgMountAt?: RigVec3;
+  /** Vehicle wheel pivots in vehicle space. Legacy flat field. */
+  wheels?: RigVec3[];
+}
 
 let memory: Record<string, unknown[]> | null = null;
 /** Keys saved in this browser (what localStorage holds). */
 let localKeys = new Set<string>();
 /** Shared edits from MODEL_OVERRIDE_SEED_URL; local edits win over them. */
 let shared: Record<string, unknown[]> = {};
+
+let rigMemory: Record<string, ModelRigOverride> | null = null;
+let localRigKeys = new Set<string>();
+let sharedRigs: Record<string, ModelRigOverride> = {};
 
 /** Accept every override file shape: a flat object keyed by override key
  *  (localStorage and the documented shared file), or the editor's Download
@@ -58,6 +89,67 @@ export function normalizeOverrideMap(raw: unknown): Record<string, unknown[]> {
   return out;
 }
 
+function rigVec3(value: unknown): RigVec3 | undefined {
+  if (!Array.isArray(value) || value.length !== 3) return undefined;
+  const numbers = value.map(item => Number(item));
+  if (!numbers.every(Number.isFinite)) return undefined;
+  return numbers.map(item => Math.round(item * 10000) / 10000) as RigVec3;
+}
+
+/** Normalize one saved rig object. Unknown fields and broken numbers are
+ *  dropped so the game always reads three finite coordinates. */
+export function normalizeRigEntry(raw: unknown): ModelRigOverride | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const data = raw as Record<string, unknown>;
+  const out: ModelRigOverride = {};
+  for (const field of ['pivot', 'muzzle', 'turretAt', 'gunAt', 'mgMountAt'] as const) {
+    const vec = rigVec3(data[field]);
+    if (vec) out[field] = vec;
+  }
+  if (Array.isArray(data.wheels)) {
+    const wheels = data.wheels
+      .map(rigVec3)
+      .filter((vec): vec is RigVec3 => Boolean(vec))
+      .slice(0, 8);
+    if (wheels.length > 0) out.wheels = wheels;
+  }
+  if (data.joints && typeof data.joints === 'object' && !Array.isArray(data.joints)) {
+    const joints: Record<string, RigVec3> = {};
+    let count = 0;
+    for (const [name, value] of Object.entries(data.joints as Record<string, unknown>)) {
+      if (!name || name.length > 64 || count >= 64) continue;
+      if (name === '__proto__' || name === 'constructor' || name === 'prototype') continue;
+      const vec = rigVec3(value);
+      if (!vec) continue;
+      joints[name] = vec;
+      count++;
+    }
+    if (count > 0) out.joints = joints;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/** Read rig overrides from an editor envelope (`rigs` object) or from a flat
+ *  object keyed by model key. Array entries are part lists and are skipped. */
+export function normalizeRigMap(raw: unknown): Record<string, ModelRigOverride> {
+  const out: Record<string, ModelRigOverride> = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  const data = raw as Record<string, unknown>;
+  const add = (key: unknown, value: unknown): void => {
+    if (typeof key !== 'string' || key.length === 0) return;
+    const rig = normalizeRigEntry(value);
+    if (rig) out[key] = rig;
+  };
+  if (data.rigs && typeof data.rigs === 'object' && !Array.isArray(data.rigs)) {
+    for (const [key, value] of Object.entries(data.rigs as Record<string, unknown>)) add(key, value);
+  }
+  for (const [key, value] of Object.entries(data)) {
+    if (key === 'rigs' || Array.isArray(value) || !value || typeof value !== 'object') continue;
+    add(key, value);
+  }
+  return out;
+}
+
 function readStore(): Record<string, unknown[]> {
   if (memory) return memory;
   memory = {};
@@ -80,6 +172,28 @@ function readStore(): Record<string, unknown[]> {
   return memory;
 }
 
+function readRigStore(): Record<string, ModelRigOverride> {
+  if (rigMemory) return rigMemory;
+  rigMemory = {};
+  localRigKeys = new Set();
+  try {
+    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(MODEL_RIG_STORAGE_KEY) : null;
+    if (raw) {
+      const parsed = normalizeRigMap(JSON.parse(raw));
+      for (const [key, value] of Object.entries(parsed)) {
+        rigMemory[key] = value;
+        localRigKeys.add(key);
+      }
+    }
+  } catch {
+    // Private browsing or corrupt data: keep the source rigs.
+  }
+  for (const [key, value] of Object.entries(sharedRigs)) {
+    if (!(key in rigMemory)) rigMemory[key] = value;
+  }
+  return rigMemory;
+}
+
 function writeStoreNow(): void {
   try {
     if (typeof localStorage !== 'undefined') {
@@ -94,7 +208,22 @@ function writeStoreNow(): void {
   }
 }
 
+function writeRigStoreNow(): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const local: Record<string, ModelRigOverride> = {};
+      for (const key of localRigKeys) {
+        if (rigMemory && key in rigMemory) local[key] = rigMemory[key];
+      }
+      localStorage.setItem(MODEL_RIG_STORAGE_KEY, JSON.stringify(local));
+    }
+  } catch {
+    // Private browsing or full storage: the in-memory rig override stays active.
+  }
+}
+
 let writeTimer: ReturnType<typeof setTimeout> | null = null;
+let rigWriteTimer: ReturnType<typeof setTimeout> | null = null;
 
 /** Save the store to localStorage at most once per short burst. The game reads
  *  the in-memory store, so a drag can call setModelParts every frame without a
@@ -111,11 +240,29 @@ function writeStore(): void {
   }, 120);
 }
 
+function writeRigStore(): void {
+  if (typeof window === 'undefined' || typeof localStorage === 'undefined') {
+    writeRigStoreNow();
+    return;
+  }
+  if (rigWriteTimer !== null) return;
+  rigWriteTimer = setTimeout(() => {
+    rigWriteTimer = null;
+    writeRigStoreNow();
+  }, 120);
+}
+
 function flushModelOverrides(): void {
-  if (writeTimer === null) return;
-  clearTimeout(writeTimer);
-  writeTimer = null;
-  writeStoreNow();
+  if (writeTimer !== null) {
+    clearTimeout(writeTimer);
+    writeTimer = null;
+    writeStoreNow();
+  }
+  if (rigWriteTimer !== null) {
+    clearTimeout(rigWriteTimer);
+    rigWriteTimer = null;
+    writeRigStoreNow();
+  }
 }
 
 if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
@@ -174,6 +321,62 @@ export function restoreModelOverrides(snapshot: Record<string, unknown[]>): void
   writeStore();
 }
 
+/** Saved rig for one model, merged over the source values. Callers must not
+ *  mutate the returned arrays. */
+export function getModelRig<T extends object>(key: string, fallback: T): T {
+  const saved = readRigStore()[key];
+  if (!saved) return fallback;
+  return { ...fallback, ...saved };
+}
+
+/** Save one model rig. The game uses it from the next build on. */
+export function setModelRig(key: string, rig: unknown): void {
+  const normalized = normalizeRigEntry(rig);
+  if (!normalized) {
+    clearModelRig(key);
+    return;
+  }
+  readRigStore()[key] = normalized;
+  localRigKeys.add(key);
+  writeRigStore();
+}
+
+/** Remove the saved rig for one model. A shared rig (if any) returns. */
+export function clearModelRig(key: string): void {
+  const store = readRigStore();
+  localRigKeys.delete(key);
+  if (key in sharedRigs) store[key] = sharedRigs[key];
+  else delete store[key];
+  writeRigStore();
+}
+
+/** Remove every saved rig edit in this browser. Shared rigs stay. */
+export function clearAllModelRigs(): void {
+  const store = readRigStore();
+  for (const key of localRigKeys) {
+    if (key in sharedRigs) store[key] = sharedRigs[key];
+    else delete store[key];
+  }
+  localRigKeys.clear();
+  writeRigStore();
+}
+
+/** Replace the local rig edits with a snapshot (undo / redo). */
+export function restoreModelRigs(snapshot: Record<string, unknown>): void {
+  const store = readRigStore();
+  for (const key of Object.keys(store)) delete store[key];
+  for (const [key, value] of Object.entries(sharedRigs)) store[key] = value;
+  localRigKeys.clear();
+  for (const [key, value] of Object.entries(snapshot)) {
+    const rig = normalizeRigEntry(value);
+    if (!rig) continue;
+    if (key in sharedRigs && JSON.stringify(sharedRigs[key]) === JSON.stringify(rig)) continue;
+    store[key] = rig;
+    localRigKeys.add(key);
+  }
+  writeRigStore();
+}
+
 /** Load shared model edits before the first model is built. Put the editor's
  *  Download JSON file (or a flat JSON object keyed by override key) in
  *  `public/model-overrides.json` to share edits with every player; an edit
@@ -185,13 +388,20 @@ export async function loadSharedModelOverrides(url: string = MODEL_OVERRIDE_SEED
     if (typeof fetch !== 'function') return 0;
     const response = await fetch(url, { cache: 'no-cache', signal: AbortSignal.timeout(3000) });
     if (!response.ok) return 0;
-    shared = normalizeOverrideMap(JSON.parse(await response.text()));
+    const parsed = JSON.parse(await response.text());
+    shared = normalizeOverrideMap(parsed);
+    sharedRigs = normalizeRigMap(parsed);
     if (memory) {
       for (const [key, value] of Object.entries(shared)) {
         if (!localKeys.has(key)) memory[key] = value;
       }
     }
-    return Object.keys(shared).length;
+    if (rigMemory) {
+      for (const [key, value] of Object.entries(sharedRigs)) {
+        if (!localRigKeys.has(key)) rigMemory[key] = value;
+      }
+    }
+    return Object.keys(shared).length + Object.keys(sharedRigs).length;
   } catch {
     return 0;
   }
@@ -206,4 +416,14 @@ export function getAllModelParts(): Record<string, unknown[]> {
  *  whole store when a caller only needs counts or edited markers. */
 export function getModelOverrideKeys(): string[] {
   return Object.keys(readStore());
+}
+
+/** Copy of every saved rig edit, for downloads and undo snapshots. */
+export function getAllModelRigs(): Record<string, ModelRigOverride> {
+  return JSON.parse(JSON.stringify(readRigStore()));
+}
+
+/** Rig keys that currently have saved edits. */
+export function getModelRigKeys(): string[] {
+  return Object.keys(readRigStore());
 }

@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import * as THREE from 'three';
 import {
   BLANK_MODEL_ID,
   BLANK_MODEL_OVERRIDE_KEY,
@@ -11,21 +12,40 @@ import {
   teamPalette,
   toHex,
   type EditorGroup,
+  type EditorModel,
   type EditorPart,
   type EditorTeam,
 } from './modelCatalog';
-import ModelPreview from './ModelPreview';
+import ModelPreview, { type PreviewAim } from './ModelPreview';
+import { validateEditorModel } from './modelChecks';
 import { readImportedModel } from './modelFile';
 import { attachOffset, placeNewVoxel, round4, snapRootPosition, type Vec3 } from './snap';
 import {
   clearAllModelParts,
+  clearAllModelRigs,
   clearModelParts,
+  clearModelRig,
   getAllModelParts,
+  getAllModelRigs,
   getModelOverrideKeys,
   getModelParts,
+  getModelRig,
+  getModelRigKeys,
   restoreModelOverrides,
+  restoreModelRigs,
   setModelParts,
+  setModelRig,
+  type ModelRigOverride,
+  type RigVec3,
 } from '../game/modelOverrides';
+import {
+  jointAimControls,
+  jointAimLabel,
+  jointByName,
+  jointWorldPivots,
+  orderedJoints,
+  type JointTree,
+} from '../game/models/rig';
 import { GUN_MATERIALS, type GunMaterialKey } from '../game/models/guns';
 import { WORKSHOP_COLORS, type WorkshopColors } from '../game/models/structures';
 
@@ -95,7 +115,8 @@ function partLabel(part: EditorPart, index: number): string {
 function partDetail(part: EditorPart): string {
   const pieces: string[] = [];
   if (typeof part.role === 'string' && part.role === 'gun') pieces.push('gun');
-  if (part.pivot) pieces.push('pivot');
+  if (Array.isArray(part.pivot)) pieces.push('joint pivot');
+  else if (part.pivot) pieces.push('turns with aim');
   if (typeof part.attach === 'string') pieces.push(`on ${part.attach}`);
   if (part.repeat?.count > 1) pieces.push(`x${part.repeat.count}`);
   return pieces.join(' · ');
@@ -106,6 +127,7 @@ interface EditorSnapshot {
   groupKey: string;
   selected: number | null;
   overrides: Record<string, unknown[]>;
+  rigs: Record<string, unknown>;
 }
 
 interface EditorHistory {
@@ -144,6 +166,42 @@ function VectorRow({
   );
 }
 
+function loadModelRig(target: EditorModel): ModelRigOverride {
+  if (!target.rigKey) return {};
+  return getModelRig<ModelRigOverride>(target.rigKey, target.rigDefaults ?? {});
+}
+
+/** Mirror one voxel across the X = 0 plane. */
+function mirrorPartX(part: EditorPart): EditorPart {
+  const next = cloneParts([part])[0];
+  const at = Array.isArray(next.at) ? next.at : [0, 0, 0];
+  const count = Math.max(1, Math.round(Number(next.repeat?.count) || 1));
+  const step = Array.isArray(next.repeat?.step) ? next.repeat.step : null;
+  const stepX = step ? Number(step[0]) || 0 : 0;
+  let x = -(Number(at[0]) || 0);
+  if (count > 1 && step && stepX !== 0) {
+    x -= (count - 1) * stepX;
+    const newStep = [...step];
+    newStep[0] = -stepX;
+    next.repeat = { ...next.repeat, step: newStep };
+  }
+  next.at = [round4(x), Number(at[1]) || 0, Number(at[2]) || 0];
+  if (Array.isArray(next.rot) && next.rot.some((value: number) => Math.abs(Number(value) || 0) > 1e-6)) {
+    const rx = Number(next.rot[0]) || 0;
+    const ry = Number(next.rot[1]) || 0;
+    const rz = Number(next.rot[2]) || 0;
+    const mirror = new THREE.Matrix4().makeScale(-1, 1, 1);
+    const matrix = new THREE.Matrix4().makeRotationFromEuler(new THREE.Euler(rx, ry, rz));
+    matrix.premultiply(mirror).multiply(mirror);
+    const euler = new THREE.Euler().setFromRotationMatrix(matrix);
+    const clean = (value: number): number => (Math.abs(value) < 1e-6 ? 0 : round4(value));
+    const rot = [clean(euler.x), clean(euler.y), clean(euler.z)];
+    if (rot.every(value => value === 0)) delete next.rot;
+    else next.rot = rot;
+  }
+  return next;
+}
+
 export default function ModelEditor({ onClose }: { onClose: () => void }) {
   const [modelId, setModelId] = useState<string>(EDITOR_MODELS[0].id);
   const model = findEditorModel(modelId);
@@ -151,10 +209,15 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
   const group: EditorGroup = model.groups.find(item => item.key === groupKey) ?? model.groups[0];
   const [team, setTeam] = useState<EditorTeam>('blue');
   const [showOccupancy, setShowOccupancy] = useState(true);
+  const [showPivot, setShowPivot] = useState(true);
   const [snapEnabled, setSnapEnabled] = useState(true);
   const [snapStep, setSnapStep] = useState(0.05);
   const [reloadKey, setReloadKey] = useState(0);
   const [parts, setParts] = useState<EditorPart[]>(() => cloneParts(group.defaults));
+  const [rig, setRig] = useState<ModelRigOverride>(() => loadModelRig(model));
+  const [aimAnglesDeg, setAimAnglesDeg] = useState<Record<string, number>>({});
+  const [showAimGhosts, setShowAimGhosts] = useState(true);
+  const resetAimAngles = () => setAimAnglesDeg({});
   const [selected, setSelected] = useState<number | null>(null);
   const [status, setStatus] = useState('Edits save automatically in this browser.');
   const [query, setQuery] = useState('');
@@ -164,7 +227,8 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
 
   const palette = useMemo(() => Array.from(new Set(teamPalette(team))), [team]);
   const savedKeys = new Set(getModelOverrideKeys());
-  const savedCount = savedKeys.size;
+  const savedRigKeys = new Set(getModelRigKeys());
+  const savedCount = savedKeys.size + savedRigKeys.size;
   const filteredModels = useMemo(() => {
     const needle = query.trim().toLowerCase();
     if (!needle) return EDITOR_MODELS;
@@ -204,6 +268,11 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
     });
   }, [modelId, groupKey, group.overrideKey, group.defaults, reloadKey]);
 
+  useEffect(() => {
+    setRig(loadModelRig(model));
+    resetAimAngles();
+  }, [modelId, reloadKey]);
+
   const selectedPart = selected !== null ? parts[selected] : undefined;
 
   const captureSnapshot = (): EditorSnapshot => ({
@@ -211,6 +280,7 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
     groupKey,
     selected,
     overrides: getAllModelParts(),
+    rigs: getAllModelRigs(),
   });
 
   const recordHistory = (coalesceKey?: string) => {
@@ -230,6 +300,7 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
 
   const restoreSnapshot = (snapshot: EditorSnapshot) => {
     restoreModelOverrides(snapshot.overrides);
+    restoreModelRigs(snapshot.rigs);
     const restoredModel = findEditorModel(snapshot.modelId);
     const restoredGroup = restoredModel.groups.find(item => item.key === snapshot.groupKey) ?? restoredModel.groups[0];
     const saved = snapshot.overrides[restoredGroup.overrideKey];
@@ -237,6 +308,7 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
     setGroupKey(snapshot.groupKey);
     setParts(cloneParts(Array.isArray(saved) ? saved as EditorPart[] : restoredGroup.defaults));
     setSelected(snapshot.selected);
+    setRig(loadModelRig(restoredModel));
     setReloadKey(value => value + 1);
     lastChangeRef.current = null;
   };
@@ -281,6 +353,79 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
     applyParts(next, coalesceKey);
   };
 
+  const jointTree = useMemo<JointTree | undefined>(
+    () => (model.rigKey ? model.jointTreeFor?.(rig) : undefined),
+    [model, rig],
+  );
+  const joints = useMemo(() => (jointTree ? orderedJoints(jointTree) : []), [jointTree]);
+  const jointWorld = useMemo(() => (jointTree ? jointWorldPivots(jointTree) : {}), [jointTree]);
+
+  const applyRig = (next: ModelRigOverride, coalesceKey?: string) => {
+    if (!model.rigKey) return;
+    recordHistory(coalesceKey);
+    setRig(next);
+    setModelRig(model.rigKey, next);
+    setStatus('Saved. The game will use this pivot edit in the next model build.');
+  };
+
+  const editJointPivot = (name: string, axis: number, value: number) => {
+    if (!model.rigKey) return;
+    const joint = jointTree ? jointByName(jointTree, name) : undefined;
+    if (!joint) return;
+    const current: RigVec3 = [joint.pivot[0], joint.pivot[1], joint.pivot[2]];
+    current[axis] = round4(value);
+    applyRig(
+      { ...rig, joints: { ...(rig.joints ?? {}), [name]: current } },
+      `rigjoint:${model.rigKey}:${name}:${axis}`,
+    );
+  };
+
+  const muzzleValue = (): [number, number, number] => {
+    const value = rig.muzzle ?? model.rigDefaults?.muzzle ?? [0, 0, 0];
+    return [Number(value[0]) || 0, Number(value[1]) || 0, Number(value[2]) || 0];
+  };
+
+  const editMuzzle = (axis: number, value: number) => {
+    if (!model.rigKey) return;
+    const current = muzzleValue();
+    current[axis] = round4(value);
+    applyRig({ ...rig, muzzle: current }, `rig:${model.rigKey}:muzzle:${axis}`);
+  };
+
+  const resetRig = () => {
+    if (!model.rigKey) return;
+    recordHistory();
+    clearModelRig(model.rigKey);
+    setRig(loadModelRig(model));
+    setStatus('Pivots and muzzle reset to the original model.');
+  };
+
+  const aimingJoints = useMemo(
+    () => (jointTree ? jointAimControls(jointTree) : []),
+    [jointTree],
+  );
+
+  const aimPreview = useMemo<PreviewAim | undefined>(() => {
+    if (aimingJoints.length === 0) return undefined;
+    const angles: Record<string, number> = {};
+    for (const joint of aimingJoints) {
+      angles[joint.name] = ((aimAnglesDeg[joint.name] ?? 0) * Math.PI) / 180;
+    }
+    return { angles, showGhosts: showAimGhosts };
+  }, [aimingJoints, aimAnglesDeg, showAimGhosts]);
+
+  const warnings = useMemo(
+    () => validateEditorModel(model, group, parts, rig),
+    [model, group, parts, rig],
+  );
+
+  const centerOn = useMemo<[number, number, number] | undefined>(() => {
+    if (model.id === 'body') return [0, 1.1, 0];
+    const first = joints.find(joint => joint.pivotEditable !== false);
+    const at = first ? jointWorld[first.name] : undefined;
+    return at ? [at[0], at[1], at[2]] : undefined;
+  }, [model.id, joints, jointWorld]);
+
   const loadPartsFor = (targetGroup: EditorGroup): EditorPart[] => loadGroupParts(targetGroup);
 
   const chooseModel = (id: string) => {
@@ -291,6 +436,8 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
     setModelId(id);
     setGroupKey(nextGroup.key);
     setParts(nextParts);
+    setRig(loadModelRig(next));
+    resetAimAngles();
     setSelected(nextParts.length > 0 ? 0 : null);
     setStatus('Edits save automatically in this browser.');
   };
@@ -404,6 +551,15 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
     setStatus('Duplicated the selected voxel beside it.');
   };
 
+  const mirrorGroupX = () => {
+    if (parts.length === 0) return;
+    recordHistory();
+    const mirrored = parts.map(mirrorPartX);
+    setParts(mirrored);
+    setModelParts(group.overrideKey, mirrored);
+    setStatus(`Mirrored ${parts.length} voxel${parts.length === 1 ? '' : 's'} across X = 0.`);
+  };
+
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
@@ -480,6 +636,7 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
       else clearModelParts(item.overrideKey);
       for (const legacyKey of item.legacyOverrideKeys ?? []) clearModelParts(legacyKey);
     });
+    if (model.rigKey) clearModelRig(model.rigKey);
     setReloadKey(value => value + 1);
     setStatus(kept.length > 0
       ? `${model.label} reset. Shared parts (${kept.join(', ')}) are kept because another model uses them.`
@@ -490,6 +647,7 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
     if (!window.confirm('Reset every edited model to the original game graphics?')) return;
     recordHistory();
     clearAllModelParts();
+    clearAllModelRigs();
     setReloadKey(value => value + 1);
     setStatus('All models reset to the original graphics.');
   };
@@ -508,12 +666,15 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
         parts: itemParts,
       };
     });
+    const rigs: Record<string, ModelRigOverride> = {};
+    if (model.rigKey) rigs[model.rigKey] = rig;
     const payload = {
       format: 'voxel-model-edit-v1',
       exportedAt: new Date().toISOString(),
       model: { id: model.id, category: model.category, label: model.label },
       overrides: { [group.overrideKey]: parts },
       groups: exportedGroups,
+      rigs,
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
@@ -542,7 +703,9 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
       if (imported.entries.size === 0) throw new Error('The file has no model parts.');
 
       const knownKeys = new Set<string>();
+      const knownRigKeys = new Set<string>();
       for (const item of EDITOR_MODELS) {
+        if (item.rigKey) knownRigKeys.add(item.rigKey);
         for (const itemGroup of item.groups) {
           knownKeys.add(itemGroup.overrideKey);
           for (const legacyKey of itemGroup.legacyOverrideKeys ?? []) knownKeys.add(legacyKey);
@@ -578,13 +741,21 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
 
       recordHistory();
       for (const [key, importedParts] of toApply) setModelParts(key, importedParts);
+      let loadedRigs = 0;
+      for (const [key, rigValue] of Object.entries(imported.rigs)) {
+        if (!knownRigKeys.has(key)) continue;
+        setModelRig(key, rigValue);
+        loadedRigs++;
+      }
       const nextParts = loadGroupParts(target.group);
       setModelId(target.model.id);
       setGroupKey(target.group.key);
       setParts(nextParts);
+      setRig(loadModelRig(target.model));
+      resetAimAngles();
       setSelected(nextParts.length > 0 ? 0 : null);
       setReloadKey(value => value + 1);
-      setStatus(`Imported ${file.name}. Loaded ${loaded} model part ${loaded === 1 ? 'group' : 'groups'} into ${target.model.label}.`);
+      setStatus(`Imported ${file.name}. Loaded ${loaded} model part ${loaded === 1 ? 'group' : 'groups'}${loadedRigs > 0 ? ` and ${loadedRigs} pivot set${loadedRigs === 1 ? '' : 's'}` : ''} into ${target.model.label}.`);
     } catch (error) {
       setStatus(`Import failed: ${error instanceof Error ? error.message : 'Unknown error.'}`);
     }
@@ -606,6 +777,11 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
       Math.round((Number(selectedPart.rot[2]) || 0) * 180 / Math.PI * 10) / 10,
     ]
     : [0, 0, 0];
+  const canShowPivot = Boolean(model.rigKey || model.id === 'body');
+  const canMirrorGroup = group.extras === 'structure'
+    || group.extras === 'workshop'
+    || model.id.startsWith('vehicle-')
+    || model.id === BLANK_MODEL_ID;
 
   return (
     <div className="fixed inset-0 z-[200] overflow-y-auto bg-slate-950/95 text-slate-100 backdrop-blur-sm">
@@ -724,7 +900,8 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
                   <div className="grid grid-cols-2 gap-1 lg:grid-cols-1">
                     {filteredModels.filter(item => item.category === cat.id).map(item => {
                       const active = item.id === modelId;
-                      const edited = item.groups.some(g => savedKeys.has(g.overrideKey));
+                      const edited = item.groups.some(g => savedKeys.has(g.overrideKey))
+                        || Boolean(item.rigKey && savedRigKeys.has(item.rigKey));
                       const firstGroup = item.groups[0];
                       const count = loadGroupParts(firstGroup).length;
                       const meta = item.groups.length > 1 ? `${item.groups.length} groups` : `${count} ${count === 1 ? 'voxel' : 'voxels'}`;
@@ -795,13 +972,17 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
                   context={previewContext}
                   occupants={previewOccupants}
                   showOccupancy={showOccupancy}
+                  rig={model.rigKey ? rig : undefined}
+                  showPivot={showPivot}
+                  aim={aimPreview}
+                  centerOn={centerOn}
                 />
               </div>
               <div className="pointer-events-none absolute left-2 top-2 max-w-[calc(100%-7rem)] rounded bg-slate-950/75 px-2 py-1 text-[10px] text-slate-300">
                 <span className="font-semibold text-slate-100">
                   {model.label}{model.groups.length > 1 ? ` · ${group.label}` : ''}
                 </span>
-                <span className="block">Drag a voxel to move it · Arrow keys nudge · Shift+↑/↓ lift · Ctrl+Z undo · Drag empty space to turn</span>
+                <span className="block">Drag a voxel to move it · Arrow keys nudge · Shift+↑/↓ lift · Ctrl+Z undo · Drag empty space to turn · Scroll or pinch to zoom</span>
                 {showOccupancy && previewOccupants.length > 0 && (
                   <span className="block text-sky-300">
                     {previewOccupants
@@ -861,17 +1042,168 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
                     Show player/bot
                   </label>
                 )}
+                {canShowPivot && (
+                  <label
+                    className="flex cursor-pointer select-none items-center gap-1 border-l border-slate-700 pl-2"
+                    title="Show the pivot point, aim axes, muzzle marker and moving-part highlight"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={showPivot}
+                      onChange={event => setShowPivot(event.target.checked)}
+                      className="h-3.5 w-3.5 accent-amber-400"
+                    />
+                    Show pivot
+                  </label>
+                )}
               </div>
             </div>
           </section>
 
           <aside className="flex min-h-0 flex-col gap-2 lg:overflow-y-auto lg:pr-1">
+            {(model.rigKey || model.id === 'body') && (
+              <section className="rounded-lg border border-amber-900/60 bg-slate-900/60 p-2">
+                <div className="mb-1 flex items-center justify-between gap-2">
+                  <div className="text-xs font-semibold text-amber-100">Pivots &amp; aim</div>
+                  {model.rigKey && (
+                    <button type="button" onClick={resetRig} className={smallBtn}>
+                      Reset pivots
+                    </button>
+                  )}
+                </div>
+                {model.rigKey && joints.length > 0 && (
+                  <div className="space-y-2">
+                    {joints.filter(joint => joint.pivotEditable !== false).map(joint => {
+                      const parent = joint.parent ? jointByName(jointTree!, joint.parent) : undefined;
+                      const label = `${joint.label ?? joint.name} pivot (m${parent ? `, in ${(parent.label ?? parent.name).toLowerCase()}` : ''})`;
+                      return (
+                        <div key={joint.name}>
+                          <VectorRow
+                            label={label}
+                            values={[Number(joint.pivot[0]) || 0, Number(joint.pivot[1]) || 0, Number(joint.pivot[2]) || 0]}
+                            step={0.05}
+                            onChange={(axis, value) => editJointPivot(joint.name, axis, value)}
+                          />
+                          {parent && jointWorld[joint.name] && (
+                            <p className="mt-0.5 text-[10px] text-slate-500">
+                              Model position: [{jointWorld[joint.name].map(item => fmtNum(item)).join(', ')}]
+                            </p>
+                          )}
+                        </div>
+                      );
+                    })}
+                    {model.rigDefaults?.muzzle && (
+                      <VectorRow
+                        label="Muzzle point (m)"
+                        values={muzzleValue()}
+                        step={0.05}
+                        onChange={editMuzzle}
+                      />
+                    )}
+                    <p className="text-[10px] text-slate-400">
+                      Pivots come from this model's named joint tree. Parts with Turns with aim follow the gun joint. Keep the muzzle marker on the barrel tip.
+                    </p>
+                  </div>
+                )}
+                {model.id === 'body' && (
+                  <p className="text-[10px] text-slate-400">
+                    Markers show every joint. Edit a joint with the Joint pivot fields below.
+                  </p>
+                )}
+                {aimPreview && aimingJoints.length > 0 && (
+                  <div className="mt-2 rounded border border-slate-800 bg-slate-950/40 p-2">
+                    <div className="mb-1 flex items-center justify-between gap-2">
+                      <span className="text-[10px] uppercase tracking-wide text-slate-400">Aim test</span>
+                      <button
+                        type="button"
+                        onClick={resetAimAngles}
+                        className="text-[10px] text-sky-300 hover:text-sky-200"
+                      >
+                        Reset aim
+                      </button>
+                    </div>
+                    {aimingJoints.map(joint => {
+                      const limits = joint.limits!;
+                      const value = aimAnglesDeg[joint.name] ?? 0;
+                      return (
+                        <label key={joint.name} className="mt-1 block first:mt-0">
+                          <div className="mb-0.5 flex items-center justify-between text-[10px] uppercase tracking-wide text-slate-400">
+                            <span>{jointAimLabel(joint)}</span>
+                            <span className="font-mono text-slate-200">{Math.round(value)}°</span>
+                          </div>
+                          <input
+                            type="range"
+                            min={Math.round(limits.min * 180 / Math.PI)}
+                            max={Math.round(limits.max * 180 / Math.PI)}
+                            step={1}
+                            value={value}
+                            onChange={event => setAimAnglesDeg(prev => ({
+                              ...prev,
+                              [joint.name]: Number(event.target.value),
+                            }))}
+                            className="w-full accent-amber-400"
+                          />
+                        </label>
+                      );
+                    })}
+                    <label className="mt-1 flex cursor-pointer select-none items-center gap-1 text-[11px] text-slate-300">
+                      <input
+                        type="checkbox"
+                        checked={showAimGhosts}
+                        onChange={event => setShowAimGhosts(event.target.checked)}
+                        className="h-3.5 w-3.5 accent-amber-400"
+                      />
+                      Show arc ends
+                    </label>
+                    <p className="mt-1 text-[10px] text-slate-500">
+                      The preview uses the same named joint tree, aim and muzzle rules as the game. Arc ends show ghost copies at both yaw limits.
+                    </p>
+                  </div>
+                )}
+              </section>
+            )}
+            <section className="rounded-lg border border-slate-800 bg-slate-900/60 p-2">
+              <div className="mb-1 flex items-center justify-between gap-2">
+                <div className="text-xs font-semibold">Checks</div>
+                <span className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                  warnings.length > 0
+                    ? 'bg-amber-500/20 text-amber-200'
+                    : 'bg-emerald-500/15 text-emerald-200'
+                }`}>
+                  {warnings.length > 0 ? `${warnings.length} warning${warnings.length === 1 ? '' : 's'}` : 'No problems'}
+                </span>
+              </div>
+              {warnings.length === 0 ? (
+                <p className="text-[10px] text-slate-400">No problems found in this group.</p>
+              ) : (
+                <ul className="space-y-1 text-[11px] text-amber-200">
+                  {warnings.map((warning, index) => (
+                    <li key={index} className="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1">
+                      {warning}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
             <section className="rounded-lg border border-slate-800 bg-slate-900/60 p-2">
               <div className="mb-1 flex items-center justify-between gap-2">
                 <div className="text-xs font-semibold">Parts ({parts.length})</div>
-                <button type="button" onClick={addPart} className="rounded bg-emerald-500 px-2 py-1 text-xs font-semibold text-white hover:bg-emerald-400">
-                  + Add voxel
-                </button>
+                <div className="flex items-center gap-1">
+                  {canMirrorGroup && (
+                    <button
+                      type="button"
+                      onClick={mirrorGroupX}
+                      disabled={parts.length === 0}
+                      title="Copy this group across X = 0 for a symmetric model"
+                      className={smallBtn}
+                    >
+                      Mirror X
+                    </button>
+                  )}
+                  <button type="button" onClick={addPart} className="rounded bg-emerald-500 px-2 py-1 text-xs font-semibold text-white hover:bg-emerald-400">
+                    + Add voxel
+                  </button>
+                </div>
               </div>
               <p className="mb-1 text-[10px] text-slate-400">Add voxel stacks a new voxel on the selected one.</p>
               {group.hint && <p className="mb-1 text-[10px] text-slate-400">{group.hint}</p>}
@@ -1076,6 +1408,22 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
                       return setField(part, 'rot', radians);
                     }, `rot:${group.overrideKey}:${selected}:${axis}`)}
                   />
+                  {Array.isArray(selectedPart.pivot) && (
+                    <VectorRow
+                      label="Joint pivot (m)"
+                      values={[
+                        Number(selectedPart.pivot[0]) || 0,
+                        Number(selectedPart.pivot[1]) || 0,
+                        Number(selectedPart.pivot[2]) || 0,
+                      ]}
+                      step={0.05}
+                      onChange={(axis, value) => editSelected(part => {
+                        const pivot = Array.isArray(part.pivot) ? [...part.pivot] : [0, 0, 0];
+                        pivot[axis] = value;
+                        return setField(part, 'pivot', pivot);
+                      }, `jointpivot:${group.overrideKey}:${selected}:${axis}`)}
+                    />
+                  )}
 
                   <div className="rounded border border-slate-800 bg-slate-950/40 p-2">
                     <div className="mb-1 flex items-center justify-between gap-2">

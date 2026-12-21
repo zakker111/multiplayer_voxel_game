@@ -2,6 +2,11 @@ import * as THREE from 'three';
 import { BENCH_OFFSET, type EmplacementKind } from '../../shared/types';
 import { geometryKey, geometryOf, place, type GeometrySpec, type Placement, type Vec3 } from './kit';
 import { getModelParts } from '../modelOverrides';
+import {
+  createStructureMuzzleMarker,
+  resolveStructureRig,
+  type StructureRig,
+} from './rig';
 import { voxelizeParts } from './voxel';
 
 /**
@@ -28,6 +33,10 @@ import { voxelizeParts } from './voxel';
  * of the barrel. The muzzle sits in gunPivot space. Keep those entries when
  * you move a barrel: `emplacementModel.test.mjs` checks the cannon's barrel
  * centre and muzzle both sit on the 1.5 m gun line.
+ *
+ * Armed builds get their named gun joint from the shared joint tree in
+ * models/rig.ts: a Y joint at the saved pivot with turn limits from
+ * EMPLACEMENTS. The editor reads this tree for pivot and aim controls.
  */
 
 export type StructurePartRole = 'base' | 'gun';
@@ -54,6 +63,14 @@ export interface StructureModel {
 export type Team = 'red' | 'blue';
 
 /** Structure paint and gun-metal tints. */
+export type { StructureRig } from './rig';
+
+/** Editor and game share these values. The pivot and muzzle are in model space;
+ *  every `pivot: true` part turns around the pivot. */
+export function structureRig(kind: EmplacementKind, baseModel: StructureModel = STRUCTURE_MODELS[kind]): StructureRig {
+  return resolveStructureRig(kind, baseModel?.muzzle);
+}
+
 export const STRUCTURE_COLORS: {
   /** Team paint for placed builds. */
   team: Record<Team, number>;
@@ -214,10 +231,12 @@ export function buildStructureModel(
   const baseKind: EmplacementKind = STRUCTURE_MODELS[kind] ? kind : 'spottingPost';
   const baseModel = STRUCTURE_MODELS[baseKind];
   const parts = getModelParts(`structure:${baseKind}`, baseModel.parts);
+  const rig = structureRig(baseKind, baseModel);
   const group = new THREE.Group();
   // The gun swings inside the build's arc; the base it stands on does not.
   const pivot = new THREE.Group();
   pivot.name = 'gunPivot';
+  pivot.position.set(rig.pivot[0], rig.pivot[1], rig.pivot[2]);
   group.add(pivot);
 
   for (const spec of parts) {
@@ -233,17 +252,17 @@ export function buildStructureModel(
       : new THREE.Mesh(geometry, weapon ? weaponMaterial! : material!);
     // Remember the paint so a damage flash can restore it exactly.
     mesh.userData.baseColor = tint;
-    place(mesh, spec);
+    // Pivot parts are authored in model space. The pivot group moves to the
+    // chosen point, so subtract it to keep the model in place at aim zero.
+    place(mesh, spec.pivot
+      ? { ...spec, at: [spec.at[0] - rig.pivot[0], spec.at[1] - rig.pivot[1], spec.at[2] - rig.pivot[2]] }
+      : spec);
     if (spec.name) mesh.name = spec.name;
     (spec.pivot ? pivot : group).add(mesh);
   }
 
-  if (baseModel.muzzle) {
-    const marker = new THREE.Object3D();
-    marker.name = 'emplacementMuzzle';
-    marker.position.set(baseModel.muzzle[0], baseModel.muzzle[1], baseModel.muzzle[2]);
-    pivot.add(marker);
-  }
+  const marker = createStructureMuzzleMarker(rig);
+  if (marker) pivot.add(marker);
   return group;
 }
 

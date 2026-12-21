@@ -6,7 +6,8 @@ import { FallingBlocks } from './fallingBlocks';
 import { RagdollSystem } from './ragdoll';
 import { createBotRig } from './botRig';
 import { buildFirstPersonWeapon, IRON_SIGHTS, ironSightAdsPosition } from './models/guns';
-import { createVehicleModel, JEEP_WHEEL_RADIUS } from './models/vehicles';
+import { createVehicleModel, JEEP_WHEEL_RADIUS, vehicleRig } from './models/vehicles';
+import { applyStructureAim, applyTankAim } from './models/rig';
 import {
   buildFlagVoxels, FLAG_POLE_MODEL, FLAG_CLOTH_MODEL, FLAG_BEACON_MODEL,
   FLAG_PEDESTAL_MODEL, FLAG_BACKPACK_MODEL,
@@ -2468,7 +2469,8 @@ export class Game {
    *  the gun it aims. Offsets are local to the turret, +Z being behind it. */
   private tankSeatEye(mesh: THREE.Object3D, yaw: number, x: number, y: number, z: number): THREE.Vector3 {
     const up = new THREE.Vector3(0, 1, 0);
-    const pivot = new THREE.Vector3(0, 2.05, 0.15).applyAxisAngle(up, mesh.rotation.y);
+    const turretAt = vehicleRig('tank').turretAt ?? [0, 2.05, 0.15];
+    const pivot = new THREE.Vector3(turretAt[0], turretAt[1], turretAt[2]).applyAxisAngle(up, mesh.rotation.y);
     const eye = new THREE.Vector3(x, y, z).applyAxisAngle(up, yaw);
     return new THREE.Vector3(
       mesh.position.x + pivot.x + eye.x,
@@ -3506,8 +3508,7 @@ export class Game {
     nest.gunnerId = null;
     nest.yaw = nest.baseYaw;
     this.localEmplacementFireAt.delete(nest.id);
-    const pivot = this.emplacementMeshes.get(nest.id)?.getObjectByName('gunPivot');
-    if (pivot) pivot.rotation.y = 0;
+    applyStructureAim(this.emplacementMeshes.get(nest.id)?.getObjectByName('gunPivot'), 0);
   }
 
   /** Give up a nest seat; a living bot steps out beside the nest. */
@@ -3972,8 +3973,10 @@ export class Game {
         bot.nestIdleTimer = 0;
         nest.yaw = yawTo;
         bot.mesh.rotation.y = yawTo;
-        const pivot = this.emplacementMeshes.get(nest.id)?.getObjectByName('gunPivot');
-        if (pivot) pivot.rotation.y = nest.yaw - nest.baseYaw;
+        applyStructureAim(
+          this.emplacementMeshes.get(nest.id)?.getObjectByName('gunPivot'),
+          nest.yaw - nest.baseYaw,
+        );
         const pitch = Math.max(-EMPLACEMENT_MAX_PITCH, Math.min(EMPLACEMENT_MAX_PITCH,
           Math.atan2(enemy.y + 1.0 - (nest.position.y + EMPLACEMENT_GUN_HEIGHT), Math.max(0.1, dist))));
         const interval = sighted ? spec.fireInterval : Math.max(spec.fireInterval * 3, BOT_AREA_FIRE_SECONDS);
@@ -9088,8 +9091,7 @@ export class Game {
       mesh.position.set(snapshot.position.x, snapshot.position.y, snapshot.position.z);
       // The placement faces baseYaw; the gun tracks the gunner's aim on top.
       mesh.rotation.y = snapshot.baseYaw;
-      const pivot = mesh.getObjectByName('gunPivot');
-      if (pivot) pivot.rotation.y = snapshot.yaw - snapshot.baseYaw;
+      applyStructureAim(mesh.getObjectByName('gunPivot'), snapshot.yaw - snapshot.baseYaw);
       // The server also sends an explicit exit, but never leave the camera
       // seated in a build that is now only a smoking husk.
       if (snapshot.wreck && snapshot.id === this.mountedEmplacementId) {
@@ -11461,22 +11463,23 @@ export class Game {
       // the other way.
       const roll = (state.speed / JEEP_WHEEL_RADIUS) * dt;
       for (const wheel of wheels) wheel.rotation.x -= roll;
-      // Tank barrels follow their gunners. The snapshot carries world yaw, so
-      // subtract the hull's target yaw to get the local turret angle.
-      if (turret && state.turretYaw !== undefined) {
-        turret.rotation.y = Math.atan2(Math.sin(state.turretYaw - state.yaw), Math.cos(state.turretYaw - state.yaw));
-      }
+      // Tank barrels follow their gunners through the shared rig aim helper.
+      // The snapshot carries world yaw; the helper subtracts the hull yaw.
+      applyTankAim(
+        { turret, gun, mgMount },
+        {
+          turretYaw: state.turretYaw,
+          turretPitch: state.turretPitch,
+          mgYaw: state.mgYaw,
+          mgPitch: state.mgPitch,
+        },
+        state.yaw,
+      );
+      // Only the gun elevates; the turret box stays level so the crew, the
+      // cupola MG and the sights do not tip with the barrel. The gunner aims
+      // the MG, so the cannon barrel would cross that sight.
       if (gun && state.turretPitch !== undefined) {
-        // Only the gun elevates; the turret box stays level so the crew, the
-        // cupola MG and the sights do not tip with the barrel. The barrel
-        // points down local -Z, so a positive X rotation lifts it.
-        gun.rotation.x = state.turretPitch ?? 0;
-        // The gunner aims the MG; the cannon barrel would cross that sight.
         gun.visible = state.passengerId !== this.localPlayerKey;
-      }
-      if (mgMount && state.mgYaw !== undefined) {
-        mgMount.rotation.y = Math.atan2(Math.sin(state.mgYaw - state.yaw), Math.cos(state.mgYaw - state.yaw));
-        mgMount.rotation.x = state.mgPitch ?? 0;
       }
       mesh.visible = mesh !== rideHull;
     }

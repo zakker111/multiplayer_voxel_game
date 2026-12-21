@@ -2,6 +2,16 @@ import * as THREE from 'three';
 import type { VehicleKind } from '../../shared/types';
 import { finiteColor, geometryKey, geometryOf, ownValue, place, type GeometrySpec, type Placement, type Vec3 } from './kit';
 import { getModelParts } from '../modelOverrides';
+import {
+  jointByName,
+  orderedJoints,
+  tankJointSource,
+  vehicleJointTree,
+  vehicleRigFromJointTree,
+  type VehicleJointDef,
+  type VehicleRig,
+  type VehicleRigSource,
+} from './rig';
 import { voxelizeParts } from './voxel';
 
 /**
@@ -29,6 +39,13 @@ import { voxelizeParts } from './voxel';
  *   animate loop aim them).
  * - If you change the tire size, also update JEEP_WHEEL_RADIUS so the wheels
  *   roll at the right speed.
+ *
+ * Moving parts are declared in `joints` as a named tree: each joint has a
+ * parent joint, a pivot in parent space, one turn axis and optional turn
+ * limits taken from its weapon slot in VEHICLES. Wheels become wheel1, wheel2
+ * ... joints from `wheels`. The editor preview and its pivot and aim controls
+ * read this tree directly, so a new vehicle needs no model-specific editor
+ * fields.
  *
  * The vehicle has no fixed part count. Adding or removing parts is data-only.
  */
@@ -123,6 +140,8 @@ export interface VehicleModel {
   wheels?: Vec3[];
   /** Shared wheel voxel parts, repeated at each pivot in `wheels`. */
   wheel?: { tire: VehiclePart[]; hub: VehiclePart[] };
+  /** Named joint tree source. Omit for a vehicle with no moving joints. */
+  joints?: VehicleJointDef[];
   /** Seat positions [x, baseY, z] in vehicle space. */
   seats: { driver: Vec3; passenger: Vec3 };
 }
@@ -255,11 +274,27 @@ function voxelizeVehicleModel(model: VehicleModel, voxel: number): VehicleModel 
   };
 }
 
+/** Named joints of each vehicle source model, in parent-before-child order. */
+const VEHICLE_JOINTS: Record<VehicleKind, VehicleJointDef[]> = {
+  jeep: [],
+  tank: tankJointSource({
+    turret: VEHICLE_DESIGN.tank.turret!.at,
+    gun: VEHICLE_DESIGN.tank.gun!.at,
+    mgMount: VEHICLE_DESIGN.tank.mgMount!.at,
+  }),
+};
+
 /** Voxel build of the jeep (0.5 m blocks) and tank (0.75 m blocks), same size. */
 export const VEHICLE_MODELS: Record<VehicleKind, VehicleModel> = {
-  jeep: voxelizeVehicleModel(VEHICLE_DESIGN.jeep, 0.5),
-  tank: voxelizeVehicleModel(VEHICLE_DESIGN.tank, 0.75),
+  jeep: { ...voxelizeVehicleModel(VEHICLE_DESIGN.jeep, 0.5), joints: VEHICLE_JOINTS.jeep },
+  tank: { ...voxelizeVehicleModel(VEHICLE_DESIGN.tank, 0.75), joints: VEHICLE_JOINTS.tank },
 };
+
+/** Resolved flat rig for one vehicle kind, read from its named joint tree. */
+export function vehicleRig(kind: VehicleKind): VehicleRig {
+  const baseKind: VehicleKind = VEHICLE_MODELS[kind] ? kind : 'jeep';
+  return vehicleRigFromJointTree(vehicleJointTree(baseKind, VEHICLE_MODELS[baseKind]));
+}
 
 /** Batched vehicles get a shared instanced part per kind. */
 export type VehiclePartFactory = (
@@ -302,6 +337,13 @@ export function createVehicleModel(
       ...baseModel.mgMount,
       parts: getModelParts(`vehicle:${baseKind}:mgMount`, baseModel.mgMount.parts),
     },
+  };
+  // Saved pivots move the named joints without touching the part lists.
+  // Missing fields keep the source pivots.
+  const jointTree = vehicleJointTree(baseKind, baseModel as VehicleRigSource);
+  const jointAt = (name: string): Vec3 | undefined => {
+    const pivot = jointByName(jointTree, name)?.pivot;
+    return pivot ? [pivot[0], pivot[1], pivot[2]] : undefined;
   };
   const crewParts = getModelParts('crew', CREW_MODEL);
   const mesh = new THREE.Group();
@@ -351,29 +393,36 @@ export function createVehicleModel(
   let gun: THREE.Group | undefined;
   let mgMount: THREE.Group | undefined;
   if (model.turret) {
+    const turretAt = jointAt('turret') ?? model.turret.at;
     turret = new THREE.Group();
-    turret.position.set(model.turret.at[0], model.turret.at[1], model.turret.at[2]);
+    turret.position.set(turretAt[0], turretAt[1], turretAt[2]);
     mesh.add(turret);
     for (const spec of model.turret.parts) addPart(turret, 'tank-turret', spec);
     if (model.gun) {
+      const gunAt = jointAt('gun') ?? model.gun.at;
       gun = new THREE.Group();
-      gun.position.set(model.gun.at[0], model.gun.at[1], model.gun.at[2]);
+      gun.position.set(gunAt[0], gunAt[1], gunAt[2]);
       turret.add(gun);
       for (const spec of model.gun.parts) addPart(gun, 'tank-gun', spec);
     }
     if (model.mgMount) {
+      const mgMountAt = jointAt('mgMount') ?? model.mgMount.at;
       mgMount = new THREE.Group();
-      mgMount.position.set(model.mgMount.at[0], model.mgMount.at[1], model.mgMount.at[2]);
+      mgMount.position.set(mgMountAt[0], mgMountAt[1], mgMountAt[2]);
       turret.add(mgMount);
       for (const spec of model.mgMount.parts) addPart(mgMount, 'tank-mg', spec);
     }
   }
 
   const wheels: THREE.Object3D[] = [];
-  if (model.wheels && model.wheel) {
+  const treeWheels = orderedJoints(jointTree)
+    .filter(joint => /^wheel\d+$/.test(joint.name))
+    .map(joint => joint.pivot as Vec3);
+  const wheelPivots = treeWheels.length > 0 ? treeWheels : model.wheels;
+  if (wheelPivots && model.wheel) {
     const tireParts = getModelParts(`vehicle:${baseKind}:wheelTire`, model.wheel.tire);
     const hubParts = getModelParts(`vehicle:${baseKind}:wheelHub`, model.wheel.hub);
-    for (const at of model.wheels) {
+    for (const at of wheelPivots) {
       const pivot = new THREE.Group();
       pivot.position.set(at[0], at[1], at[2]);
       for (const tire of tireParts) addPart(pivot, 'vehicle-tire', tire);

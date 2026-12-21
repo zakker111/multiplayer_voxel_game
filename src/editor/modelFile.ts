@@ -1,9 +1,12 @@
 import type { EditorPart } from './modelCatalog';
+import { normalizeRigMap, type ModelRigOverride } from '../game/modelOverrides';
 
 export interface ImportedModelFile {
   entries: Map<string, EditorPart[]>;
   modelId?: string;
   preferredKeys: string[];
+  /** Pivot and muzzle overrides from the same file, keyed by model. */
+  rigs: Record<string, ModelRigOverride>;
 }
 
 function importedPartList(value: unknown, label: string): EditorPart[] {
@@ -32,6 +35,7 @@ export function readImportedModel(
     return {
       entries: new Map([[activeOverrideKey, importedPartList(raw, 'File')]]),
       preferredKeys: [activeOverrideKey],
+      rigs: {},
     };
   }
   if (!raw || typeof raw !== 'object') {
@@ -73,5 +77,5 @@ export function readImportedModel(
     const id = (data.model as Record<string, unknown>).id;
     if (typeof id === 'string') modelId = id;
   }
-  return { entries, modelId, preferredKeys };
+  return { entries, modelId, preferredKeys, rigs: normalizeRigMap(raw) };
 }

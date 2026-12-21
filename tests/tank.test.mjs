@@ -991,14 +991,20 @@ test('tank crew stand in their hatches instead of inside the vehicle', () => {
 });
 
 test('a positive cannon pitch lifts the barrel instead of dipping it', () => {
-  // The barrel points down local -Z, so its X rotation must be the pitch itself.
-  // It used to be negated, which dipped the gun while the camera aimed up.
+  // The barrel points down local -Z, so its X rotation must be the pitch
+  // itself. The shared joint aim helper applies X turns directly and the tank
+  // tree keeps the turret level while the gun elevates.
   const src = readFileSync(new URL('../src/game/game.ts', import.meta.url), 'utf8');
-  assert.match(src, /gun\.rotation\.x = state\.turretPitch \?\? 0;/, 'the gun applies pitch directly');
-  assert.doesNotMatch(src, /gun\.rotation\.x = -\(state\.turretPitch/, 'the barrel is not inverted');
-  assert.doesNotMatch(src, /turret\.rotation\.x = state\.turretPitch/, 'the turret box stays level while the gun elevates');
-  assert.match(src, /mgMount\.rotation\.x = state\.mgPitch \?\? 0;/, 'the cupola MG applies pitch directly');
-  assert.doesNotMatch(src, /mgMount\.rotation\.x = -\(state\.mgPitch/, 'and is not inverted either');
+  const rigSrc = readFileSync(new URL('../src/game/models/rig.ts', import.meta.url), 'utf8');
+  const jointSrc = readFileSync(new URL('../src/game/models/joints.ts', import.meta.url), 'utf8');
+  assert.match(src, /applyTankAim\(/, 'the tank mesh aims through the shared rig helper');
+  assert.match(rigSrc, /function applyTankAim[\s\S]{0,900}applyJointAim\(/, 'tank aim walks the named joint tree');
+  assert.match(rigSrc, /name: 'turret',[^}]*axis: 'y'/, 'the turret is a Y joint');
+  assert.match(rigSrc, /name: 'gun', parent: 'turret',[^}]*axis: 'x'/, 'the gun is an X child of the turret');
+  assert.match(rigSrc, /name: 'mgPitch', parent: 'mgMount',[^}]*axis: 'x'/, 'the MG lift is an X child of the MG mount');
+  assert.match(jointSrc, /joint\.axis === 'x'\) node\.rotation\.x = target;/, 'the gun applies pitch directly');
+  assert.doesNotMatch(jointSrc, /node\.rotation\.x = -target/, 'the barrel is not inverted');
+  assert.doesNotMatch(rigSrc, /gun\.rotation\.x = -/, 'the barrel is not inverted');
 });
 
 test('wrecked tanks keep the normal smoking-wreck lifetime', () => {
