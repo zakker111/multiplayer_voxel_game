@@ -117,3 +117,13 @@ test('a live label can be repainted in place', () => {
   assert.equal(cellsHeld(game), 1, 'and takes no extra cell');
   assert.equal(game.nameTags.dirty, true, 'the atlas repaints on the next frame');
 });
+
+// Name tags have no distance cap, so hiding them on adaptive quality hid the
+// labels that let a player pick out a body at the shortest view distance.
+test('a short view distance keeps name tags visible', () => {
+  const game = client();
+  game.addRemotePlayer('alpha', body('Alpha'));
+  game.worldDetailIndex = 6; // WORLD_DISTANCES.at(-1) = 65 m, below DECOR_HIDE_DISTANCE
+  game.applyWorldDistance();
+  assert.equal(game.nameTags.mesh.visible, true, 'labels must stay on at the shortest view');
+});

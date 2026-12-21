@@ -1,6 +1,6 @@
 VOXEL FPS - CAPTURE THE FLAG
 GAME OVERVIEW AND HOW IT WORKS
-Version 2.16.3
+Version 2.17.0
 
 ===========================================================
 1. FULL TEST SUITE RESULT
@@ -8,14 +8,14 @@ Version 2.16.3
 
 Command: npm test (run from the multiplayer_voxel_game folder)
 
-tests 1023
-pass 1022
+tests 1025
+pass 1024
 fail 0
 skipped 1
-duration about 185 seconds
+duration about 196 seconds
 exit code 0
 
-The README badge and text say 1023 tests (1022 pass, one skipped), and the
+The README badge and text say 1025 tests (1024 pass, one skipped), and the
 CHANGELOG quotes the same full-suite count.
 
 The suite has 124 test files in the tests/ folder. They cover:
@@ -229,7 +229,7 @@ The game runs in three main ways:
   - tests/: 124 test files
   - scripts/: build, launcher, admin, simulation and deploy tools
 - Version is stored in src/shared/types.ts (GAME_VERSION), package.json,
-  package-lock.json and the README badge. All show 2.16.3 now.
+  package-lock.json and the README badge. All show 2.17.0 now.
 
 ===========================================================
 11. COMMANDS

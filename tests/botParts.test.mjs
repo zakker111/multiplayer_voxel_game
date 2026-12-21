@@ -39,6 +39,7 @@ const {
   getModelParts,
   clearAllModelParts,
   createBotRig,
+  TEAM_COLORS,
   bakePartSources,
   collectPartEntries,
   MAX_BOT_PART_INSTANCES,
@@ -230,7 +231,8 @@ test('different body box sizes under one kind get their own batch', () => {
   const rig = createBotRig(part, 'blue', 'rifle');
   const entries = collectPartEntries(rig.group);
   const lower = entries.filter(entry => entry.kind === 'leg-blue');
-  const upper = entries.filter(entry => entry.kind === 'leg-blue-0.16x0.46x0.25-112266');
+  const legHex = TEAM_COLORS.blue.legs.toString(16).padStart(6, '0');
+  const upper = entries.filter(entry => entry.kind === `leg-blue-0.16x0.46x0.25-${legHex}`);
   assert.equal(lower.length, 2, 'both lower leg boxes keep the shared leg kind');
   assert.equal(upper.length, 2, 'the taller upper leg boxes get a separate kind');
   closeTo(upper[0].object.position.toArray(), [0, 0.15, 0], 'upper leg keeps its exported offset');

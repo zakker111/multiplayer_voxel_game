@@ -152,11 +152,6 @@ export class NameTagBatch {
     this.dirty = true;
   }
 
-  /** Adaptive quality hides every label at the shortest view distance. */
-  setVisible(visible: boolean): void {
-    this.mesh.visible = visible;
-  }
-
   /** Give the cell back. The caller removes the anchor from the scene. */
   remove(handle: NameTagHandle): void {
     if (handle.cell < 0) return;

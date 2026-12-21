@@ -372,14 +372,16 @@ const BOT_AREA_FIRE_SECONDS = 8;
 const WORLD_DISTANCES = [400, 300, 220, 160, 120, 90, 65] as const;
 /** Fog starts at this fraction of the view distance. */
 const WORLD_FOG_START = 0.42;
-/** At this view distance and below, adaptive quality hides the cloud layer and
- *  the name-tag mesh. The sky dome and contact shadows stay on at every level:
- *  they are one cheap draw each and keep the horizon and bodies grounded. */
+/** At this view distance and below, adaptive quality hides the cloud layer.
+ *  The sky dome, name tags and contact shadows stay on at every level: name
+ *  tags are how a player picks out a body, and the sky and shadows are one
+ *  cheap draw each that keep the horizon and bodies grounded. */
 const DECOR_HIDE_DISTANCE = 120;
 /** Bots (and corpses) beyond this camera distance are not baked into the part
- *  batches. They are only a few pixels tall at this range, and hiding them
- *  removes thousands of instanced boxes from a full 20v20 match. */
-const BOT_PART_RENDER_DISTANCE = 200;
+ *  batches. It matches the server's interest radius (and the longest view
+ *  distance), so a body is drawn as far as its name tag and contact shadow;
+ *  the bake still caps it at the current fog distance. */
+const BOT_PART_RENDER_DISTANCE = INTEREST_RADIUS;
 /** Past this distance a bot skips its tiny gun, spade and build-block voxels
  *  (about 56 of its 92 boxes) and draws only the body silhouette. */
 const BOT_PART_DETAIL_DISTANCE = 55;
@@ -6573,13 +6575,13 @@ export class Game {
     this.botPartSources.push({ group, entries: collectPartEntries(group), maxDistance });
   }
 
-  /** Bake every body's parts into the shared instanced batches. Far bodies are
-   *  skipped: at 200 m a bot is a few pixels tall, but its 92 boxes still cost
-   *  as much GPU time as the ones beside the player. */
+  /** Bake every body's parts into the shared instanced batches. Bodies past
+   *  the fog wall are skipped; past DETAIL_DISTANCE only a bot's body boxes
+   *  stay. */
   private syncBotPartBatches(): void {
     const camera = this.player.camera.position;
-    // Props leave the bake at the fog wall; bots leave earlier (BOT_PART_RENDER_DISTANCE),
-    // and past DETAIL_DISTANCE only their body boxes stay.
+    // Props and bots leave the bake at the fog wall; past DETAIL_DISTANCE only
+    // a bot's body boxes stay.
     bakePartSources(this.botPartSources, this.botPartBatches, {
       x: camera.x,
       z: camera.z,
@@ -8405,11 +8407,11 @@ export class Game {
     }
     const decor = distance > DECOR_HIDE_DISTANCE;
     if (this.clouds) this.clouds.visible = decor;
-    // The sky gradient and contact blobs stay on at every detail level: they
-    // are one cheap draw each and stop the horizon and bodies reading flat.
+    // The sky gradient, name tags and contact blobs stay on at every detail
+    // level: the tags are how a body is picked out, and the others are one
+    // cheap draw each that stop the horizon and bodies reading flat.
     if (this.contactShadows) this.contactShadows.enabled = true;
     if (this.skyDome) this.skyDome.visible = true;
-    if (this.nameTags) this.nameTags.setVisible(decor);
   }
 
   /** Flags, pedestals and base rings beyond the current view distance are fully

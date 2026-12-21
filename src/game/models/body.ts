@@ -42,8 +42,8 @@ export type Team = 'red' | 'blue';
 /** Team palette for a body: torso/arms, helmet/brim, legs. Add a key to both
  *  red and blue to make a new team colour slot; `color` in BODY_MODEL picks it up. */
 export const TEAM_COLORS = {
-  red: { body: 0xcc2222, accent: 0xff4444, legs: 0x661111, label: 'RED' },
-  blue: { body: 0x2244cc, accent: 0x4488ff, legs: 0x112266, label: 'BLUE' },
+  red: { body: 0xe5352b, accent: 0xff8066, legs: 0xa3261e, label: 'RED' },
+  blue: { body: 0x2f6bff, accent: 0x86c5ff, legs: 0x1d47b8, label: 'BLUE' },
 } as const satisfies Record<Team, Record<string, number | string>>;
 
 export type TeamColorSlot = Exclude<keyof (typeof TEAM_COLORS)[Team], 'label'>;

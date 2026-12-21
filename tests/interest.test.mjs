@@ -34,3 +34,14 @@ test('an interest cull hides the body without losing its instanced parts', () =>
   assert.match(hide, /remote\.mesh\.visible = false/, 'the cull hides the body');
   assert.doesNotMatch(hide, /scene\.remove/, 'the cull keeps the mesh parented, or the bake drops its parts');
 });
+
+// The server streams bodies to INTEREST_RADIUS, and name tags have no distance
+// cap. A bot bake cap below the interest radius left a distant bot as a
+// floating name tag and shadow with no body.
+test('the bot part bake reaches the interest radius', () => {
+  const src = readFileSync(new URL('../src/game/game.ts', import.meta.url), 'utf8');
+  assert.match(src, /const BOT_PART_RENDER_DISTANCE = INTEREST_RADIUS;/,
+    'bot body parts must bake to the interest radius, not stop short of it');
+  assert.match(src, /this\.registerBotPartSource\(rig\.group, BOT_PART_RENDER_DISTANCE\)/,
+    'a living bot must register its parts with that cap');
+});
