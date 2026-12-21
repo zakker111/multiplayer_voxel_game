@@ -1,0 +1,247 @@
+VOXEL FPS - CAPTURE THE FLAG
+GAME OVERVIEW AND HOW IT WORKS
+Version 2.16.3
+
+===========================================================
+1. FULL TEST SUITE RESULT
+===========================================================
+
+Command: npm test (run from the multiplayer_voxel_game folder)
+
+tests 1019
+pass 1018
+fail 0
+skipped 1
+duration about 189 seconds
+exit code 0
+
+The README badge and text still say 1018 tests. The new test added in the
+last session made the count 1019. The docs were not changed for that.
+
+The suite has 120 test files in the tests/ folder. They cover:
+- voxel build and mine rules, collapse and falling blocks, debris, world remesh
+- bot parts, rig, brain, tactics, roles, teamwork, trench, stuck states,
+  gunners, engineers, jeeps, structures
+- CTF flags, drops, carrier escape, telemetry, round start/end/tiebreak,
+  scoreboard
+- weapons, ammo, ballistics, lead aim, gun supply, local shells/grenades/combat
+- emplacements, manning, resupply, targets, shells, models
+- vehicles: jeep, tank, physics, models
+- server: settings, limits, join seats/password, origin guard, audit, ban store,
+  console, shutdown, health, static cache, compression
+- network: interest, lag compensation, latency, spectator camera, tunnel links
+- editor model files, default exports, docs, and performance budgets
+- npm run smoke and npm run sim:match are separate checks and are not part
+  of npm test.
+
+===========================================================
+2. WHAT THE GAME IS
+===========================================================
+
+Voxel FPS - Capture the Flag is a 3D first-person shooter in a block
+(voxel) world. Two teams, Red and Blue, fight for flags on a square arena.
+The default arena is 768 m wide. The ground is solid down to a bedrock
+floor.
+
+The game runs in three main ways:
+1. Online multiplayer: one Node.js process serves the web page and the
+   game server. The server sends updates 20 times per second. The server
+   decides all game results.
+2. Offline Dev Mode: ?mode=dev starts a full match with 20 bots per side
+   in the browser, with no server. This works on static hosting.
+3. Beta mode: ?mode=beta runs the same standard game with a Beta badge,
+   for testing the next change.
+
+===========================================================
+3. MAIN GAMEPLAY LOOP
+===========================================================
+
+- Each team has a base with a flag. The goal is to take the enemy flag to
+  your own flag stand.
+- Flags can be picked up, dropped and returned. A new carrier gets a
+  3-second escape window.
+- Rounds last 30 minutes by default. When time runs out, the winner is
+  decided by: flag captures, then enemy-flag touches, then flag returns,
+  then kills. A tie on all four is a draw.
+- After a round, flags reset, scoring pauses for 20 seconds, and all
+  players respawn.
+- Every spawn gives 2.5 seconds of protection. Your own first shot
+  cancels it.
+- After 6 seconds out of combat, health regenerates at 6 HP per second.
+- Players respawn in 4 seconds by default. A dead player waits, then gets
+  their build blocks back.
+- Human seats are limited (12 by default). Bots fill both teams to 20 per
+  side by default. When a human joins, one bot on their team leaves. When
+  a human leaves, a bot takes their place. So the teams stay full.
+
+===========================================================
+4. WORLD AND BUILDING
+===========================================================
+
+- The world is made of blocks. Terrain is generated from a seed on both
+  client and server.
+- Guns destroy blocks after a few hits. The spade digs. The pickaxe
+  harvests blocks into the inventory.
+- Players place blocks to build cover, bridges, towers and structures.
+- Placement is checked by the server function canBuild(). It uses a flood
+  fill from the target cell and needs grounded support. The client uses
+  the same rules for its preview, so the server always has the final word.
+- Each team has a workshop with a shared stockpile. Players mine natural
+  ground with the pickaxe and press E near the workshop to bank blocks.
+  Only freshly mined natural blocks can be deposited. Spawn blocks and
+  blocks recovered from builds stay in the build stack. Stockpiles reset
+  each round.
+- Built blocks can be picked up again with the pickaxe.
+
+===========================================================
+5. WEAPONS, TOOLS AND GEAR
+===========================================================
+
+- The game has WW2-style weapons: rifle and SMG (plus other guns in the
+  shared weapon data), frag grenades, a spade and a pickaxe.
+- Each gun is made of visible voxel boxes. The first-person and bot models
+  come from editable JSON model files in the models/ folder.
+- You can man crew-served guns with F: MG nests, cannons and mortars.
+  A cannon fires flat and direct. A mortar fires indirect and shows its
+  landing point (X, Z, range) on the HUD. Rounds scatter inside the blast
+  ring.
+- A team spotting post marks enemy contacts. A gunner sees those marks
+  under the gun bar, in metres, nearest first.
+- Hold X near a friendly emplacement for 5 seconds to tear it down. Its
+  cost returns to the workshop. The same key scuttles a friendly jeep in
+  reach.
+- Press G near the workshop to build a jeep for 40 team blocks. Jeeps
+  have two seats. A flag carrier cannot ride. A driver cannot carry a flag
+  or fire.
+- Press H near the workshop to build a tank for 120 team blocks. It has
+  two crew: a driver who fires the cannon and a gunner who uses the cupola
+  machine gun. It has 10 cannon rounds and three 30-round MG clips. Small
+  arms do nothing to the hull. Frags, mortar shells and cannon shells can
+  damage it.
+- Supply crates refill friendly guns near them.
+- The beta bench can craft an ammo cache. It refills every friendly gun
+  within 12 m. The server must have beta turned on to accept it.
+
+===========================================================
+6. BOTS
+===========================================================
+
+- Bots run on the server and in offline Dev Mode. They use a shared
+  finite-state machine.
+- Bot states include: engage, flank, camp, advance, grab flag, return
+  flag, escort, defend, build, trench and retreat.
+- Bots do these things:
+  - target enemies with line-of-sight checks, aim error, distance falloff
+    and a short reaction delay
+  - revenge-target their killer and chase an enemy flag carrier within 85 m
+  - escort their own flag runner and hold defensive posts
+  - harvest blocks, dig trenches, build bunkers, MG nests, cannons,
+    mortars, spotting posts and supply crates
+  - top up dry guns with shell packs from team stock
+  - move out of the landing ring of an incoming shell or grenade and hold
+    fire until the aim settles
+  - lead moving targets, so shells land where the target will be
+  - build and drive jeeps, and man tanks
+  - mine blocks and bank them at the workshop, so the team shop gets income
+- Each round, the squad assigns engineers for forward bases and workshops,
+  and two miners per side for the team stock.
+- Bot skill, health (130 by default), block supply and team counts are
+  server settings.
+
+===========================================================
+7. SERVER AND NETWORK
+===========================================================
+
+- server.ts starts one Express server for the page, the API and the
+  WebSocket game server.
+- The server owns the truth: damage, deaths, respawns, inventory, block
+  edits, buildings, vehicles, flags, rounds and bot decisions. Clients send
+  input and draw what they get back. They do not decide results.
+- The server sends snapshots at 20 Hz and uses interest filtering, so each
+  client gets only nearby data.
+- There is an HTTP/SSE fallback transport when WebSocket is not available.
+- The server limits message rate, connections, per-IP connections, and
+  seats. It checks the page origin. It has a host console and an admin CLI
+  for status, players, kick, ban and unban.
+- It keeps logs with an audit line for each join (name and IP), leave,
+  round event, capture, kick and ban.
+- Server settings come from environment variables first, then
+  server-settings.json, then defaults. A malformed value stops the server
+  and names the bad field.
+- /api/status gives server info, including version and player count.
+  /api/health answers 200 only while the game loop is moving.
+- The lobby lists servers from public/servers.json, saved servers, and the
+  current server. It checks each one and shows its version and live
+  players.
+
+===========================================================
+8. VOXEL MODELS AND EDITOR
+===========================================================
+
+- Voxel models are lists of boxes with size, position, colour, material and
+  pivot. Shared builders turn them into Three.js meshes.
+- The default models are:
+  - player/bot body: 37 boxes
+  - spade: 23 boxes
+  - pickaxe: 11 boxes
+  - MG nest: 10 boxes
+  - rifle and SMG: first-person guns with iron sights, in one editable list
+- The in-browser model editor lets you select, drag, resize, recolor and
+  delete boxes. You can save models in the browser, download them as JSON,
+  import JSON, and override defaults. Old saves from earlier versions still
+  load.
+- Bots and players share part builders, so one model change shows on both.
+
+===========================================================
+9. GRAPHICS, HUD AND INTERFACE
+===========================================================
+
+- Rendering uses Three.js. Blocks get 16x16 detail textures, bevel seams,
+  grass tops and soil sides. The sky has a gradient and a sun glow. Contact
+  shadows sit under bodies.
+- Quality changes with frame time. The lowest pixel ratio is 0.5, and
+  scaling is nearest-neighbour to keep block edges sharp.
+- HUD elements: health, weapon and ammo, build blocks, team stock, flag
+  state, carrier line, killfeed, damage direction arc, ping, round clock,
+  and the Tab-held scoreboard.
+- The scoreboard shows each combatant's rank, kills, deaths, flag captures
+  and K/D for both teams.
+
+===========================================================
+10. TECH STACK AND REPO LAYOUT
+===========================================================
+
+- Client: React 18, Three.js, TypeScript, Vite, Tailwind, lucide-react.
+- Server: Node.js (version 24 or newer), Express 5, ws, TypeScript run with
+  tsx in development.
+- Main source folders:
+  - src/game/: client game code, rendering, networking client, effects,
+    models and bot rig
+  - src/game/models/: voxel model data and builders
+  - src/server/: server game, world, players, bots, settings, security and
+    logging
+  - src/shared/: types, network protocol, bot brain, ballistics, vehicle
+    physics, tuning
+  - src/editor/: model editor and catalog
+  - src/App.tsx: menus, HUD, lobby and scoreboard
+  - server.ts: server entry point
+  - models/: exported JSON voxel models
+  - tests/: 120 test files
+  - scripts/: build, launcher, admin, simulation and deploy tools
+- Version is stored in src/shared/types.ts (GAME_VERSION), package.json,
+  package-lock.json and the README badge. All show 2.16.3 now.
+
+===========================================================
+11. COMMANDS
+===========================================================
+
+- npm run dev: development server with live client reload
+- npm run build: development build with source maps
+- npm run build:prod: minified release build
+- npm start: run the built server
+- npm run typecheck: TypeScript check
+- npm test: full regression suite
+- npm run smoke: live check against a running server
+- npm run sim:match: six real clients play a bot-like match
+- npm run measure:bots, measure:tick, measure:client: headless
+  measurements against budgets
