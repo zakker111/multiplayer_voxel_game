@@ -7,7 +7,7 @@ All notable changes to this project are recorded here. Versions match `GAME_VERS
 ### Fixed
 - **Gun rectangles in the model editor.** The rifle and SMG iron-sight boxes were a separate `Iron sights` group with its own `fp:<type>:sights` key. In the gun view they showed as context boxes you could not drag directly, and a quick drag across groups did nothing. Each gun is now one editable `Voxel parts` list and one override key (`fp:rifle`, `fp:smg`): 46 boxes on the rifle, 58 on the SMG. Every rectangle can be selected, dragged, resized, recoloured or deleted freely.
 - **Old edits are kept.** Body-only saves and old `fp:<type>:sights` saves merge when loaded. Older exported JSON files with a separate sights group still import.
-- **Tests:** 1 new test in `tests/botParts.test.mjs`; 4 new snapshot tests in `tests/defaultExports.test.mjs` lock the default body (37 boxes), spade (23), pickaxe (11) and MG Nest (10) to the exact exported box sizes and positions; full suite: 1019 tests, 1018 pass, 1 skipped.
+- **Tests:** 1 new test in `tests/botParts.test.mjs`; 4 new snapshot tests in `tests/defaultExports.test.mjs` lock the default body (37 boxes), spade (23), pickaxe (11) and MG Nest (10) to the exact exported box sizes and positions; full suite now: 1023 tests, 1022 pass, 1 skipped.
 
 ## 2.16.2 - December 20, 2026
 

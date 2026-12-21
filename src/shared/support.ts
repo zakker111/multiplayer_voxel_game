@@ -10,14 +10,21 @@ export const SUPPORT_REACH = 12;
 /** Cell type at a coordinate, `VOXEL_AIR` for air and for out of the world. */
 export type CellTypeAt = (x: number, y: number, z: number) => number;
 
-/** Visited/collapse keys. Both worlds and the network changes use this format,
- *  and `collapseDisconnected` reads cells back out of it. */
-export const cellKeyString = (x: number, y: number, z: number): string => `${x},${y},${z}`;
+/** Numeric key for the internal walks and edit sets. Coordinates sit in a
+ *  bounded world (up to 1280 wide, a small y range), so one integer avoids
+ *  allocating a string per visited cell. The 1024 offsets and base 2048 keep
+ *  every map coordinate in range, including negative ones. */
+export const cellKeyNumber = (x: number, y: number, z: number): number =>
+  ((x + 1024) * 2048 + (y + 1024)) * 2048 + (z + 1024);
 
-/** Numeric key for the internal walks. Coordinates sit in a small bounded
- *  world, so one integer avoids allocating a string per visited cell. */
-const cellKeyNumber = (x: number, y: number, z: number): number =>
-  ((x + 512) * 4096 + (y + 512)) * 4096 + (z + 512);
+/** Decode a key made by `cellKeyNumber` back into its cell coordinates. */
+export function unkeyCell(key: number): { x: number; y: number; z: number } {
+  const z = (key % 2048) - 1024;
+  const rest = Math.floor(key / 2048);
+  const y = (rest % 2048) - 1024;
+  const x = Math.floor(rest / 2048) - 1024;
+  return { x, y, z };
+}
 
 const NEIGHBOURS: ReadonlyArray<readonly [number, number, number]> = [
   [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1],
@@ -76,9 +83,9 @@ export function hasSupport(
   return false;
 }
 
-/** Collect the unsupported component reachable from (x,y,z), as cell keys, into
- *  `out`; `checked` is shared with the caller so one collapse never walks a
- *  cell twice.
+/** Collect the unsupported component reachable from (x,y,z) into `out` as flat
+ *  x, y, z triples; `checked` is shared with the caller so one collapse never
+ *  walks a cell twice. Numeric keys keep the hot walk allocation-free.
  *
  *  The walk stops at the first neighbour that still reaches the ground: a beam
  *  that lost one pillar must not carry the collapse through the pillar that is
@@ -92,30 +99,59 @@ export function collectUnsupported(
   z: number,
   typeAt: CellTypeAt,
   isProtected: ((x: number, z: number) => boolean) | undefined,
-  out: string[],
-  checked: Set<string>,
+  out: number[],
+  checked: Set<number>,
   supportMemo?: Map<number, boolean>,
 ): void {
   const queue: number[] = [x, y, z];
-  checked.add(cellKeyString(x, y, z));
+  checked.add(cellKeyNumber(x, y, z));
 
   for (let head = 0; head < queue.length; head += 3) {
     const cx = queue[head];
     const cy = queue[head + 1];
     const cz = queue[head + 2];
-    out.push(cellKeyString(cx, cy, cz));
+    out.push(cx, cy, cz);
 
     for (const [dx, dy, dz] of NEIGHBOURS) {
       const nx = cx + dx;
       const ny = cy + dy;
       const nz = cz + dz;
-      const key = cellKeyString(nx, ny, nz);
+      const key = cellKeyNumber(nx, ny, nz);
       if (checked.has(key)) continue;
       if (typeAt(nx, ny, nz) === VOXEL_AIR) continue;
       if (isProtected && isProtected(nx, nz)) continue;
 
       checked.add(key);
       if (!hasSupport(nx, ny, nz, typeAt, supportMemo)) queue.push(nx, ny, nz);
+    }
+  }
+}
+
+/** Add every unsupported component that touches one removed cell, checking its
+ *  six neighbours. Both worlds call this for each broken cell of a dig or a
+ *  blast; the shared `checked` set and support memo keep a batch to one walk. */
+export function collectUnsupportedAround(
+  x: number,
+  y: number,
+  z: number,
+  typeAt: CellTypeAt,
+  isProtected: ((x: number, z: number) => boolean) | undefined,
+  out: number[],
+  checked: Set<number>,
+  supportMemo?: Map<number, boolean>,
+): void {
+  for (const [dx, dy, dz] of NEIGHBOURS) {
+    const nx = x + dx;
+    const ny = y + dy;
+    const nz = z + dz;
+    if (typeAt(nx, ny, nz) === VOXEL_AIR) continue;
+    if (isProtected && isProtected(nx, nz)) continue;
+    const key = cellKeyNumber(nx, ny, nz);
+    if (checked.has(key)) continue;
+    // A neighbour that still reaches the ground stays, and stops the walk
+    // there: the unsupported part comes down, not the pillar holding it up.
+    if (!hasSupport(nx, ny, nz, typeAt, supportMemo)) {
+      collectUnsupported(nx, ny, nz, typeAt, isProtected, out, checked, supportMemo);
     }
   }
 }

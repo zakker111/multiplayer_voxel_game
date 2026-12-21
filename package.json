@@ -31,6 +31,7 @@
     "measure:bots": "node scripts/measure-bots.mjs",
     "measure:tick": "node scripts/measure-tick.mjs",
     "measure:client": "node scripts/measure-client.mjs",
+    "measure:terrain": "node scripts/measure-terrain.mjs",
     "measure:alloc": "node --expose-gc --max-semi-space-size=256 scripts/measure-effect-alloc.mjs",
     "report:match": "node scripts/match-report.mjs",
     "sim:ctf": "node scripts/ctf-sim.mjs",

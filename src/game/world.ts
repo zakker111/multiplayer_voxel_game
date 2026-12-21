@@ -19,7 +19,7 @@ import {
   VOXEL_MAX_DURABILITY,
   VOXEL_DURABILITY_EPSILON,
 } from '../shared/types';
-import { cellKeyString, collectUnsupported, hasSupport, type CellTypeAt } from '../shared/support';
+import { cellKeyNumber, collectUnsupportedAround, hasSupport, unkeyCell, type CellTypeAt } from '../shared/support';
 import { applyCloudShadow } from './sky';
 
 export { WORLD_SIZE, WORLD_HALF, DEFAULT_WORLD_SIZE, MIN_WORLD_SIZE, MAX_WORLD_SIZE, applyWorldSize, GROUND_LEVEL, WORLD_FLOOR_Y, MAX_BUILD_UP, MAX_DIG_DOWN, CHUNK_SIZE, VOXEL_AIR, VOXEL_DIRT, VOXEL_STONE, VOXEL_GRASS, VOXEL_BUILT };
@@ -337,8 +337,9 @@ export class VoxelWorld {
 
   /** Reused by updateVoxelColor so a chipped block does not allocate. */
   private readonly colorScratch = new THREE.Color();
-  /** Chunks waiting for a remesh; lets an idle frame skip the whole chunk map. */
-  private dirtyChunks = 0;
+  /** Keys of the dirty chunks, so a frame visits only the queue instead of
+   *  scanning every chunk in the map. Kept in step by the `dirty` setter. */
+  private readonly dirtyKeys = new Set<number>();
 
   private static sharedMaterial: THREE.MeshLambertMaterial | null = null;
   /** The terrain is batched per region instead of per chunk: 1600 chunk meshes
@@ -408,7 +409,7 @@ export class VoxelWorld {
         batch: VoxelWorld.batchIndex(chunkX, chunkZ),
       };
       // `dirty` is the single source of truth: its setter keeps the pending
-      // count in step, so a write from anywhere (not only setVoxel) is seen.
+      // key set in step, so a write from anywhere (not only setVoxel) is seen.
       let dirty = false;
       Object.defineProperty(chunk, 'dirty', {
         enumerable: true,
@@ -418,7 +419,8 @@ export class VoxelWorld {
           const next = !!value;
           if (next === dirty) return;
           dirty = next;
-          this.dirtyChunks += next ? 1 : -1;
+          if (next) this.dirtyKeys.add(key);
+          else this.dirtyKeys.delete(key);
         },
       });
       this.chunks.set(key, chunk);
@@ -450,8 +452,9 @@ export class VoxelWorld {
   /** Columns whose full depth has been generated on demand. */
   private readonly fullColumns = new Set<number>();
   /** Cells the game already wrote (mined, built or sent by the server), so
-   *  lazy generation never puts a block back into a hole somebody opened. */
-  private readonly editedCells = new Set<string>();
+   *  lazy generation never puts a block back into a hole somebody opened.
+   *  Stored as packed numbers instead of `"x,y,z"` strings. */
+  private readonly editedCells = new Set<number>();
   private generatingColumn = false;
   /** True while a round reset rewrites cells: restoring terrain must not spawn
    *  debris for the blocks it puts back or takes away. */
@@ -469,7 +472,7 @@ export class VoxelWorld {
     const height = GROUND_LEVEL + Math.floor(Math.sin(x * 0.1) * Math.cos(z * 0.1) * 2);
     this.generatingColumn = true;
     for (let y = WORLD_FLOOR_Y; y <= height - 3; y++) {
-      if (this.editedCells.has(cellKeyString(x, y, z)) || this.getVoxel(x, y, z)) continue;
+      if (this.editedCells.has(cellKeyNumber(x, y, z)) || this.getVoxel(x, y, z)) continue;
       this.setVoxel(x, y, z, VOXEL_STONE, VOXEL_MAX_DURABILITY);
     }
     this.generatingColumn = false;
@@ -503,10 +506,7 @@ export class VoxelWorld {
     if (this.editedCells.size === 0) return;
     this.resetting = true;
     for (const key of this.editedCells) {
-      const parts = key.split(',');
-      const x = +parts[0];
-      const y = +parts[1];
-      const z = +parts[2];
+      const { x, y, z } = unkeyCell(key);
       const height = GROUND_LEVEL + Math.floor(Math.sin(x * 0.1) * Math.cos(z * 0.1) * 2);
       const type = y > height
         ? VOXEL_AIR
@@ -543,7 +543,7 @@ export class VoxelWorld {
   setVoxel(x: number, y: number, z: number, type: number, durability: number = VOXEL_MAX_DURABILITY): void {
     const chunk = this.getOrCreateChunk(x, z);
     const key = VoxelWorld.cellKey(x - chunk.minX, z - chunk.minZ, y + 128);
-    if (!this.generatingColumn) this.editedCells.add(cellKeyString(x, y, z));
+    if (!this.generatingColumn) this.editedCells.add(cellKeyNumber(x, y, z));
     
     if (type === VOXEL_AIR) {
       const previous = chunk.voxels.get(key);
@@ -711,32 +711,16 @@ export class VoxelWorld {
       return { count: 0, voxels: [] };
     }
 
-    const toCollapse: string[] = [];
-    const checked = new Set<string>();
+    const toCollapse: number[] = [];
+    const checked = new Set<number>();
+    // One support memo per collapse: a supported boundary cell can touch many
+    // unsupported cells, so without this the same flood fill ran again for each.
+    const supportMemo = new Map<number, boolean>();
     
-    // Check all 6 neighbors of the destroyed voxel
-    const neighbors = [
-      [destroyedX + 1, destroyedY, destroyedZ],
-      [destroyedX - 1, destroyedY, destroyedZ],
-      [destroyedX, destroyedY + 1, destroyedZ],
-      [destroyedX, destroyedY - 1, destroyedZ],
-      [destroyedX, destroyedY, destroyedZ + 1],
-      [destroyedX, destroyedY, destroyedZ - 1],
-    ];
-
-    for (const [nx, ny, nz] of neighbors) {
-      const voxel = this.getVoxel(nx, ny, nz);
-      if (!voxel || voxel.type === VOXEL_AIR) continue;
-      
-      const key = cellKeyString(nx, ny, nz);
-      if (checked.has(key)) continue;
-      
-      // A neighbour that still reaches the ground stays, and stops the walk
-      // there: the unsupported part comes down, not the pillar holding it up.
-      if (!hasSupport(nx, ny, nz, this.typeAt)) {
-        collectUnsupported(nx, ny, nz, this.typeAt, undefined, toCollapse, checked);
-      }
-    }
+    collectUnsupportedAround(
+      destroyedX, destroyedY, destroyedZ,
+      this.typeAt, undefined, toCollapse, checked, supportMemo,
+    );
 
     // Collect voxel data before removing them
     const collapsedVoxels: Array<{ x: number; y: number; z: number; type: number }> = [];
@@ -745,11 +729,10 @@ export class VoxelWorld {
     // the support walk above still runs outside it.
     this.collapseDepth++;
     try {
-      for (const key of toCollapse) {
-        const parts = key.split(',');
-        const x = parseInt(parts[0]);
-        const y = parseInt(parts[1]);
-        const z = parseInt(parts[2]);
+      for (let i = 0; i < toCollapse.length; i += 3) {
+        const x = toCollapse[i];
+        const y = toCollapse[i + 1];
+        const z = toCollapse[i + 2];
         
         // Get voxel type before removing
         const voxel = this.getVoxel(x, y, z);
@@ -763,7 +746,7 @@ export class VoxelWorld {
       this.collapseDepth--;
     }
 
-    return { count: toCollapse.length, voxels: collapsedVoxels };
+    return { count: toCollapse.length / 3, voxels: collapsedVoxels };
   }
 
   private getColorWithDurability(type: number, durability: number, x: number, y: number, z: number): THREE.Color {
@@ -1284,7 +1267,7 @@ export class VoxelWorld {
     // time budget instead. It always rebuilds at least one chunk, so the queue
     // cannot stall on a frame that is already over budget, then stops as soon as
     // the budget is spent and leaves the rest for the frames that follow.
-    if (!forceAll && this.dirtyChunks === 0) {
+    if (!forceAll && this.dirtyKeys.size === 0) {
       this.lastRemeshMs = 0;
       this.lastRebuilt = 0;
       this.remeshBacklog = 0;
@@ -1293,16 +1276,16 @@ export class VoxelWorld {
     const budget = forceAll ? Infinity : this.remeshBudgetMs;
     const started = performance.now();
     let rebuilt = 0;
-    for (const [key, chunk] of this.chunks) {
-      if (!chunk.dirty) continue;
+    for (const key of this.dirtyKeys) {
       if (!forceAll && rebuilt > 0 && performance.now() - started >= budget) break;
       this.rebuildChunk(key);
-      chunk.dirty = false;
+      const chunk = this.chunks.get(key);
+      if (chunk) chunk.dirty = false;
       rebuilt++;
     }
     this.lastRemeshMs = performance.now() - started;
     this.lastRebuilt = rebuilt;
-    this.remeshBacklog = this.dirtyChunks;
+    this.remeshBacklog = this.dirtyKeys.size;
   }
 
   raycast(origin: THREE.Vector3, direction: THREE.Vector3, maxDist: number): {

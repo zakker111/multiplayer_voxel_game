@@ -625,6 +625,13 @@ export const EMPLACEMENTS: Record<EmplacementKind, EmplacementSpec> = {
   ammoCache: { kind: 'ammoCache', cost: 100, maxHp: 120, teamLimit: 2, halfWidth: 0.8, halfLength: 0.8, height: 1.0, arc: 0, fireInterval: 0, ammo: 0, minRange: 0, maxRange: 0 },
 };
 
+/** Largest corner distance of any emplacement footprint. A radius query around
+ *  a padded footprint needs this much more to see every build whose rectangle
+ *  could overlap it. */
+export const EMPLACEMENT_MAX_FOOTPRINT_RADIUS = Math.max(
+  ...Object.values(EMPLACEMENTS).map((spec) => Math.hypot(spec.halfWidth, spec.halfLength)),
+);
+
 /** Height above the build's ground where cannon and MG nest rounds leave the
  *  gun. The cannon's barrel and muzzle marker sit on this line; the MG nest
  *  model is shorter, but firing from the line still clears a 1-block wall

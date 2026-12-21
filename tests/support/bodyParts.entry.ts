@@ -31,3 +31,4 @@ export {
   INSTANCE_EMISSIVE_KEY,
   MAX_BOT_PART_INSTANCES,
 } from '../../src/game/bodyParts';
+export { SpatialGrid } from '../../src/shared/spatialIndex';

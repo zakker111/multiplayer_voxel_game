@@ -65,6 +65,19 @@ test('the measured round trip is broadcast per human, and bots are left out', ()
   assert.equal(pings()[humanId], table[humanId], 'an implausible reply is ignored');
 });
 
+test('a ping reading that stops refreshing leaves the scoreboard table', () => {
+  const { game, humanId, pings } = serverWithHumanAndBot();
+  game.latencyProbeAt = 0;
+  game.update(0.05);
+  game.handleMessage(humanId, { type: 'latencyProbeReply', t: Date.now() - 40 });
+  assert.ok(pings()[humanId] > 0, 'a fresh reading is shown');
+
+  // Four missed probes worth of silence: the row must not keep a dead number.
+  game.latencySeenAt.set(humanId, Date.now() - 11_000);
+  game.broadcastPings();
+  assert.equal(pings()[humanId], undefined, 'an expired reading is dropped');
+});
+
 test('a scoreboard row carries the measured ping and marks bots as BOT', () => {
   const game = Object.create(Game.prototype);
   Object.assign(game, {

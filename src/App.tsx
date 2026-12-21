@@ -608,6 +608,42 @@ const SCOREBOARD_TEAM_STYLES = {
   },
 } as const;
 
+/** Live frame-rate badge. It keeps its own state so the twice-a-second sample
+ *  re-renders only this badge, not the whole HUD tree. Frame callbacks stop in a
+ *  hidden tab; a gap over a second starts a new window instead of reporting the
+ *  pause as a near-zero frame rate. */
+function FpsBadge() {
+  const [fps, setFps] = useState(0);
+  useEffect(() => {
+    let frames = 0;
+    let windowStart = performance.now();
+    let raf = 0;
+    const sample = (now: number) => {
+      frames += 1;
+      const elapsed = now - windowStart;
+      if (elapsed > 1000) {
+        frames = 0;
+        windowStart = now;
+      } else if (elapsed >= 500) {
+        setFps(Math.round((frames * 1000) / elapsed));
+        frames = 0;
+        windowStart = now;
+      }
+      raf = requestAnimationFrame(sample);
+    };
+    raf = requestAnimationFrame(sample);
+    return () => cancelAnimationFrame(raf);
+  }, []);
+  return (
+    <div
+      className="bg-gray-900/90 backdrop-blur-md px-2.5 py-2 rounded-xl border border-gray-700 shadow-lg font-mono text-[11px] font-bold text-emerald-300"
+      title="Frames per second"
+    >
+      {fps} FPS
+    </div>
+  );
+}
+
 /** Tab-held scoreboard: the rows the game builds — server-authoritative online,
  *  locally tallied per round offline — own team first because the game orders
  *  the panels. The panel displays the payload rather than deriving anything;
@@ -759,7 +795,6 @@ function App() {
       return true;
     }
   });
-  const [fps, setFps] = useState(0);
 
   // Multiplayer Server & Team Selection state
   const isGitHubPages = typeof window !== 'undefined' && window.location.hostname.endsWith('github.io');
@@ -1271,30 +1306,6 @@ function App() {
   // reads this, so it needs no separate "started" guard.
   const fieldSystems = gameMode !== 'singleplayer';
 
-  // FPS comes from the browser's frame callbacks, not the 20 Hz game tick, so
-  // it measures what the player actually sees. Sampled twice a second while on.
-  useEffect(() => {
-    if (!started || !showFps) {
-      setFps(0);
-      return;
-    }
-    let frames = 0;
-    let windowStart = performance.now();
-    let raf = 0;
-    const sample = (now: number) => {
-      frames += 1;
-      const elapsed = now - windowStart;
-      if (elapsed >= 500) {
-        setFps(Math.round((frames * 1000) / elapsed));
-        frames = 0;
-        windowStart = now;
-      }
-      raf = requestAnimationFrame(sample);
-    };
-    raf = requestAnimationFrame(sample);
-    return () => cancelAnimationFrame(raf);
-  }, [started, showFps]);
-
   // Keep the counter and latency choices for the next visit; private browsing
   // just skips both writes.
   useEffect(() => {
@@ -1780,14 +1791,7 @@ function App() {
                   <span className="text-gray-500">PING</span> {gameState.pingMs} ms
                 </div>
               )}
-              {showFps && (
-                <div
-                  className="bg-gray-900/90 backdrop-blur-md px-2.5 py-2 rounded-xl border border-gray-700 shadow-lg font-mono text-[11px] font-bold text-emerald-300"
-                  title="Frames per second"
-                >
-                  {fps} FPS
-                </div>
-              )}
+              {showFps && <FpsBadge />}
               <button
                 type="button"
                 onClick={() => gameRef.current?.toggleHelp()}

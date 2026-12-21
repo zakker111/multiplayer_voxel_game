@@ -8,17 +8,17 @@ Version 2.16.3
 
 Command: npm test (run from the multiplayer_voxel_game folder)
 
-tests 1019
-pass 1018
+tests 1023
+pass 1022
 fail 0
 skipped 1
-duration about 189 seconds
+duration about 185 seconds
 exit code 0
 
-The README badge and text still say 1018 tests. The new test added in the
-last session made the count 1019. The docs were not changed for that.
+The README badge and text say 1023 tests (1022 pass, one skipped), and the
+CHANGELOG quotes the same full-suite count.
 
-The suite has 120 test files in the tests/ folder. They cover:
+The suite has 124 test files in the tests/ folder. They cover:
 - voxel build and mine rules, collapse and falling blocks, debris, world remesh
 - bot parts, rig, brain, tactics, roles, teamwork, trench, stuck states,
   gunners, engineers, jeeps, structures
@@ -226,7 +226,7 @@ The game runs in three main ways:
   - src/App.tsx: menus, HUD, lobby and scoreboard
   - server.ts: server entry point
   - models/: exported JSON voxel models
-  - tests/: 120 test files
+  - tests/: 124 test files
   - scripts/: build, launcher, admin, simulation and deploy tools
 - Version is stored in src/shared/types.ts (GAME_VERSION), package.json,
   package-lock.json and the README badge. All show 2.16.3 now.

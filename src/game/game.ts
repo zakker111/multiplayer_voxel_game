@@ -39,6 +39,7 @@ import { liftCameraOverSightLine } from '../shared/spectatorCamera';
 import { PlayerState, Position, PlayerStats, Workshops, JeepSnapshot, WorkshopSnapshot, isLegacyInterestCull } from '../shared/types';
 import { footstepProfile, footstepStance, LOCAL_FOOTSTEP_VOLUME } from '../shared/footsteps';
 import { LatencyTracker } from '../shared/latency';
+import { SpatialGrid } from '../shared/spatialIndex';
 import { explainRound, roundOutcome, roundResultNote } from '../shared/roundResult';
 // Dev Mode and dev-server inventory numbers (shared with the server).
 import {
@@ -1166,6 +1167,8 @@ export class Game {
   private shellPacks = 0;
   /** Emplacements the server has broadcast, and the meshes drawn for them. */
   private emplacedSnapshots = new Map<string, EmplacementSnapshot>();
+  /** Structures indexed by map cell for the per-frame nearby reach checks. */
+  private readonly emplacementGrid = new SpatialGrid<string, EmplacementSnapshot>(16);
   private emplacementMeshes = new Map<string, THREE.Group>();
   /** World-space health-bar bar+background for each emplacement, hidden when full. */
   private emplacementHealthBars = new Map<string, {
@@ -8865,13 +8868,20 @@ export class Game {
     return buildStructureModel(kind, material, weaponMaterial, batched, tints);
   }
 
+  /** Structures near the player. applyEmplacements keeps the grid in step; a
+   *  hand-built test Game has no grid field, so it scans its snapshot map. */
+  private nearbyEmplacements(radius: number): Iterable<EmplacementSnapshot> {
+    if (!this.emplacementGrid) return this.emplacedSnapshots.values();
+    return this.emplacementGrid.query(this.player.position.x, this.player.position.z, radius);
+  }
+
   /** A mannable nest of your team within reach, or null. */
   private nearbyMannableEmplacement(): EmplacementSnapshot | null {
     if (!this.fieldSystems) return null;
     const reachSq = EMPLACEMENT_MOUNT_REACH * EMPLACEMENT_MOUNT_REACH;
     let best: EmplacementSnapshot | null = null;
     let bestDistanceSq = Infinity;
-    for (const snapshot of this.emplacedSnapshots.values()) {
+    for (const snapshot of this.nearbyEmplacements(EMPLACEMENT_MOUNT_REACH)) {
       if (snapshot.wreck || !MANNED_EMPLACEMENTS.includes(snapshot.kind)) continue;
       if (snapshot.team !== this.playerTeam || snapshot.gunnerId) continue;
       const distanceSq = distanceSquared(this.player.position, snapshot.position);
@@ -8894,7 +8904,7 @@ export class Game {
     const reachSq = EMPLACEMENT_USE_REACH * EMPLACEMENT_USE_REACH;
     let bestBuild: string | null = null;
     let bestBuildDistanceSq = reachSq;
-    for (const snapshot of this.emplacedSnapshots.values()) {
+    for (const snapshot of this.nearbyEmplacements(EMPLACEMENT_USE_REACH)) {
       if (snapshot.team !== this.playerTeam || snapshot.wreck) continue;
       const distanceSq = distanceSquared(this.player.position, snapshot.position);
       if (distanceSq <= bestBuildDistanceSq) { bestBuild = snapshot.id; bestBuildDistanceSq = distanceSq; }
@@ -8916,7 +8926,7 @@ export class Game {
     const reachSq = EMPLACEMENT_USE_REACH * EMPLACEMENT_USE_REACH;
     let best: EmplacementSnapshot | null = null;
     let bestDistanceSq = Infinity;
-    for (const snapshot of this.emplacedSnapshots.values()) {
+    for (const snapshot of this.nearbyEmplacements(EMPLACEMENT_USE_REACH)) {
       if (snapshot.wreck || snapshot.kind !== 'supplyCrate' || snapshot.team !== this.playerTeam) continue;
       const distanceSq = distanceSquared(this.player.position, snapshot.position);
       if (distanceSq <= reachSq && distanceSq < bestDistanceSq) {
@@ -8934,6 +8944,7 @@ export class Game {
     for (const snapshot of list) {
       seen.add(snapshot.id);
       this.emplacedSnapshots.set(snapshot.id, snapshot);
+      this.emplacementGrid.set(snapshot.id, snapshot.position.x, snapshot.position.z, snapshot);
       let mesh = this.emplacementMeshes.get(snapshot.id);
       if (!mesh) {
         // Paint, gun tint and finishes live in models/structures.ts.
@@ -8990,6 +9001,7 @@ export class Game {
       // Parts draw through shared prop batches: only unparent the group.
       this.emplacementMeshes.delete(id);
       this.emplacedSnapshots.delete(id);
+      this.emplacementGrid.delete(id);
     }
   }
 
@@ -11138,13 +11150,17 @@ export class Game {
   private startLatencyProbe(): void {
     this.stopLatencyProbe();
     if (!this.networkClient) return; // offline play has no one to ask
-    this.latencyProbe = setInterval(() => {
+    const probe = () => {
       if (!this.networkClient || !this.networkClient.isConnected() || !this.localPlayerId) {
         this.latency.reset();
         return;
       }
       this.networkClient.ping(Date.now());
-    }, PING_INTERVAL_SECONDS * 1000);
+    };
+    // Probe right away so a match shows its ping without waiting for the first
+    // full interval; the next probe then follows the beat.
+    probe();
+    this.latencyProbe = setInterval(probe, PING_INTERVAL_SECONDS * 1000);
   }
 
   private stopLatencyProbe(): void {
@@ -14074,7 +14090,11 @@ export class Game {
         blueFlagTimer,
         redFlagTimer,
         radioLog: this.radioLog,
-        scoreboard: this.getCachedScoreboard(),
+        // The scoreboard only renders while Tab is held, so rebuilding and
+        // serialising every row on each 50 ms emit while it is closed is wasted
+        // work. Open Tab and the next emit builds it fresh; the cached copy
+        // stays for the released state.
+        scoreboard: this.tabHeld ? this.getCachedScoreboard() : this.cachedScoreboard,
         showScoreboard: this.tabHeld,
         roundsEnabled: this.roundsEnabled,
         roundNumber: this.roundNumber,

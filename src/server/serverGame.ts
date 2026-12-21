@@ -133,7 +133,7 @@ import {
   SHELL_PACK_COST, SHELL_PACK_LIMIT, SHELL_PACK_ROUNDS, WRECK_LIFETIME_SECONDS, JEEP_IDLE_LIFETIME_SECONDS,
   emplacementAmmoCap, emplacementDismantleRefund, EMPLACEMENT_DISMANTLE_SECONDS,
   EMPLACEMENT_DISMANTLE_HOLD_GRACE,
-  emplacementTeamLimit, emplacementLimitNote, AMMO_CACHE_RADIUS, EMPLACEMENT_LABELS,
+  emplacementTeamLimit, emplacementLimitNote, AMMO_CACHE_RADIUS, EMPLACEMENT_MAX_FOOTPRINT_RADIUS, EMPLACEMENT_LABELS,
   EMPLACEMENT_FIRE_INTERVAL, EMPLACEMENT_ROUND_DAMAGE, EMPLACEMENT_MAX_PITCH, EMPLACEMENT_GUN_HEIGHT, emplacedShotDirection,
   emplacementMgSpread, roundStrikesBody,
   EMPLACEMENT_SHELL_GRAVITY, CANNON_BLAST_RADIUS, CANNON_BLAST_DAMAGE, MORTAR_BLAST_RADIUS, MORTAR_BLAST_DAMAGE,
@@ -145,11 +145,12 @@ import {
   INTEREST_RADIUS,
   DEV_MODE_BOTS_PER_TEAM,
   type Footprint, type EmplacementSpec, type EmplacementSnapshot, type BlueprintSlots, type BlueprintCounts, type SpotContact,
-  type VehicleKind, type VehicleDamageSource,
+  type VehicleKind, type VehicleDamageSource, type VoxelChange,
 } from '../shared/types';
 import { rayVehicleDistance, surfaceGround, vehicleBlocksStep, vehicleClear, vehicleExitSpot, vehicleGround, vehicleRectsOverlap, type ClearanceBodies } from '../shared/vehiclePhysics';
 import { fragThreat, shellThreat } from '../shared/incoming';
-import { CANNON_SHELL_SPEED, MORTAR_SHELL_SPEED, SHELL_IMPACT_SAMPLE, ballisticRange, ballisticVelocity, blastBuildHits, blastDistance, blastFalloff, blastVoxelHits, droppedShotImpact, grenadeThrowFlightSeconds, leadPoint, lobVelocity, mortarImpactPoint, shellHitsObstacle, shellStopsAt, type ShellObstacle } from '../shared/ballistics';
+import { SpatialGrid } from '../shared/spatialIndex';
+import { BLAST_MAX_STRETCH, CANNON_SHELL_SPEED, MORTAR_SHELL_SPEED, SHELL_IMPACT_SAMPLE, ballisticRange, ballisticVelocity, blastBuildHits, blastDistance, blastFalloff, blastVoxelHits, droppedShotImpact, grenadeThrowFlightSeconds, leadPoint, lobVelocity, mortarImpactPoint, shellHitsObstacle, shellStopsAt, type ShellObstacle } from '../shared/ballistics';
 import { autoShellPack, gunWantsShellPack } from '../shared/gunSupply';
 import { botGrenadeThrow, botMayThrowGrenade, grenadeThrowClears, stepOfflineGrenades, type OfflineGrenade } from '../game/localGrenades';
 
@@ -441,6 +442,12 @@ export class ServerGame {
   private jeeps = new Map<string, ServerJeep>();
   private jeepSequence = 0;
   private emplacements = new Map<string, EmplacementSnapshot>();
+  /** Structures indexed by map cell, for nearby-build and blast queries. */
+  private readonly emplacementGrid = new SpatialGrid<string, EmplacementSnapshot>(16);
+  /** Bodies indexed by map cell, rebuilt each tick after vehicles move. */
+  private readonly playerGrid = new SpatialGrid<string, ServerPlayer>(16);
+  /** True only while the current tick's body grid matches this tick's positions. */
+  private playerGridFresh = false;
   /** Server clock when each wrecked build stops smoking and leaves the map. */
   private emplacementWreckUntil = new Map<string, number>();
   private emplacementSequence = 0;
@@ -611,7 +618,10 @@ export class ServerGame {
 
     if (!this.jeepClear(spot, rotation, spec)) return { ok: false, reason: 'No room there' };
     const padded = { ...spec, halfWidth: spec.halfWidth + EMPLACEMENT_SEPARATION, halfLength: spec.halfLength + EMPLACEMENT_SEPARATION };
-    for (const other of this.emplacements.values()) {
+    // An overlapping build's centre is within the two corner radii of this
+    // spot, so the circle sees every neighbour the exact overlap test needs.
+    const searchRadius = Math.hypot(padded.halfWidth, padded.halfLength) + EMPLACEMENT_MAX_FOOTPRINT_RADIUS;
+    for (const other of this.emplacementGrid.query(spot.x, spot.z, searchRadius)) {
       if (other.wreck) continue;
       const otherSpec = emplacementSpec(other.kind) ?? spec;
       if (Math.abs(other.position.y - ground) >= (spec.height + otherSpec.height) / 2) continue;
@@ -672,7 +682,7 @@ export class ServerGame {
    *  belt cap and report how many builds took rounds. */
   private rearmTeamGuns(team: 'red' | 'blue', at: Position): number {
     let rearmed = 0;
-    for (const emplacement of this.emplacements.values()) {
+    for (const emplacement of this.emplacementGrid.query(at.x, at.z, AMMO_CACHE_RADIUS)) {
       if (emplacement.wreck || emplacement.team !== team) continue;
       if (!MANNED_EMPLACEMENTS.includes(emplacement.kind)) continue;
       if (Math.hypot(emplacement.position.x - at.x, emplacement.position.z - at.z) > AMMO_CACHE_RADIUS) continue;
@@ -700,6 +710,7 @@ export class ServerGame {
       wreck: false,
     };
     this.emplacements.set(emplacement.id, emplacement);
+    this.emplacementGrid.set(emplacement.id, emplacement.position.x, emplacement.position.z, emplacement);
     this.broadcastEmplacements();
     // A crafted blueprint is the player's own purchase: a build landing after
     // the fact — a bot's, a teammate's — never takes it out of their slot. The
@@ -1625,7 +1636,7 @@ export class ServerGame {
       GRENADE_GRAVITY,
     );
     if (!threat) return;
-    for (const player of this.players.values()) {
+    for (const player of this.playerGrid.query(threat.x, threat.z, threat.radius)) {
       if (!(player instanceof ServerBot) || player.isDead || player.team === grenade.team) continue;
       if (Math.hypot(player.position.x - threat.x, player.position.z - threat.z) > threat.radius) continue;
       player.noteIncomingShell(threat.x, threat.z, this.world.serverTime);
@@ -1647,6 +1658,7 @@ export class ServerGame {
   /** Apply one blast's voxel damage and broadcast every chip or break. Shared
    *  by shells and frags so their craters use the same distance falloff. */
   private damageVoxelsInBlast(impact: Position, radius: number, power: number, direction?: Position): void {
+    const destroyedCells: Array<{ x: number; y: number; z: number }> = [];
     for (const { x, y, z, damage } of blastVoxelHits(
       impact, radius, power,
       (vx, vy, vz) => this.world.isSolid(vx, vy, vz),
@@ -1660,9 +1672,12 @@ export class ServerGame {
         type: 'voxelChanged',
         change: { x, y, z, type: voxel ? voxel.type : VOXEL_AIR, durability: voxel ? voxel.durability : 0 },
       });
-      if (!destroyed) continue;
-      this.collapseAndBroadcast(x, y, z);
+      if (destroyed) destroyedCells.push({ x, y, z });
     }
+    // One shared support walk for the whole crater instead of one per broken
+    // block: a centre hit can break dozens at once and each used to repeat the
+    // same flood fill over the same neighbours.
+    if (destroyedCells.length > 0) this.collapseManyAndBroadcast(destroyedCells);
   }
 
   /** Server bots carry the same frag stack as Dev Mode bots and throw under the
@@ -1800,12 +1815,18 @@ export class ServerGame {
    *  permanent, players are not, so the same shell can ruin a trench and soften
    *  the squad behind it. */
   private explodeShell(shell: ServerShell, position: Position): void {
+    // A direct call outside update() can follow teleported positions; refresh
+    // the body grid first so the query never reads stale cells.
+    if (!this.playerGridFresh) this.rebuildPlayerGrid();
     this.shells.delete(shell.id);
     const isMortar = shell.kind === 'mortar';
     const radius = isMortar ? MORTAR_BLAST_RADIUS : CANNON_BLAST_RADIUS;
     const maxDamage = isMortar ? MORTAR_BLAST_DAMAGE : CANNON_BLAST_DAMAGE;
 
-    for (const [id, target] of this.players) {
+    // The blast oval stretches across the ground and along the flight line, so
+    // a hit can sit up to BLAST_MAX_STRETCH radii out on the flat plane.
+    for (const target of this.playerGrid.query(position.x, position.z, radius * BLAST_MAX_STRETCH)) {
+      const id = target.id;
       if (!this.isRosterBody(id, target) || target.isDead || target.isSpectating || target.team === shell.team) continue;
       // An armoured tank's crew is behind its hull: the shell resolves against
       // the vehicle below and must never kill the crew through the armour.
@@ -1837,7 +1858,10 @@ export class ServerGame {
     }
     // One list of builds, each hit once and already at the shared falloff; a
     // build the shell struck directly is the full-power entry.
-    const standingBuilds = [...this.emplacements.values()].filter(e => !e.wreck);
+    const blastReach = Math.max(radius * BLAST_MAX_STRETCH, EMPLACEMENT_MAX_FOOTPRINT_RADIUS);
+    const standingBuilds = this.emplacementGrid
+      .query(position.x, position.z, blastReach)
+      .filter(e => !e.wreck);
     for (const { build, damage } of blastBuildHits(shell.team, position, radius, maxDamage, standingBuilds, shell.velocity)) {
       this.damageEmplacement(build.id, damage);
     }
@@ -2286,6 +2310,7 @@ export class ServerGame {
       // Wrecking a build already put its gunner out, so only the husk is left.
       this.emplacementWreckUntil.delete(id);
       this.emplacements.delete(id);
+      this.emplacementGrid.delete(id);
       this.emplacementFireAt.delete(id);
       removed = true;
     }
@@ -2296,6 +2321,7 @@ export class ServerGame {
   private removeEmplacement(emplacement: EmplacementSnapshot): void {
     if (emplacement.gunnerId) this.dismountEmplacement(emplacement.gunnerId, true);
     this.emplacements.delete(emplacement.id);
+    this.emplacementGrid.delete(emplacement.id);
     this.emplacementWreckUntil.delete(emplacement.id);
     this.emplacementFireAt.delete(emplacement.id);
     this.broadcastEmplacements();
@@ -2755,6 +2781,9 @@ export class ServerGame {
    *  toward the newest one (`mesh.position.lerp(..., dt * 14)`), so the shooter's
    *  screen is behind the server by about half the round trip plus this lag. */
   private static readonly REMOTE_SMOOTHING_SECONDS = 0.07;
+  /** A ping reading older than this is dropped from the scoreboard table.
+   *  Probes run every two seconds, so this allows four missed answers. */
+  private static readonly PING_READING_MAX_AGE_MS = 10_000;
   /** One second of 20 Hz snapshots: enough to cover the whole rewind cap. */
   private static readonly HISTORY_SECONDS = 1.0;
 
@@ -2766,6 +2795,9 @@ export class ServerGame {
    *  number every client sees for every other player on the Tab scoreboard, so
    *  it is timed host-side instead of trusting a client's self-report. */
   private latencyByPlayer = new Map<string, number>();
+  /** When each ping reading was last refreshed. A client that stops answering
+   *  probes must not keep its last number on every scoreboard forever. */
+  private latencySeenAt = new Map<string, number>();
   private latencyProbeAt = 0;
 
   /** Names for every bot the server spawns itself — the opening roster, the
@@ -3055,6 +3087,7 @@ export class ServerGame {
     this.positionHistory.delete(botId);
     this.reportedLatency.delete(botId);
     this.latencyByPlayer.delete(botId);
+    this.latencySeenAt.delete(botId);
     this.broadcast({ type: 'playerLeft', playerId: botId });
   }
 
@@ -3160,6 +3193,16 @@ export class ServerGame {
     this.broadcastWorkshops();
     this.broadcastEmplacements();
     return true;
+  }
+
+  /** Refresh the body spatial grid after the positions it holds have changed
+   *  (once per tick after vehicles move, or before a direct blast call). */
+  private rebuildPlayerGrid(): void {
+    this.playerGrid.clear();
+    for (const [id, player] of this.players) {
+      this.playerGrid.set(id, player.position.x, player.position.z, player);
+    }
+    this.playerGridFresh = true;
   }
 
   private getBotContext(): BotContext {
@@ -3433,7 +3476,16 @@ export class ServerGame {
    *  but a block that falls because its support is gone is a collapse, and every
    *  client draws debris for it. */
   private collapseAndBroadcast(x: number, y: number, z: number): void {
-    for (const change of this.world.collapseDisconnected(x, y, z)) {
+    this.broadcastCollapses(this.world.collapseDisconnected(x, y, z));
+  }
+
+  /** Batch version for blasts: one support walk, then one broadcast per cell. */
+  private collapseManyAndBroadcast(cells: ReadonlyArray<{ x: number; y: number; z: number }>): void {
+    this.broadcastCollapses(this.world.collapseManyDisconnected(cells));
+  }
+
+  private broadcastCollapses(changes: VoxelChange[]): void {
+    for (const change of changes) {
       // Marked so clients draw a whole block coming down: a collapse is not a
       // dig and not a blast, and without the flag it looked like a silent dig
       // that made the block vanish.
@@ -3754,6 +3806,7 @@ export class ServerGame {
         if (emplacement.gunnerId) this.dismountEmplacement(emplacement.gunnerId, true);
       }
       this.emplacements.clear();
+      this.emplacementGrid.clear();
       this.dismantles.clear();
       this.emplacementWreckUntil.clear();
       this.emplacementFireAt.clear();
@@ -3846,7 +3899,16 @@ export class ServerGame {
    *  show everyone's ping, not only the viewer's own. */
   private broadcastPings(): void {
     const pings: Record<string, number> = {};
-    for (const [id, ms] of this.latencyByPlayer) pings[id] = ms;
+    const cutoff = Date.now() - ServerGame.PING_READING_MAX_AGE_MS;
+    for (const [id, ms] of this.latencyByPlayer) {
+      const seenAt = this.latencySeenAt.get(id) ?? 0;
+      if (seenAt < cutoff) {
+        this.latencyByPlayer.delete(id);
+        this.latencySeenAt.delete(id);
+        continue;
+      }
+      pings[id] = ms;
+    }
     this.broadcast({ type: 'pings', pings });
   }
 
@@ -4851,6 +4913,7 @@ export class ServerGame {
     this.positionHistory.delete(playerId);
     this.reportedLatency.delete(playerId);
     this.latencyByPlayer.delete(playerId);
+    this.latencySeenAt.delete(playerId);
     const joinedAt = this.joinedAt.get(playerId);
     this.joinedAt.delete(playerId);
     if (joinedAt) {
@@ -5514,6 +5577,7 @@ export class ServerGame {
         const rtt = Math.round(Date.now() - sentAt);
         if (rtt < 0 || rtt > 5000) break;
         this.latencyByPlayer.set(playerId, Math.max(1, rtt));
+        this.latencySeenAt.set(playerId, Date.now());
         this.broadcastPings();
         break;
       }
@@ -6376,6 +6440,7 @@ export class ServerGame {
     // Round clock + phase transitions (live -> intermission -> next round)
     this.updateRound(dt);
     this.updateJeeps(dt);
+    this.rebuildPlayerGrid();
     this.updateEmplacements();
     this.updateDismantles();
     this.updateShells(dt);
@@ -6516,6 +6581,7 @@ export class ServerGame {
 
     // Spawn shields + out-of-combat regeneration
     this.updateHealth(dt);
+    this.playerGridFresh = false;
   }
   
   private updateDroppedFlags(dt: number): void {

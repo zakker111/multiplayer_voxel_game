@@ -17,7 +17,7 @@ import {
   isWorkshopProtectedCell,
   WORKSHOP_CENTERS,
 } from '../shared/types';
-import { cellKeyString, collectUnsupported, hasSupport, type CellTypeAt } from '../shared/support';
+import { collectUnsupportedAround, hasSupport, type CellTypeAt } from '../shared/support';
 
 interface VoxelData {
   type: number;
@@ -403,43 +403,34 @@ export class ServerWorld {
     if (destroyedX === undefined || destroyedY === undefined || destroyedZ === undefined) {
       return [];
     }
+    return this.collapseManyDisconnected([{ x: destroyedX, y: destroyedY, z: destroyedZ }]);
+  }
 
-    const toCollapse: string[] = [];
-    const checked = new Set<string>();
-    // One exact-support memo per blast: the same neighbour is tested on entry
+  /** Collapse everything that lost support when a batch of cells was removed
+   *  (one blast breaks several blocks). One `checked` set and one support memo
+   *  are shared across the whole batch, so the same flood fill never runs once
+   *  per broken cell. */
+  collapseManyDisconnected(destroyed: ReadonlyArray<{ x: number; y: number; z: number }>): VoxelChange[] {
+    if (destroyed.length === 0) return [];
+
+    const toCollapse: number[] = [];
+    const checked = new Set<number>();
+    // One exact-support memo per batch: the same neighbour is tested on entry
     // and again while collecting its component, and a supported boundary cell
     // can touch many unsupported cells.
     const supportMemo = new Map<number, boolean>();
 
-    // Check all 6 neighbors of the destroyed voxel
-    const neighbors = [
-      [destroyedX + 1, destroyedY, destroyedZ],
-      [destroyedX - 1, destroyedY, destroyedZ],
-      [destroyedX, destroyedY + 1, destroyedZ],
-      [destroyedX, destroyedY - 1, destroyedZ],
-      [destroyedX, destroyedY, destroyedZ + 1],
-      [destroyedX, destroyedY, destroyedZ - 1],
-    ];
-
-    for (const [nx, ny, nz] of neighbors) {
-      if (!this.isSolid(nx, ny, nz) || isWorkshopProtectedCell(nx, nz)) continue;
-
-      const key = cellKeyString(nx, ny, nz);
-      if (checked.has(key)) continue;
-
-      // A neighbour that still reaches the ground stays, and stops the walk
-      // there: the unsupported part comes down, not the pillar holding it up.
-      if (!hasSupport(nx, ny, nz, this.typeAt, supportMemo)) {
-        collectUnsupported(nx, ny, nz, this.typeAt, isWorkshopProtectedCell, toCollapse, checked, supportMemo);
-      }
+    for (const { x, y, z } of destroyed) {
+      collectUnsupportedAround(
+        x, y, z, this.typeAt, isWorkshopProtectedCell, toCollapse, checked, supportMemo,
+      );
     }
 
     const changes: VoxelChange[] = [];
-    for (const key of toCollapse) {
-      const parts = key.split(',');
-      const x = parseInt(parts[0]);
-      const y = parseInt(parts[1]);
-      const z = parseInt(parts[2]);
+    for (let i = 0; i < toCollapse.length; i += 3) {
+      const x = toCollapse[i];
+      const y = toCollapse[i + 1];
+      const z = toCollapse[i + 2];
 
       if (isWorkshopProtectedCell(x, z)) continue;
       this.setVoxel(x, y, z, VOXEL_AIR, 0);

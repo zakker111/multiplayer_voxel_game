@@ -449,6 +449,9 @@ export interface BlastBuildTarget {
  *  the shallow oval that hugs the ground where the shell lands. */
 export const BLAST_GROUND_STRETCH = 1.2;
 export const BLAST_PATH_STRETCH = 1.25;
+/** Furthest a burst of radius R can reach horizontally (along the flight line).
+ *  A radius query for blast targets must cover R times this. */
+export const BLAST_MAX_STRETCH = BLAST_GROUND_STRETCH * BLAST_PATH_STRETCH;
 
 /** Distance from a burst, measured on that oval: a point 1.2m across the ground
  *  counts as 1m, a point 1.5m ahead along `direction` counts as 1m, and height
