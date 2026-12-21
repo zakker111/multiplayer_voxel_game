@@ -92,6 +92,22 @@ const FPS_SETTING_KEY = 'voxel-fps.show-fps';
 /** Display preference: the latency chip is on by default in server matches,
  *  because it is the only place the round trip is shown. */
 const PING_SETTING_KEY = 'voxel-fps.show-ping';
+/** Graphics preference: distance haze is on by default. Off removes the haze
+ *  and shows the full map. */
+const FOG_OF_WAR_SETTING_KEY = 'voxel-fps.fog-of-war';
+/** Graphics preference: adaptive scaling is the default. On locks native
+ *  resolution and the full view so the picture stays sharp on weak GPUs. */
+const SHARP_GRAPHICS_SETTING_KEY = 'voxel-fps.sharp-graphics';
+
+/** A remembered on/off preference, read the same way the effects write it. */
+function readStoredSwitch(key: string, fallback: boolean): boolean {
+  try {
+    const value = localStorage.getItem(key);
+    return value === null ? fallback : value !== '0';
+  } catch {
+    return fallback;
+  }
+}
 
 /** The keys a player cannot read off the HUD at the moment they need them.
  *  Silent controls (mute, spectator, the cam's own key row on the spectator
@@ -795,6 +811,8 @@ function App() {
       return true;
     }
   });
+  const [fogOfWar, setFogOfWar] = useState(() => readStoredSwitch(FOG_OF_WAR_SETTING_KEY, true));
+  const [sharpGraphics, setSharpGraphics] = useState(() => readStoredSwitch(SHARP_GRAPHICS_SETTING_KEY, false));
 
   // Multiplayer Server & Team Selection state
   const isGitHubPages = typeof window !== 'undefined' && window.location.hostname.endsWith('github.io');
@@ -1101,6 +1119,10 @@ function App() {
           setShowMultiplayerModal(true);
         };
         gameRef.current = game;
+        // Graphics preferences live in the settings panel; read the stored
+        // values here because this boot effect does not re-run when they change.
+        game.setFogOfWar(readStoredSwitch(FOG_OF_WAR_SETTING_KEY, true));
+        game.setSharpGraphics(readStoredSwitch(SHARP_GRAPHICS_SETTING_KEY, false));
         // start() renders the first frame synchronously, so readiness is tied
         // to the actual first frame rather than a simulated percentage.
         game.start();
@@ -1314,6 +1336,14 @@ function App() {
   useEffect(() => {
     try { localStorage.setItem(PING_SETTING_KEY, showPing ? '1' : '0'); } catch { /* private browsing */ }
   }, [showPing]);
+  useEffect(() => {
+    try { localStorage.setItem(FOG_OF_WAR_SETTING_KEY, fogOfWar ? '1' : '0'); } catch { /* private browsing */ }
+    gameRef.current?.setFogOfWar(fogOfWar);
+  }, [fogOfWar]);
+  useEffect(() => {
+    try { localStorage.setItem(SHARP_GRAPHICS_SETTING_KEY, sharpGraphics ? '1' : '0'); } catch { /* private browsing */ }
+    gameRef.current?.setSharpGraphics(sharpGraphics);
+  }, [sharpGraphics]);
 
   // Escape closes the settings panel the way it closes the bench menu.
   useEffect(() => {
@@ -1853,9 +1883,49 @@ function App() {
                 <button
                   type="button"
                   role="switch"
+                  aria-checked={fogOfWar}
+                  title="Distance haze that hides far terrain. Off shows the full map."
+                  onClick={() => setFogOfWar((on) => !on)}
+                  className="flex w-full cursor-pointer items-center justify-between gap-3 rounded-lg bg-gray-900 px-3 py-2 text-left hover:bg-gray-800/80"
+                >
+                  <span className="flex flex-col">
+                    <span className="text-sm text-white">Fog of war</span>
+                    <span className="text-[10px] text-gray-500">Distance haze. Off shows the full map</span>
+                  </span>
+                  <span
+                    aria-hidden="true"
+                    className={`relative h-5 w-10 shrink-0 rounded-full transition-colors ${fogOfWar ? 'bg-emerald-500' : 'bg-gray-700'}`}
+                  >
+                    <span className={`absolute top-0.5 h-4 w-4 rounded-full bg-white transition-all ${fogOfWar ? 'left-5' : 'left-0.5'}`} />
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={sharpGraphics}
+                  title="Full resolution and full view. Turns automatic quality scaling off, so weak GPUs run slower."
+                  onClick={() => setSharpGraphics((on) => !on)}
+                  className="mt-2 flex w-full cursor-pointer items-center justify-between gap-3 rounded-lg bg-gray-900 px-3 py-2 text-left hover:bg-gray-800/80"
+                >
+                  <span className="flex flex-col">
+                    <span className="text-sm text-white">Sharp graphics</span>
+                    <span className="text-[10px] text-gray-500">Full resolution and view. Slower on weak GPUs</span>
+                  </span>
+                  <span
+                    aria-hidden="true"
+                    className={`relative h-5 w-10 shrink-0 rounded-full transition-colors ${sharpGraphics ? 'bg-emerald-500' : 'bg-gray-700'}`}
+                  >
+                    <span className={`absolute top-0.5 h-4 w-4 rounded-full bg-white transition-all ${sharpGraphics ? 'left-5' : 'left-0.5'}`} />
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  role="switch"
                   aria-checked={showFps}
                   onClick={() => setShowFps((on) => !on)}
-                  className="flex w-full cursor-pointer items-center justify-between gap-3 rounded-lg bg-gray-900 px-3 py-2 text-left hover:bg-gray-800/80"
+                  className="mt-2 flex w-full cursor-pointer items-center justify-between gap-3 rounded-lg bg-gray-900 px-3 py-2 text-left hover:bg-gray-800/80"
                 >
                   <span className="text-sm text-white">Show FPS</span>
                   <span

@@ -176,6 +176,10 @@ const ADAPTIVE_RAISE_COOLDOWN = 8;
 const ADAPTIVE_RAISE_COOLDOWN_MAX = 120;
 /** Seconds a raised scale must hold before the backoff resets. */
 const ADAPTIVE_PROBATION = 20;
+/** Seconds of startup frames adaptive quality ignores: terrain bake, shader
+ *  compile and first uploads are a one-time cost, not a steady frame cost, and
+ *  counting them dropped the scale and the view at load with no way back up. */
+const ADAPTIVE_START_GRACE = 4;
 /** Exposure for the filmic tone curve on lit surfaces. Unlit art (sky,
  *  clouds, effects, labels, contact blobs) opts out with `toneMapped: false`
  *  and keeps its authored palette, so this only tunes shaded colours. */
@@ -370,8 +374,10 @@ const BOT_AREA_FIRE_SECONDS = 8;
  *  this list on slow frames; the fog end follows the same number, so nothing
  *  pops at the edge of the drawn terrain. */
 const WORLD_DISTANCES = [400, 300, 220, 160, 120, 90, 65] as const;
-/** Fog starts at this fraction of the view distance. */
-const WORLD_FOG_START = 0.42;
+/** Fog starts at this fraction of the view distance. 0.62 keeps the near and
+ *  mid field clear (the old 0.42 let haze reach into midfield) and still fades
+ *  the last 38% into the horizon, so the terrain draw edge never shows. */
+const WORLD_FOG_START = 0.62;
 /** At this view distance and below, adaptive quality hides the cloud layer.
  *  The sky dome, name tags and contact shadows stay on at every level: name
  *  tags are how a player picks out a body, and the sky and shadows are one
@@ -1244,6 +1250,12 @@ export class Game {
   private adaptSinceRaise: number = 0;
   /** Index into WORLD_DISTANCES; 0 is full view, higher is shorter. */
   private worldDetailIndex: number = 0;
+  /** Settings toggle: distance haze on (default). Off keeps the full view. */
+  private fogOfWar: boolean = true;
+  /** Settings toggle: native pixel ratio and full view, adaptive quality off. */
+  private sharpGraphics: boolean = false;
+  /** Startup seconds adaptive quality ignores (ADAPTIVE_START_GRACE). */
+  private adaptGrace: number = ADAPTIVE_START_GRACE;
   /** One instanced draw per body-part kind: 24 online players, 30 dev bots (DEV_MODE_BOT_BLOCKS=100), a
    *  corpse or two, plus the local body and a reconnect in flight. */
   private botPartBatches = new Map<string, PartBatch>();
@@ -3631,12 +3643,12 @@ export class Game {
 
   /**
    * Dev Mode's digger: one bot a side walks the straight line to the enemy flag
-   * and cuts the top cell off every column in its way, a sap trench at the
-   * pickaxe's pace. Because the walker snaps a bot to the top of the column it
-   * enters, the cut comes from the top down (`tunnelCutCell`), one swing per
-   * tool cooldown, and the bot moves into the one-cell drop it just made. A
-   * column held up by a placed block is left to the walker and the breachers:
-   * a digger that chewed its own team's trench would be a liability.
+   * and cuts down any rise too tall for the walker to step up, one top cell per
+   * swing (`tunnelCutCell`) at the pickaxe's pace. It never cuts below its own
+   * feet: level ground is walked, so the body stays on the surface and the line
+   * it clears is a climbable cut, not a trench that traps the squad. A column
+   * held up by a placed block is left to the walker and the breachers: a digger
+   * that chewed its own team's trench would be a liability.
    */
   private updateBotTunnel(bot: Bot, dt: number): boolean {
     if (!this.devMode || !bot.tunnelRat) return false;
@@ -8362,7 +8374,8 @@ export class Game {
     // the device pixel ratio; without this the world stays soft at the old one.
     this.maxPixelRatio = Math.min(window.devicePixelRatio || 1, 2);
     const minRatio = this.minPixelRatio();
-    if (this.renderPixelRatio > this.maxPixelRatio) this.renderPixelRatio = this.maxPixelRatio;
+    if (this.sharpGraphics === true) this.renderPixelRatio = this.maxPixelRatio;
+    else if (this.renderPixelRatio > this.maxPixelRatio) this.renderPixelRatio = this.maxPixelRatio;
     else if (this.renderPixelRatio < minRatio) this.renderPixelRatio = minRatio;
     // A new display size or pixel ratio is a fresh start: drop the backoff so
     // the new scale can settle on its own.
@@ -8393,8 +8406,12 @@ export class Game {
     return Math.min(this.maxPixelRatio, MIN_ADAPTIVE_PIXEL_RATIO, pixelFloor);
   }
 
-  /** Current terrain view and fog distance in metres. */
+  /** Current terrain view and fog distance in metres. Fog of war off and sharp
+   *  graphics on both ask for the full view: off would otherwise show the hard
+   *  terrain edge at the cull radius, sharp is the player choosing detail over
+   *  speed. */
   private worldDistance(): number {
+    if (this.fogOfWar === false || this.sharpGraphics === true) return WORLD_DISTANCES[0];
     return WORLD_DISTANCES[this.worldDetailIndex];
   }
 
@@ -8402,8 +8419,16 @@ export class Game {
   private applyWorldDistance(): void {
     const distance = this.worldDistance();
     if (this.scene.fog instanceof THREE.Fog) {
-      this.scene.fog.near = distance * WORLD_FOG_START;
-      this.scene.fog.far = distance;
+      if (this.fogOfWar !== false) {
+        this.scene.fog.near = distance * WORLD_FOG_START;
+        this.scene.fog.far = distance;
+      } else {
+        // Fog of war off: keep the fog object (setting scene.fog to null
+        // recompiles every material) and push both ends far past the camera's
+        // far plane, so the depth factor is zero and no pixel is hazed.
+        this.scene.fog.near = 1e6;
+        this.scene.fog.far = 2e6;
+      }
     }
     const decor = distance > DECOR_HIDE_DISTANCE;
     if (this.clouds) this.clouds.visible = decor;
@@ -8435,19 +8460,66 @@ export class Game {
     }
   }
 
+  /** Settings toggle: fog of war (distance haze). Off removes the haze and
+   *  keeps the full view distance; adaptive resolution still runs. */
+  setFogOfWar(enabled: boolean): void {
+    if (this.fogOfWar === enabled) return;
+    this.fogOfWar = enabled;
+    // The haze returns at the full view and adapts down again if the GPU
+    // needs it, instead of bringing back an old short view step.
+    if (this.worldDetailIndex !== 0) this.worldDetailIndex = 0;
+    this.applyWorldDistance();
+  }
+
+  /** Settings toggle: sharp graphics. On locks the native pixel ratio and the
+   *  full view distance and turns adaptive quality off until switched back. */
+  setSharpGraphics(enabled: boolean): void {
+    if (this.sharpGraphics === enabled) return;
+    this.sharpGraphics = enabled;
+    this.worldDetailIndex = 0;
+    if (enabled) {
+      this.applyRenderPixelRatio(this.maxPixelRatio);
+    } else {
+      // Hand control back to adaptive quality with a fresh cooldown, starting
+      // from the full view and the current ratio so it can settle again.
+      this.adaptFrameSum = 0;
+      this.adaptFrameCount = 0;
+      this.adaptGoodWindows = 0;
+      this.adaptRaiseCooldown = 0;
+      this.adaptBackoff = ADAPTIVE_RAISE_COOLDOWN;
+      this.adaptRaised = false;
+      this.adaptSinceRaise = 0;
+    }
+    this.applyWorldDistance();
+  }
+
   /** Lower render scale (and, on very slow frames, the terrain view distance)
    *  when frames run slow, and raise them again when frames are healthy. It
    *  works on every display: a 1x screen may drop to 0.5, a 2x screen well
    *  below 1.0. UI and CSS layout keep their full size; only the 3D backing
    *  store and the fog distance change. A raise waits for a cooldown that
    *  doubles each time the higher quality turns out slow, so a 60 Hz screen
-   *  recovers after a hitch without oscillating. */
+   *  recovers after a hitch without oscillating.
+   *
+   *  Two rules keep the view from getting stuck short on a GPU that can never
+   *  hold native resolution (the project's Intel test adapter): the first
+   *  seconds after start never count, because loading frames are not a steady
+   *  frame cost, and a shortened view is raised back before the resolution,
+   *  so a weak GPU still gets the longest view it can hold. Sharp graphics
+   *  skips the whole loop. */
   private updateAdaptiveResolution(frameTime: number): void {
+    if (this.sharpGraphics === true) return;
     if (typeof document !== 'undefined' && document.hidden) return;
     // A steady 0.1 fps must still adapt, so only a multi-second pause (tab
     // wake-up, long GC) is ignored; real frames count at most a quarter second
     // each, so the average still reads as slow without one pause skewing it.
     const step = Math.min(frameTime, 0.25);
+    if (this.adaptGrace > 0) {
+      this.adaptGrace = Math.max(0, this.adaptGrace - step);
+      this.adaptFrameSum = 0;
+      this.adaptFrameCount = 0;
+      return;
+    }
     this.adaptFrameSum += step;
     this.adaptFrameCount++;
     if (this.adaptRaiseCooldown > 0) this.adaptRaiseCooldown = Math.max(0, this.adaptRaiseCooldown - step);
@@ -8482,8 +8554,14 @@ export class Game {
       // Fill rate only explains part of a very slow frame; the terrain is
       // mostly geometry, so a very slow window also shortens the view. At the
       // minimum ratio there is no cheaper pixel scale left, so a slow window
-      // shortens the view instead of leaving the player under 45 fps.
-      if ((average > ADAPTIVE_VERY_SLOW_SECONDS || atMinRatio) && this.worldDetailIndex < lastDetail) {
+      // shortens the view instead of leaving the player under 45 fps. Fog of
+      // war off keeps the full view fixed, so the view never steps there.
+      if (this.fogOfWar !== false && (average > ADAPTIVE_VERY_SLOW_SECONDS || atMinRatio) && this.worldDetailIndex < lastDetail) {
+        if (this.adaptRaised) {
+          // The view raise just failed: back off like a failed scale raise.
+          this.adaptBackoff = Math.min(ADAPTIVE_RAISE_COOLDOWN_MAX, this.adaptBackoff * 2);
+          this.adaptRaised = false;
+        }
         this.worldDetailIndex++;
         this.applyWorldDistance();
         this.adaptRaiseCooldown = Math.max(this.adaptRaiseCooldown, this.adaptBackoff);
@@ -8493,11 +8571,15 @@ export class Game {
         this.adaptGoodWindows = 0;
         this.adaptRaised = true;
         this.adaptSinceRaise = 0;
-        if (this.renderPixelRatio < this.maxPixelRatio - 1e-6) {
-          this.applyRenderPixelRatio(Math.min(this.maxPixelRatio, this.renderPixelRatio + ADAPTIVE_SCALE_STEP));
-        } else if (this.worldDetailIndex > 0) {
+        // Restore the view distance before the resolution: the view is what
+        // the player sees (a 65 m fog wall is worse than a soft pixel), and
+        // raising the ratio first failed on every weak GPU, which pinned the
+        // view at the shortest step for the whole match.
+        if (this.fogOfWar !== false && this.worldDetailIndex > 0) {
           this.worldDetailIndex--;
           this.applyWorldDistance();
+        } else if (this.renderPixelRatio < this.maxPixelRatio - 1e-6) {
+          this.applyRenderPixelRatio(Math.min(this.maxPixelRatio, this.renderPixelRatio + ADAPTIVE_SCALE_STEP));
         }
       }
     } else {

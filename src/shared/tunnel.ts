@@ -12,17 +12,17 @@ export interface TunnelCut {
 
 /**
  * The cell a Dev Mode digger cuts next: the top cell of the column one step
- * ahead on its straight line to the flag, or null when that column is lower
- * than the bot, which is a slope it simply walks down.
+ * ahead on its straight line to the flag, or null when that column is level
+ * with the bot or lower (a step or a drop the walker takes on its own).
  *
- * Cutting the top cell is what makes this a sap rather than a hole. The walker
- * snaps a bot onto the top of whatever column it enters, so the cut has to come
- * from the top down: mining the face at the bot's own height would leave the
- * hill standing over its head and the snap would put it back on top. A cut
- * leaves the column level with, or one step below, the ground the bot stands
- * on, the bot walks into that drop, and the next column is cut the same way, so
- * the trench advances at the pickaxe's pace without ever sinking the bot into a
- * shaft it cannot climb out of.
+ * Only a rise taller than the walker can climb (`BOT_STEP_UP`) is cut, and
+ * only its top cell per swing: the next call reads the shorter column, and the
+ * bot walks on as soon as the rise is a step it can take. The earlier rule cut
+ * any column not below the bot's feet; the walker then snapped the bot down
+ * into every column it cut, so the next column came off one cell deeper each
+ * time. Both Dev Mode diggers sank to the world floor beside their own spawn,
+ * and the deep one-cell trench they left also trapped squadmates who walked
+ * into it.
  */
 export function tunnelCutCell(
   from: { x: number; y: number; z: number },
@@ -35,7 +35,7 @@ export function tunnelCutCell(
   const ground = groundAt(x, z);
   // No solid column (a void, or a hole already cut): there is nothing to mine.
   if (ground === 0) return null;
-  // A lower column is a drop the walker takes on its own.
-  if (ground < from.y) return null;
+  // Level ground or a drop is walked; only a rise too tall to step up blocks.
+  if (ground - from.y <= BOT_STEP_UP) return null;
   return { x, y: Math.floor(ground), z };
 }

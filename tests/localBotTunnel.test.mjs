@@ -14,17 +14,14 @@ const { VOXEL_BUILT } = require('../dist/tests/sharedTypes.cjs');
 const at = (x, y, z) => ({ x, y, z });
 const SOURCE = readFileSync(new URL('../src/game/game.ts', import.meta.url), 'utf8');
 
-test('the cut is the top cell of the column a step ahead', () => {
-  assert.deepEqual(
-    tunnelCutCell(at(0, 8.5, 0), { x: 0, z: -1 }, () => 8.5),
-    { x: 0, y: 8, z: -2 },
-    'level ground: the surface cell comes off so the sap advances',
-  );
+test('the cut is the top cell of a rise the walker cannot step up', () => {
   assert.deepEqual(
     tunnelCutCell(at(0, 8.5, 0), { x: 0, z: -1 }, () => 10.5),
     { x: 0, y: 10, z: -2 },
-    'a two-block rise: its top cell first, so the walker never snaps onto the hill',
+    'a two-block rise: its top cell comes off so the walker never snaps onto the hill',
   );
+  assert.equal(tunnelCutCell(at(0, 8.5, 0), { x: 0, z: -1 }, () => 8.5), null, 'level ground is walked, not dug');
+  assert.equal(tunnelCutCell(at(0, 8.5, 0), { x: 0, z: -1 }, () => 9.5), null, 'a one-block rise is a step up');
   assert.equal(tunnelCutCell(at(0, 8.5, 0), { x: 0, z: -1 }, () => 7.5), null, 'a drop is walked, not dug');
   assert.equal(tunnelCutCell(at(0, 8.5, 0), { x: 0, z: -1 }, () => 0), null, 'a void column has nothing to cut');
   assert.equal(BOT_STEP_UP, 1.2, 'the walker step a cut has to leave the bot able to climb');
@@ -68,36 +65,61 @@ function harness({ devMode = true, height = 8.5, type = 1, columns = {} } = {}) 
 }
 
 test('the digger cuts the rise on its line to the flag, one swing per cooldown', () => {
-  // A two-block rise in the column one step ahead, so a second cut is left to make.
-  const { game, bot, dug } = harness({ columns: { '0,-2': 10.5 } });
+  // A three-block rise in the column one step ahead, so a second cut is left to make.
+  const { game, bot, dug } = harness({ columns: { '0,-2': 11.5 } });
   assert.equal(game.updateBotTunnel(bot, 1 / 60), true, 'the dig owns the frame');
   assert.equal(bot.isDigging, true, 'the spade is out');
-  assert.deepEqual(dug.map((swing) => [swing.x, swing.y, swing.z]), [[0, 10, -2]], 'the top cell of the column ahead');
+  assert.deepEqual(dug.map((swing) => [swing.x, swing.y, swing.z]), [[0, 11, -2]], 'the top cell of the column ahead');
   assert.equal(dug[0].collapse, false, 'a tool swing removes only the cell it struck');
-  assert.deepEqual(bot.digTarget, { x: 0, y: 10, z: -2 }, 'the face is remembered between swings');
+  assert.deepEqual(bot.digTarget, { x: 0, y: 11, z: -2 }, 'the face is remembered between swings');
 
   game.localTime += 0.25;
   game.updateBotTunnel(bot, 1 / 60);
   assert.equal(dug.length, 1, 'no second swing inside the pickaxe cooldown');
   game.localTime += 0.3;
   game.updateBotTunnel(bot, 1 / 60);
-  assert.deepEqual(dug.map((swing) => swing.y), [10, 9], 'the next swing takes the next cell down');
+  assert.deepEqual(dug.map((swing) => swing.y), [11, 10], 'the next swing takes the next cell down');
+  game.localTime += 0.3;
+  game.updateBotTunnel(bot, 1 / 60);
+  assert.deepEqual(dug.map((swing) => swing.y), [11, 10], 'the shortened rise is a step up, so the cuts stop');
 });
 
-test('the sap advances: cut, step into the drop, cut the next column', () => {
+test('a digger on level ground walks the line and never digs a shaft under itself', () => {
+  // The old rule cut any column not below the bot's feet. The walker snaps the
+  // bot down into every column it cuts, so the next column came off one cell
+  // deeper every time: both Dev Mode diggers reached the world floor beside
+  // their spawn and spent the round there. Level ground must not be cut at all.
   const { game, bot, dug } = harness();
-  for (let tick = 0; tick < 20; tick++) {
+  game.redFlag.currentPos.set(0, 8.5, -500);
+  for (let tick = 0; tick < 120; tick++) {
     game.localTime += 0.2;
     game.updateBotTunnel(bot, 0.2);
   }
-  assert.ok(dug.length >= 2, `cut more than one column (${dug.length})`);
-  assert.ok(bot.position.z < -3, `walked down the line (z ${bot.position.z.toFixed(2)})`);
-  assert.ok(bot.position.y < 8.5, 'stepped down into the trench it cut');
-  assert.ok(dug.every((swing) => swing.x === 0), 'the trench stays on the straight line to the flag');
+  assert.equal(dug.length, 0, 'nothing to cut on level ground');
+  assert.ok(bot.position.z < -30, `the digger walked the line (z ${bot.position.z.toFixed(2)})`);
+  assert.equal(bot.position.y, 8.5, 'the body stays on the surface');
+});
+
+test('a long cut over a ridge never leaves the digger below its own starting ground', () => {
+  // A ridge line 3 m tall across the route: the digger shaves each column to a
+  // step it can climb, and every cut stays above its starting ground.
+  const columns = {};
+  for (let z = -2; z >= -14; z--) columns[`0,${z}`] = 11.5;
+  const { game, bot, dug } = harness({ columns });
+  game.redFlag.currentPos.set(0, 8.5, -500);
+  for (let tick = 0; tick < 80; tick++) {
+    game.localTime += 0.2;
+    game.updateBotTunnel(bot, 0.2);
+  }
+  assert.ok(dug.length > 0, 'the ridge was cut');
+  assert.ok(dug.every((swing) => swing.y >= 8), 'no cut went below the starting ground');
+  assert.ok(bot.position.y >= 8.5 - 1e-6, `the body stayed on climbable ground (y ${bot.position.y.toFixed(2)})`);
+  assert.ok(bot.position.z < -12, `the digger crossed the ridge (z ${bot.position.z.toFixed(2)})`);
 });
 
 test('a placed block in the way is left to the walker, not chewed', () => {
-  const { game, bot, dug } = harness({ type: VOXEL_BUILT });
+  // A built column on a rise: the digger steps aside and gives the frame back.
+  const { game, bot, dug } = harness({ type: VOXEL_BUILT, columns: { '0,-2': 10.5 } });
   assert.equal(game.updateBotTunnel(bot, 0.2), false, 'the frame goes back to the squad AI');
   assert.equal(dug.length, 0, 'no friendly (or enemy) build is dismantled by a spade');
 });
@@ -127,10 +149,15 @@ test('Dev Mode fields exactly one digger a side, and it owns the frame', () => {
     'the walker and the cut share one step height, so a cut never leaves a wall the bot cannot climb');
 });
 
-test('the digger cuts a column below y=0', () => {
+test('the digger cuts a rise below y=0', () => {
   assert.deepEqual(
-    tunnelCutCell(at(0, -8.5, 0), { x: 0, z: -1 }, () => -8.5),
-    { x: 0, y: -9, z: -2 },
+    tunnelCutCell(at(0, -8.5, 0), { x: 0, z: -1 }, () => -6.5),
+    { x: 0, y: -7, z: -2 },
     'negative ground is a real column, not a void',
+  );
+  assert.equal(
+    tunnelCutCell(at(0, -8.5, 0), { x: 0, z: -1 }, () => -8.5),
+    null,
+    'level negative ground is walked, not cut toward the world floor',
   );
 });
