@@ -49,6 +49,8 @@ import {
   type CustomMatchSettings,
   DEFAULT_CUSTOM_MATCH_SETTINGS,
   MAX_BUILD_UP,
+  customEmplacementLimit as sharedCustomEmplacementLimit,
+  normalizeCustomMatchSettings,
 } from '../shared/types';
 
 // Local copies previously drifted from the server (shared/types) values;
@@ -79,7 +81,7 @@ import {
   VOXEL_MAX_DURABILITY, VOXEL_SHOT_DAMAGE,
   emplacementSpec, emplacementDismantleRefund, EMPLACEMENTS, EMPLACEMENT_DISMANTLE_SECONDS, type EmplacementKind, type BlueprintSlots, type BlueprintCounts, type EmplacementSnapshot,
   MANNED_EMPLACEMENTS, EMPLACEMENT_MOUNT_REACH, EMPLACEMENT_SHELL_GRAVITY,
-  emplacementTeamLimit, emplacementLimitNote, emplacementAmmoCap, AMMO_CACHE_RADIUS, EMPLACEMENT_LABELS,
+  emplacementLimitNote, emplacementAmmoCap, AMMO_CACHE_RADIUS, EMPLACEMENT_LABELS,
   EMPLACEMENT_USE_REACH, EMPLACEMENT_MAX_PITCH, EMPLACEMENT_GUN_HEIGHT, emplacedShotDirection,
   emplacementMgSpread, roundStrikesBody,
   CANNON_BLAST_RADIUS, MORTAR_BLAST_RADIUS, CANNON_BLAST_DAMAGE, MORTAR_BLAST_DAMAGE,
@@ -1615,19 +1617,7 @@ export class Game {
 
   /** Effective emplacement team limit, honouring custom match settings. */
   private customEmplacementLimit(kind: any): number {
-    if (this.customSettings) {
-      const map: Record<string, keyof CustomMatchSettings> = {
-        mgNest: 'mgNestTeamLimit',
-        cannon: 'cannonTeamLimit',
-        mortar: 'mortarTeamLimit',
-        supplyCrate: 'supplyCrateTeamLimit',
-        spottingPost: 'spottingPostTeamLimit',
-        ammoCache: 'ammoCacheTeamLimit',
-      };
-      const key = map[kind];
-      if (key) return this.customSettings[key] as number;
-    }
-    return emplacementTeamLimit(kind, this.betaRules);
+    return sharedCustomEmplacementLimit(this.customSettings, kind, this.betaRules);
   }
 
   /** Effective vehicle team limit, honouring custom match settings. */
@@ -1651,7 +1641,7 @@ export class Game {
     this.sounds.onSettingsChange(() => this.emitState());
     this.gameMode = mode;
     this.devMode = mode === 'dev';
-    if (customSettings) this.customSettings = customSettings;
+    if (customSettings) this.customSettings = normalizeCustomMatchSettings(customSettings);
     this.betaDev = mode === 'beta' || (customSettings?.betaRules ?? false);
     // Beta is only an entry point for unreleased changes: it runs the standard
     // game, so it must never gate the workshop or vehicle systems.
@@ -7889,7 +7879,7 @@ export class Game {
       this.respawnSeconds = this.customSettings.respawnSeconds;
       this.roundDuration = this.customSettings.roundMinutes * 60;
       this.roundTimeLeft = this.roundDuration;
-      this.devClockSpeed = this.customSettings.devClockSpeed || 1;
+      this.devClockSpeed = this.customSettings.devClockSpeed;
     }
     this.resetLocalRoundTallies();
     this.statsById.clear();
@@ -7957,8 +7947,7 @@ export class Game {
     if (this.roundPhase === 'live') {
       // Dev Mode's fast clock hurries only the live round: the intermission's
       // 20 s stays real time so its result banner can actually be read.
-      const isCustom = !!this.customSettings;
-      const clockDt = (this.devMode || isCustom) ? dt * (this.devClockSpeed || 1) : dt;
+      const clockDt = (this.devMode || this.customSettings) ? dt * (this.devClockSpeed || 1) : dt;
       this.roundTimeLeft = Math.max(0, this.roundTimeLeft - clockDt);
       if (this.roundTimeLeft <= 0 && this.gameMode !== 'online') this.endLocalRound();
     } else {

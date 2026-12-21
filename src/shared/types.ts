@@ -1349,3 +1349,57 @@ export const DEFAULT_CUSTOM_MATCH_SETTINGS: CustomMatchSettings = {
   ammoCacheTeamLimit: 2,
   devClockSpeed: 1,
 };
+
+
+/** Minimum allowed value for each numeric Custom Match setting. Used by both
+ *  the settings panel and the game, so the two can never disagree. */
+export const CUSTOM_MATCH_MIN: Partial<Record<keyof CustomMatchSettings, number>> = {
+  botsPerTeam: 1, botHp: 1, roundMinutes: 1, respawnSeconds: 1,
+  playerStartingBlocks: 0, botStartingBlocks: 0,
+  jeepTeamLimit: 1, tankTeamLimit: 1, cannonTeamLimit: 1, mortarTeamLimit: 1,
+  mgNestTeamLimit: 1, supplyCrateTeamLimit: 1, spottingPostTeamLimit: 1, ammoCacheTeamLimit: 1,
+  devClockSpeed: 1,
+};
+
+/** Clamp a single Custom Match value to its allowed minimum. */
+export function clampCustomMatchValue(key: keyof CustomMatchSettings, val: number): number {
+  const mn = CUSTOM_MATCH_MIN[key] ?? 0;
+  if (!Number.isFinite(val)) return mn;
+  return Math.max(mn, Math.floor(val));
+}
+
+/** Return a copy of the settings with every value clamped to its minimum. */
+export function normalizeCustomMatchSettings(s: CustomMatchSettings): CustomMatchSettings {
+  const out: CustomMatchSettings = { ...s };
+  (Object.keys(out) as (keyof CustomMatchSettings)[]).forEach((k) => {
+    if (k === 'respawnBlocks') {
+      if (out.respawnBlocks !== null) out.respawnBlocks = Math.max(0, Math.floor(out.respawnBlocks as number));
+    } else if (k !== 'betaRules') {
+      (out as any)[k] = clampCustomMatchValue(k, (out as any)[k]);
+    }
+  });
+  return out;
+}
+
+/** Map from emplacement kind to its Custom Match limit field. */
+export const CUSTOM_EMPLACEMENT_LIMIT_KEY: Partial<Record<EmplacementKind, keyof CustomMatchSettings>> = {
+  mgNest: 'mgNestTeamLimit',
+  cannon: 'cannonTeamLimit',
+  mortar: 'mortarTeamLimit',
+  supplyCrate: 'supplyCrateTeamLimit',
+  spottingPost: 'spottingPostTeamLimit',
+  ammoCache: 'ammoCacheTeamLimit',
+};
+
+/** Effective emplacement team limit, honouring custom match settings. */
+export function customEmplacementLimit(
+  settings: CustomMatchSettings | null | undefined,
+  kind: EmplacementKind,
+  beta: boolean,
+): number {
+  if (settings) {
+    const key = CUSTOM_EMPLACEMENT_LIMIT_KEY[kind];
+    if (key) return Math.max(1, settings[key] as number);
+  }
+  return emplacementTeamLimit(kind, beta);
+}

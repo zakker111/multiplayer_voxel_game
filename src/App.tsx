@@ -3,7 +3,7 @@ import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 // bundle, fetched when a mode is actually deployed, so the lobby paints before
 // a megabyte of WebGL code has downloaded.
 import type { Game, GameState } from './game/game';
-import { GAME_VERSION, WORKSHOP_REACH, WORKSHOP_TRICKLE_PER_SECOND, JEEP_COST, JEEP_MAX_HP, JEEP_TEAM_LIMIT, TANK_COST, TANK_MAX_HP, TANK_TEAM_LIMIT, TANK_CANNON_ROUNDS, TANK_MG_CLIPS, TANK_MG_CLIP_SIZE, SUPPLY_CRATE_CAPACITY, SUPPLY_CRATE_DRAW, SHELL_PACK_COST, SHELL_PACK_LIMIT, EMPLACEMENT_DISMANTLE_SECONDS, EMPLACEMENT_LABELS, emplacementSpec, emplacementTeamLimit, type EmplacementKind, type CustomMatchSettings, DEFAULT_CUSTOM_MATCH_SETTINGS } from './shared/types';
+import { GAME_VERSION, WORKSHOP_REACH, WORKSHOP_TRICKLE_PER_SECOND, JEEP_COST, JEEP_MAX_HP, JEEP_TEAM_LIMIT, TANK_COST, TANK_MAX_HP, TANK_TEAM_LIMIT, TANK_CANNON_ROUNDS, TANK_MG_CLIPS, TANK_MG_CLIP_SIZE, SUPPLY_CRATE_CAPACITY, SUPPLY_CRATE_DRAW, SHELL_PACK_COST, SHELL_PACK_LIMIT, EMPLACEMENT_DISMANTLE_SECONDS, EMPLACEMENT_LABELS, emplacementSpec, type EmplacementKind, type CustomMatchSettings, DEFAULT_CUSTOM_MATCH_SETTINGS, CUSTOM_MATCH_MIN, clampCustomMatchValue, customEmplacementLimit } from './shared/types';
 import { Globe, Shield, ArrowLeft, Play, Check, Crosshair, Copy, Link2, Volume2, VolumeX, RadioTower, RefreshCw, Lock, Settings, HelpCircle, Trash2 } from 'lucide-react';
 import { SAVED_SERVER_HIDE_AFTER, addSavedServer, isSavedServerHidden, normalizeSavedServerList, parseSavedServerFailures, pruneSavedServerFailures, recordSavedServerProbe, removeSavedServers, type SavedServerFailures } from './shared/savedServers';
 import { httpAddressBlockReason } from './game/networkClient';
@@ -743,17 +743,23 @@ function ScoreboardPanel({ data, rowsScope }: {
   );
 }
 
-function customEmplacementLimit(settings: CustomMatchSettings | null | undefined, kind: EmplacementKind, beta: boolean): number {
-  if (settings) {
-    const map: Record<string, keyof CustomMatchSettings> = {
-      mgNest: 'mgNestTeamLimit', cannon: 'cannonTeamLimit', mortar: 'mortarTeamLimit',
-      supplyCrate: 'supplyCrateTeamLimit', spottingPost: 'spottingPostTeamLimit', ammoCache: 'ammoCacheTeamLimit',
-    };
-    const key = map[kind];
-    if (key) return settings[key] as number;
-  }
-  return emplacementTeamLimit(kind, beta);
-}
+const CUSTOM_FIELDS: [keyof CustomMatchSettings, string][] = [
+  ['botsPerTeam', 'Bots per team'],
+  ['botHp', 'Bot HP'],
+  ['roundMinutes', 'Round minutes'],
+  ['respawnSeconds', 'Respawn seconds'],
+  ['playerStartingBlocks', 'Player starting blocks'],
+  ['botStartingBlocks', 'Bot starting blocks'],
+  ['jeepTeamLimit', 'Jeep team limit'],
+  ['tankTeamLimit', 'Tank team limit'],
+  ['cannonTeamLimit', 'Cannon team limit'],
+  ['mortarTeamLimit', 'Mortar team limit'],
+  ['mgNestTeamLimit', 'MG nest team limit'],
+  ['supplyCrateTeamLimit', 'Supply crate team limit'],
+  ['spottingPostTeamLimit', 'Spotting post team limit'],
+  ['ammoCacheTeamLimit', 'Ammo cache team limit'],
+  ['devClockSpeed', 'Clock speed multiplier'],
+];
 
 function App() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -806,6 +812,7 @@ function App() {
   const [showCustomSettings, setShowCustomSettings] = useState(false);
   const customSettingsRef = useRef<CustomMatchSettings>(DEFAULT_CUSTOM_MATCH_SETTINGS);
   useEffect(() => { customSettingsRef.current = customSettings; }, [customSettings]);
+
   const [loadError, setLoadError] = useState('');
   const [loadNotice, setLoadNotice] = useState('');
   const [bootAttempt, setBootAttempt] = useState(0);
@@ -1451,29 +1458,14 @@ function App() {
             <h2 className="text-2xl font-bold text-white mb-4">🧪 Custom Match Settings</h2>
             <p className="text-sm text-gray-400 mb-4">Adjust every setting, then start the battle. Defaults match the old Dev Mode.</p>
             <div className="grid grid-cols-2 gap-4">
-              {[
-                ['botsPerTeam', 'Bots per team', 'number'],
-                ['botHp', 'Bot HP', 'number'],
-                ['roundMinutes', 'Round minutes', 'number'],
-                ['respawnSeconds', 'Respawn seconds', 'number'],
-                ['playerStartingBlocks', 'Player starting blocks', 'number'],
-                ['botStartingBlocks', 'Bot starting blocks', 'number'],
-                ['jeepTeamLimit', 'Jeep team limit', 'number'],
-                ['tankTeamLimit', 'Tank team limit', 'number'],
-                ['cannonTeamLimit', 'Cannon team limit', 'number'],
-                ['mortarTeamLimit', 'Mortar team limit', 'number'],
-                ['mgNestTeamLimit', 'MG nest team limit', 'number'],
-                ['supplyCrateTeamLimit', 'Supply crate team limit', 'number'],
-                ['spottingPostTeamLimit', 'Spotting post team limit', 'number'],
-                ['ammoCacheTeamLimit', 'Ammo cache team limit', 'number'],
-                ['devClockSpeed', 'Clock speed (1 or 60)', 'number'],
-              ].map(([key, label]) => (
+              {CUSTOM_FIELDS.map(([key, label]) => (
                 <label key={key} className="flex flex-col gap-1">
                   <span className="text-xs text-gray-300">{label}</span>
                   <input
                     type="number"
-                    value={(customSettings as any)[key]}
-                    onChange={(e) => setCustomSettings((prev) => ({ ...prev, [key]: Number(e.target.value) }))}
+                    min={CUSTOM_MATCH_MIN[key] ?? 0}
+                    value={customSettings[key] as number}
+                    onChange={(e) => setCustomSettings((prev) => ({ ...prev, [key]: clampCustomMatchValue(key, Number(e.target.value)) }))}
                     className="bg-gray-800 border border-gray-600 rounded px-2 py-1 text-white text-sm"
                   />
                 </label>
@@ -1484,14 +1476,15 @@ function App() {
                   checked={customSettings.betaRules}
                   onChange={(e) => setCustomSettings((prev) => ({ ...prev, betaRules: e.target.checked }))}
                 />
-                <span className="text-xs text-gray-300">Beta rules (cap 4, cannon 3, ammo cache, 50-block bots)</span>
+                <span className="text-xs text-gray-300">Beta rules (cap 4, cannon 3, ammo cache)</span>
               </label>
               <label className="flex flex-col gap-1 col-span-2">
                 <span className="text-xs text-gray-300">Respawn blocks (null = same as spawn)</span>
                 <input
                   type="number"
+                  min={0}
                   value={customSettings.respawnBlocks ?? ''}
-                  onChange={(e) => setCustomSettings((prev) => ({ ...prev, respawnBlocks: e.target.value === '' ? null : Number(e.target.value) }))}
+                  onChange={(e) => setCustomSettings((prev) => ({ ...prev, respawnBlocks: e.target.value === '' ? null : clampCustomMatchValue('respawnBlocks', Number(e.target.value)) }))}
                   className="bg-gray-800 border border-gray-600 rounded px-2 py-1 text-white text-sm"
                 />
               </label>
@@ -2185,7 +2178,7 @@ function App() {
                     className="bg-emerald-900/80 rounded-lg px-2.5 py-0.5 border border-emerald-600 shadow"
                     title="N hands the round over now (end the live round, or start the next one during the intermission). K runs the live round clock at 60× and back; the intermission stays real time."
                   >
-                    <span className="text-emerald-200 font-bold text-[10px]">🧪 DEV MODE — 20v20 BOTS · N HAND-OFF · K 60×</span>
+                    <span className="text-emerald-200 font-bold text-[10px]">🧪 CUSTOM MATCH · N HAND-OFF · K CLOCK</span>
                   </div>
                 )}
                 {/* Round clock: from the server online, from the local match
