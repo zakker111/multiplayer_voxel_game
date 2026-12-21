@@ -172,16 +172,20 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
       `${item.label} ${item.id} ${item.category}`.toLowerCase().includes(needle));
   }, [query]);
 
+  // A group may merge an old override key (the gun's iron sights used to be a
+  // second group). Always load through this helper so old saves stay visible.
+  const loadGroupParts = (targetGroup: EditorGroup): EditorPart[] =>
+    cloneParts(targetGroup.loadParts
+      ? targetGroup.loadParts()
+      : getModelParts<EditorPart>(targetGroup.overrideKey, targetGroup.defaults));
+
   // Other groups stay visible around the active group so a tank shows its
   // turret, cannon and wheels while you edit the hull, and so on.
   const previewContext = useMemo(() => {
     if (model.groups.length <= 1) return [];
     return model.groups
       .filter(item => item.key !== group.key)
-      .map(item => ({
-        group: item,
-        parts: getModelParts<EditorPart>(item.overrideKey, item.defaults),
-      }));
+      .map(item => ({ group: item, parts: loadGroupParts(item) }));
   }, [model, group.key, reloadKey]);
 
   // Vehicle crew are real editable voxels shown on their seats, so only
@@ -192,8 +196,7 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
   );
 
   useEffect(() => {
-    const saved = getModelParts<EditorPart>(group.overrideKey, group.defaults);
-    const next = cloneParts(saved);
+    const next = loadGroupParts(group);
     setParts(next);
     setSelected(current => {
       if (next.length === 0) return null;
@@ -278,9 +281,7 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
     applyParts(next, coalesceKey);
   };
 
-  const loadPartsFor = (targetGroup: EditorGroup): EditorPart[] => {
-    return cloneParts(getModelParts<EditorPart>(targetGroup.overrideKey, targetGroup.defaults));
-  };
+  const loadPartsFor = (targetGroup: EditorGroup): EditorPart[] => loadGroupParts(targetGroup);
 
   const chooseModel = (id: string) => {
     const next = findEditorModel(id);
@@ -477,6 +478,7 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
     model.groups.forEach(item => {
       if (otherKeys.has(item.overrideKey)) kept.push(item.overrideKey);
       else clearModelParts(item.overrideKey);
+      for (const legacyKey of item.legacyOverrideKeys ?? []) clearModelParts(legacyKey);
     });
     setReloadKey(value => value + 1);
     setStatus(kept.length > 0
@@ -541,7 +543,10 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
 
       const knownKeys = new Set<string>();
       for (const item of EDITOR_MODELS) {
-        for (const itemGroup of item.groups) knownKeys.add(itemGroup.overrideKey);
+        for (const itemGroup of item.groups) {
+          knownKeys.add(itemGroup.overrideKey);
+          for (const legacyKey of itemGroup.legacyOverrideKeys ?? []) knownKeys.add(legacyKey);
+        }
       }
       const toApply: Array<[string, EditorPart[]]> = [];
       for (const [key, importedParts] of imported.entries) {
@@ -573,8 +578,7 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
 
       recordHistory();
       for (const [key, importedParts] of toApply) setModelParts(key, importedParts);
-      const saved = getModelParts<EditorPart>(target.group.overrideKey, target.group.defaults);
-      const nextParts = cloneParts(saved);
+      const nextParts = loadGroupParts(target.group);
       setModelId(target.model.id);
       setGroupKey(target.group.key);
       setParts(nextParts);
@@ -722,7 +726,7 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
                       const active = item.id === modelId;
                       const edited = item.groups.some(g => savedKeys.has(g.overrideKey));
                       const firstGroup = item.groups[0];
-                      const count = getModelParts<EditorPart>(firstGroup.overrideKey, firstGroup.defaults).length;
+                      const count = loadGroupParts(firstGroup).length;
                       const meta = item.groups.length > 1 ? `${item.groups.length} groups` : `${count} ${count === 1 ? 'voxel' : 'voxels'}`;
                       return (
                         <button

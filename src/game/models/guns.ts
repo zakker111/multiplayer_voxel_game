@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import type { EquipmentId, WeaponId } from '../../shared/types';
-import { geometryKey, geometryOf, place, type GeometrySpec, type Placement, type Vec3 } from './kit';
-import { getModelParts } from '../modelOverrides';
+import { finiteColor, geometryKey, geometryOf, ownValue, place, type GeometrySpec, type Placement, type Vec3 } from './kit';
+import { getAllModelParts, getModelParts } from '../modelOverrides';
 import { voxelizeParts } from './voxel';
 import rifleBodyParts from '../../../models/fp-rifle.json';
 import smgBodyParts from '../../../models/fp-smg.json';
@@ -102,16 +102,12 @@ export type GunPart = GeometrySpec & Placement & {
 
 export interface GunModel {
   parts: GunPart[];
-  /** Adds the generated rifle/SMG iron sights from IRON_SIGHTS. */
+  /** Adds the rifle/SMG iron sights from models/fp-<type>-sights.json. */
   sights?: WeaponId;
   /** Named points attached to the gun: [x, y, z] in gun space. */
   sockets?: Record<string, Vec3>;
 }
 
-/**
- * First-person gun models. Change a part's `size`, `at`, `mat` or `rot`, add a
- * new part to `parts`, or add a socket marker to `sockets`.
- */
 /**
  * First-person gun and tool models. Change a part's `size`, `at`, `mat` or
  * `rot`, add a new part to `parts`, or add a socket marker to `sockets`.
@@ -144,14 +140,14 @@ export const FIRST_PERSON_MODELS: Record<EquipmentId, GunModel> = {
 const firstPersonMaterials = new Map<string, THREE.Material>();
 
 function firstPersonMaterial(key: GunMaterialKey | string | undefined, tint?: number): THREE.Material {
-  const safeKey = (key && key in GUN_MATERIALS) ? key as GunMaterialKey : 'gunMetal';
-  const safeTint = typeof tint === 'number' && Number.isFinite(tint) ? tint & 0xffffff : undefined;
+  const safeKey = ownValue<GunMaterialDef>(GUN_MATERIALS, key) ? key as GunMaterialKey : 'gunMetal';
+  const safeTint = finiteColor(tint);
   const cacheKey = safeTint === undefined ? safeKey : `${safeKey}:${safeTint}`;
   let material = firstPersonMaterials.get(cacheKey);
   if (!material) {
     // Unknown or missing materials get the visible gun-metal paint, never a
     // thrown build that leaves the rest of the tool or gun undrawn.
-    const def = GUN_MATERIALS[safeKey] ?? GUN_MATERIALS.gunMetal;
+    const def = GUN_MATERIALS[safeKey];
     const color = safeTint ?? def.color;
     material = def.lambert
       ? new THREE.MeshLambertMaterial({ color })
@@ -169,20 +165,44 @@ export function ironSightParts(weapon: WeaponId): GunPart[] {
   return (weapon === 'rifle' ? RIFLE_SIGHT_DEFAULTS : SMG_SIGHT_DEFAULTS).map(part => ({ ...part }));
 }
 
-/** Override key for one gun's editable iron-sight parts. */
+/** Override key for one gun's editable parts. The body and its iron sights
+ *  are one editable model. Older saves could keep sights under a second key. */
 export function gunSightsKey(type: WeaponId): string {
   return `fp:${type}:sights`;
 }
 
-/** One gun's iron-sight parts, with the editor override for that gun, if saved. */
-function gunSightParts(type: WeaponId): GunPart[] {
-  return getModelParts(gunSightsKey(type), ironSightParts(type));
+/** Every default box of one gun: body plus iron sights, in edit order. */
+export function gunDefaultParts(type: WeaponId): GunPart[] {
+  return [...FIRST_PERSON_MODELS[type].parts, ...ironSightParts(type)];
 }
 
-/** Build one gun's iron sights from its parts. Parts that share a name (the
- *  SMG ring cubes) go into one named group so the whole ring is found. */
-function addSightParts(group: THREE.Group, type: WeaponId): void {
-  const parts = gunSightParts(type);
+/** All boxes of one gun, including its iron sights, from one saved override.
+ *  Old saves may hold the body under `fp:<type>` and the sights under
+ *  `fp:<type>:sights`; those are merged here so old edits still show. */
+export function gunModelParts(type: WeaponId): GunPart[] {
+  const all = getAllModelParts();
+  const bodyDefaults = FIRST_PERSON_MODELS[type].parts;
+  const sightDefaults = ironSightParts(type);
+  const savedCombined = all[`fp:${type}`];
+  const savedSights = all[gunSightsKey(type)];
+  const legacySights = Array.isArray(savedSights) ? savedSights as unknown as GunPart[] : sightDefaults;
+  if (Array.isArray(savedCombined)) {
+    const combined = savedCombined as unknown as GunPart[];
+    const sightNames = new Set(sightDefaults.map(part => part.name).filter(Boolean));
+    const hasSights = combined.some(part => typeof part.name === 'string' && sightNames.has(part.name));
+    // A body-only save from the old editor has no named sight boxes.
+    return hasSights ? combined : [...combined, ...legacySights];
+  }
+  return [...bodyDefaults, ...legacySights];
+}
+
+/** Build one first-person gun (or tool) model from FIRST_PERSON_MODELS.
+ *  Parts with a shared name (the SMG rear peep ring) go into one named group
+ *  so aiming and tests find the whole ring. */
+export function buildFirstPersonWeapon(type: EquipmentId): THREE.Group {
+  const model = FIRST_PERSON_MODELS[type];
+  const group = new THREE.Group();
+  const parts = model.sights ? gunModelParts(model.sights) : getModelParts(`fp:${type}`, model.parts);
   const nameCounts = new Map<string, number>();
   for (const part of parts) {
     if (typeof part.name === 'string') nameCounts.set(part.name, (nameCounts.get(part.name) ?? 0) + 1);
@@ -206,19 +226,6 @@ function addSightParts(group: THREE.Group, type: WeaponId): void {
       group.add(mesh);
     }
   }
-}
-
-/** Build one first-person gun (or tool) model from FIRST_PERSON_MODELS. */
-export function buildFirstPersonWeapon(type: EquipmentId): THREE.Group {
-  const model = FIRST_PERSON_MODELS[type];
-  const group = new THREE.Group();
-  for (const spec of getModelParts(`fp:${type}`, model.parts)) {
-    const mesh = new THREE.Mesh(geometryOf(spec), firstPersonMaterial(spec.mat, spec.tint));
-    place(mesh, spec);
-    if (spec.name) mesh.name = spec.name;
-    group.add(mesh);
-  }
-  if (model.sights) addSightParts(group, model.sights);
   for (const [name, pos] of Object.entries(model.sockets ?? {})) {
     const socket = new THREE.Object3D();
     socket.name = name;
@@ -241,18 +248,14 @@ export interface BotGunModel {
   sockets: Record<string, Vec3>;
 }
 
-/** The player gun parts, with the editor override for that player gun, if saved. */
-function playerGunBase(type: WeaponId): GunPart[] {
-  return getModelParts(`fp:${type}`, FIRST_PERSON_MODELS[type].parts);
-}
-
 /** Convert one player gun part to a flat-colour bot part, batched by look. */
 function botPartFromGun(type: WeaponId, part: GunPart): BotGunPart {
-  const material = GUN_MATERIALS[part.mat as GunMaterialKey] ?? GUN_MATERIALS.gunMetal;
-  const color = typeof part.tint === 'number' ? part.tint & 0xffffff : material.color;
+  const materialKey = ownValue<GunMaterialDef>(GUN_MATERIALS, part.mat) ? part.mat as GunMaterialKey : 'gunMetal';
+  const material = GUN_MATERIALS[materialKey];
+  const color = finiteColor(part.tint) ?? material.color;
   const base = {
     ...part,
-    kind: `fp-${type}-${part.mat}-${geometryKey(part)}-${color.toString(16)}`,
+    kind: `fp-${type}-${materialKey}-${geometryKey(part)}-${color.toString(16)}`,
     color,
   } as Record<string, unknown>;
   delete base.tint;
@@ -262,7 +265,7 @@ function botPartFromGun(type: WeaponId, part: GunPart): BotGunPart {
 
 /** Bots and remote players hold the player gun model: same parts, same sights, same edits. */
 export function getBotGunParts(type: WeaponId): BotGunPart[] {
-  return [...playerGunBase(type), ...gunSightParts(type)].map(part => botPartFromGun(type, part));
+  return gunModelParts(type).map(part => botPartFromGun(type, part));
 }
 
 /** Default bot gun models; these are the same models players use. */
@@ -270,7 +273,7 @@ export const BOT_GUN_MODELS: Record<WeaponId, BotGunModel> = Object.fromEntries(
   (['rifle', 'smg'] as WeaponId[]).map(type => [
     type,
     {
-      parts: [...FIRST_PERSON_MODELS[type].parts, ...ironSightParts(type)].map(part => botPartFromGun(type, part)),
+      parts: gunDefaultParts(type).map(part => botPartFromGun(type, part)),
       sockets: FIRST_PERSON_MODELS[type].sockets ?? {},
     },
   ]),

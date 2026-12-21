@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { BOT_GUN_MODELS, BOT_TOOL_MODELS, getBotGunParts } from './models/guns';
-import { geometryKey, geometryOf, place } from './models/kit';
+import { finiteColor, geometryKey, geometryOf, place, type GeometrySpec } from './models/kit';
 import { getModelParts } from './modelOverrides';
 import { BODY_MODEL, TEAM_COLORS, bodyColor, type Team } from './models/body';
 
@@ -52,25 +52,25 @@ export function createBotRig(
   const bodyGroups = new Map<string, THREE.Group>();
   const bodyParts = getModelParts('body', BODY_MODEL);
   const kindSignatures = new Map<string, string>();
+  // Two boxes that share a kind but differ in size or colour each get their
+  // own batch key. The game caches a kind's geometry, scale and paint from
+  // its first box, so sharing a key would make later boxes borrow the first
+  // box's size or colour (for example the exported lower and upper legs).
+  const batchKind = (baseKind: string, spec: GeometrySpec, color: number): string => {
+    const signature = `${geometryKey(spec)}-${color.toString(16)}`;
+    const firstSignature = kindSignatures.get(baseKind);
+    if (firstSignature === undefined) {
+      kindSignatures.set(baseKind, signature);
+      return baseKind;
+    }
+    return firstSignature === signature ? baseKind : `${baseKind}-${signature}`;
+  };
   for (const spec of bodyParts) {
     const kindName = typeof spec.kind === 'string' && spec.kind ? spec.kind : 'body-${team}';
     const baseKind = kindName.split('${team}').join(team);
     // A missing or unknown colour slot must still draw as a visible box.
-    const color = typeof spec.tint === 'number' && Number.isFinite(spec.tint)
-      ? spec.tint & 0xffffff
-      : bodyColor(team, spec.color);
-    // Two boxes that share a kind but differ in size or colour each get their
-    // own batch key. The game caches a kind's geometry, scale and paint from
-    // its first box, so sharing a key would make the later boxes borrow the
-    // first box's size or colour. Master's body has lower legs 0.2x0.3x0.25
-    // and upper legs 0.16x0.46x0.25, both kind leg-${team}: without this split
-    // the upper legs drew with the lower-leg size instead of their export.
-    const signature = `${geometryKey(spec)}-${color.toString(16)}`;
-    const firstSignature = kindSignatures.get(baseKind);
-    if (firstSignature === undefined) kindSignatures.set(baseKind, signature);
-    const kind = firstSignature === undefined || firstSignature === signature
-      ? baseKind
-      : `${baseKind}-${signature}`;
+    const color = finiteColor(spec.tint) ?? bodyColor(team, spec.color);
+    const kind = batchKind(baseKind, spec, color);
     const object = part(kind, () => geometryOf(spec), () => new THREE.MeshLambertMaterial({ color }));
     if (typeof spec.group === 'string' && spec.group) {
       // Voxel group: every voxel of a named part turns around one joint holder.
@@ -148,8 +148,9 @@ export function createBotRig(
   const spadeGroup = parts.spadeGroup;
   const spadeParts = getModelParts('botTool:spade', BOT_TOOL_MODELS.spade);
   for (const spec of spadeParts) {
-    const color = spec.tint ?? spec.color;
-    const kind = spadeParts !== BOT_TOOL_MODELS.spade ? `${spec.kind}-${geometryKey(spec)}-${color.toString(16)}` : spec.kind;
+    const color = finiteColor(spec.tint) ?? finiteColor(spec.color) ?? 0x888888;
+    const baseKind = typeof spec.kind === 'string' && spec.kind ? spec.kind : 'spade';
+    const kind = batchKind(baseKind, spec, color);
     const mesh = part(kind, () => geometryOf(spec), () => new THREE.MeshLambertMaterial({ color }));
     mesh.userData.botPartFine = true;
     place(mesh, spec);
@@ -163,8 +164,9 @@ export function createBotRig(
   const blockGroup = parts.blockGroup;
   const blockParts = getModelParts('botTool:buildBlock', BOT_TOOL_MODELS.buildBlock);
   for (const spec of blockParts) {
-    const color = spec.tint ?? spec.color;
-    const kind = blockParts !== BOT_TOOL_MODELS.buildBlock ? `${spec.kind}-${geometryKey(spec)}-${color.toString(16)}` : spec.kind;
+    const color = finiteColor(spec.tint) ?? finiteColor(spec.color) ?? 0x888888;
+    const baseKind = typeof spec.kind === 'string' && spec.kind ? spec.kind : 'build-block';
+    const kind = batchKind(baseKind, spec, color);
     const mesh = part(kind, () => geometryOf(spec), () => new THREE.MeshLambertMaterial({ color }));
     mesh.userData.botPartFine = true;
     place(mesh, spec);

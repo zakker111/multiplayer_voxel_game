@@ -121,10 +121,13 @@ the SMG receiver wider and add a top rail in `models/fp-smg.json`:
 { shape: 'box', size: [0.03, 0.025, 0.2], at: [0, 0.05, -0.18], mat: 'darkSteel' },
 ```
 
-Iron sights are editable parts in the editor (`Iron sights` group, keys
-`fp:rifle:sights` and `fp:smg:sights`). The default sight parts live in
-`models/fp-rifle-sights.json` and `models/fp-smg-sights.json`. `IRON_SIGHTS` at
-the top of `guns.ts` still sets the sight line and ADS camera position:
+Iron sights are editable boxes in the same `Voxel parts` list as the gun body
+(one group, override keys `fp:rifle` and `fp:smg`). They can be dragged,
+resized, recoloured or deleted like any other gun box. The default sight parts
+live in `models/fp-rifle-sights.json` and `models/fp-smg-sights.json`; a saved
+edit stores body and sights together. Old saves that kept sights under
+`fp:rifle:sights` or `fp:smg:sights` are still read and merged. `IRON_SIGHTS`
+at the top of `guns.ts` still sets the sight line and ADS camera position:
 
 - `sightY` moves the whole sight line. The front post, the rear notch/ring and
   the ADS camera position (`ironSightAdsPosition`) all follow it.
@@ -134,9 +137,9 @@ the top of `guns.ts` still sets the sight line and ADS camera position:
   posts keep a positive height.
 - The sight part sizes live in the JSON files. Edit those files to change the
   default sight shape; the alignment still follows `IRON_SIGHTS`.
-- A saved sight edit replaces the default sight parts in the player gun, the
-  bot gun and the remote-player gun. The 12 SMG ring cubes share the name
-  `smgRearSightRing` so the game builds them as one ring.
+- A saved gun edit replaces the default gun boxes, sights included, in the
+  player gun, the bot gun and the remote-player gun. The 12 SMG ring cubes share
+  the name `smgRearSightRing` so the game builds them as one ring.
 
 The game and tests look up these names, so keep them spelled the same:
 
@@ -148,8 +151,8 @@ The game and tests look up these names, so keep them spelled the same:
 Bots and remote players hold the same rifle and SMG models as the player:
 `BOT_GUN_MODELS` and `getBotGunParts` build them from `FIRST_PERSON_MODELS`
 plus the iron-sight parts (`ironSightParts`). The player gun edit
-(`fp:rifle`, `fp:smg`) and its sight edit (`fp:rifle:sights`, `fp:smg:sights`)
-apply to bots and remote players too. `BOT_TOOL_MODELS`
+(`fp:rifle`, `fp:smg`, body and iron sights together) applies to bots and
+remote players too. `BOT_TOOL_MODELS`
 (from `BOT_TOOL_DESIGN`) holds the separate spade and build-block props shown
 during digging and cover building. Each bot tool entry has a `kind` (its batch
 name; keep kinds unique per look) and a flat `color`. Adding or removing a gun

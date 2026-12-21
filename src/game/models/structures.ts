@@ -98,7 +98,7 @@ export function structureTints(team: Team): StructureTints {
   return { team: STRUCTURE_COLORS.team[team], gun: STRUCTURE_COLORS.gun };
 }
 
-export const STRUCTURE_DESIGN: Record<EmplacementKind, StructureModel> = {
+const STRUCTURE_DESIGN: Record<EmplacementKind, StructureModel> = {
   // Pintle-mounted MG on a post and base plate.
   mgNest: {
     parts: [
@@ -185,8 +185,7 @@ export const STRUCTURE_DESIGN: Record<EmplacementKind, StructureModel> = {
 
 /**
  * Voxel build of every placeable structure: same outer size, 0.4 m blocks.
- * The MG Nest keeps the exported 10 boxes exactly (the export merged the
- * 0.4 m blocks back into whole plates), so do not split it again.
+ * The MG Nest keeps the exported 10 boxes exactly, so do not split it again.
  */
 export const STRUCTURE_MODELS: Record<EmplacementKind, StructureModel> = Object.fromEntries(
   (Object.keys(STRUCTURE_DESIGN) as EmplacementKind[]).map(kind => {

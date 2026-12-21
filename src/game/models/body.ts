@@ -1,4 +1,4 @@
-import type { GeometrySpec, Placement, Vec3 } from './kit';
+import { ownValue, type GeometrySpec, type Placement, type Vec3 } from './kit';
 
 /**
  * BODY MODELS
@@ -63,11 +63,10 @@ export const BODY_FALLBACK_COLOR = BODY_COLORS.skin;
  *  slots return a visible fallback instead of throwing, so one bad edit cannot
  *  stop a body or weapon from building. */
 export function bodyColor(team: Team, slot: BodyColorSlot | string | undefined): number {
-  const teamColors = TEAM_COLORS[team] as Record<string, unknown> | undefined;
-  if (teamColors && typeof slot === 'string' && typeof teamColors[slot] === 'number') {
-    return teamColors[slot] as number;
-  }
-  const fixed = typeof slot === 'string' ? BODY_COLORS[slot as keyof typeof BODY_COLORS] : undefined;
+  const teamColors = ownValue<Record<string, unknown>>(TEAM_COLORS, team);
+  const teamValue = ownValue<unknown>(teamColors, slot);
+  if (typeof teamValue === 'number') return teamValue;
+  const fixed = ownValue<unknown>(BODY_COLORS, slot);
   if (typeof fixed === 'number') return fixed;
   return BODY_FALLBACK_COLOR;
 }

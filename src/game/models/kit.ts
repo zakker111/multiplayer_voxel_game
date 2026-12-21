@@ -26,56 +26,65 @@ function extent(value: unknown, fallback = 0.25): number {
   return Number.isFinite(n) && n > 0 ? n : fallback;
 }
 
+/** Return an own property from a lookup table, never a prototype member. */
+export function ownValue<T>(table: object | undefined, key: unknown): T | undefined {
+  if (!table || typeof key !== 'string' || !Object.prototype.hasOwnProperty.call(table, key)) return undefined;
+  return (table as Record<string, T>)[key];
+}
+
+/** Keep a hex colour finite and inside 24 bits; otherwise return undefined. */
+export function finiteColor(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value & 0xffffff : undefined;
+}
+
 function boxSize(spec: unknown): [number, number, number] {
   const raw = (spec as { size?: unknown } | null | undefined)?.size;
   const list = Array.isArray(raw) ? raw : [];
   return [extent(list[0]), extent(list[1]), extent(list[2])];
 }
 
-export function geometryOf(spec: GeometrySpec): THREE.BufferGeometry {
-  const raw = spec as unknown as { shape?: string; size?: unknown; radius?: unknown; height?: unknown; tube?: unknown; segments?: unknown; radialSegments?: unknown; tubularSegments?: unknown };
-  switch (raw?.shape) {
-    case 'box': {
-      const [w, h, d] = boxSize(spec);
-      return new THREE.BoxGeometry(w, h, d);
-    }
-    case 'cylinder':
-      return new THREE.CylinderGeometry(
-        extent(raw.radius, 0.2), extent(raw.radius, 0.2), extent(raw.height, 0.5),
-        Math.max(3, Math.round(Number(raw.segments) || 10)),
-      );
-    case 'torus':
-      return new THREE.TorusGeometry(
-        extent(raw.radius, 0.25), extent(raw.tube, 0.07),
-        Math.max(3, Math.round(Number(raw.radialSegments) || 8)),
-        Math.max(3, Math.round(Number(raw.tubularSegments) || 24)),
-      );
-    default: {
-      // A broken or unknown shape gets a visible 0.25 m box instead of a
-      // missing mesh (geometryOf used to return undefined and abort the build).
-      const [w, h, d] = boxSize(spec);
-      return new THREE.BoxGeometry(w, h, d);
-    }
+type NormalizedGeometry =
+  | { shape: 'box'; w: number; h: number; d: number }
+  | { shape: 'cylinder'; radius: number; height: number; segments: number }
+  | { shape: 'torus'; radius: number; tube: number; radialSegments: number; tubularSegments: number };
+
+function normalizeGeometry(spec: unknown): NormalizedGeometry {
+  const raw = (spec ?? {}) as { shape?: unknown; radius?: unknown; height?: unknown; tube?: unknown; segments?: unknown; radialSegments?: unknown; tubularSegments?: unknown };
+  if (raw.shape === 'cylinder') {
+    return {
+      shape: 'cylinder',
+      radius: extent(raw.radius, 0.2),
+      height: extent(raw.height, 0.5),
+      segments: Math.max(3, Math.round(Number(raw.segments) || 10)),
+    };
   }
+  if (raw.shape === 'torus') {
+    return {
+      shape: 'torus',
+      radius: extent(raw.radius, 0.25),
+      tube: extent(raw.tube, 0.07),
+      radialSegments: Math.max(3, Math.round(Number(raw.radialSegments) || 8)),
+      tubularSegments: Math.max(3, Math.round(Number(raw.tubularSegments) || 24)),
+    };
+  }
+  // A broken or unknown shape gets a visible 0.25 m box instead of a missing mesh.
+  const [w, h, d] = boxSize(spec);
+  return { shape: 'box', w, h, d };
+}
+
+export function geometryOf(spec: GeometrySpec): THREE.BufferGeometry {
+  const g = normalizeGeometry(spec);
+  if (g.shape === 'cylinder') return new THREE.CylinderGeometry(g.radius, g.radius, g.height, g.segments);
+  if (g.shape === 'torus') return new THREE.TorusGeometry(g.radius, g.tube, g.radialSegments, g.tubularSegments);
+  return new THREE.BoxGeometry(g.w, g.h, g.d);
 }
 
 /** Short stable suffix used in batch keys, so equal parts share one draw call. */
 export function geometryKey(spec: GeometrySpec): string {
-  const raw = spec as unknown as { shape?: string; size?: unknown; radius?: unknown; height?: unknown; tube?: unknown; segments?: unknown; radialSegments?: unknown; tubularSegments?: unknown };
-  switch (raw?.shape) {
-    case 'box': {
-      const [w, h, d] = boxSize(spec);
-      return `${w}x${h}x${d}`;
-    }
-    case 'cylinder':
-      return `cyl-${extent(raw.radius, 0.2)}x${extent(raw.height, 0.5)}-${Math.max(3, Math.round(Number(raw.segments) || 10))}`;
-    case 'torus':
-      return `torus-${extent(raw.radius, 0.25)}x${extent(raw.tube, 0.07)}-${Math.max(3, Math.round(Number(raw.radialSegments) || 8))}x${Math.max(3, Math.round(Number(raw.tubularSegments) || 24))}`;
-    default: {
-      const [w, h, d] = boxSize(spec);
-      return `fallback-${w}x${h}x${d}`;
-    }
-  }
+  const g = normalizeGeometry(spec);
+  if (g.shape === 'cylinder') return `cyl-${g.radius}x${g.height}-${g.segments}`;
+  if (g.shape === 'torus') return `torus-${g.radius}x${g.tube}-${g.radialSegments}x${g.tubularSegments}`;
+  return `${g.w}x${g.h}x${g.d}`;
 }
 
 export function place(object: THREE.Object3D, spec: Placement): void {

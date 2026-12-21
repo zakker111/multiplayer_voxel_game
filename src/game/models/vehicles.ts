@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import type { VehicleKind } from '../../shared/types';
-import { geometryKey, geometryOf, place, type GeometrySpec, type Placement, type Vec3 } from './kit';
+import { finiteColor, geometryKey, geometryOf, ownValue, place, type GeometrySpec, type Placement, type Vec3 } from './kit';
 import { getModelParts } from '../modelOverrides';
 import { voxelizeParts } from './voxel';
 
@@ -64,11 +64,11 @@ export const VEHICLE_COLORS = {
 export type VehicleColorSlot = VehicleTeamColorSlot | keyof typeof VEHICLE_COLORS;
 
 /** Resolve a colour slot for one team to a hex colour. */
-export function vehicleColor(team: Team, slot: VehicleColorSlot): number {
-  const teamColors = VEHICLE_TEAM_COLORS[team] as unknown as Record<string, unknown>;
-  const teamValue = teamColors[slot];
+export function vehicleColor(team: Team, slot: VehicleColorSlot | string | undefined): number {
+  const teamColors = ownValue<Record<string, unknown>>(VEHICLE_TEAM_COLORS, team);
+  const teamValue = ownValue<unknown>(teamColors, slot);
   if (typeof teamValue === 'number') return teamValue;
-  const shared = VEHICLE_COLORS[slot as keyof typeof VEHICLE_COLORS] as unknown;
+  const shared = ownValue<unknown>(VEHICLE_COLORS, slot);
   if (typeof shared === 'number') return shared;
   // A typo or missing slot must still draw a visible part.
   return VEHICLE_COLORS.midMetal;
@@ -94,10 +94,9 @@ export const VEHICLE_MATERIALS = {
 
 export type VehicleMaterialKey = keyof typeof VEHICLE_MATERIALS;
 
-/** Resolve a material slot; throw on an unknown slot. */
-export function vehicleMaterial(slot: VehicleMaterialKey): VehicleMaterialDef {
-  // Missing or unknown finishes fall back to paint so the box stays visible.
-  return (VEHICLE_MATERIALS[slot] as VehicleMaterialDef | undefined) ?? VEHICLE_MATERIALS.paint;
+/** Resolve a material slot; unknown or missing slots fall back to paint. */
+export function vehicleMaterial(slot: VehicleMaterialKey | string | undefined): VehicleMaterialDef {
+  return ownValue<VehicleMaterialDef>(VEHICLE_MATERIALS, slot) ?? VEHICLE_MATERIALS.paint;
 }
 
 export type VehiclePart = GeometrySpec & Placement & {
@@ -308,11 +307,13 @@ export function createVehicleModel(
   const mesh = new THREE.Group();
 
   const addPart = (parent: THREE.Object3D, prefix: string, spec: VehiclePart): void => {
-    const materialKey = spec.material ?? 'paint';
+    const materialKey = ownValue<VehicleMaterialDef>(VEHICLE_MATERIALS, spec.material)
+      ? spec.material as VehicleMaterialKey
+      : 'paint';
     const finish = vehicleMaterial(materialKey);
     const key = geometryKey(spec);
     const partKind = materialKey === 'paint' ? `${prefix}-${key}` : `${prefix}-${materialKey}-${key}`;
-    const tint = spec.tint ?? vehicleColor(team, spec.color);
+    const tint = finiteColor(spec.tint) ?? vehicleColor(team, spec.color);
     const count = spec.repeat?.count ?? 1;
     const step: Vec3 = spec.repeat?.step ?? [0, 0, 0];
     for (let i = 0; i < count; i++) {

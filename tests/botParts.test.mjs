@@ -7,7 +7,7 @@
 //     sights + 9 spade voxels + 1 build block); 10 tool entries start hidden,
 //     so 30 bodies (a dev-mode match) bake 30 * 83 = 2490 merged parts,
 //   - the death path (hide the body, hand its parts to a corpse clone) moves
-//     those 82 visible parts to the corpse instead of losing them,
+//     those 83 visible parts to the corpse instead of losing them,
 //   - a body that leaves the scene is pruned, and
 //   - the batch cap still covers a full match plus every corpse the pool allows,
 //     so a "silently skipped" body fails here rather than in a screenshot.
@@ -22,12 +22,19 @@ const {
   BOT_GUN_MODELS,
   GUN_MATERIALS,
   ironSightParts,
+  gunDefaultParts,
+  gunModelParts,
   getBotGunParts,
   buildFirstPersonWeapon,
   BODY_MODEL,
+  EDITOR_MODELS,
   BODY_COLORS,
   BODY_FALLBACK_COLOR,
   bodyColor,
+  VEHICLE_COLORS,
+  VEHICLE_MATERIALS,
+  vehicleColor,
+  vehicleMaterial,
   setModelParts,
   getModelParts,
   clearAllModelParts,
@@ -167,7 +174,7 @@ test('body voxels keep the original body size and animation joints', () => {
     rightLeg: [0.15, 0.3, 0],
   };
   const localSizes = {
-    // The exported top torso voxel reaches 1.6 m, so local y reaches 0.5 m.
+    // The exported top torso voxel reaches 1.6333 m, so local y reaches 0.5333 m.
     body: [[-0.3, -0.4, -0.2], [0.3, 0.533334, 0.2]],
     head: [[-0.2, -0.2, -0.22], [0.2, 0.2, 0.2]],
     helmet: [[-0.23, -0.1, -0.31], [0.23, 0.1, 0.23]],
@@ -230,7 +237,7 @@ test('different body box sizes under one kind get their own batch', () => {
   const bodyHolder = rig.group.getObjectByName('body');
   assert.ok(bodyHolder, 'body holder exists');
   const box = localBounds(bodyHolder);
-  assert.ok(Math.abs(box.max.y - 0.533333) < 0.001, 'the exported top torso voxel reaches 1.63 m');
+  assert.ok(Math.abs(box.max.y - 0.533333) < 0.001, 'the exported top torso voxel reaches 1.6333 m');
 });
 
 test('a missing or unknown body colour draws a visible box', () => {
@@ -271,6 +278,23 @@ test('a missing or unknown gun material draws a visible part', () => {
       assert.equal(mesh.material.color.getHex(), GUN_MATERIALS.gunMetal.color, 'unknown material uses visible gun metal');
       assert.ok(mesh.material.visible !== false, 'material is visible');
     }
+  } finally {
+    clearAllModelParts();
+  }
+});
+
+test('prototype-named materials and invalid vehicle slots use visible fallbacks', () => {
+  assert.equal(bodyColor('blue', 'toString'), BODY_FALLBACK_COLOR, 'prototype body slot falls back to skin');
+  assert.equal(vehicleColor('blue', 'toString'), VEHICLE_COLORS.midMetal, 'prototype vehicle slot falls back to metal');
+  assert.equal(vehicleColor('green', 'team'), VEHICLE_COLORS.midMetal, 'unknown team falls back to metal');
+  assert.equal(vehicleMaterial('toString'), VEHICLE_MATERIALS.paint, 'prototype material falls back to paint');
+  setModelParts('fp:spade', [{ shape: 'box', size: [0.1, 0.1, 0.1], at: [0, 0, 0], mat: 'toString' }]);
+  setModelParts('fp:rifle', [{ shape: 'box', size: [0.1, 0.1, 0.1], at: [0, 0, 0], mat: 'constructor' }]);
+  try {
+    const mesh = buildFirstPersonWeapon('spade').children.find(child => child.isMesh);
+    assert.equal(mesh.material.color.getHex(), GUN_MATERIALS.gunMetal.color, 'prototype gun material uses gun metal');
+    const botPart = getBotGunParts('rifle')[0];
+    assert.equal(botPart.color, GUN_MATERIALS.gunMetal.color, 'prototype bot material uses gun metal');
   } finally {
     clearAllModelParts();
   }
@@ -351,6 +375,57 @@ test('bots and remote players use the player rifle and SMG models with their sig
     ]);
     assert.equal(getBotGunParts(type).length, playerParts.length + 1, `${type}: saved sight edit reaches the bot gun`);
     clearAllModelParts();
+  }
+});
+
+test('each gun has one editable list that includes its iron sights', () => {
+  for (const type of ['rifle', 'smg']) {
+    const model = EDITOR_MODELS.find(item => item.id === `fp-${type}`);
+    assert.ok(model, `${type}: editor model exists`);
+    assert.equal(model.groups.length, 1, `${type}: gun body and sights are one editable group`);
+    const group = model.groups[0];
+    assert.equal(group.overrideKey, `fp:${type}`, `${type}: one override key holds every gun box`);
+    const allDefaults = gunDefaultParts(type);
+    const closeAts = (actual, expected, label) => {
+      assert.equal(actual.length, expected.length, `${label}: same box count`);
+      actual.forEach((part, index) => {
+        assert.equal(part.shape, 'box', `${label}[${index}]: box`);
+        part.at.forEach((v, axis) => {
+          assert.ok(Math.abs(v - expected[index].at[axis]) < 1e-4,
+            `${label}[${index}] axis ${axis}: ${v} vs ${expected[index].at[axis]}`);
+        });
+      });
+    };
+    closeAts(gunModelParts(type).map(part => ({ ...part, at: part.at.map(Number) })), allDefaults,
+      `${type}: default list has body then sights`);
+    assert.equal(allDefaults.length, FIRST_PERSON_MODELS[type].parts.length + ironSightParts(type).length);
+    closeAts(group.loadParts().map(part => ({ ...part, at: part.at.map(Number) })), allDefaults,
+      `${type}: editor shows every gun box, including the sight rectangles`);
+
+    // One saved edit moves a sight box and adds a body box. The game builds
+    // every box once, and the named sight is still found for aiming.
+    const moved = allDefaults.map(part => ({ ...part }));
+    const postName = `${type}FrontPost`;
+    const postIndex = moved.findIndex(part => part.name === postName);
+    assert.ok(postIndex >= 0, `${type}: front sight post is in the combined list`);
+    moved[postIndex] = { ...moved[postIndex], at: [0, moved[postIndex].at[1], moved[postIndex].at[2] - 0.02] };
+    const edited = [...moved, { shape: 'box', size: [0.05, 0.05, 0.05], at: [0, 0.3, -0.1], mat: 'brass' }];
+    setModelParts(`fp:${type}`, edited);
+    try {
+      closeAts(gunModelParts(type).map(part => ({ ...part, at: part.at.map(Number) })), edited,
+        `${type}: saved edit keeps every box once`);
+      assert.equal(getBotGunParts(type).length, edited.length, `${type}: bot gun has each box once`);
+      const weapon = buildFirstPersonWeapon(type);
+      let meshes = 0;
+      weapon.traverse(object => { if (object.isMesh) meshes++; });
+      assert.equal(meshes, edited.length, `${type}: player gun has each box once`);
+      const post = weapon.getObjectByName(postName);
+      assert.ok(post, `${type}: moved sight post keeps its name`);
+      const postZ = (post.isMesh ? post : post.children[0]).position.z;
+      assert.ok(Math.abs(postZ - moved[postIndex].at[2]) < 1e-6, `${type}: moved sight box uses its saved position`);
+    } finally {
+      clearAllModelParts();
+    }
   }
 });
 

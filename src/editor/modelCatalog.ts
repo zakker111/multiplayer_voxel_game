@@ -9,8 +9,8 @@ import {
   BOT_TOOL_MODELS,
   FIRST_PERSON_MODELS,
   GUN_MATERIALS,
-  gunSightsKey,
-  ironSightParts,
+  gunDefaultParts,
+  gunModelParts,
   type GunMaterialKey,
 } from '../game/models/guns';
 import { BODY_COLORS, BODY_MODEL, TEAM_COLORS, bodyColor } from '../game/models/body';
@@ -53,6 +53,11 @@ export interface EditorGroup {
   /** Snap a dragged voxel down to the ground plane (default true). Turn this
    *  off for held models (first-person guns, tools): their floor is not y = 0. */
   groundSnap?: boolean;
+  /** Extra old override keys that belong to this group. They are cleared on
+   *  reset and read while loading so older saves keep their edits. */
+  legacyOverrideKeys?: string[];
+  /** Custom loader for groups that merge more than one old override key. */
+  loadParts?: () => EditorPart[];
 }
 
 /** One place where a player or bot stands or sits on this model. */
@@ -99,11 +104,7 @@ function safeBodyColor(team: EditorTeam, slot: unknown): number {
 }
 
 function safeVehicleColor(team: EditorTeam, slot: unknown): number {
-  try {
-    return vehicleColor(team, slot as any);
-  } catch {
-    return VEHICLE_COLORS.light;
-  }
+  return vehicleColor(team, typeof slot === 'string' ? slot : undefined);
 }
 
 function structureGroup(kind: EmplacementKind, label: string): EditorModel {
@@ -227,47 +228,34 @@ function buildModels(): EditorModel[] {
   };
   for (const type of Object.keys(FIRST_PERSON_MODELS) as EquipmentId[]) {
     const gunColor = (part: EditorPart) => hexColor(GUN_MATERIALS[part.mat as GunMaterialKey]?.color);
-    const gunSourceFile = `models/fp-${type}.json`;
-    const gunSourceTable = 'parts';
-    const groups: EditorGroup[] = [{
-      key: 'parts',
-      label: 'Voxel parts',
-      overrideKey: `fp:${type}`,
-      sourceFile: gunSourceFile,
-      sourceTable: gunSourceTable,
-      defaults: FIRST_PERSON_MODELS[type].parts as unknown as EditorPart[],
-      colorOf: gunColor,
-      makePart: () => ({
-        shape: 'box', size: [0.05, 0.05, 0.05], at: [0, 0, -0.1], mat: 'gunMetal' as GunMaterialKey,
-      }),
-      canDelete: () => true,
-      extras: 'gunMaterial',
-      groundSnap: false,
-      hint: 'Iron sights stay on the aim line. Move the body freely; keep the sight parts clear.',
-    }];
-    if (type === 'rifle' || type === 'smg') {
-      groups.push({
-        key: 'sights',
-        label: 'Iron sights',
-        overrideKey: gunSightsKey(type),
-        sourceFile: `models/fp-${type}-sights.json`,
-        sourceTable: 'parts',
-        defaults: ironSightParts(type) as unknown as EditorPart[],
-        colorOf: gunColor,
-        makePart: () => ({
-          shape: 'box', size: [0.01, 0.02, 0.02], at: [0, 0.1, -0.1], mat: 'darkSteel' as GunMaterialKey,
-        }),
-        canDelete: () => true,
-        extras: 'gunMaterial',
-        groundSnap: false,
-        hint: 'Keep the front post tip and the rear notch or ring on the aim line (y = IRON_SIGHTS.sightY). Set Snap step to 0.01 m for fine sight moves.',
-      });
-    }
+    const hasSights = type === 'rifle' || type === 'smg';
+    const gunSourceFile = hasSights
+      ? `models/fp-${type}.json + models/fp-${type}-sights.json`
+      : `models/fp-${type}.json`;
     models.push({
       id: `fp-${type}`,
       category: 'guns',
       label: fpLabels[type],
-      groups,
+      groups: [{
+        key: 'parts',
+        label: 'Voxel parts',
+        overrideKey: `fp:${type}`,
+        sourceFile: gunSourceFile,
+        sourceTable: 'parts',
+        defaults: (hasSights ? gunDefaultParts(type) : FIRST_PERSON_MODELS[type].parts) as unknown as EditorPart[],
+        loadParts: hasSights ? () => gunModelParts(type) as unknown as EditorPart[] : undefined,
+        legacyOverrideKeys: hasSights ? [`fp:${type}:sights`] : undefined,
+        colorOf: gunColor,
+        makePart: () => ({
+          shape: 'box', size: [0.05, 0.05, 0.05], at: [0, 0, -0.1], mat: 'gunMetal' as GunMaterialKey,
+        }),
+        canDelete: () => true,
+        extras: 'gunMaterial',
+        groundSnap: false,
+        hint: hasSights
+          ? 'All gun boxes, including the iron sights, are in this one list. Drag any rectangle freely; keep the sight parts on the aim line.'
+          : 'Drag any box freely. Tools have no ground plane.',
+      }],
     });
   }
 
