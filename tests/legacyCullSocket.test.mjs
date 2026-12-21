@@ -102,6 +102,9 @@ function partialOnlineGame(serverUrl) {
     nameTags: { remove() {} },
     createBotMesh() { return { group: mesh() }; },
     createNameTag() { return { anchor: { position: { y: 0 } }, cell: 0 }; },
+    // The mesh stub is not a real body rig; the death effects are cosmetic.
+    spawnDeathVoxels() {},
+    restoreHitVoxelParts() {},
   });
   return game;
 }
@@ -317,7 +320,11 @@ test('a dead state before playerDied still throws one corpse and respawn re-arms
 
   await socketSession(init, async ({ game, send }) => {
     let corpses = 0;
+    let bursts = 0;
+    let restores = 0;
     game.ragdolls = { spawn() { corpses += 1; } };
+    game.spawnDeathVoxels = () => { bursts += 1; };
+    game.restoreHitVoxelParts = () => { restores += 1; };
 
     // The server sends the dead state first, then the death event.
     send({ type: 'playerUpdated', playerId: 'victim', state: { isDead: true, hp: 0 } });
@@ -327,17 +334,21 @@ test('a dead state before playerDied still throws one corpse and respawn re-arms
 
     send({ type: 'playerDied', playerId: 'victim', killerId: 'local', weapon: 'rifle', isHeadshot: false });
     await waitFor(() => corpses === 1, 'playerDied threw the corpse even though the state was already dead');
+    assert.equal(bursts, 1, 'the death burst fires once even though the mesh is already hidden');
     assert.equal(game.remotePlayers.get('victim').mesh.visible, false, 'the living mesh stays hidden');
 
     // A replayed death event must not throw a second corpse.
     send({ type: 'playerDied', playerId: 'victim', killerId: 'local', weapon: 'rifle', isHeadshot: false });
     await new Promise((resolve) => setTimeout(resolve, 80));
     assert.equal(corpses, 1, 'a resent death event does not duplicate the corpse');
+    assert.equal(bursts, 1, 'a resent death event does not repeat the burst');
 
     // After respawn, the next death throws its own corpse again.
     send({ type: 'playerRespawned', playerId: 'victim', position: { x: 20, y: 8.5, z: 0 } });
     await waitFor(() => game.remotePlayers.get('victim')?.state.isDead === false, 'respawn re-armed the body');
+    assert.equal(restores, 1, 'respawn restores the voxels the death burst took');
     send({ type: 'playerDied', playerId: 'victim', killerId: 'local', weapon: 'rifle', isHeadshot: false });
     await waitFor(() => corpses === 2, 'the next death throws a new corpse');
+    assert.equal(bursts, 2, 'the next death fires its own burst');
   });
 });

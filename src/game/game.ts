@@ -4411,15 +4411,16 @@ export class Game {
     this.createBulletTracer(muzzle, tracerDir, tracerDist, 300, sparkAtEnd);
     if (!best) return;
     const impact = muzzle.clone().add(rayDir.clone().multiplyScalar(best.distance));
-    this.createImpactSparks(impact);
     const damage = damageAt(best.distance, best.headshot);
     if (best.kind === 'bot') {
       this.damageLocalBot(best.bot, damage, best.headshot, {
         team: emplacement.team,
         killer: gunnerIsPlayer ? 'you' : emplacement.gunnerId,
       });
+      if (best.bot.isDead) this.createImpactSparks(impact);
     } else {
       this.damageLocalPlayerFromNest(emplacement, damage, best.headshot);
+      if (this.player.isDead) this.createImpactSparks(impact);
     }
   }
 
@@ -5123,6 +5124,7 @@ export class Game {
     }
     bot.isDead = true;
     if (bot.nestId) this.releaseBotNest(bot, false);
+    this.spawnDeathVoxels(bot.mesh, bot.position);
     this.ragdolls.spawn(bot.mesh, bot.position, bot.mesh.rotation.y);
     bot.mesh.visible = false;
     bot.respawnTimer = DEFAULT_RESPAWN_SECONDS;
@@ -7191,8 +7193,8 @@ export class Game {
         remote.state = nextState;
         if (!nextState.isDead) {
           remote.corpseSpawned = false;
-          // Bullet holes stay on a living body until it dies and respawns.
-          // Restoring on every state sync made online holes vanish at once.
+          // Death holes stay on the body until it respawns. Restoring on every
+          // state sync made online holes vanish at once.
           if (wasDead) this.restoreHitVoxelParts(remote.mesh);
         }
         remote.mesh.visible = !remote.hiddenByInterest && !nextState.isDead
@@ -7255,27 +7257,8 @@ export class Game {
         const remote = this.remotePlayers.get(msg.playerId);
         if (remote && !remote.state.isDead) {
           // Feedback only: brief red damage flash tint on the remote mesh.
+          // Wounds never take voxels off a living body; see spawnDeathVoxels.
           remote.damageFlashTimer = 0.2;
-          // A bot's or another player's round chips the body too. Our own
-          // shot already threw its exact impact voxels in shoot().
-          if (msg.attackerId !== this.localPlayerId) {
-            const attacker = typeof msg.attackerId === 'string'
-              ? this.remotePlayers.get(msg.attackerId)
-              : undefined;
-            const point = new THREE.Vector3(
-              remote.state.position.x,
-              remote.state.position.y + 1.1,
-              remote.state.position.z,
-            );
-            const dir = attacker
-              ? new THREE.Vector3(
-                remote.state.position.x - attacker.state.position.x,
-                0,
-                remote.state.position.z - attacker.state.position.z,
-              )
-              : new THREE.Vector3();
-            this.spawnHitVoxels(remote.mesh, point, dir, 'body');
-          }
         }
       }
     });
@@ -7324,16 +7307,19 @@ export class Game {
         // `playerDied`, so `remote.state.isDead` is already true here. Guard on
         // our own per-death flag instead, or the corpse is never thrown and the
         // body just disappears. A replayed or resent death still throws once.
-        if (remote && !remote.corpseSpawned) {
-          if (!remote.hiddenByInterest) {
-            this.ragdolls.spawn(remote.mesh, remote.mesh.position, remote.mesh.rotation.y);
-          }
-          remote.corpseSpawned = true;
-        }
         if (remote) {
           remote.mesh.visible = false;
           remote.state.isDead = true;
           remote.state.hp = 0;
+        }
+        // The dead state has already hidden the living mesh when this event
+        // runs, so the burst reads the parts with the root shown.
+        if (remote && !remote.corpseSpawned) {
+          if (!remote.hiddenByInterest) {
+            this.spawnDeathVoxels(remote.mesh, remote.mesh.position);
+            this.ragdolls.spawn(remote.mesh, remote.mesh.position, remote.mesh.rotation.y);
+          }
+          remote.corpseSpawned = true;
         }
         if (msg.killerId === this.localPlayerId) {
           // Optimistic local increment only when not networked (singleplayer /
@@ -7380,6 +7366,9 @@ export class Game {
         if (remote) {
           remote.state.isDead = false;
           remote.corpseSpawned = false;
+          // The server reports a respawn with this event only, so the dead-to-
+          // alive state sync above never runs for it: restore the voxels here.
+          this.restoreHitVoxelParts(remote.mesh);
           // The hp comes with the next state message: a bot's maximum is 130, so
           // writing the player's 100 here was a wrong number on every bot.
           // A body outside the interest radius stays hidden until its next full
@@ -8113,7 +8102,10 @@ export class Game {
       existing.targetPosition.set(state.position.x, state.position.y, state.position.z);
       existing.targetRotation.set(0, state.rotation.yaw, 0, 'YXZ');
       existing.hiddenByInterest = this.remoteBodyOutOfRange(state.position);
-      if (!state.isDead) existing.corpseSpawned = false;
+      if (!state.isDead) {
+        if (existing.state.isDead) this.restoreHitVoxelParts(existing.mesh);
+        existing.corpseSpawned = false;
+      }
       return;
     }
     const { group: mesh } = this.createBotMesh(state.team as Team);
@@ -10227,7 +10219,6 @@ export class Game {
     // above. Mirror the same ray test for the hit effect only: if a hostile
     // build or vehicle is the nearest thing the round meets, chip its voxels
     // at the impact point. Damage and the hit candidate stay untouched.
-    let onlineObstacleHit = false;
     if (this.gameMode === 'online' && closestTargetDist > 0.3) {
       const onlineStructure = rayCastBuilds(
         cameraPos, dir, closestTargetDist, this.playerTeam, this.emplacedSnapshots.values(),
@@ -10249,7 +10240,6 @@ export class Game {
         if (structMesh) {
           const point = cameraPos.clone().add(dir.clone().multiplyScalar(onlineStructure.distance));
           this.spawnHitVoxels(structMesh, point, dir, 'structure');
-          onlineObstacleHit = true;
         }
       } else if (onlineVehicleId !== null && onlineVehicleDist !== null) {
         const entry = this.jeeps.get(onlineVehicleId);
@@ -10257,7 +10247,6 @@ export class Game {
           const point = cameraPos.clone().add(dir.clone().multiplyScalar(onlineVehicleDist));
           this.spawnHitVoxels(entry.mesh, point, dir, 'vehicle');
           this.localVehicleHitFxAt.set(onlineVehicleId, performance.now());
-          onlineObstacleHit = true;
         }
       }
     }
@@ -10266,13 +10255,8 @@ export class Game {
       this.hitMarkerTimer = 0.25;
       this.sounds.hitMarker();
       if (hitRemoteHeadshot) this.sounds.headshot();
-      this.createImpactSparks(actualImpactPoint);
-      if (!onlineObstacleHit) {
-        const remote = this.remotePlayers.get(hitRemoteId);
-        if (remote) {
-          this.spawnHitVoxels(remote.mesh, actualImpactPoint, dir, this.equipment === 'rifle' ? 'rifleBody' : 'body');
-        }
-      }
+      // No flying chips on a wound: only a deadly hit throws voxels
+      // (spawnDeathVoxels on playerDied).
     }
 
     // Send shoot event to network server with hit candidate
@@ -10292,7 +10276,8 @@ export class Game {
       // Shared damage model + range falloff, so the offline bot match hits for
       // exactly what the server would deal for the same shot.
       // A fresh spawn is shielded, as on the server and on the grenade path:
-      // the round still stops and sparks, but the body takes nothing.
+      // the round still stops and the hit marker shows, but the body takes
+      // nothing and no wound effect plays.
       const damage = hitBot.spawnProtectedUntil > Date.now()
         ? 0
         : this.absorbJeepDamage(hitBot, weaponDamage(weapon, hitBotHeadshot, closestTargetDist));
@@ -10302,10 +10287,6 @@ export class Game {
       this.hitMarkerTimer = 0.25;
       this.sounds.hitMarker();
       if (hitBotHeadshot) this.sounds.headshot();
-      this.createImpactSparks(actualImpactPoint);
-      if (!onlineObstacleHit) {
-        this.spawnHitVoxels(hitBot.mesh, actualImpactPoint, dir, this.equipment === 'rifle' ? 'rifleBody' : 'body');
-      }
 
       if (hitBot.hp > 0) {
         const wounded = hitBot.hp < hitBot.maxHp * BOT_WOUNDED_HP_FRACTION;
@@ -10319,6 +10300,8 @@ export class Game {
         // A gunner killed in its nest gives the seat up, or the gun stays crewed
         // by a dead body and the respawned bot snaps back into it from base.
         if (hitBot.nestId) this.releaseBotNest(hitBot, false);
+        this.createImpactSparks(actualImpactPoint);
+        this.spawnDeathVoxels(hitBot.mesh, hitBot.position);
         this.ragdolls.spawn(hitBot.mesh, hitBot.position, hitBot.mesh.rotation.y);
         hitBot.mesh.visible = false;
         hitBot.respawnTimer = DEFAULT_RESPAWN_SECONDS;
@@ -10795,9 +10778,10 @@ export class Game {
     while (this.impactBursts.length > MAX_IMPACT_BURSTS) this.impactBursts.shift();
   }
 
-  /** Tiny voxels fly off a hit body/vehicle/structure. Purely visual: the
-   *  picked parts are hidden to read as a hole (or chipped armour), and small
-   *  debris chips fall with the shared debris physics. Damage never reads it. */
+  /** Tiny voxels fly off a hit vehicle or structure. Purely visual: the
+   *  picked parts are hidden to read as chipped armour or masonry, and small
+   *  debris chips fall with the shared debris physics. Damage never reads it.
+   *  Living bodies never lose voxels on a wound; see spawnDeathVoxels. */
   private spawnHitVoxels(
     mesh: THREE.Group,
     hitPoint: THREE.Vector3,
@@ -10840,7 +10824,40 @@ export class Game {
     }
   }
 
-  /** Restore parts hidden by a hit effect (call on respawn). */
+  /** Voxels fly off a body only when it dies: a burst around the torso and
+   *  one around the legs hide the picked parts (the corpse clone copies the
+   *  holes) and throw matching debris chips outward. Purely visual. */
+  private spawnDeathVoxels(mesh: THREE.Group, position: THREE.Vector3): void {
+    // A remote death arrives after the dead state has hidden the living mesh.
+    // Pick its parts with the root shown, then put the root back as it was:
+    // the caller hides the body, and the corpse clone copies the hidden parts
+    // as its holes. The second pick skips parts the first one hid.
+    const wasVisible = mesh.visible;
+    mesh.visible = true;
+    try {
+      const zero = new THREE.Vector3();
+      for (const height of [1.1, 0.45]) {
+        const centre = new THREE.Vector3(position.x, position.y + height, position.z);
+        for (const pick of pickHitVoxels(mesh, centre, zero, 'body')) {
+          pick.object.visible = false;
+          const size = hitVoxelSize('body');
+          const groundTop = this.groundAt(pick.x, pick.z);
+          const ox = pick.x - position.x;
+          const oz = pick.z - position.z;
+          const length = Math.hypot(ox, oz) || 1;
+          const away = 1.8 + Math.random() * 2.2;
+          const vx = (ox / length) * away + (Math.random() - 0.5) * 1.6;
+          const vy = 2.2 + Math.random() * 2.6;
+          const vz = (oz / length) * away + (Math.random() - 0.5) * 1.6;
+          this.voxelDebris.spawnChunk(pick.x, pick.y, pick.z, pick.color, size, vx, vy, vz, groundTop);
+        }
+      }
+    } finally {
+      mesh.visible = wasVisible;
+    }
+  }
+
+  /** Restore parts hidden by a death burst (call on respawn). */
   private restoreHitVoxelParts(mesh: THREE.Group): void {
     for (const { object } of collectPartEntries(mesh)) {
       object.visible = true;
@@ -12513,6 +12530,7 @@ export class Game {
         // Falling out of the world is a death like any other: give the nest
         // seat up and leave a body, so the gun is not crewed by a ghost.
         if (bot.nestId) this.releaseBotNest(bot, false);
+        this.spawnDeathVoxels(bot.mesh, bot.position);
         this.ragdolls.spawn(bot.mesh, bot.position, bot.mesh.rotation.y);
         bot.mesh.visible = false;
         bot.respawnTimer = 2; // Rapid recovery if fell into void
@@ -13719,9 +13737,6 @@ export class Game {
     this.createBulletShell(receiverPos, actualDir, true, rightVec);
 
     if (isHit) {
-      // IMPACT HIT! Spark flash at impact coordinate
-      this.createImpactSparks(hitPoint);
-
       // One damage number for every offline bot hit, from the same shared stats
       // and range falloff the server's botShoot() uses. The old ad-hoc dice
       // rolls gave a rifle 28-44 against a player and 40-58 against a bot at
@@ -13739,8 +13754,10 @@ export class Game {
       );
       if (recipient === 'build' && target.emplacement) {
         this.damageLocalEmplacement(target.emplacement.id, shooterDamage('botRound', weaponStats, hitDistance));
+        this.createImpactSparks(hitPoint);
       } else if (recipient === 'jeep' && seat) {
         this.damageLocalJeep(seat.jeep, jeepRoundDamage(weaponStats));
+        this.createImpactSparks(hitPoint);
       } else if (target.isPlayer) {
         // A shielded spawn soaks the round, exactly as the server's botShoot does.
         if (this.localSpawnShielded()) return;
@@ -13754,6 +13771,7 @@ export class Game {
         }
 
         if (this.player.isDead) {
+          this.createImpactSparks(hitPoint);
           if (this.player.carryingFlag) {
             const enemyF = this.playerTeam === 'blue' ? this.redFlag : this.blueFlag;
             if (enemyF) {
@@ -13785,6 +13803,8 @@ export class Game {
         if (target.bot.hp <= 0) {
           target.bot.isDead = true;
           if (target.bot.nestId) this.releaseBotNest(target.bot, false);
+          this.createImpactSparks(hitPoint);
+          this.spawnDeathVoxels(target.bot.mesh, target.bot.position);
           this.ragdolls.spawn(target.bot.mesh, target.bot.position, target.bot.mesh.rotation.y);
           target.bot.mesh.visible = false;
           target.bot.respawnTimer = 4;

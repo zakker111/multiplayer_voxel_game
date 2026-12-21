@@ -2,15 +2,17 @@ import * as THREE from 'three';
 import { INSTANCE_COLOR_KEY, collectPartEntries, partVisible } from './bodyParts';
 
 /**
- * Visual hit voxels: which parts of a body, vehicle or structure chip off when
- * a round lands. Purely cosmetic — the caller hides the picked parts and throws
- * the tiny debris chips; no hitbox or damage code reads anything from here.
+ * Visual hit voxels: which parts of a vehicle or structure chip off when a
+ * round lands, and which body parts fly off when a player or bot dies. Purely
+ * cosmetic — the caller hides the picked parts and throws the tiny debris
+ * chips; no hitbox or damage code reads anything from here.
  *
  * Two selection shapes:
- * - `rifleBody`: a rifle round on a player or bot drills a straight hole along
- *   the bullet line, so parts close to that line are picked (through the body).
- * - `body`, `vehicle`, `structure`: a small burst around the impact point. A
- *   vehicle or structure never gets the straight-hole pick.
+ * - `rifleBody`: picks parts close to a bullet line (straight hole through the
+ *   body). Kept as a pick shape; living bodies are not hit with it.
+ * - `body`, `vehicle`, `structure`: a small burst around a point. `body` is
+ *   used for the death burst (torso and legs). A vehicle or structure never
+ *   gets the straight-hole pick.
  */
 
 export type HitVoxelKind = 'rifleBody' | 'body' | 'vehicle' | 'structure';
