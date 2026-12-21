@@ -46,6 +46,8 @@ import {
   DEV_MODE_BOTS_PER_TEAM,
   DEV_MODE_PLAYER_BLOCKS,
   DEV_MODE_BOT_BLOCKS,
+  type CustomMatchSettings,
+  DEFAULT_CUSTOM_MATCH_SETTINGS,
   MAX_BUILD_UP,
 } from '../shared/types';
 
@@ -592,6 +594,8 @@ export interface GameState {
   helpOpen: boolean;
   /** Beta development rules (`?mode=beta`): beta-only builds appear at the bench. */
   betaDev: boolean;
+  /** Custom match settings, present only for a Custom (offline) match. */
+  customSettings?: CustomMatchSettings | null;
   /** Live (non-wreck) builds this player's team holds, by kind. The bench
    *  disables a build the team is already at its limit for: stock spent on it
    *  could never be placed. */
@@ -1467,6 +1471,7 @@ export class Game {
    *  local bots like `multiplayer` but keeps its own mode so the roster size
    *  and the HUD badge stay distinguishable. */
   private devMode = false;
+  private customSettings: CustomMatchSettings | null = null;
   /** Workshops, blueprints, emplacements, jeeps and shells are the standard
    *  game: every mode except Free Sandbox runs them, online or offline, so this
    *  follows the mode instead of any beta-only flag. */
@@ -1608,7 +1613,32 @@ export class Game {
     return this.betaDev || this.serverBetaRules;
   }
 
-  constructor(canvas: HTMLCanvasElement, mode: GameMode = 'multiplayer', team: Team = 'blue', serverUrl?: string, playerName?: string, serverPassword?: string, mapSize?: number) {
+  /** Effective emplacement team limit, honouring custom match settings. */
+  private customEmplacementLimit(kind: any): number {
+    if (this.customSettings) {
+      const map: Record<string, keyof CustomMatchSettings> = {
+        mgNest: 'mgNestTeamLimit',
+        cannon: 'cannonTeamLimit',
+        mortar: 'mortarTeamLimit',
+        supplyCrate: 'supplyCrateTeamLimit',
+        spottingPost: 'spottingPostTeamLimit',
+        ammoCache: 'ammoCacheTeamLimit',
+      };
+      const key = map[kind];
+      if (key) return this.customSettings[key] as number;
+    }
+    return emplacementTeamLimit(kind, this.betaRules);
+  }
+
+  /** Effective vehicle team limit, honouring custom match settings. */
+  private customVehicleLimit(kind: VehicleKind): number {
+    if (this.customSettings) {
+      return kind === 'jeep' ? this.customSettings.jeepTeamLimit : this.customSettings.tankTeamLimit;
+    }
+    return vehicleSpec(kind).teamLimit;
+  }
+
+  constructor(canvas: HTMLCanvasElement, mode: GameMode = 'multiplayer', team: Team = 'blue', serverUrl?: string, playerName?: string, serverPassword?: string, mapSize?: number, customSettings?: CustomMatchSettings) {
     try {
     // Before any field touches a map position: the client builds the same
     // arena the server advertises, so a resized host generates identical
@@ -1621,7 +1651,8 @@ export class Game {
     this.sounds.onSettingsChange(() => this.emitState());
     this.gameMode = mode;
     this.devMode = mode === 'dev';
-    this.betaDev = mode === 'beta';
+    if (customSettings) this.customSettings = customSettings;
+    this.betaDev = mode === 'beta' || (customSettings?.betaRules ?? false);
     // Beta is only an entry point for unreleased changes: it runs the standard
     // game, so it must never gate the workshop or vehicle systems.
     // Beta rides the server-authoritative path only when a server was named
@@ -2323,7 +2354,7 @@ export class Game {
     const workshop = this.workshops[this.playerTeam];
     const spec = vehicleSpec(kind);
     if (workshop.stock < spec.cost) { this.showMessage('🛠️ Not enough workshop blocks'); return; }
-    if (this.localJeeps.filter(jeep => jeep.team === this.playerTeam && jeep.kind === kind && !jeep.wreck).length >= spec.teamLimit) {
+    if (this.localJeeps.filter(jeep => jeep.team === this.playerTeam && jeep.kind === kind && !jeep.wreck).length >= this.customVehicleLimit(kind)) {
       this.showMessage(`🛠️ Team ${kind} limit reached (${spec.teamLimit})`); return;
     }
     const jeep = this.spawnLocalVehicle(this.playerTeam, kind);
@@ -2336,7 +2367,7 @@ export class Game {
     const workshop = this.workshops[team];
     const spec = vehicleSpec(kind);
     if (workshop.stock < spec.cost) return null;
-    if (this.localJeeps.filter(jeep => jeep.team === team && jeep.kind === kind && !jeep.wreck).length >= spec.teamLimit) return null;
+    if (this.localJeeps.filter(jeep => jeep.team === team && jeep.kind === kind && !jeep.wreck).length >= this.customVehicleLimit(kind)) return null;
     const x = workshop.position.x + 11;
     const z = workshop.position.z;
     const yaw = team === 'blue' ? Math.PI : 0;
@@ -3282,7 +3313,7 @@ export class Game {
     }
 
     const built = this.localEmplacements.filter(e => !e.wreck && e.team === team && e.kind === kind).length;
-    const limit = emplacementTeamLimit(spec.kind, this.betaRules);
+    const limit = this.customEmplacementLimit(spec.kind);
     // The red ghost names the same count the bench refuses with, so "the slots
     // are full" always says how full and what frees one.
     if (built >= limit) return { ok: false, reason: emplacementLimitNote(spec.kind, built, limit) };
@@ -3329,7 +3360,7 @@ export class Game {
     // A blueprint the team cannot place is stock thrown away, so the limit is
     // checked before the charge, exactly as the server's spot rule does. The
     // blueprints in this player's own slots count too: a spare would not fit.
-    const limit = emplacementTeamLimit(spec.kind, this.betaDev);
+    const limit = this.customEmplacementLimit(spec.kind);
     const built = this.localEmplacements.filter(entry => !entry.wreck && entry.team === this.playerTeam && entry.kind === kind).length;
     const spares = this.craftedSlots.filter(entry => entry === kind).length;
     if (built + spares >= limit) {
@@ -4104,9 +4135,9 @@ export class Game {
         // is still saving for its one tank.
         ? this.tankWanted(team)
         : turn === 'jeep'
-          ? this.localJeeps.filter(jeep => !jeep.wreck && jeep.team === team && jeep.kind === 'jeep').length < vehicleSpec('jeep').teamLimit
+          ? this.localJeeps.filter(jeep => !jeep.wreck && jeep.team === team && jeep.kind === 'jeep').length < this.customVehicleLimit('jeep')
           : this.localEmplacements.filter(e => !e.wreck && e.team === team && e.kind === turn).length
-            < emplacementTeamLimit(turn, this.betaRules);
+            < this.customEmplacementLimit(turn);
       if (usable && this.localTime - this.localSpendTurnAt[team] < LOCAL_SPEND_TURN_TIMEOUT_SECONDS) return;
       this.localSpendTurn[team] = LOCAL_SPEND_ORDER[(LOCAL_SPEND_ORDER.indexOf(turn) + 1) % LOCAL_SPEND_ORDER.length];
       this.localSpendTurnAt[team] = this.localTime;
@@ -4144,7 +4175,7 @@ export class Game {
     if (Math.hypot(bot.position.x - ownFlag.x, bot.position.z - ownFlag.z) < 25) return false;
 
     const crates = this.localEmplacements.filter(e => !e.wreck && e.team === bot.team && e.kind === 'supplyCrate');
-    if (crates.length >= emplacementTeamLimit('supplyCrate', this.betaRules)) return false;
+    if (crates.length >= this.customEmplacementLimit('supplyCrate')) return false;
     const spacing = this.betaRules ? 24 : 40;
     if (crates.some(e => Math.hypot(e.position.x - bot.position.x, e.position.z - bot.position.z) < spacing)) return false;
 
@@ -5241,7 +5272,7 @@ export class Game {
       // A new jeep is bought only on the team's jeep turn; boarding a parked
       // one costs nothing and stays available on any turn.
       const canBuy = this.localSpendTurnIs(team, 'jeep');
-      if (!waiting && (!canBuy || this.workshops[team].stock < spec.cost || live >= spec.teamLimit)) continue;
+      if (!waiting && (!canBuy || this.workshops[team].stock < spec.cost || live >= this.customVehicleLimit('jeep'))) continue;
       const candidates = this.bots.filter(bot => bot.team === team && !bot.isDead && !bot.carryingFlag &&
         !bot.tunnelRat && !this.botJeepMissions.has(bot.name) &&
         Math.hypot(bot.position.x - workshop.x, bot.position.z - workshop.z) < 140);
@@ -6332,7 +6363,7 @@ export class Game {
       const pos = this.getSafeSpawnPos(team);
       // Dev Mode's named guest: blue's first body, pushing the flag so there
       // is always one bot to follow into the fight by name.
-      const devGuest = this.devMode && team === 'blue' && i === 0;
+      const devGuest = (this.devMode || !!this.customSettings) && team === 'blue' && i === 0;
 
       // Aggressive CTF roles: 75% attackers pushing for the flag, 15% flankers, 10% base defender
       let role: 'attacker' | 'defender' | 'flanker' | 'support';
@@ -6384,7 +6415,7 @@ export class Game {
       // the number and is the one bot a viewer can call by name.
       let botName: string;
       if (devGuest) botName = DEV_MODE_SPECIAL_BOT_NAME;
-      else if (this.devMode) botName = `bot${this.bots.length + 1}`;
+      else if (this.devMode || this.customSettings) botName = `bot${this.bots.length + 1}`;
       else botName = `${team === 'blue' ? 'Blue' : 'Red'} Bot ${i + 1}`;
       const { anchor: nameTag, tag: nameTagTag } = this.createBotNameTag();
       nameTag.position.y = 2.65;
@@ -6403,7 +6434,7 @@ export class Game {
         mesh: botMesh,
         position: pos.clone(),
         velocity: new THREE.Vector3(),
-        hp: BOT_DEFAULT_MAX_HP, maxHp: BOT_DEFAULT_MAX_HP,
+        hp: this.customSettings?.botHp ?? BOT_DEFAULT_MAX_HP, maxHp: this.customSettings?.botHp ?? BOT_DEFAULT_MAX_HP,
         isDead: false, respawnTimer: 0,
         targetPos: pos.clone(),
         moveTimer: 1 + Math.random() * 2,
@@ -6431,7 +6462,7 @@ export class Game {
         weaponMesh: parts.weaponGroup,
         ammo: maxAmmo,
         maxAmmo,
-        grenades: grenadesForMode(this.devMode),
+        grenades: grenadesForMode(this.devMode || !!this.customSettings),
         grenadeCooldown: 0,
         isReloading: false,
         reloadTimer: 0,
@@ -6444,9 +6475,11 @@ export class Game {
         // Equipment loadout
         hasSpade: true, // All combatants carry entrenching tools
         hasBlocks: true, // All combatants have building resources
-        inventoryBlocks: this.devMode
-          ? DEV_MODE_BOT_BLOCKS
-          : (archetype === 'engineer' ? 26 : (archetype === 'breacher' ? 20 : 14)),
+        inventoryBlocks: this.customSettings
+          ? this.customSettings.botStartingBlocks
+          : (this.devMode
+            ? DEV_MODE_BOT_BLOCKS
+            : (archetype === 'engineer' ? 26 : (archetype === 'breacher' ? 20 : 14))),
         isDigging: false,
         digTimer: 0,
         digTarget: null,
@@ -7852,6 +7885,12 @@ export class Game {
     // run it), from the round state this Game opens with. The board starts
     // empty so the rows report the match, never tallies left on the instance.
     this.roundsEnabled = true;
+    if (this.customSettings) {
+      this.respawnSeconds = this.customSettings.respawnSeconds;
+      this.roundDuration = this.customSettings.roundMinutes * 60;
+      this.roundTimeLeft = this.roundDuration;
+      this.devClockSpeed = this.customSettings.devClockSpeed || 1;
+    }
     this.resetLocalRoundTallies();
     this.statsById.clear();
     // A bot match owns the standard field systems offline too: the client builds
@@ -7866,18 +7905,29 @@ export class Game {
     // Dev Mode hands out the dev server's starting inventory; the standard bot
     // match keeps the game's default. Online play takes its inventory from the
     // server (`init.inventory` / `inventoryUpdated`), never from here.
-    this.inventory = this.devMode ? DEV_MODE_PLAYER_BLOCKS : STARTING_BUILD_BLOCKS;
+    if (this.customSettings) {
+      this.inventory = this.customSettings.playerStartingBlocks;
+    } else if (this.devMode) {
+      this.inventory = DEV_MODE_PLAYER_BLOCKS;
+    } else {
+      this.inventory = STARTING_BUILD_BLOCKS;
+    }
     this.grantPlayerGrenades();
     this.clearLocalGrenades();
     // Dev Mode mirrors the server's pouch too: a fresh rifle starts with its
     // reserve magazines, spent by reloads and refilled at the bench. Bot Match
     // keeps unlimited practice ammo.
-    if (this.devMode) this.refillLocalPouch();
+    if (this.devMode || this.customSettings) this.refillLocalPouch();
     // Dev Mode mirrors the dev server's 15v15: a full roster to play against
     // alone, so a change can be checked from the page (GitHub Pages included)
     // without a running server. The standard bot match stays 6v7 (13 bots),
     // which is what a browser can carry comfortably on older laptops.
-    if (this.devMode) {
+    if (this.customSettings) {
+      const n = this.customSettings.botsPerTeam;
+      this.spawnTeamBots('blue', n);
+      this.spawnTeamBots('red', n);
+      this.showMessage(`🧪 Custom Match: ${n}v${n} bots. Mine, bank at the workshop (E), craft at the bench (B).`);
+    } else if (this.devMode) {
       // The roster size is shared with the dev server (`DEV_MODE_BOTS_PER_TEAM`),
       // so the button and :3355 cannot drift apart.
       this.spawnTeamBots('blue', DEV_MODE_BOTS_PER_TEAM);
@@ -7907,7 +7957,8 @@ export class Game {
     if (this.roundPhase === 'live') {
       // Dev Mode's fast clock hurries only the live round: the intermission's
       // 20 s stays real time so its result banner can actually be read.
-      const clockDt = this.devMode ? dt * (this.devClockSpeed || 1) : dt;
+      const isCustom = !!this.customSettings;
+      const clockDt = (this.devMode || isCustom) ? dt * (this.devClockSpeed || 1) : dt;
       this.roundTimeLeft = Math.max(0, this.roundTimeLeft - clockDt);
       if (this.roundTimeLeft <= 0 && this.gameMode !== 'online') this.endLocalRound();
     } else {
@@ -7924,7 +7975,7 @@ export class Game {
    *  Match and online play keep their own clocks: online rounds are the
    *  server's, and the key is only bound in Dev Mode. */
   private forceRoundHandoff(): void {
-    if (!this.devMode || this.gameMode === 'online' || !this.roundsEnabled) return;
+    if (!(this.devMode || this.customSettings) || this.gameMode === 'online' || !this.roundsEnabled) return;
     if (this.roundPhase === 'live') this.endLocalRound();
     else this.startNextLocalRound();
   }
@@ -7934,7 +7985,7 @@ export class Game {
    *  end to end without waiting 30 minutes. Online rounds are the server's and
    *  a Bot Match keeps its own clock, so the key is refused there. */
   private toggleDevClockSpeed(): void {
-    if (!this.devMode || this.gameMode === 'online' || !this.roundsEnabled) return;
+    if (!(this.devMode || this.customSettings) || this.gameMode === 'online' || !this.roundsEnabled) return;
     this.devClockSpeed = this.devClockSpeed === 1 ? 60 : 1;
     if (this.devClockSpeed === 1) {
       this.showMessage('🕒 Dev clock back to real time', 3);
@@ -8607,7 +8658,7 @@ export class Game {
     // A team already at its limit can still free a slot by dismantling one, so
     // the ghost stays armed — but say it now, instead of letting a red ghost be
     // the first the player hears of it.
-    const armLimit = emplacementTeamLimit(kind, this.betaRules);
+    const armLimit = this.customEmplacementLimit(kind);
     const armBuilt = (this.gameMode === 'online' ? [...this.emplacedSnapshots.values()] : this.localEmplacements)
       .filter(entry => !entry.wreck && entry.team === this.playerTeam && entry.kind === kind).length;
     if (armBuilt >= armLimit) {
@@ -11183,7 +11234,7 @@ export class Game {
       }
     }
     // The server resets the pouch on respawn; Dev Mode's does too.
-    if (this.devMode) this.refillLocalPouch();
+    if (this.devMode || this.customSettings) this.refillLocalPouch();
     // A life's frags come back on respawn, like the pouch and the block stack.
     // Online the server restocks the stack and sends `grenadeState`.
     if (this.gameMode !== 'online') this.grantPlayerGrenades();
@@ -11192,7 +11243,14 @@ export class Game {
     // inventoryUpdated, and a local game has no server to ask, so it restores
     // the same number it started with.
     if (this.gameMode !== 'online') {
-      this.inventory = this.devMode ? DEV_MODE_PLAYER_BLOCKS : STARTING_BUILD_BLOCKS;
+      if (this.customSettings) {
+        const rb = this.customSettings.respawnBlocks;
+        this.inventory = (rb === null ? this.customSettings.playerStartingBlocks : rb);
+      } else if (this.devMode) {
+        this.inventory = DEV_MODE_PLAYER_BLOCKS;
+      } else {
+        this.inventory = STARTING_BUILD_BLOCKS;
+      }
       this.depositable = 0;
     }
     this.player.carryingFlag = false;
@@ -12443,6 +12501,7 @@ export class Game {
         bot.respawnTimer -= dt;
         if (bot.respawnTimer <= 0) {
           bot.isDead = false;
+          if (this.customSettings) bot.maxHp = this.customSettings.botHp;
           bot.hp = bot.maxHp;
           // A fresh spawn gets the server's short shield; firing drops it.
           bot.spawnProtectedUntil = Date.now() + SPAWN_PROTECTION_SECONDS * 1000;
@@ -12492,9 +12551,11 @@ export class Game {
           bot.escapeRim = undefined;
           bot.escapeSwingAt = 0;
           bot.pitProbeAt = 0;
-          bot.inventoryBlocks = this.devMode
-            ? DEV_MODE_BOT_BLOCKS
-            : (this.betaDev ? 50 : 14 + Math.floor(Math.random() * 10));
+          bot.inventoryBlocks = this.customSettings
+            ? this.customSettings.botStartingBlocks
+            : (this.devMode
+              ? DEV_MODE_BOT_BLOCKS
+              : (this.betaDev ? 50 : 14 + Math.floor(Math.random() * 10)));
           bot.tacticalState = bot.role === 'defender' ? 'defending' : 'capturing';
           bot.tacticalStateTimer = 8 + Math.random() * 4;
           bot.buildCooldown = 2.0;
@@ -14212,6 +14273,7 @@ export class Game {
         spawnProtected: this.spawnProtected,
         audioMuted: this.sounds.isMuted(),
         audioVolume: this.sounds.getVolume(),
+        customSettings: this.customSettings,
       };
 
       // One object per emit is one full reconcile of the HUD tree, so an

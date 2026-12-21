@@ -3,7 +3,7 @@ import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 // bundle, fetched when a mode is actually deployed, so the lobby paints before
 // a megabyte of WebGL code has downloaded.
 import type { Game, GameState } from './game/game';
-import { GAME_VERSION, WORKSHOP_REACH, WORKSHOP_TRICKLE_PER_SECOND, JEEP_COST, JEEP_MAX_HP, JEEP_TEAM_LIMIT, TANK_COST, TANK_MAX_HP, TANK_TEAM_LIMIT, TANK_CANNON_ROUNDS, TANK_MG_CLIPS, TANK_MG_CLIP_SIZE, SUPPLY_CRATE_CAPACITY, SUPPLY_CRATE_DRAW, SHELL_PACK_COST, SHELL_PACK_LIMIT, EMPLACEMENT_DISMANTLE_SECONDS, EMPLACEMENT_LABELS, emplacementSpec, emplacementTeamLimit, type EmplacementKind } from './shared/types';
+import { GAME_VERSION, WORKSHOP_REACH, WORKSHOP_TRICKLE_PER_SECOND, JEEP_COST, JEEP_MAX_HP, JEEP_TEAM_LIMIT, TANK_COST, TANK_MAX_HP, TANK_TEAM_LIMIT, TANK_CANNON_ROUNDS, TANK_MG_CLIPS, TANK_MG_CLIP_SIZE, SUPPLY_CRATE_CAPACITY, SUPPLY_CRATE_DRAW, SHELL_PACK_COST, SHELL_PACK_LIMIT, EMPLACEMENT_DISMANTLE_SECONDS, EMPLACEMENT_LABELS, emplacementSpec, emplacementTeamLimit, type EmplacementKind, type CustomMatchSettings, DEFAULT_CUSTOM_MATCH_SETTINGS } from './shared/types';
 import { Globe, Shield, ArrowLeft, Play, Check, Crosshair, Copy, Link2, Volume2, VolumeX, RadioTower, RefreshCw, Lock, Settings, HelpCircle, Trash2 } from 'lucide-react';
 import { SAVED_SERVER_HIDE_AFTER, addSavedServer, isSavedServerHidden, normalizeSavedServerList, parseSavedServerFailures, pruneSavedServerFailures, recordSavedServerProbe, removeSavedServers, type SavedServerFailures } from './shared/savedServers';
 import { httpAddressBlockReason } from './game/networkClient';
@@ -457,8 +457,8 @@ const MODE_LOADING: Record<StartMode, { name: string; blurb: string; tips: strin
     ],
   },
   dev: {
-    name: 'Dev Mode',
-    blurb: 'Offline 20v20 bot match — the page-side twin of the dev server',
+    name: 'Custom Match',
+    blurb: 'Offline custom bot match — configure every setting, then battle',
     tips: [
       'Fifteen bots a side, no server and no other players: test anything from the page.',
               'Mine blocks, bank them at your workshop (E), craft at the bench (B). G throws a frag; at the workshop or a supply crate, G keeps its build/draw action.',
@@ -743,6 +743,18 @@ function ScoreboardPanel({ data, rowsScope }: {
   );
 }
 
+function customEmplacementLimit(settings: CustomMatchSettings | null | undefined, kind: EmplacementKind, beta: boolean): number {
+  if (settings) {
+    const map: Record<string, keyof CustomMatchSettings> = {
+      mgNest: 'mgNestTeamLimit', cannon: 'cannonTeamLimit', mortar: 'mortarTeamLimit',
+      supplyCrate: 'supplyCrateTeamLimit', spottingPost: 'spottingPostTeamLimit', ammoCache: 'ammoCacheTeamLimit',
+    };
+    const key = map[kind];
+    if (key) return settings[key] as number;
+  }
+  return emplacementTeamLimit(kind, beta);
+}
+
 function App() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const gameRef = useRef<Game | null>(null);
@@ -790,6 +802,10 @@ function App() {
   });
   const [started, setStarted] = useState(false);
   const [gameMode, setGameMode] = useState<StartMode | null>(null);
+  const [customSettings, setCustomSettings] = useState<CustomMatchSettings>(DEFAULT_CUSTOM_MATCH_SETTINGS);
+  const [showCustomSettings, setShowCustomSettings] = useState(false);
+  const customSettingsRef = useRef<CustomMatchSettings>(DEFAULT_CUSTOM_MATCH_SETTINGS);
+  useEffect(() => { customSettingsRef.current = customSettings; }, [customSettings]);
   const [loadError, setLoadError] = useState('');
   const [loadNotice, setLoadNotice] = useState('');
   const [bootAttempt, setBootAttempt] = useState(0);
@@ -1104,7 +1120,7 @@ function App() {
 
         const probedMapSize = (await mapSizeProbe)?.mapSize;
         if (cancelled) return;
-        const game = new Game(canvas, gameMode, selectedTeam, serverUrl, playerName, serverPassword, probedMapSize);
+        const game = new Game(canvas, gameMode, selectedTeam, serverUrl, playerName, serverPassword, probedMapSize, gameMode === 'dev' ? customSettingsRef.current : undefined);
         game.onStateChange = (state) => setGameState(state);
         // A refused join (wrong password, ban) ends the connection for good, so
         // waiting for it here would hold the player on DEPLOYING forever. Drop
@@ -1372,11 +1388,11 @@ function App() {
                 <Globe className="w-5 h-5" /> <span>Multiplayer (Choose Server & Team)</span>
               </button>
               <button
-                onClick={() => setGameMode('dev')}
+                onClick={() => setShowCustomSettings(true)}
                 className="px-6 py-3.5 bg-gradient-to-r from-emerald-600 to-teal-600 text-white font-bold text-lg rounded-xl hover:from-emerald-500 hover:to-teal-500 transition-all shadow-lg shadow-emerald-600/30 cursor-pointer flex items-center gap-2.5"
                 title="Offline 20v20 bot match — checks changes without a server, straight from this page"
               >
-                <span>🧪</span> <span>Dev Mode — 20v20 bots</span>
+                <span>🧪</span> <span>Custom Match</span>
               </button>
               <button
                 onClick={() => setEditorOpen(true)}
@@ -1424,6 +1440,75 @@ function App() {
                   <p>🧪 Dev Mode: offline 20v20 bot match — the dev server's roster without a server, so it runs on GitHub Pages too</p>
                 </div>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showCustomSettings && (
+        <div className="absolute inset-0 z-[60] flex items-center justify-center bg-black/80 p-4">
+          <div className="bg-gray-900 rounded-xl border border-gray-700 p-6 w-full max-w-2xl max-h-[85vh] overflow-y-auto">
+            <h2 className="text-2xl font-bold text-white mb-4">🧪 Custom Match Settings</h2>
+            <p className="text-sm text-gray-400 mb-4">Adjust every setting, then start the battle. Defaults match the old Dev Mode.</p>
+            <div className="grid grid-cols-2 gap-4">
+              {[
+                ['botsPerTeam', 'Bots per team', 'number'],
+                ['botHp', 'Bot HP', 'number'],
+                ['roundMinutes', 'Round minutes', 'number'],
+                ['respawnSeconds', 'Respawn seconds', 'number'],
+                ['playerStartingBlocks', 'Player starting blocks', 'number'],
+                ['botStartingBlocks', 'Bot starting blocks', 'number'],
+                ['jeepTeamLimit', 'Jeep team limit', 'number'],
+                ['tankTeamLimit', 'Tank team limit', 'number'],
+                ['cannonTeamLimit', 'Cannon team limit', 'number'],
+                ['mortarTeamLimit', 'Mortar team limit', 'number'],
+                ['mgNestTeamLimit', 'MG nest team limit', 'number'],
+                ['supplyCrateTeamLimit', 'Supply crate team limit', 'number'],
+                ['spottingPostTeamLimit', 'Spotting post team limit', 'number'],
+                ['ammoCacheTeamLimit', 'Ammo cache team limit', 'number'],
+                ['devClockSpeed', 'Clock speed (1 or 60)', 'number'],
+              ].map(([key, label]) => (
+                <label key={key} className="flex flex-col gap-1">
+                  <span className="text-xs text-gray-300">{label}</span>
+                  <input
+                    type="number"
+                    value={(customSettings as any)[key]}
+                    onChange={(e) => setCustomSettings((prev) => ({ ...prev, [key]: Number(e.target.value) }))}
+                    className="bg-gray-800 border border-gray-600 rounded px-2 py-1 text-white text-sm"
+                  />
+                </label>
+              ))}
+              <label className="flex items-center gap-2 col-span-2">
+                <input
+                  type="checkbox"
+                  checked={customSettings.betaRules}
+                  onChange={(e) => setCustomSettings((prev) => ({ ...prev, betaRules: e.target.checked }))}
+                />
+                <span className="text-xs text-gray-300">Beta rules (cap 4, cannon 3, ammo cache, 50-block bots)</span>
+              </label>
+              <label className="flex flex-col gap-1 col-span-2">
+                <span className="text-xs text-gray-300">Respawn blocks (null = same as spawn)</span>
+                <input
+                  type="number"
+                  value={customSettings.respawnBlocks ?? ''}
+                  onChange={(e) => setCustomSettings((prev) => ({ ...prev, respawnBlocks: e.target.value === '' ? null : Number(e.target.value) }))}
+                  className="bg-gray-800 border border-gray-600 rounded px-2 py-1 text-white text-sm"
+                />
+              </label>
+            </div>
+            <div className="flex gap-3 mt-6 justify-end">
+              <button
+                onClick={() => setShowCustomSettings(false)}
+                className="px-4 py-2 bg-gray-700 text-white rounded-lg hover:bg-gray-600"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={() => { setShowCustomSettings(false); setGameMode('dev'); }}
+                className="px-4 py-2 bg-emerald-600 text-white rounded-lg hover:bg-emerald-500"
+              >
+                Start Battle
+              </button>
             </div>
           </div>
         </div>
@@ -2370,7 +2455,7 @@ function App() {
                         // one is dismantled. Say so on the row instead of
                         // showing "ready" and letting a red ghost explain it.
                         const teamFull = crafted
-                          ? (gameState.teamBuildCounts[crafted] ?? 0) >= emplacementTeamLimit(crafted, gameState.betaDev)
+                          ? (gameState.teamBuildCounts[crafted] ?? 0) >= customEmplacementLimit(gameState.customSettings, crafted as EmplacementKind, gameState.betaDev)
                           : false;
                         return (
                         <div key={index} className="flex items-baseline gap-2 text-gray-400">
@@ -2456,7 +2541,7 @@ function App() {
                               : 'No mined blocks — mine natural terrain with the pickaxe (4), then press E here'}
                         </div>
                         <div className="text-xs text-gray-400 mt-1 border-t border-gray-700 pt-1">
-                          Press G to build a jeep · {JEEP_COST} blocks (max {JEEP_TEAM_LIMIT} per team) · H tank {TANK_COST} blocks (max {TANK_TEAM_LIMIT} per team)
+                          Press G to build a jeep · {JEEP_COST} blocks (max {gameState.customSettings ? gameState.customSettings.jeepTeamLimit : JEEP_TEAM_LIMIT} per team) · H tank {TANK_COST} blocks (max {gameState.customSettings ? gameState.customSettings.tankTeamLimit : TANK_TEAM_LIMIT} per team)
                         </div>
                       </>
                     ) : (
@@ -2787,7 +2872,7 @@ function App() {
                           // team slot when placed, so they count toward the limit
                           // with the builds on the ground: a spare would only ever
                           // be unplaceable.
-                          const limit = emplacementTeamLimit(kind, gameState.betaDev);
+                          const limit = customEmplacementLimit(gameState.customSettings, kind, gameState.betaDev);
                           const built = gameState.teamBuildCounts[kind] ?? 0;
                           const spares = gameState.teamBlueprints[kind] ?? 0;
                           const atLimit = built + spares >= limit;

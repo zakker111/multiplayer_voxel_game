@@ -304,6 +304,8 @@ export interface GameState {
   players: Map<string, PlayerState>;
   scores: { red: number; blue: number };
   serverTime: number;
+  /** Custom match settings, present only for a Custom (offline) match. */
+  customSettings?: CustomMatchSettings | null;
 }
 
 // Constants (shared between client and server)
@@ -1287,3 +1289,63 @@ export const DEV_MODE_BOTS_PER_TEAM = 20;
  * than in each side's own file. */
 export const DEV_MODE_PLAYER_BLOCKS = 200;
 export const DEV_MODE_BOT_BLOCKS = 100;
+
+/** Settings for a Custom (offline dev) match. Every field defaults to the
+ *  values the old Dev Mode used, so a match started with the defaults plays
+ *  exactly like the previous Dev Mode. */
+export interface CustomMatchSettings {
+  /** Bots per team. */
+  botsPerTeam: number;
+  /** Bot max HP. */
+  botHp: number;
+  /** Round length in minutes. */
+  roundMinutes: number;
+  /** Seconds a dead player waits before respawning. */
+  respawnSeconds: number;
+  /** Build blocks the joining player starts with. */
+  playerStartingBlocks: number;
+  /** Build blocks each bot starts with. */
+  botStartingBlocks: number;
+  /** Build blocks on respawn; null follows the spawn budget. */
+  respawnBlocks: number | null;
+  /** Beta development rules (cap 4, cannon 3, ammo cache, 50-block bots). */
+  betaRules: boolean;
+  /** Team limit for jeeps. */
+  jeepTeamLimit: number;
+  /** Team limit for tanks. */
+  tankTeamLimit: number;
+  /** Team limit for cannon emplacements. */
+  cannonTeamLimit: number;
+  /** Team limit for mortar emplacements. */
+  mortarTeamLimit: number;
+  /** Team limit for MG nest emplacements. */
+  mgNestTeamLimit: number;
+  /** Team limit for supply crates. */
+  supplyCrateTeamLimit: number;
+  /** Team limit for spotting posts. */
+  spottingPostTeamLimit: number;
+  /** Team limit for ammo caches. */
+  ammoCacheTeamLimit: number;
+  /** Live round clock speed multiplier (1 = real time, 60 = fast). */
+  devClockSpeed: number;
+}
+
+export const DEFAULT_CUSTOM_MATCH_SETTINGS: CustomMatchSettings = {
+  botsPerTeam: DEV_MODE_BOTS_PER_TEAM,
+  botHp: 130,
+  roundMinutes: 30,
+  respawnSeconds: DEFAULT_RESPAWN_SECONDS,
+  playerStartingBlocks: DEV_MODE_PLAYER_BLOCKS,
+  botStartingBlocks: DEV_MODE_BOT_BLOCKS,
+  respawnBlocks: null,
+  betaRules: false,
+  jeepTeamLimit: 15,
+  tankTeamLimit: 1,
+  cannonTeamLimit: 3,
+  mortarTeamLimit: 4,
+  mgNestTeamLimit: 2,
+  supplyCrateTeamLimit: 3,
+  spottingPostTeamLimit: 1,
+  ammoCacheTeamLimit: 2,
+  devClockSpeed: 1,
+};
