@@ -45,6 +45,22 @@ export function websocketUrlOf(raw: string, pageProtocol: string): string {
   return `${secure ? 'wss:' : 'ws:'}//${address}`;
 }
 
+/** Most fallback posts kept waiting for a slow server. The game sends input at
+ *  20 Hz, so a backlog without a limit would hold minutes of stale moves. */
+const MAX_PENDING_HTTP_SENDS = 20;
+
+/** Continuous state that a newer message makes stale: the player's input and a
+ *  driven vehicle's throttle. Only the newest one is worth sending. */
+function isStaleInput(message: ClientMessage): boolean {
+  return message.type === 'playerInput' || message.type === 'driveJeep';
+}
+
+/** One-shot messages that only spark a local effect. They are dropped under
+ *  pressure; no game state depends on them. */
+function isDisposable(message: ClientMessage): boolean {
+  return message.type === 'footstep' || message.type === 'ping';
+}
+
 export class NetworkClient {
   private ws: WebSocket | null = null;
   private sse: EventSource | null = null;
@@ -70,9 +86,12 @@ export class NetworkClient {
   private sessionToken: string | null = null;
   /** Messages sent before `init` (token) arrives, flushed once it does. */
   private queuedMessages: ClientMessage[] = [];
-  /** The HTTP fallback has no socket ordering: one POST at a time, chained in
-   *  send order, so a later action cannot overtake an earlier one. */
-  private httpSendChain: Promise<void> = Promise.resolve();
+  /** Fallback posts waiting for their turn. They go out one at a time, in send
+   *  order, so a later action cannot overtake an earlier one. The list is
+   *  capped: under pressure a stale input is folded into the newest one or
+   *  dropped, never queued forever. */
+  private httpPending: Array<{ url: string; body: string; message: ClientMessage }> = [];
+  private httpSending = false;
   /** True after a fallback POST failed, until one succeeds. The game hears
    *  about the lost action once per failure streak, not once per frame. */
   private httpSendFailed = false;
@@ -620,19 +639,67 @@ export class NetworkClient {
     // Serialise the body now, so the action is exactly what the game sent even
     // if the object is reused before this post runs.
     const body = JSON.stringify({ token: this.sessionToken, message });
-    // The fallback has no socket ordering of its own. Chain each POST behind
-    // the one before it, so a build, a reload and a flag action reach the
-    // server in the order the game sent them.
-    this.httpSendChain = this.httpSendChain
-      .then(() => this.postOneSse(url, body))
-      .catch((err) => {
-        // Keep the chain alive for the actions behind the lost one.
-        console.warn('HTTP game message send failed:', err);
-        if (!this.httpSendFailed) {
-          this.httpSendFailed = true;
-          this.onSendErrorCallback?.(message, err);
+    // The fallback has no socket ordering of its own, so posts wait in a queue
+    // and leave one at a time. A slow server must not grow that queue without
+    // limit: stale input is folded into the newest copy or dropped, while real
+    // actions always keep their place.
+    this.enqueueHttpSend({ url, body, message });
+    void this.drainHttpSends();
+  }
+
+  /** Add one fallback post to the queue, or drop/fold it when the queue is full.
+   *  A real action is never dropped: it evicts a stale input instead. */
+  private enqueueHttpSend(entry: { url: string; body: string; message: ClientMessage }): void {
+    const pending = this.httpPending;
+    const full = pending.length >= MAX_PENDING_HTTP_SENDS;
+    if (isStaleInput(entry.message)) {
+      // Fold the newest input into the queued copy of the same kind, so the list
+      // never holds two versions of one moving player or one vehicle. This only
+      // moves a state update earlier; real actions keep their relative order.
+      for (let i = pending.length - 1; i >= 0; i--) {
+        if (pending[i].message.type === entry.message.type) {
+          pending[i] = entry;
+          return;
         }
-      });
+      }
+      // No queued input to fold into: under pressure this move is stale by the
+      // time it would be sent, so drop it.
+      if (full) return;
+      pending.push(entry);
+      return;
+    }
+    if (full && isDisposable(entry.message)) return;
+    if (full) {
+      // Make room for a real action: the oldest stale input is the least worth
+      // keeping.
+      const stale = pending.findIndex(item => isStaleInput(item.message) || isDisposable(item.message));
+      if (stale >= 0) pending.splice(stale, 1);
+    }
+    pending.push(entry);
+  }
+
+  /** Send the waiting fallback posts one at a time, in queue order. */
+  private async drainHttpSends(): Promise<void> {
+    if (this.httpSending) return;
+    this.httpSending = true;
+    try {
+      while (this.httpPending.length > 0) {
+        const entry = this.httpPending.shift();
+        if (!entry) break;
+        try {
+          await this.postOneSse(entry.url, entry.body);
+        } catch (err) {
+          // Keep sending the actions behind the lost one.
+          console.warn('HTTP game message send failed:', err);
+          if (!this.httpSendFailed) {
+            this.httpSendFailed = true;
+            this.onSendErrorCallback?.(entry.message, err);
+          }
+        }
+      }
+    } finally {
+      this.httpSending = false;
+    }
   }
 
   /** One fallback POST. A non-2xx answer is a lost action, not a success. */
@@ -780,6 +847,7 @@ export class NetworkClient {
     // later reconnect that reused them would post with a dead session.
     this.sessionToken = null;
     this.queuedMessages = [];
+    this.httpPending = [];
     this.assignedPlayerId = null;
     this.transport = 'connecting';
   }

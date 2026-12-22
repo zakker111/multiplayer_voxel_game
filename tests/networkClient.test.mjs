@@ -646,6 +646,60 @@ test('fallback HTTP actions are posted one at a time, in send order', async () =
 });
 
 /**
+ * The game sends input at 20 Hz. A server that answers each POST slowly made
+ * the fallback chain grow without limit, so the player's moves ran minutes
+ * behind. The waiting list is now capped: stale input is folded into the newest
+ * copy, while a real action keeps its place.
+ */
+test('a slow fallback server never grows the send queue without limit', async () => {
+  const started = [];
+  const pending = [];
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+  class FakeEventSource {
+    constructor() { FakeEventSource.instance = this; }
+    close() {}
+  }
+  class DeadWebSocket {
+    constructor() { throw new Error('simulated: no WebSocket server'); }
+  }
+  globalThis.window = { location: { protocol: 'http:', host: 'localhost:3000' } };
+  globalThis.WebSocket = DeadWebSocket;
+  globalThis.EventSource = FakeEventSource;
+  globalThis.fetch = (_url, options) => {
+    started.push(JSON.parse(options.body));
+    return new Promise((resolve) => pending.push(() => resolve({ ok: true, status: 200 })));
+  };
+
+  const client = new NetworkClient('ws://127.0.0.1:9', 'blue', 'Slow');
+  client.connect();
+  const stream = FakeEventSource.instance;
+  stream.onopen();
+  stream.onmessage({ data: JSON.stringify({ type: 'init', playerId: 'p1', sessionToken: 'tok-1' }) });
+  await flush();
+  assert.deepEqual(started.map((post) => post.message.type), ['join'], 'the join is in flight');
+
+  // The slow join holds every action behind it: 100 input frames and a build.
+  for (let seq = 0; seq < 100; seq++) client.send({ type: 'playerInput', input: { seq } });
+  client.send({ type: 'build', position: { x: 1, y: 2, z: 3 } });
+
+  pending.shift()();
+  await flush();
+  while (pending.length > 0) {
+    pending.shift()();
+    await flush();
+  }
+
+  const types = started.map((post) => post.message.type);
+  assert.deepEqual(types, ['join', 'playerInput', 'build'],
+    'the 100 input frames fold into one, and the action still follows them');
+  assert.equal(started[1].message.input.seq, 99, 'the newest input frame is the one that survives');
+  assert.equal(started[1].token, 'tok-1', 'the folded input keeps the session token');
+
+  client.disconnect();
+});
+
+/**
  * A failed fallback POST used to end in console.warn only: the action was gone
  * and the player never heard about it. The game now gets a report once per
  * failure streak, and a later success re-arms it.
