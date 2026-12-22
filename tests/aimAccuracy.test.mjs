@@ -1,0 +1,91 @@
+// Stance and aim accuracy, shared by the player, the offline bots and the
+// server bots. The rules must stay in this order: aiming beats hip fire from
+// the same stance, crouching tightens a still shot, and walking or sprinting
+// widens it. A deliberate still shot is the steadiest case of all.
+import { test } from 'node:test';
+import assert from 'node:assert';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+const require = createRequire(import.meta.url);
+const accuracy = require('../dist/tests/accuracy.cjs');
+const { WEAPONS } = require('../dist/tests/sharedTypes.cjs');
+const { shotSpread, stanceSpreadMultiplier, stanceAccuracyFactor, isSteady, SHOT_STANCE } = accuracy;
+
+const rifle = WEAPONS.rifle;
+const smg = WEAPONS.smg;
+const stance = (over) => ({ aimed: false, crouched: false, speed: 0, ...over });
+
+test('aiming is tighter than hip fire from every stance', () => {
+  for (const weapon of [rifle, smg]) {
+    for (const base of [stance({}), stance({ crouched: true }), stance({ speed: 5 }),
+      stance({ speed: 8, sprinting: true }), stance({ crouched: true, speed: 2 })]) {
+      const hip = shotSpread(weapon, { ...base, aimed: false });
+      const aimed = shotSpread(weapon, { ...base, aimed: true });
+      assert.ok(aimed < hip, `${weapon.name} aimed ${aimed} must beat hip ${hip}`);
+    }
+  }
+});
+
+test('crouching steadies a still shot and walking spoils it', () => {
+  const standStill = shotSpread(rifle, stance({}));
+  const crouchStill = shotSpread(rifle, stance({ crouched: true }));
+  const walk = shotSpread(rifle, stance({ speed: 5 }));
+  const sprint = shotSpread(rifle, stance({ speed: 8, sprinting: true }));
+  assert.ok(crouchStill < standStill, 'a crouched shot must be tighter');
+  assert.ok(standStill < walk, 'walking must widen the cone');
+  assert.ok(walk < sprint, 'sprinting must widen it more');
+  assert.ok(crouchStill < walk, 'crouched still must beat a walking shot');
+  assert.ok(isSteady(SHOT_STANCE.stillSpeed), 'the still threshold counts as steady');
+  assert.ok(!isSteady(5), 'a walk is not steady');
+});
+
+test('the crawl in is gradual, not a cliff at 1 m/s', () => {
+  const slow = stanceSpreadMultiplier(stance({ speed: 1 }));
+  const half = stanceSpreadMultiplier(stance({ speed: 2.5 }));
+  const full = stanceSpreadMultiplier(stance({ speed: 5 }));
+  assert.ok(slow > 1 && slow < half && half < full, `${slow} < ${half} < ${full}`);
+  assert.ok(Math.abs(full - SHOT_STANCE.walkInstability) < 1e-9);
+});
+
+test('the server bot hit chance follows the same stance order', () => {
+  const still = stanceAccuracyFactor(stance({ aimed: true }));
+  const crouched = stanceAccuracyFactor(stance({ aimed: true, crouched: true }));
+  const walking = stanceAccuracyFactor(stance({ speed: 5 }));
+  const sprinting = stanceAccuracyFactor(stance({ speed: 8, sprinting: true }));
+  assert.ok(crouched > still, 'a crouched bot is more accurate');
+  assert.ok(still > walking, 'a walking bot is less accurate');
+  assert.ok(walking > sprinting, 'a sprinting bot is less accurate still');
+});
+
+test('the player shot uses the shared stance cone', () => {
+  const src = readFileSync(new URL('../src/game/game.ts', import.meta.url), 'utf8');
+  assert.match(src, /const spreadAmount = shotSpread\(weapon, \{/, 'the player reads the shared cone');
+  assert.match(src, /sprinting: this\.player\.isSprinting/, 'sprinting is passed in');
+  assert.match(src, /crouched: this\.player\.isCrouching/, 'crouch is passed in');
+});
+
+test('offline bots aim and pose from the same state', () => {
+  const src = readFileSync(new URL('../src/game/game.ts', import.meta.url), 'utf8');
+  assert.match(src, /bot\.isAiming = !!enemyTarget/, 'the offline bot sets its aim state');
+  assert.match(src, /bot\.aimTransition = Math\.max\(0, Math\.min\(1,/, 'the pose blends in');
+  assert.match(src, /aimed: bot\.isAiming/, 'the bot shot reads the aim state');
+  assert.match(src, /Math\.max\(0\.0045, shotSpread/, 'a bot long shot is not pinpoint');
+  assert.match(src, /const crouched = target\.emplacement[\s\S]{0,160}target\.bot\?\.isCrouching/, 'a crouched bot target is aimed lower');
+  assert.match(src, /remote\.state\.isAiming/, 'online bodies show the aim pose');
+  assert.match(src, /const holdingAimedShot =/, 'the offline long shot is marked');
+  assert.match(src, /!holdingAimedShot && \(targetDist/, 'a deliberate hold skips the stuck walker');
+});
+
+test('server bots aim, aim lower at crouched bodies, and hold for long shots', () => {
+  const botSrc = readFileSync(new URL('../src/server/serverBot.ts', import.meta.url), 'utf8');
+  const gameSrc = readFileSync(new URL('../src/server/serverGame.ts', import.meta.url), 'utf8');
+  assert.match(botSrc, /stanceAccuracyFactor\(\{/, 'the server bot uses the shared stance rule');
+  assert.match(botSrc, /enemy\.crouching \? 0\.8 : 1\.1/, 'a crouched target is aimed lower');
+  assert.match(botSrc, /BOT_STEADY_SHOT_RANGE/, 'rifle bots hold still at long range');
+  assert.match(botSrc, /this\.isAiming\) \|\|/, 'a settled aim is not read as stuck');
+  assert.match(botSrc, /this\.lastAimAt > 0\.5/, 'the aimed pose fades after a fight');
+  assert.match(botSrc, /crouching\?: boolean;/, 'target stance reaches the bot');
+  assert.match(gameSrc, /crouching: p\.isCrouching/, 'the server fills target stance');
+  assert.match(gameSrc, /targetPlayer\.isCrouching \? 0\.8 : 1\.1/, 'the shot check aims at a crouched torso');
+  assert.match(gameSrc, /shotSpread\(WEAPONS\[bot\.equipment/, 'the server shot cone is shared');
+});

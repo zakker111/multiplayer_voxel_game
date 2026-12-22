@@ -30,10 +30,13 @@ import {
   GUN_SUPPLY_COOLDOWN_SECONDS, GUN_SUPPLY_FIGHT_RANGE, GUN_SUPPLY_RADIUS,
 } from '../shared/gunSupply';
 import { INBOUND_DODGE_SECONDS, INBOUND_SUPPRESS_SECONDS } from '../shared/incoming';
-import { chooseHeading, nextFlankLeg, pitEscape, stepWallCell } from '../shared/botTactics';
+import {
+  chooseHeading, nextFlankLeg, pitEscape, squadFlankSide, stepWallCell,
+} from '../shared/botTactics';
 import { BOT_STEP_UP } from '../shared/tunnel';
 import { ledShellPoint, measuredVelocity } from '../shared/ballistics';
 import { BOT_ACCURACY, BOT_GUNS, BOT_ROLE_MIX, BOT_SORTIE } from '../shared/tuning';
+import { stanceAccuracyFactor } from '../shared/accuracy';
 
 import {
   Position,
@@ -83,6 +86,8 @@ export interface BotTargetInfo {
   carryingFlag: boolean;
   /** Last known ground speed, for leading a shell at a running body. */
   velocity?: Position;
+  /** True while the target body is crouched: a shorter body needs a lower aim. */
+  crouching?: boolean;
   /** If this target is an emplacement, the build details the bot can engage. */
   emplacement?: {
     id: string;
@@ -274,6 +279,8 @@ const EMPLACEMENT_STANDOFF_RANGE = 12;
 // on the standoff and committing. Without a cap, a squad could stall at 100m
 // forever trading misses with a 300 HP build.
 const EMPLACEMENT_SUPPRESS_SECONDS = 6;
+/** Beyond this range a rifle bot stops and aims instead of strafing. */
+const BOT_STEADY_SHOT_RANGE = 45;
 
 // Difficulty knobs (env-overridable so Render can tune without code changes)
 const BOT_MAX_HP = Number(process.env.SERVER_BOT_HP ?? BOT_DEFAULT_MAX_HP); // beefier than players (100)
@@ -302,6 +309,8 @@ export class ServerBot extends ServerPlayer {
   private suppressTargetId: string | null = null;
   private suppressSince = 0;
   private aimTargetAt: number = 0;
+  /** When this bot last held a settled aim, so the pose can fade after a fight. */
+  private lastAimAt: number = -10;
   private lastCampCheck: number = -10;
   private lastDecisionAt: number = -10;
   private wanderUntil: number = 0;
@@ -473,7 +482,9 @@ export class ServerBot extends ServerPlayer {
     this.isBotFlag = true; // scoreboard: mark AI combatants as bots
     // Take the pick through the shared swap path, so magazine, reload time and
     // pouch all come from the weapon table instead of being set again here.
-    this.changeEquipment(Math.random() < 0.5 ? 'rifle' : 'smg');
+    // Rifles answer long shots, smgs hold the close lanes: 60/40 keeps enough
+    // riflemen to contest the 100m+ field without turning every bot into one.
+    this.changeEquipment(Math.random() < 0.6 ? 'rifle' : 'smg');
     // Vicious: tougher than players (respawn() also honors maxHp)
     this.maxHp = BOT_MAX_HP;
     this.hp = BOT_MAX_HP;
@@ -661,6 +672,9 @@ export class ServerBot extends ServerPlayer {
    */
   botUpdate(_dt: number, ctx: BotContext): void {
     if (this.isDead) return;
+    // The aimed pose fades out once no shot has been aimed for a moment, so a
+    // bot that leaves a fight does not walk the map with its rifle raised.
+    if (ctx.serverTime - this.lastAimAt > 0.5) this.isAiming = false;
     // The synced shoot flag is a 100 ms pulse, the same as a human's. Clear it
     // once the last shot is old so clients and the action cam do not see a bot
     // as firing forever after its first bullet.
@@ -1231,6 +1245,7 @@ export class ServerBot extends ServerPlayer {
     }
     if (!enemy) {
       this.aimTargetId = null;
+      this.isAiming = false;
       // Lost sight: push toward last known position, then re-decide
       if (this.lastSeenEnemy && Math.hypot(this.lastSeenEnemy.x - this.position.x, this.lastSeenEnemy.z - this.position.z) > 2) {
         this.moveTo(this.lastSeenEnemy, step, ctx, false);
@@ -1288,6 +1303,13 @@ export class ServerBot extends ServerPlayer {
         this.velocity.z = 0;
         this.snapToGround(ctx);
       }
+    } else if (this.equipment === 'rifle' && dist > BOT_STEADY_SHOT_RANGE
+      && this.hp > this.maxHp * 0.35 && !this.isReloading) {
+      // Long rifle shot: plant the feet and let the aimed shot settle. The
+      // same stance rule that steadies a human rewards the still shooter.
+      this.velocity.x = 0;
+      this.velocity.z = 0;
+      this.snapToGround(ctx);
     } else {
       // Strafe while shooting — never walk straight into the barrel
       this.strafeAround(enemy.position, step, ctx, dist);
@@ -1481,11 +1503,16 @@ export class ServerBot extends ServerPlayer {
     } else {
       this.stagingSince = null;
     }
-    // Spread the approach: assault bots run their own lane far out and converge
-    // near the stand, so several arrive at once instead of single file.
-    // Wide lanes (±90m) keep runners out of the midfield meat grinder and
-    // converge only near the stand.
-    const lane = this.role === 'assault' ? this.laneSeed * 90 * Math.min(1, Math.max(0, (startDist - 25) / 120)) : 0;
+    // A squad flanks one wing together: every assault member keeps its usual
+    // spacing (18-80 m off the line) but on the squad's side, not a random one.
+    // The lanes close on the stand, so a spread squad still arrives from its
+    // flank instead of a single file.
+    const squadSide = this.squadId >= 0 ? squadFlankSide(this.squadId) : 0;
+    const lane = this.role === 'assault'
+      ? (squadSide !== 0 ? squadSide : Math.sign(this.laneSeed) || 1)
+        * (18 + Math.abs(this.laneSeed) * 62)
+        * Math.min(1, Math.max(0, (startDist - 25) / 120))
+      : 0;
     // Flank the defender watching the approach: swing to the side it is NOT
     // covering instead of running down its sight line. A defender 20m off the
     // lane used to get a free burst on every runner that walked past it.
@@ -2618,6 +2645,10 @@ export class ServerBot extends ServerPlayer {
       this.stagingSince !== null &&
       t - this.stagingSince < ASSAULT_STAGING_SECONDS;
     const stationaryByDesign =
+      // A bot holding a settled aim is standing still on purpose, exactly as
+      // it would on a post. Without this, the 1.2 s recovery would break it
+      // out of the firing position it just chose.
+      (this.botState === 'ENGAGE' && this.isAiming) ||
       this.botState === 'CAMP' ||
       this.botState === 'TRENCH' ||
       this.botState === 'BUILD' ||
@@ -3322,6 +3353,21 @@ export class ServerBot extends ServerPlayer {
     if (this.isReloading) return;
     // Suppressed: the sight picture is gone for a moment after a near miss.
     if (this.holdsFire(t)) return;
+
+    // Decide the aim pose before the fire-rate gate. A rifle waits 0.7 s
+    // between shots; updating the pose only on a firing tick made it blink
+    // off between shots and could miss the stuck sample.
+    const eye = this.eyePos();
+    const aimY = enemy.emplacement
+      ? enemy.position.y + 0.8
+      : enemy.position.y + (enemy.crouching ? 0.8 : 1.1);
+    const distToTarget = Math.hypot(
+      enemy.position.x - eye.x, aimY - eye.y, enemy.position.z - eye.z,
+    ) || 1;
+    const speed = Math.hypot(this.velocity.x, this.velocity.z);
+    this.isAiming = (this.equipment === 'rifle' ? distToTarget > 22 : distToTarget > 34) && speed < 1.2;
+    if (this.isAiming) this.lastAimAt = t;
+
     if (t - this.lastShotAt < weapon.fireRate) return;
 
     // Reaction time: acquiring a different target costs a short human beat.
@@ -3331,11 +3377,13 @@ export class ServerBot extends ServerPlayer {
     }
     const acquiring = t < this.aimTargetAt;
 
-    const eye = this.eyePos();
-    // Aim at the emplacement body for builds, at the torso for players.
+    // Aim at the emplacement body for builds, at the torso for players. A
+    // crouched body is shorter, so aim lower or the round flies over its head.
     const aimPoint: Position = {
       x: enemy.position.x,
-      y: enemy.emplacement ? enemy.position.y + 0.8 : enemy.position.y + 1.1,
+      y: enemy.emplacement
+        ? enemy.position.y + 0.8
+        : enemy.position.y + (enemy.crouching ? 0.8 : 1.1),
       z: enemy.position.z,
     };
     const fwd = this.forwardDir();
@@ -3360,13 +3408,20 @@ export class ServerBot extends ServerPlayer {
     if (acquiring) return; // still reacting; do not fire until the beat elapses
 
     // Accuracy: hit chance falls off with distance; rifles are more accurate.
+    // The shared stance rule scales it: crouching helps, walking spoils it.
     // A rolled miss must really miss: the aim vector is pushed sideways by
     // 2-3 m at the target plane, so the server's shot ray passes beside the
     // body. (Before, both branches fired the same straight aim vector and the
     // server always applied damage, so the accuracy roll did nothing.)
     const baseAcc = this.equipment === 'rifle' ? BOT_ACCURACY.rifleHitChance : BOT_ACCURACY.smgHitChance;
-    const acc = baseAcc - Math.max(0,
-      (dist - BOT_ACCURACY.distanceFalloffStart) / BOT_ACCURACY.distanceFalloffRange);
+    const stanceAcc = stanceAccuracyFactor({
+      aimed: this.isAiming,
+      crouched: this.isCrouching,
+      speed,
+    });
+    const acc = Math.max(0.05, Math.min(0.95,
+      baseAcc * stanceAcc - Math.max(0,
+        (dist - BOT_ACCURACY.distanceFalloffStart) / BOT_ACCURACY.distanceFalloffRange)));
     let aimDir = { x: dx / dist, y: dy / dist, z: dz / dist };
     if (Math.random() > acc) {
       const side = Math.random() * Math.PI * 2;

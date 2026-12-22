@@ -470,7 +470,7 @@ test('an enemy in reach is the fight, not the wall', () => {
 test('the offline AI wires the tactics in: escape, flank, parapet, heading plan', () => {
   assert.match(SOURCE, /pitEscape, pitEscapeReady, pitRampCell/, 'the shared geometry is imported');
   assert.match(SOURCE, /if \(this\.updateBotEscape\(bot, dt\)\) continue;/, 'a trapped body gets the frame before the squad AI');
-  assert.match(SOURCE, /flankSide: \(i === 1 \|\| i === 5\)/, 'two attackers a side are given a wing');
+  assert.match(SOURCE, /flankSide: role === 'attacker' \|\| role === 'flanker' \? squadFlankSide\(Math\.floor\(i \/ 3\)\)/, 'every attacker takes its squad wing');
   assert.match(SOURCE, /parapetCells\(bot\.position, towardFlag/, 'the base is fortified with a real parapet');
   assert.match(SOURCE, /const heading = chooseHeading\(/, 'a blocked step is steered by the heading planner');
   assert.match(SOURCE, /bridgeCell\(bot\.position, moveDir\.x, moveDir\.z\)/, 'a deep drop is bridged, not fallen into');

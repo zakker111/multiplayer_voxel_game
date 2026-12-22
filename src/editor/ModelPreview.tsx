@@ -60,6 +60,8 @@ interface ModelPreviewProps {
   rig?: ModelRigOverride;
   /** Draw pivot markers, aim axes, range ghosts and highlight moving parts. */
   showPivot?: boolean;
+  /** Mirror the preview across the X = 0 plane (display only). */
+  showMirror?: boolean;
   /** Aim test angles in radians. Omit when this model has no aim test. */
   aim?: PreviewAim;
   /** Point focused by the Centre pivot button. */
@@ -823,6 +825,7 @@ export default function ModelPreview({
   showOccupancy = false,
   rig,
   showPivot = false,
+  showMirror = false,
   aim,
   centerOn,
 }: ModelPreviewProps) {
@@ -1039,6 +1042,17 @@ export default function ModelPreview({
       if (hit) {
         const index = hit.object.userData.partIndex as number;
         const contextGroupKey = hit.object.userData.contextGroupKey;
+        // Ctrl+click selects a voxel without starting a drag, so several
+        // voxels can be chosen without moving them.
+        if (event.ctrlKey || event.metaKey) {
+          if (typeof contextGroupKey === 'string') {
+            onPickContextRef.current?.(contextGroupKey, index);
+          } else {
+            onSelectRef.current(index);
+          }
+          renderer.domElement.style.cursor = 'pointer';
+          return;
+        }
         if (typeof contextGroupKey === 'string') {
           // Switch to the clicked part group here and start the drag there once
           // its preview is rebuilt, so another group's voxel moves in one pull.
@@ -1326,6 +1340,15 @@ export default function ModelPreview({
       materials.forEach(material => material.dispose());
     };
   }, [snapStep]);
+
+  // Mirror the preview across X = 0 when toggled (display only).
+  useEffect(() => {
+    const content = contentRef.current;
+    if (!content) return;
+    content.scale.x = showMirror ? -1 : 1;
+    content.updateMatrixWorld(true);
+    needsRenderRef.current = true;
+  }, [showMirror]);
 
   // Rebuild the preview meshes only when the model's layout, team or context
   // changes. Moving a voxel or changing the selection updates the existing

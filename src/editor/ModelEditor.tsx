@@ -210,6 +210,7 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
   const [team, setTeam] = useState<EditorTeam>('blue');
   const [showOccupancy, setShowOccupancy] = useState(true);
   const [showPivot, setShowPivot] = useState(true);
+  const [showMirror, setShowMirror] = useState(false);
   const [snapEnabled, setSnapEnabled] = useState(true);
   const [snapStep, setSnapStep] = useState(0.05);
   const [reloadKey, setReloadKey] = useState(0);
@@ -219,6 +220,7 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
   const [showAimGhosts, setShowAimGhosts] = useState(true);
   const resetAimAngles = () => setAimAnglesDeg({});
   const [selected, setSelected] = useState<number | null>(null);
+  const [clipboard, setClipboard] = useState<EditorPart[] | null>(null);
   const [status, setStatus] = useState('Edits save automatically in this browser.');
   const [query, setQuery] = useState('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -559,6 +561,28 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
     setStatus('Duplicated the selected voxel beside it.');
   };
 
+  const copySelected = () => {
+    if (selected === null || !selectedPart) return;
+    setClipboard(cloneParts([selectedPart]));
+    setStatus('Copied the selected voxel. Press Ctrl+V to paste.');
+  };
+
+  const pasteClipboard = () => {
+    if (!clipboard || clipboard.length === 0) return;
+    const offset = 0.4;
+    const copies = clipboard.map(part => {
+      const clone = cloneParts([part])[0];
+      const at = Array.isArray(clone.at) ? clone.at : [0, 0, 0];
+      clone.at = [round4((Number(at[0]) || 0) + offset), Number(at[1]) || 0, round4((Number(at[2]) || 0) + offset)];
+      if (typeof clone.name === 'string') delete clone.name;
+      return clone;
+    });
+    const next = [...parts, ...copies];
+    applyParts(next);
+    setSelected(next.length - 1);
+    setStatus(`Pasted ${copies.length} voxel${copies.length === 1 ? '' : 's'}.`);
+  };
+
   const mirrorGroupX = () => {
     if (parts.length === 0) return;
     recordHistory();
@@ -622,11 +646,17 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
       } else if (key === 'd') {
         event.preventDefault();
         duplicateSelected();
+      } else if (key === 'c') {
+        event.preventDefault();
+        copySelected();
+      } else if (key === 'v') {
+        event.preventDefault();
+        pasteClipboard();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onClose, undoEdit, redoEdit, duplicateSelected, nudgeSelected, selected, selectedPart, group, snapEnabled, snapStep]);
+  }, [onClose, undoEdit, redoEdit, duplicateSelected, copySelected, pasteClipboard, nudgeSelected, selected, selectedPart, group, snapEnabled, snapStep, clipboard]);
 
   const resetModel = () => {
     if (!window.confirm(`Reset ${model.label} to the original game graphics?`)) return;
@@ -982,6 +1012,7 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
                   showOccupancy={showOccupancy}
                   rig={model.rigKey ? rig : undefined}
                   showPivot={showPivot}
+                  showMirror={showMirror}
                   aim={aimPreview}
                   centerOn={centerOn}
                 />
@@ -1064,6 +1095,18 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
                     Show pivot
                   </label>
                 )}
+                <label
+                  className="flex cursor-pointer select-none items-center gap-1 border-l border-slate-700 pl-2"
+                  title="Mirror the preview across X = 0 (display only)"
+                >
+                  <input
+                    type="checkbox"
+                    checked={showMirror}
+                    onChange={event => setShowMirror(event.target.checked)}
+                    className="h-3.5 w-3.5 accent-sky-500"
+                  />
+                  Mirror
+                </label>
               </div>
             </div>
           </section>

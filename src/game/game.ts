@@ -30,13 +30,14 @@ import { NetworkClient } from './networkClient';
 import { spotContactRanges, spotPostCoverage, type SpotPostCoverage } from '../shared/spotting';
 import { BOT_STEP_UP, tunnelCutCell } from '../shared/tunnel';
 import {
-  bridgeCell, chooseHeading, nextFlankLeg, parapetCells, pitEscape, pitEscapeReady, pitRampCell, stepWallCell, type PitEscape,
+  bridgeCell, chooseHeading, nextFlankLeg, parapetCells, pitEscape, pitEscapeReady, pitRampCell, squadFlankSide, stepWallCell, type PitEscape,
 } from '../shared/botTactics';
 import {
   GUN_SUPPLY_COOLDOWN_SECONDS, GUN_SUPPLY_ERRAND_SECONDS, GUN_SUPPLY_FIGHT_RANGE,
   GUN_SUPPLY_RADIUS, autoShellPack, gunWantsShellPack,
 } from '../shared/gunSupply';
 import { liftCameraOverSightLine } from '../shared/spectatorCamera';
+import { shotSpread } from '../shared/accuracy';
 import { PlayerState, Position, PlayerStats, Workshops, JeepSnapshot, WorkshopSnapshot, isLegacyInterestCull } from '../shared/types';
 import { footstepProfile, footstepStance, LOCAL_FOOTSTEP_VOLUME } from '../shared/footsteps';
 import { LatencyTracker } from '../shared/latency';
@@ -6501,9 +6502,9 @@ export class Game {
         memoryTimer: 0,
         flankRoute: null,
         flankProgress: 0,
-        // Two attackers a side run a flank, and the two teams' wings are
-        // opposite, so the two flanks do not meet head-on on one side of the map.
-        flankSide: (i === 1 || i === 5) ? (team === 'blue' ? 1 : -1) : 0,
+        // Every attacker takes the wing its squad shares, so a squad curves in
+        // together from one flank instead of walking the centre line.
+        flankSide: role === 'attacker' || role === 'flanker' ? squadFlankSide(Math.floor(i / 3)) : 0,
         flankPoint: null,
         pitTimer: 0,
         escapeSwingAt: 0,
@@ -10149,11 +10150,16 @@ export class Game {
     // Viewmodel kick: the rifle punches harder than one SMG round.
     this.weaponKick = Math.min(1, this.weaponKick + (this.equipment === 'rifle' ? 0.85 : 0.4));
 
-    // Shot direction: hip fire uses the weapon's wider hip cone; aiming down
-    // sights uses the tighter aimed cone. Both values live in the shared weapon
-    // table (WEAPONS in src/shared/types.ts).
+    // Shot direction: the shared stance rule widens or tightens the weapon's
+    // cone. Aiming uses the tighter aimed cone; crouching steadies the shot;
+    // walking and sprinting spoil it. Both cones live in WEAPONS.
     let dir = this.player.getAimDirection();
-    const spreadAmount = this.isAiming ? weapon.aimedSpread : weapon.spread;
+    const spreadAmount = shotSpread(weapon, {
+      aimed: this.isAiming,
+      crouched: this.player.isCrouching,
+      speed: Math.hypot(this.player.velocity.x, this.player.velocity.z),
+      sprinting: this.player.isSprinting,
+    });
     if (spreadAmount > 0) {
       const spreadX = (Math.random() - 0.5) * spreadAmount;
       const spreadY = (Math.random() - 0.5) * spreadAmount;
@@ -11831,6 +11837,13 @@ export class Game {
         if (leftArm) leftArm.rotation.x = 0;
         if (rightArm) rightArm.rotation.x = 0;
       }
+
+      // A body the server reports as aiming holds its rifle at the shoulder,
+      // so a far rifleman reads as a threat before the shot lands.
+      if (remote.state.isAiming) {
+        if (leftArm) { leftArm.rotation.x = -Math.PI / 2.2; leftArm.rotation.z = 0; }
+        if (rightArm) { rightArm.rotation.x = -Math.PI / 2; rightArm.rotation.z = 0; }
+      }
     }
 
     // Hit marker timer countdown (only flashes red on hit, then disappears)
@@ -13213,6 +13226,14 @@ export class Game {
 
       const isObjectiveDriven = bot.carryingFlag || bot.tacticalState === 'capturing' || bot.tacticalState === 'returning';
 
+      // A rifleman past 48 m plants its feet for the steady aimed shot. The
+      // hold must also keep the body out of the anti-stuck walker below: a bot
+      // that stands still on purpose would be read as stuck within 1.2 s and
+      // breach or leap out of its firing position.
+      const holdingAimedShot = !isObjectiveDriven && !!enemyTarget && bot.weapon === 'rifle'
+        && distToEnemy >= 48 && bot.hp > bot.maxHp * 0.35 && !bot.isReloading
+        && !bot.isBuilding && !bot.isDigging && !bot.isBreaching;
+
       if (isObjectiveDriven) {
         // AGGRESSIVE OBJECTIVE CHARGE: bots run directly towards flag / base without stopping!
         const objDir = targetDist > 0.3 ? toTarget.clone().normalize() : new THREE.Vector3(0, 0, bot.team === 'blue' ? 1 : -1);
@@ -13230,6 +13251,15 @@ export class Game {
           moveDir = objDir;
           facingDir = objDir.clone();
         }
+      } else if (holdingAimedShot) {
+        // Long rifle shot: plant the feet and take the steady aimed shot the
+        // stance rule rewards. A hurt or reloading rifleman keeps moving.
+        const toEnemy = enemyTarget!.pos.clone().sub(bot.position);
+        toEnemy.y = 0;
+        facingDir = toEnemy.normalize();
+        moveDir = new THREE.Vector3(0, 0, 0);
+        bot.velocity.x = 0;
+        bot.velocity.z = 0;
       } else if (enemyTarget && distToEnemy < 48) {
         // Defensive / skirmish engagement: face enemy squarely and strafe
         const toEnemy = enemyTarget.pos.clone().sub(bot.position);
@@ -13284,8 +13314,8 @@ export class Game {
       }
 
       // Move bot forward in moveDir
-      if (targetDist > 0.3 || (enemyTarget && distToEnemy < 50) || this.localTime < bot.dodgeUntil
-        || this.localTime < bot.fleeUntil) {
+      if (!holdingAimedShot && (targetDist > 0.3 || (enemyTarget && distToEnemy < 50)
+        || this.localTime < bot.dodgeUntil || this.localTime < bot.fleeUntil)) {
         // Multi-directional obstacle avoidance probe
         const probeX = bot.position.x + moveDir.x * 0.85;
         const probeZ = bot.position.z + moveDir.z * 0.85;
@@ -13583,34 +13613,44 @@ export class Game {
       this.resolveBotVoxelPenetration(bot);
       bot.mesh.position.copy(bot.position);
 
-      // Human-like aiming posture: raise weapon with both hands and track enemy vertically
+      // Human-like aiming posture. A settled rifleman at range is truly
+      // aiming: the raised pose, the tighter cone and the hit roll all read
+      // this one state. Walking or a close fight stays at the hip.
       const combatDistThreshold = bot.weapon === 'rifle' ? 120 : LOCAL_SMG_FIRE_RANGE;
+      const botSpeed = Math.hypot(bot.velocity.x, bot.velocity.z);
+      const aimedRange = bot.weapon === 'rifle' ? 22 : 34;
+      bot.isAiming = !!enemyTarget && distToEnemy < combatDistThreshold
+        && distToEnemy > aimedRange && botSpeed < 1.2
+        && !bot.isDigging && !bot.isBuilding;
+      bot.aimTransition = Math.max(0, Math.min(1,
+        bot.aimTransition + (bot.isAiming ? 1 : -1) * dt * 8));
       if (bot.bodyParts) {
-        if (enemyTarget && distToEnemy < combatDistThreshold && !bot.isDigging && !bot.isBuilding) {
-          const dy = enemyTarget.pos.y + 1.2 - (bot.position.y + 1.4);
-          const horizDist = Math.max(1, Math.hypot(enemyTarget.pos.x - bot.position.x, enemyTarget.pos.z - bot.position.z));
-          const aimPitch = Math.atan2(dy, horizDist);
+        const aimT = bot.aimTransition;
+        // Look at the body it shoots at: a crouched target sits lower.
+        const targetAimHeight = enemyTarget
+          ? (enemyTarget.emplacement
+            ? 0.8
+            : enemyTarget.isPlayer
+              ? (this.player.isCrouching ? 0.9 : 1.2)
+              : (enemyTarget.bot?.isCrouching ? 0.9 : 1.2))
+          : 0;
+        const dy = enemyTarget ? enemyTarget.pos.y + targetAimHeight - (bot.position.y + 1.4) : 0;
+        const horizDist = enemyTarget
+          ? Math.max(1, Math.hypot(enemyTarget.pos.x - bot.position.x, enemyTarget.pos.z - bot.position.z))
+          : 1;
+        const aimPitch = enemyTarget ? Math.atan2(dy, horizDist) : 0;
+        const blend = (from: number, to: number) => from + (to - from) * aimT;
 
-          // Head tilts up/down looking at enemy
-          bot.bodyParts.head.rotation.x = aimPitch * 0.6;
-          bot.bodyParts.helmet.rotation.x = aimPitch * 0.6;
+        // Head looks up or down at the enemy only while the sights are up.
+        bot.bodyParts.head.rotation.x = aimPitch * 0.6 * aimT;
+        bot.bodyParts.helmet.rotation.x = aimPitch * 0.6 * aimT;
 
-          // Two-handed combat weapon hold: right arm forward, left arm angled to support barrel
-          bot.bodyParts.rightArm.rotation.x = -Math.PI / 2 + aimPitch;
-          bot.bodyParts.rightArm.rotation.y = -0.15;
-          bot.bodyParts.leftArm.rotation.x = -Math.PI / 2.2 + aimPitch;
-          bot.bodyParts.leftArm.rotation.y = 0.35;
-          bot.bodyParts.weaponGroup.rotation.x = aimPitch;
-        } else {
-          // Patrol carry posture: weapon lowered at chest
-          bot.bodyParts.head.rotation.x = 0;
-          bot.bodyParts.helmet.rotation.x = 0;
-          bot.bodyParts.rightArm.rotation.x = -Math.PI / 4;
-          bot.bodyParts.rightArm.rotation.y = -0.1;
-          bot.bodyParts.leftArm.rotation.x = -Math.PI / 5;
-          bot.bodyParts.leftArm.rotation.y = 0.2;
-          bot.bodyParts.weaponGroup.rotation.x = 0;
-        }
+        // Blend the patrol carry into the two-handed shoulder aim.
+        bot.bodyParts.rightArm.rotation.x = blend(-Math.PI / 4, -Math.PI / 2 + aimPitch);
+        bot.bodyParts.rightArm.rotation.y = blend(-0.1, -0.15);
+        bot.bodyParts.leftArm.rotation.x = blend(-Math.PI / 5, -Math.PI / 2.2 + aimPitch);
+        bot.bodyParts.leftArm.rotation.y = blend(0.2, 0.35);
+        bot.bodyParts.weaponGroup.rotation.x = aimPitch * aimT;
       }
 
       // Combat Shooting Logic (Rifle vs SMG)
@@ -13700,28 +13740,30 @@ export class Game {
       receiverPos = muzzlePos.clone();
     }
 
-    // The server aims a bot at a build's centre (position.y + 0.8), not at a body.
-    const targetHeight = target.emplacement ? 0.8 : (target.isPlayer ? 1.1 : 1.15);
+    // The server aims a bot at a build's centre (position.y + 0.8), not at a
+    // body. A crouched body is shorter, so aim at its torso instead of over it.
+    const crouched = target.emplacement
+      ? false
+      : target.isPlayer ? this.player.isCrouching : !!target.bot?.isCrouching;
+    const targetHeight = target.emplacement ? 0.8 : (crouched ? 0.8 : 1.1);
     const centerTargetPos = target.pos.clone().add(new THREE.Vector3(0, targetHeight, 0));
     const toTarget = centerTargetPos.clone().sub(muzzlePos);
     const idealDir = toTarget.clone().normalize();
 
     // Human shot deviation calculation:
-    // 1. Weapon base cone of fire (rifle has tight deliberate aim, SMG has controlled spread)
-    let spreadAngle = bot.weapon === 'rifle' ? 0.010 : 0.024;
+    // 1. The shared stance cone: the same rule the player and the server bots
+    // use. A settled aimed shot is tight; walking at the hip is loose.
+    let spreadAngle = Math.max(0.0045, shotSpread(WEAPONS[bot.weapon], {
+      aimed: bot.isAiming,
+      crouched: bot.isCrouching,
+      speed: Math.hypot(bot.velocity.x, bot.velocity.z),
+    }));
 
     // 2. Skill scaling: higher skill has tighter aim (spread angle reduces with skill)
     spreadAngle *= (1.5 - bot.skill * 0.7);
 
-    // 3. Movement and posture penalties/bonuses:
-    const horizSpeed = Math.hypot(bot.velocity.x, bot.velocity.z);
-    if (!bot.grounded) {
-      spreadAngle *= 2.4; // Mid-air penalty: wild spray
-    } else if (horizSpeed > 3.0) {
-      spreadAngle *= 1.45; // Sprinting / running penalty
-    } else if (bot.isCrouching) {
-      spreadAngle *= 0.62; // Crouching stability bonus
-    }
+    // 3. Mid-air penalty: a body off the ground cannot take a steady shot.
+    if (!bot.grounded) spreadAngle *= 2.4;
 
     // 4. Recoil and spray bloom from consecutive burst firing
     bot.consecutiveShots = (bot.consecutiveShots || 0) + 1;

@@ -430,3 +430,10 @@ export function chooseHeading(
   }
   return best;
 }
+
+/** The wing a squad takes on the flag approach. Squads alternate sides, so a
+ *  team comes at the stand from two flanks instead of one long centre line. */
+export function squadFlankSide(squadId: number): number {
+  const squad = squadId >= 0 ? squadId : 0;
+  return squad % 2 === 0 ? 1 : -1;
+}

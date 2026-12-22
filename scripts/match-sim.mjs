@@ -46,7 +46,10 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const BLUE_FLAG_POS = { x: 0, z: -175 };
 const RED_FLAG_POS = { x: 0, z: 175 };
 /** Half the default arena: a body further out than this is off the map. */
-const WORLD_HALF = 320;
+// The default arena is 768 m across (see DEFAULT_WORLD_SIZE), so half is
+// 384 m. The old 320 test flagged bodies at the 331-374 m rear spawns as out
+// of the arena.
+const WORLD_HALF = 384;
 
 let failures = 0;
 const check = (name, ok, detail = '') => {

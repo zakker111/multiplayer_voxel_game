@@ -7,6 +7,7 @@ import { createLogger } from './logger';
 import { footstepProfile } from '../shared/footsteps';
 import { SQUAD_BUILD_SHARE_RADIUS } from '../shared/botBrain';
 import { BOT_ACCURACY } from '../shared/tuning';
+import { shotSpread } from '../shared/accuracy';
 const log = createLogger('game');
 /** Host-facing record: who joined from where, round changes, admin actions.
  *  Kept under its own scope so a host can grep `[audit]` in the log file. */
@@ -3243,6 +3244,8 @@ export class ServerGame {
         carryingFlag: p.carryingFlag,
         // A shell gunner leads a running body by its own speed.
         velocity: { ...p.velocity },
+        // The stance read: a crouched body is a shorter aim point.
+        crouching: p.isCrouching,
         emplacement: undefined,
         manningGun: bot ? !!this.gunnerEmplacement(id) : false,
         squadId: bot ? bot.squadId : undefined,
@@ -3261,6 +3264,7 @@ export class ServerGame {
         isDead: false,
         carryingFlag: false,
         velocity: undefined,
+        crouching: false,
         emplacement: {
           id: e.id,
           kind: e.kind,
@@ -3305,7 +3309,13 @@ export class ServerGame {
       canSee: (from, to) => this.hasLineOfSight(from, to),
       fireWeapon: (bot, target, aimDir, eyeY) => {
         const origin = { x: bot.position.x, y: bot.position.y + eyeY, z: bot.position.z };
-        const spread = bot.equipment === 'smg' ? 0.03 : 0.004;
+        // The same stance cone the player and the offline bots use: a settled
+        // aimed shot is tight, a walking hip shot is loose.
+        const spread = shotSpread(WEAPONS[bot.equipment as 'rifle' | 'smg'], {
+          aimed: bot.isAiming,
+          crouched: bot.isCrouching,
+          speed: Math.hypot(bot.velocity.x, bot.velocity.z),
+        });
         const dir = {
           x: aimDir.x + (Math.random() - 0.5) * spread,
           y: aimDir.y + (Math.random() - 0.5) * spread,
@@ -3430,8 +3440,13 @@ export class ServerGame {
     if (!targetPlayer || !this.isRosterBody(targetId, targetPlayer) || bot.isDead || targetPlayer.isDead) return;
     if (targetPlayer.team === bot.team) return;
 
-    // Terrain must not block the bullet
-    const aimPoint = { x: targetPlayer.position.x, y: targetPlayer.position.y + 1.1, z: targetPlayer.position.z };
+    // Terrain must not block the bullet. A crouched body is shorter, so the
+    // aim point drops to its torso instead of passing over its head.
+    const aimPoint = {
+      x: targetPlayer.position.x,
+      y: targetPlayer.position.y + (targetPlayer.isCrouching ? 0.8 : 1.1),
+      z: targetPlayer.position.z,
+    };
     if (!this.hasLineOfSight(origin, aimPoint)) {
       // Hit wall instead — damage voxel along the ray
       const hit = this.world.raycast(origin, direction, 350);
