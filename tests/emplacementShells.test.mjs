@@ -491,7 +491,9 @@ test('the nest cone opens with the distance the burst has to cover', () => {
   const near = burstAngle(8);
   const far = burstAngle(110);
   assert.ok(near < EMPLACEMENT_MG_SPREAD * 1.5, `an 8m burst stays tight (${near.toFixed(4)} rad)`);
-  assert.ok(far > near * 1.4, `a 110m burst opens up (${near.toFixed(4)} -> ${far.toFixed(4)} rad)`);
+  // The tightened far end widens gently (0.012 -> 0.014 rad), so the sampled
+  // cone grows a little, not by the old 40%. The curve itself is asserted above.
+  assert.ok(far > near + 0.0005, `a 110m burst opens up (${near.toFixed(4)} -> ${far.toFixed(4)} rad)`);
   assert.ok(far < EMPLACEMENT_MG_SPREAD_MAX * 1.5, 'but never leaves the widest cone');
 });
 

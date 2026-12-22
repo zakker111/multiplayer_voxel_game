@@ -57,7 +57,9 @@ export function normalizeOverrideMap(raw: unknown): Record<string, unknown[]> {
   const data = raw as Record<string, unknown>;
   const add = (key: unknown, value: unknown): void => {
     if (typeof key !== 'string' || key.length === 0 || !Array.isArray(value)) return;
-    out[key] = normalizeVoxelParts(value as Record<string, any>[]) as unknown[];
+    // Keep design shapes (cylinder, torus) so the editor can edit them. The
+    // game converts saved parts to box voxels in getModelParts.
+    out[key] = value.filter(part => !!part && typeof part === 'object' && !Array.isArray(part));
   };
   // Editor export envelope: `overrides` holds the edited groups and `groups`
   // holds every group of the exported model. `overrides` wins on a shared key.
@@ -269,16 +271,38 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
   window.addEventListener('beforeunload', flushModelOverrides);
 }
 
-/** Saved parts for one model group, or the source table when none are saved.
+const voxelViews = new WeakMap<object, unknown[]>();
+
+/** Box voxels for one stored part list, built once per stored list. */
+function voxelView(parts: unknown[]): unknown[] {
+  const cached = voxelViews.get(parts);
+  if (cached) return cached;
+  const view = normalizeVoxelParts(parts as Record<string, any>[]) as unknown[];
+  voxelViews.set(parts, view);
+  return view;
+}
+
+/** Saved design parts for one model group, shapes kept for the editor.
  *  The returned list is a shared read-only view: callers must not mutate it. */
-export function getModelParts<T>(key: string, fallback: T[]): T[] {
+export function getEditableParts<T>(key: string, fallback: T[]): T[] {
   const saved = readStore()[key];
   return Array.isArray(saved) ? (saved as unknown as T[]) : fallback;
 }
 
+/** Box voxels for one model group, or the source table when none are saved.
+ *  A saved cylinder or torus keeps its shape in the store, so the editor can
+ *  edit it; the game always draws the box voxels built here. The returned list
+ *  is a shared read-only view: callers must not mutate it. */
+export function getModelParts<T>(key: string, fallback: T[]): T[] {
+  const saved = readStore()[key];
+  return Array.isArray(saved) ? (voxelView(saved) as T[]) : fallback;
+}
+
 /** Save one model group's parts. The game uses them from the next build on. */
 export function setModelParts(key: string, parts: unknown[]): void {
-  readStore()[key] = JSON.parse(JSON.stringify(normalizeVoxelParts(parts as Record<string, any>[])));
+  const design = (Array.isArray(parts) ? parts : [])
+    .filter(part => !!part && typeof part === 'object' && !Array.isArray(part));
+  readStore()[key] = JSON.parse(JSON.stringify(design));
   localKeys.add(key);
   writeStore();
 }
@@ -412,6 +436,13 @@ export async function loadSharedModelOverrides(url: string = MODEL_OVERRIDE_SEED
 
 /** Copy of every saved model edit, for downloads and diagnostics. */
 export function getAllModelParts(): Record<string, unknown[]> {
+  const all: Record<string, unknown[]> = {};
+  for (const [key, parts] of Object.entries(readStore())) all[key] = voxelView(parts);
+  return all;
+}
+
+/** Copy of every saved edit with its design shapes, for the editor. */
+export function getAllEditableParts(): Record<string, unknown[]> {
   return JSON.parse(JSON.stringify(readStore()));
 }
 

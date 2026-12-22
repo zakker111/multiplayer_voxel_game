@@ -98,8 +98,9 @@ test('a WebSocket that answers after the mesh fallback still counts as the sessi
   t.mock.timers.reset();
 });
 
-test('a reconnect re-sends join with the new session token', () => {
+test('a reconnect re-sends join with the new session token', async () => {
   const posted = [];
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
 
   class FakeEventSource {
     constructor(url) {
@@ -136,6 +137,7 @@ test('a reconnect re-sends join with the new session token', () => {
 
   // First session.
   stream.onmessage({ data: JSON.stringify({ type: 'init', playerId: 'p1', sessionToken: 'tok-1' }) });
+  await flush();
   assert.equal(posted.length, 1, 'join is sent exactly once for the first session');
   assert.deepEqual(posted[0], {
     token: 'tok-1',
@@ -144,6 +146,7 @@ test('a reconnect re-sends join with the new session token', () => {
 
   // The stream reconnects: the server opens a new session with a new token.
   stream.onmessage({ data: JSON.stringify({ type: 'init', playerId: 'p2', sessionToken: 'tok-2' }) });
+  await flush();
   assert.equal(posted.length, 2, 'the reconnected session is joined again, exactly once');
   assert.deepEqual(posted[1], {
     token: 'tok-2',
@@ -216,8 +219,9 @@ test('a dropped session notifies the game once, and a healthy one stays quiet', 
  * that gap is disposable: queueing it would flush a timestamp from before the
  * session existed and count the init wait as network latency.
  */
-test('a latency probe before SSE init is dropped, not queued', () => {
+test('a latency probe before SSE init is dropped, not queued', async () => {
   const posted = [];
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
 
   class FakeEventSource {
     static CLOSED = 2;
@@ -249,11 +253,13 @@ test('a latency probe before SSE init is dropped, not queued', () => {
   assert.equal(client.isConnected(), true, 'the stream is open before init');
 
   client.ping(111);
+  await flush();
   assert.equal(posted.filter((post) => post.message.type === 'ping').length, 0,
     'a probe with no session token must not be sent or queued');
 
   stream.onmessage({ data: JSON.stringify({ type: 'init', playerId: 'p1', sessionToken: 'tok-1' }) });
   client.ping(222);
+  await flush();
   const pings = posted.filter((post) => post.message.type === 'ping');
   assert.equal(pings.length, 1, 'the pre-init probe was not flushed with the join');
   assert.equal(pings[0].message.t, 222);
@@ -543,8 +549,9 @@ test('a mirrored peer shot carries the weapon that fired it', () => {
 });
 
 
-test('actions queued before SSE init are sent after the join', () => {
+test('actions queued before SSE init are sent after the join', async () => {
   const posted = [];
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
   class FakeEventSource {
     constructor() { FakeEventSource.instance = this; }
     close() {}
@@ -569,11 +576,128 @@ test('actions queued before SSE init are sent after the join', () => {
   // before the join, or the server drops it as an unjoined action.
   client.send({ type: 'build', position: { x: 1, y: 2, z: 3 } });
   stream.onmessage({ data: JSON.stringify({ type: 'init', playerId: 'p1', sessionToken: 'tok-1' }) });
+  await flush();
 
   assert.equal(posted.length, 2, 'both messages were posted');
   assert.equal(posted[0].message.type, 'join', 'join goes first');
   assert.equal(posted[1].message.type, 'build', 'the queued action follows');
   assert.equal(posted[1].token, 'tok-1', 'the action uses the new session token');
+
+  client.disconnect();
+});
+
+/**
+ * The HTTP fallback fires one POST per action. Firing them side by side let a
+ * slow POST overtake a fast one, so a build could land after the shot that
+ * followed it. Each POST now waits behind the one before it.
+ */
+test('fallback HTTP actions are posted one at a time, in send order', async () => {
+  const started = [];
+  const pending = [];
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+  class FakeEventSource {
+    constructor() { FakeEventSource.instance = this; }
+    close() {}
+  }
+  class DeadWebSocket {
+    constructor() { throw new Error('simulated: no WebSocket server'); }
+  }
+  globalThis.window = { location: { protocol: 'http:', host: 'localhost:3000' } };
+  globalThis.WebSocket = DeadWebSocket;
+  globalThis.EventSource = FakeEventSource;
+  globalThis.fetch = (_url, options) => {
+    started.push(JSON.parse(options.body).message.type);
+    return new Promise((resolve) => pending.push(() => resolve({ ok: true, status: 200 })));
+  };
+
+  const client = new NetworkClient('ws://127.0.0.1:9', 'blue', 'Ordered');
+  client.connect();
+  const stream = FakeEventSource.instance;
+  stream.onopen();
+  stream.onmessage({ data: JSON.stringify({ type: 'init', playerId: 'p1', sessionToken: 'tok-1' }) });
+
+  await flush();
+  assert.deepEqual(started, ['join'], 'the join is the first post');
+  pending.shift()();
+
+  client.send({ type: 'build', position: { x: 1, y: 2, z: 3 } });
+  client.send({ type: 'reload' });
+  client.send({ type: 'pickupFlag' });
+
+  await flush();
+  assert.deepEqual(started, ['join', 'build'],
+    'only the build is in flight; the actions behind it have not started');
+  pending.shift()();
+
+  await flush();
+  assert.deepEqual(started, ['join', 'build', 'reload'],
+    'the reload follows the build that was sent before it');
+  pending.shift()();
+
+  await flush();
+  assert.deepEqual(started, ['join', 'build', 'reload', 'pickupFlag'],
+    'every action arrives in the order the game sent it');
+
+  // Release the last post so nothing is left pending for the next test.
+  pending.shift()?.();
+  await flush();
+  client.disconnect();
+});
+
+/**
+ * A failed fallback POST used to end in console.warn only: the action was gone
+ * and the player never heard about it. The game now gets a report once per
+ * failure streak, and a later success re-arms it.
+ */
+test('a failed fallback action is reported, and a success re-arms the report', async () => {
+  const reports = [];
+  const started = [];
+  const answers = [false, true, false, false];
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+  class FakeEventSource {
+    constructor() { FakeEventSource.instance = this; }
+    close() {}
+  }
+  class DeadWebSocket {
+    constructor() { throw new Error('simulated: no WebSocket server'); }
+  }
+  globalThis.window = { location: { protocol: 'http:', host: 'localhost:3000' } };
+  globalThis.WebSocket = DeadWebSocket;
+  globalThis.EventSource = FakeEventSource;
+  globalThis.fetch = (_url, options) => {
+    started.push(JSON.parse(options.body).message.type);
+    const ok = answers.shift() === true;
+    return Promise.resolve({ ok, status: ok ? 200 : 503 });
+  };
+
+  const client = new NetworkClient('ws://127.0.0.1:9', 'blue', 'Reporter');
+  client.onSendError((message) => reports.push(message.type));
+  client.connect();
+  const stream = FakeEventSource.instance;
+  stream.onopen();
+  stream.onmessage({ data: JSON.stringify({ type: 'init', playerId: 'p1', sessionToken: 'tok-1' }) });
+  await flush();
+
+  // The join failed, so the game hears about it.
+  assert.deepEqual(reports, ['join'], 'a lost join is reported');
+
+  // A delivered action re-arms the report.
+  client.send({ type: 'build', position: { x: 1, y: 2, z: 3 } });
+  await flush();
+  assert.deepEqual(reports, ['join'], 'a success adds no report');
+
+  // Two failures in a row are one lost action streak: one report, not one per
+  // frame. Both actions are still attempted, in order.
+  client.send({ type: 'reload' });
+  await flush();
+  client.send({ type: 'pickupFlag' });
+  await flush();
+
+  assert.deepEqual(reports, ['join', 'reload'], 'the first failure of the streak is reported once');
+  assert.deepEqual(started, ['join', 'build', 'reload', 'pickupFlag'],
+    'a failed post does not drop the actions behind it');
 
   client.disconnect();
 });

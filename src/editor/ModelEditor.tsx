@@ -25,10 +25,10 @@ import {
   clearAllModelRigs,
   clearModelParts,
   clearModelRig,
-  getAllModelParts,
+  getAllEditableParts,
   getAllModelRigs,
   getModelOverrideKeys,
-  getModelParts,
+  getEditableParts,
   getModelRig,
   getModelRigKeys,
   restoreModelOverrides,
@@ -241,7 +241,7 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
   const loadGroupParts = (targetGroup: EditorGroup): EditorPart[] =>
     cloneParts(targetGroup.loadParts
       ? targetGroup.loadParts()
-      : getModelParts<EditorPart>(targetGroup.overrideKey, targetGroup.defaults));
+      : getEditableParts<EditorPart>(targetGroup.overrideKey, targetGroup.defaults));
 
   // Other groups stay visible around the active group so a tank shows its
   // turret, cannon and wheels while you edit the hull, and so on.
@@ -279,7 +279,7 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
     modelId,
     groupKey,
     selected,
-    overrides: getAllModelParts(),
+    overrides: getAllEditableParts(),
     rigs: getAllModelRigs(),
   });
 
@@ -465,7 +465,7 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
 
   /** Start from an empty canvas: open the blank model and clear its parts. */
   const startBlankModel = () => {
-    const saved = getModelParts<EditorPart>(BLANK_MODEL_OVERRIDE_KEY, []);
+    const saved = getEditableParts<EditorPart>(BLANK_MODEL_OVERRIDE_KEY, []);
     if (saved.length > 0
       && !window.confirm('Start a new blank model? This clears the blank model voxels saved in this browser.')) return;
     recordHistory();
@@ -661,7 +661,7 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
   };
 
   const downloadModel = () => {
-    const saved = getAllModelParts();
+    const saved = getAllEditableParts();
     const exportedGroups = model.groups.map(item => {
       const edited = saved[item.overrideKey];
       const itemParts = item.overrideKey === group.overrideKey

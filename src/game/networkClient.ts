@@ -70,6 +70,13 @@ export class NetworkClient {
   private sessionToken: string | null = null;
   /** Messages sent before `init` (token) arrives, flushed once it does. */
   private queuedMessages: ClientMessage[] = [];
+  /** The HTTP fallback has no socket ordering: one POST at a time, chained in
+   *  send order, so a later action cannot overtake an earlier one. */
+  private httpSendChain: Promise<void> = Promise.resolve();
+  /** True after a fallback POST failed, until one succeeds. The game hears
+   *  about the lost action once per failure streak, not once per frame. */
+  private httpSendFailed = false;
+  private onSendErrorCallback: ((message: ClientMessage, error: unknown) => void) | null = null;
   public transport: 'websocket' | 'sse' | 'broadcast' | 'connecting' = 'connecting';
   /** Identity asserted on every session — see adoptSession(). */
   private team: 'red' | 'blue';
@@ -609,11 +616,36 @@ export class NetworkClient {
 
   private postSse(message: ClientMessage): void {
     if (!this.sessionToken) return;
-    fetch(`${this.httpBaseUrl()}/api/game/message`, {
+    const url = `${this.httpBaseUrl()}/api/game/message`;
+    // Serialise the body now, so the action is exactly what the game sent even
+    // if the object is reused before this post runs.
+    const body = JSON.stringify({ token: this.sessionToken, message });
+    // The fallback has no socket ordering of its own. Chain each POST behind
+    // the one before it, so a build, a reload and a flag action reach the
+    // server in the order the game sent them.
+    this.httpSendChain = this.httpSendChain
+      .then(() => this.postOneSse(url, body))
+      .catch((err) => {
+        // Keep the chain alive for the actions behind the lost one.
+        console.warn('HTTP game message send failed:', err);
+        if (!this.httpSendFailed) {
+          this.httpSendFailed = true;
+          this.onSendErrorCallback?.(message, err);
+        }
+      });
+  }
+
+  /** One fallback POST. A non-2xx answer is a lost action, not a success. */
+  private async postOneSse(url: string, body: string): Promise<void> {
+    const response = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ token: this.sessionToken, message }),
-    }).catch((err) => console.warn('HTTP game message send warning:', err));
+      body,
+    });
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status || 'error'} from the game server`);
+    }
+    this.httpSendFailed = false;
   }
 
   private flushQueuedMessages(): void {
@@ -686,6 +718,12 @@ export class NetworkClient {
 
   onDisconnect(callback: () => void): void {
     this.onDisconnectCallback = callback;
+  }
+
+  /** Report a game action the HTTP fallback could not deliver. The client
+   *  retries nothing, so the game must tell the player the action was lost. */
+  onSendError(callback: (message: ClientMessage, error: unknown) => void): void {
+    this.onSendErrorCallback = callback;
   }
 
   /** Tell the game that a live session ended, once, before any reconnect. */

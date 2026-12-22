@@ -2951,14 +2951,17 @@ export class ServerGame {
    *  `returnFromSpectator` trades the bot back for the human. */
   private killBodyIntoSpectator(player: ServerPlayer): void {
     const playerId = player.id;
-    // A death timer would otherwise put the body back in the world mid-ramble.
-    this.respawnTimers.delete(playerId);
     if (!player.isDead) {
       player.hp = 0;
       player.isDead = true;
       this.handlePlayerDeath(playerId, false); // flag, jeep and gun seat — no death
       this.broadcast({ type: 'playerDied', playerId });
       this.broadcast({ type: 'playerUpdated', playerId, state: player.getState() });
+      // The body starts its normal death clock now. Time in the camera counts,
+      // so leaving spectator early cannot skip the wait: only the scheduled
+      // respawn revives it. The loop drops an expired clock for a spectator
+      // instead of reviving it mid-watch.
+      this.respawnTimers.set(playerId, this.respawnSeconds);
     }
     // Count every body on the team, the way the roster does, and leave out the
     // spectator itself. Counting only living bodies read a dead teammate who is
@@ -2987,7 +2990,14 @@ export class ServerGame {
     // is an administrative retirement, not a kill: counting it added a death
     // to the scoreboard with no `playerDied` to match it.
     if (standIn) this.removeBot(standIn, false);
-    this.respawnTimers.delete(player.id);
+    if (this.respawnTimers.has(player.id)) {
+      // The death clock that entering the camera started is still running.
+      // The seat comes back, but not the body: the scheduled respawn revives
+      // it at base, so leaving early cannot skip the normal death wait.
+      this.broadcast({ type: 'playerUpdated', playerId: player.id, state: player.getState() });
+      log.info(`player ${player.id} left spectator mode early — still waiting to respawn`);
+      return;
+    }
     const spawnPos = this.getSpawnPosition(player.team);
     player.respawn(spawnPos);
     this.grantSpawnProtection(player.id);
@@ -5249,11 +5259,13 @@ export class ServerGame {
         // is the exception: it stays out of the round until the player leaves
         // spectator mode, which respawns it explicitly. Reviving it here put an
         // immortal, un-fightable body back on the field with no slot and no bot.
-        this.respawnTimers.delete(playerId);
         if (!player.isSpectating) {
+          this.respawnTimers.delete(playerId);
           player.respawn(player.position);
           this.grantSpawnProtection(playerId);
         } else {
+          // A spectating body keeps its death clock across the reconnect, so
+          // rejoining cannot skip the wait that entering the camera started.
           this.killBodyIntoSpectator(player);
         }
         this.sendToPlayer(playerId, { type: 'joined', state: player.getState() });
@@ -5458,6 +5470,11 @@ export class ServerGame {
           type: 'spectatorToggled',
           playerId,
           isSpectating: player.isSpectating,
+          // Sent only when leaving early leaves the body dead, so the client
+          // can show the wait that is still left on the death screen.
+          respawnSecondsRemaining: !player.isSpectating && this.respawnTimers.has(playerId)
+            ? this.respawnTimers.get(playerId)
+            : undefined,
         });
         log.info(`player ${playerId} ${player.isSpectating ? 'entered' : 'exited'} spectator mode`);
         break;

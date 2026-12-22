@@ -76,20 +76,66 @@ test('spectating kills the body and a bot takes the freed slot', () => {
   assert.strictEqual(blueBots(game), before + 1, 'a bot fills the seat the body vacated');
 });
 
-test('leaving spectator mode retires the stand-in bot and respawns the human', () => {
-  const { game, id } = joinMatch('blue');
+test('leaving spectator mode early does not skip the death timer', () => {
+  const { game, id, sent } = joinMatch('blue');
   const player = game.players.get(id);
   const before = blueBots(game);
 
   game.handleMessage(id, { type: 'toggleSpectator' });
   assert.strictEqual(blueBots(game), before + 1, 'the seat is filled while the player watches');
 
+  // Enter and leave at once: the body died on entering, so it must wait out
+  // the normal death clock instead of returning at full health.
   game.handleMessage(id, { type: 'toggleSpectator' });
 
   assert.strictEqual(player.isSpectating, false, 'the player is back in play');
-  assert.strictEqual(player.isDead, false, 'the body returns to the field');
-  assert.strictEqual(player.hp, player.maxHp, 'and comes back at full health');
+  assert.strictEqual(player.isDead, true, 'the body must wait out the death clock');
+  assert.strictEqual(player.hp, 0, 'and does not come back at full health');
   assert.strictEqual(blueBots(game), before, 'the stand-in retires so the roster does not grow');
+
+  const toggled = sent.filter((m) => m.type === 'spectatorToggled').at(-1);
+  assert.ok(toggled.respawnSecondsRemaining > 0, 'the client hears the wait that is left');
+
+  for (let i = 0; i < 6; i++) game.update(0.5);
+  assert.strictEqual(player.isDead, true, 'three seconds is less than the four-second wait');
+
+  for (let i = 0; i < 10; i++) game.update(0.5);
+  assert.strictEqual(player.isDead, false, 'the scheduled respawn returns the body');
+  assert.strictEqual(player.hp, player.maxHp, 'at full health');
+});
+
+test('waiting in spectator for the death clock then returning respawns the body', () => {
+  const { game, id } = joinMatch('blue');
+  const player = game.players.get(id);
+  const before = blueBots(game);
+
+  game.handleMessage(id, { type: 'toggleSpectator' });
+  for (let i = 0; i < 12; i++) game.update(0.5);
+  assert.strictEqual(player.isDead, true, 'the loop never drops a spectator back into play');
+  assert.strictEqual(blueBots(game), before + 1, 'the stand-in keeps the seat');
+
+  game.handleMessage(id, { type: 'toggleSpectator' });
+  assert.strictEqual(player.isSpectating, false, 'the player is back in play');
+  assert.strictEqual(player.isDead, false, 'the wait was already served');
+  assert.strictEqual(player.hp, player.maxHp, 'and the body returns at full health');
+  assert.strictEqual(blueBots(game), before, 'the stand-in retires');
+});
+
+test('a rejoin while spectating keeps the death clock, so leaving early is still a wait', () => {
+  const { game, id } = joinMatch('blue');
+  const player = game.players.get(id);
+
+  game.handleMessage(id, { type: 'toggleSpectator' });
+  // Reconnect shape: the server replays join for the same player.
+  game.joinedPlayers.delete(id);
+  game.handleMessage(id, { type: 'join', team: 'blue', name: 'Probe' });
+
+  game.handleMessage(id, { type: 'toggleSpectator' });
+  assert.strictEqual(player.isSpectating, false, 'the player is back in play');
+  assert.strictEqual(player.isDead, true, 'the rejoin did not clear the death clock');
+
+  for (let i = 0; i < 12; i++) game.update(0.5);
+  assert.strictEqual(player.isDead, false, 'the scheduled respawn still returns the body');
 });
 
 test('entering spectator mode does not count a death', () => {

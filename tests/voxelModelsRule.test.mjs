@@ -25,6 +25,7 @@ const {
   normalizeVoxelParts,
   setModelParts,
   getModelParts,
+  getEditableParts,
   getModelOverrideKeys,
   clearAllModelParts,
 } = require('../dist/tests/bodyParts.cjs');
@@ -215,5 +216,23 @@ test('legacy non-box and repeated parts become box voxels', () => {
   assert.equal(saved.length, 1, 'saved override is kept');
   assertVoxelPart(saved[0], 'saved legacy override');
   assert.equal(saved[0].shape, 'box', 'saved override is a box voxel');
+  clearAllModelParts();
+});
+
+test('a saved cylinder or torus keeps its shape for the editor fields', () => {
+  clearAllModelParts();
+  setModelParts('test:shapes', [
+    { shape: 'cylinder', radius: 0.1, height: 0.4, at: [0, 0, 0] },
+    { shape: 'torus', radius: 0.2, tube: 0.05, at: [0, 1, 0] },
+  ]);
+  const editable = getEditableParts('test:shapes', []);
+  assert.equal(editable.length, 2, 'both design parts are saved');
+  assert.equal(editable[0].shape, 'cylinder', 'the cylinder keeps its shape, so Radius and Height show');
+  assert.equal(editable[0].radius, 0.1, 'the cylinder keeps its radius');
+  assert.equal(editable[0].height, 0.4, 'the cylinder keeps its height');
+  assert.equal(editable[1].shape, 'torus', 'the torus keeps its shape, so Radius and Tube show');
+  assert.equal(editable[1].tube, 0.05, 'the torus keeps its tube');
+  const game = getModelParts('test:shapes', []);
+  game.forEach((part, index) => assertVoxelPart(part, `game part ${index}`));
   clearAllModelParts();
 });

@@ -10,7 +10,7 @@ export { STRUCTURE_MODELS, WORKSHOP_MODEL } from '../../src/game/models/structur
 export { VEHICLE_MODELS, VEHICLE_COLORS, VEHICLE_MATERIALS, CREW_MODEL, vehicleColor, vehicleMaterial } from '../../src/game/models/vehicles';
 export { EDITOR_MODELS } from '../../src/editor/modelCatalog';
 export { normalizeVoxelParts } from '../../src/game/models/voxel';
-export { setModelParts, getModelParts, clearAllModelParts, getModelOverrideKeys } from '../../src/game/modelOverrides';
+export { setModelParts, getModelParts, getEditableParts, clearAllModelParts, getModelOverrideKeys } from '../../src/game/modelOverrides';
 export {
   FLAG_POLE_MODEL,
   FLAG_CLOTH_MODEL,

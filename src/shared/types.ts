@@ -296,7 +296,7 @@ export type ServerMessage =
   | { type: 'flagPickedUp'; playerId: string; flagTeam: 'red' | 'blue' }
   | { type: 'flagDropped'; position: Position; flagTeam: 'red' | 'blue'; playerId?: string }
   | { type: 'flagReturned'; flagTeam: 'red' | 'blue' }
-  | { type: 'spectatorToggled'; playerId: string; isSpectating: boolean }
+  | { type: 'spectatorToggled'; playerId: string; isSpectating: boolean; respawnSecondsRemaining?: number }
   | { type: 'footstep'; playerId: string; volume: number; pitch: number; position?: Position }
   | { type: 'kicked'; reason: string; banned: boolean };
 
@@ -870,9 +870,10 @@ export const EMPLACEMENT_MG_SPREAD = 0.012;
  *  a long shot opens up, so a target across the valley is hosed instead of
  *  drilled, while a close burst stays tight enough to drop what it is pointed
  *  at. Measured through the real fire path (scripts/measure-mg-nest.mjs) at
- *  30/45/60/75/88/110m: at 88 m a 130 HP bot drops in ~3.6 s, at 110 m in ~7 s
- *  (a full belt still kills there), while 30-45 m is as lethal as before. */
-export const EMPLACEMENT_MG_SPREAD_MAX = 0.022;
+ *  88/110/130 m against a 130 HP bot over 20 trials: about 28% / 15% / 10% of
+ *  rounds hit, and a kill takes about 1.5 s / 3 s / 4.1 s. The old 0.022 far
+ *  end hit only ~4.6% at 130 m and made a long burst depend on luck. */
+export const EMPLACEMENT_MG_SPREAD_MAX = 0.014;
 
 /** The cone's half-angle for a round aimed `distance` metres out, capped at the
  *  nest's band. The spread is the cost of range, not weaker bullets: a round

@@ -6956,6 +6956,12 @@ export class Game {
       this.showMessage('Disconnected from server. Reconnecting...');
     });
 
+    this.networkClient.onSendError(() => {
+      // The HTTP fallback does not retry: one POST lost means one action was
+      // lost, so tell the player instead of failing silently.
+      this.showMessage('⚠️ An action did not reach the server. Check your connection.');
+    });
+
     // Handle full init message
     this.networkClient.onMessage('init', (msg: any) => {
       // /api/status supplied the size before the world was built; this is the
@@ -7402,6 +7408,15 @@ export class Game {
     });
 
     // Handle player respawned
+    this.networkClient.onMessage('spectatorToggled', (msg: any) => {
+      if (msg.playerId !== this.localPlayerId) return;
+      // Leaving spectator mode before the death clock ends keeps the body dead.
+      // Mirror the remaining wait so the death screen shows it.
+      if (!msg.isSpectating && typeof msg.respawnSecondsRemaining === 'number' && this.player.isDead) {
+        this.player.respawnTimer = msg.respawnSecondsRemaining;
+      }
+    });
+
     this.networkClient.onMessage('playerRespawned', (msg: any) => {
       if (msg.playerId === this.localPlayerId) {
         this.handlePlayerRespawn(new THREE.Vector3(msg.position.x, msg.position.y, msg.position.z));
