@@ -58,7 +58,7 @@ export class SpatialGrid<K, T> {
   /** Every item whose bucket touches the circle at (x,z) with `radius`. The
    *  result is a superset of the exact circle: callers do their own test. */
   query(x: number, z: number, radius: number): T[] {
-    if (!(radius >= 0) || !Number.isFinite(x) || !Number.isFinite(z)) return [];
+    if (!(radius >= 0) || !Number.isFinite(radius) || !Number.isFinite(x) || !Number.isFinite(z)) return [];
     const minX = Math.floor((x - radius) / this.cellSize);
     const maxX = Math.floor((x + radius) / this.cellSize);
     const minZ = Math.floor((z - radius) / this.cellSize);

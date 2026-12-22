@@ -45,6 +45,7 @@ test('clear empties the index and bad input is refused', () => {
   grid.clear();
   assert.deepEqual(grid.query(0, 0, 10), []);
   assert.deepEqual(grid.query(0, 0, -1), []);
+  assert.deepEqual(grid.query(0, 0, Infinity), [], 'an infinite radius cannot hang the loop');
   assert.throws(() => new SpatialGrid(0), RangeError);
   assert.throws(() => new SpatialGrid(Number.NaN), RangeError);
 });

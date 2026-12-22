@@ -541,3 +541,39 @@ test('a mirrored peer shot carries the weapon that fired it', () => {
   assert.equal(posted[0].type, 'peer_shot');
   assert.equal(posted[0].weapon, 'smg');
 });
+
+
+test('actions queued before SSE init are sent after the join', () => {
+  const posted = [];
+  class FakeEventSource {
+    constructor() { FakeEventSource.instance = this; }
+    close() {}
+  }
+  class DeadWebSocket {
+    constructor() { throw new Error('simulated: no WebSocket server'); }
+  }
+  globalThis.window = { location: { protocol: 'http:', host: 'localhost:3000' } };
+  globalThis.WebSocket = DeadWebSocket;
+  globalThis.EventSource = FakeEventSource;
+  globalThis.fetch = (_url, options) => {
+    posted.push(JSON.parse(options.body));
+    return Promise.resolve({ ok: true });
+  };
+
+  const client = new NetworkClient('ws://127.0.0.1:9', 'blue', 'Queued');
+  client.connect();
+  const stream = FakeEventSource.instance;
+  stream.onopen();
+
+  // The stream is open but init has not landed. A build must not be replayed
+  // before the join, or the server drops it as an unjoined action.
+  client.send({ type: 'build', position: { x: 1, y: 2, z: 3 } });
+  stream.onmessage({ data: JSON.stringify({ type: 'init', playerId: 'p1', sessionToken: 'tok-1' }) });
+
+  assert.equal(posted.length, 2, 'both messages were posted');
+  assert.equal(posted[0].message.type, 'join', 'join goes first');
+  assert.equal(posted[1].message.type, 'build', 'the queued action follows');
+  assert.equal(posted[1].token, 'tok-1', 'the action uses the new session token');
+
+  client.disconnect();
+});

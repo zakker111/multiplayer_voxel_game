@@ -284,3 +284,12 @@ test('a team-mate shell and a round that is not landing are both ignored', () =>
   assert.ok(climbing.bot.suppressedUntil <= climbing.game.world.serverTime,
     'a round still climbing is not about to land');
 });
+
+
+test('an expired frag no longer reports a danger ring', () => {
+  const expired = fragThreat(
+    { x: 2, y: 8.5, z: 2 }, { x: 0, y: 0, z: 0 }, 10, 100,
+    GRENADE_LANDING_FUSE_SECONDS, flat, GRENADE_BLAST_RADIUS, GRENADE_GRAVITY,
+  );
+  assert.equal(expired, null, 'nothing to dodge after the blast');
+});

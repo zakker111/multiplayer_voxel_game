@@ -337,3 +337,22 @@ test('switching to spectator frees the gun seat', () => {
   assert.equal(nest.gunnerId, null, 'a spectator cannot hold a gun seat');
   assert.ok(frames.some((f) => f.type === 'emplacementExited'), 'the client is told to step out');
 });
+
+
+test('a mounted gunner cannot dismantle the gun they are sitting in', () => {
+  const game = new ServerGame();
+  const blue = join(game, 'blue');
+  const [spot] = findSpots(game, 1);
+  const nest = nestAt(game, blue.id, blue.player, spot, 0);
+  blue.player.position = { ...nest.position };
+  mount(game, blue.id, nest);
+  assert.equal(nest.gunnerId, blue.id, 'the gunner is seated');
+
+  for (let i = 0; i < 60; i++) {
+    game.handleMessage(blue.id, { type: 'dismantleEmplacement', emplacementId: nest.id });
+    game.update(0.1);
+  }
+
+  assert.ok(game.emplacements.has(nest.id), 'the gun stays standing');
+  assert.equal(game.dismantles.has(blue.id), false, 'no dismantle work starts while seated');
+});

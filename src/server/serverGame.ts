@@ -745,7 +745,7 @@ export class ServerGame {
   private dismantleEmplacement(playerId: string, emplacementId: unknown): void {
     const player = this.players.get(playerId);
     if (!player || player.isDead || player.isSpectating || this.roundPhase !== 'live' || typeof emplacementId !== 'string') return;
-    if (this.jeepOf(playerId)) return;
+    if (this.jeepOf(playerId) || this.gunnerEmplacement(playerId)) return;
     const emplacement = this.emplacements.get(emplacementId);
     if (!emplacement || emplacement.wreck) return;
     if (emplacement.team !== player.team) return this.emplacementMessage(playerId, 'Only your own team builds can be dismantled');
@@ -818,6 +818,7 @@ export class ServerGame {
       const player = this.players.get(playerId);
       const emplacement = this.emplacements.get(pending.emplacementId);
       if (!player || player.isDead || player.isSpectating || this.jeepOf(playerId)
+        || this.gunnerEmplacement(playerId)
         || !emplacement || emplacement.wreck || emplacement.team !== player.team) {
         this.dismantles.delete(playerId);
         continue;

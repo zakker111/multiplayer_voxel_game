@@ -1317,17 +1317,39 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
                     <p className="mt-1 text-[10px] text-slate-500">Drag a voxel in the view to snap it to nearby faces (hold Shift to move it up or down). Arrow keys nudge, Delete removes.</p>
                   </div>
 
-                  <VectorRow
-                    label="Size (m)"
-                    values={sizeValues}
-                    step={0.05}
-                    min={0.01}
-                    onChange={(axis, value) => editSelected(part => {
-                      const size = Array.isArray(part.size) ? [...part.size] : [0.4, 0.4, 0.4];
-                      size[axis] = value;
-                      return setField(part, 'size', size);
-                    }, `size:${group.overrideKey}:${selected}:${axis}`)}
-                  />
+                  {selectedPart.shape === 'cylinder' || selectedPart.shape === 'torus' ? (
+                    <div className="grid grid-cols-2 gap-2">
+                      <NumField
+                        label="Radius (m)"
+                        value={Number(selectedPart.radius) || 0.1}
+                        step={0.05}
+                        min={0.01}
+                        onChange={value => editSelected(part => setField(part, 'radius', value),
+                          `radius:${group.overrideKey}:${selected}`)}
+                      />
+                      <NumField
+                        label={selectedPart.shape === 'cylinder' ? 'Height (m)' : 'Tube (m)'}
+                        value={Number(selectedPart.shape === 'cylinder' ? selectedPart.height : selectedPart.tube) || 0.1}
+                        step={0.05}
+                        min={0.01}
+                        onChange={value => editSelected(part => setField(
+                          part, selectedPart.shape === 'cylinder' ? 'height' : 'tube', value,
+                        ), `${selectedPart.shape}:${group.overrideKey}:${selected}:${selectedPart.shape === 'cylinder' ? 'height' : 'tube'}`)}
+                      />
+                    </div>
+                  ) : (
+                    <VectorRow
+                      label="Size (m)"
+                      values={sizeValues}
+                      step={0.05}
+                      min={0.01}
+                      onChange={(axis, value) => editSelected(part => {
+                        const size = Array.isArray(part.size) ? [...part.size] : [0.4, 0.4, 0.4];
+                        size[axis] = value;
+                        return setField(part, 'size', size);
+                      }, `size:${group.overrideKey}:${selected}:${axis}`)}
+                    />
+                  )}
 
                   {group.extras === 'structure' && (
                     <div className="grid grid-cols-2 gap-2 rounded border border-slate-800 bg-slate-950/40 p-2">

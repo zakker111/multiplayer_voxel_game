@@ -14,7 +14,7 @@ const sharedLayout = require('../dist/tests/sharedTypes.cjs');
 sharedLayout.applyWorldSize(sharedLayout.DEFAULT_WORLD_SIZE);
 const {
   EMPLACEMENTS, emplacementSpec, emplacementTeamLimit, customEmplacementLimit,
-  DEFAULT_CUSTOM_MATCH_SETTINGS, emplacementAmmoCap,
+  DEFAULT_CUSTOM_MATCH_SETTINGS, emplacementAmmoCap, normalizeCustomMatchSettings,
   AMMO_CACHE_RADIUS, BETA_STRUCTURE_LIMIT, GROUND_LEVEL,
 } = sharedLayout;
 process.env.SERVER_BOT_COUNT = '0';
@@ -135,4 +135,14 @@ test('beta lets a team field more than the standard limit of a structure', () =>
   const options = game.botEmplacementOptions('blue');
   assert.ok(options.some((option) => option.kind === 'mgNest'), 'bots may still build a nest under the beta cap');
   assert.ok(!options.some((option) => option.kind === 'ammoCache'), 'bots leave the support cache to humans');
+});
+
+
+test('a partial Custom Match object defaults a missing respawnBlocks to null', () => {
+  const partial = { ...DEFAULT_CUSTOM_MATCH_SETTINGS };
+  delete partial.respawnBlocks;
+  const normalized = normalizeCustomMatchSettings(partial);
+  assert.equal(normalized.respawnBlocks, null, 'missing means "same stack as spawn"');
+  assert.equal(normalized.playerStartingBlocks, DEFAULT_CUSTOM_MATCH_SETTINGS.playerStartingBlocks,
+    'the other values survive');
 });

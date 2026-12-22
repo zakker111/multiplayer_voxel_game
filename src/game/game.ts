@@ -7025,7 +7025,7 @@ export class Game {
         this.player.isDead = false;
         this.player.respawnTimer = 0;
         this.player.hp = typeof st.hp === 'number' ? Math.max(st.hp, 1) : 100;
-        this.spawnProtected = !!st.spawnProtected;
+        if (typeof st.spawnProtected === 'boolean') this.spawnProtected = st.spawnProtected;
         if (typeof st.grenades === 'number') this.playerGrenades = st.grenades;
         this.grenadeCooldown = 0;
         // init is sent before the server processes our team selection.
@@ -7192,7 +7192,7 @@ export class Game {
           if (typeof msg.state.reserveAmmo === 'number') this.ammoReserve = msg.state.reserveAmmo;
           if (typeof msg.state.shellPacks === 'number') this.shellPacks = msg.state.shellPacks;
           if (typeof msg.state.grenades === 'number') this.playerGrenades = msg.state.grenades;
-          this.spawnProtected = !!msg.state.spawnProtected;
+          if (typeof msg.state.spawnProtected === 'boolean') this.spawnProtected = msg.state.spawnProtected;
         }
         return;
       }
@@ -8147,12 +8147,13 @@ export class Game {
       // but take the state that came with it. It stays hidden when the join
       // arrives from outside the interest radius, so a far body is never drawn
       // at a stale position.
+      const wasDead = existing.state.isDead;
       existing.state = { ...existing.state, ...state };
       existing.targetPosition.set(state.position.x, state.position.y, state.position.z);
       existing.targetRotation.set(0, state.rotation.yaw, 0, 'YXZ');
       existing.hiddenByInterest = this.remoteBodyOutOfRange(state.position);
       if (!state.isDead) {
-        if (existing.state.isDead) this.restoreHitVoxelParts(existing.mesh);
+        if (wasDead) this.restoreHitVoxelParts(existing.mesh);
         existing.corpseSpawned = false;
       }
       return;
@@ -9945,6 +9946,10 @@ export class Game {
   }
 
   toggleSpectator(): void {
+    if (this.gameMode === 'online' && this.player.isDead && !this.isSpectating) {
+      this.showMessage('You can only spectate while your body is alive.');
+      return;
+    }
     this.isSpectating = !this.isSpectating;
     if (this.isSpectating) {
       this.spectatorFlyUp = false;

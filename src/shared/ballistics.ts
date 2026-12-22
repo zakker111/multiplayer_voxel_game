@@ -6,7 +6,8 @@
 // fixed speed, which put every shot in the same ~90 m band no matter where the
 // gunner looked.
 import {
-  EMPLACEMENT_SHELL_GRAVITY, emplacementSpec, type EmplacementKind, type Footprint, type Position,
+  EMPLACEMENT_SHELL_GRAVITY, emplacementSpec, WORLD_FLOOR_Y,
+  type EmplacementKind, type Footprint, type Position,
 } from './types';
 
 /** Muzzle speed of a cannon round. Flat and fast: direct fire. Raised from 85
@@ -56,7 +57,7 @@ export function droppedShotImpact(
   direction: Position,
   maxRange: number,
   raycast: ShotRaycast,
-  floorY = 0,
+  floorY = WORLD_FLOOR_Y,
 ): DroppedShot | null {
   const direct = raycast(origin, direction, maxRange);
   if (direct) {

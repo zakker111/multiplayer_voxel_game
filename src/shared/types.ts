@@ -338,8 +338,8 @@ export const VOID_KILL_Y = -48;
 export function isOutOfWorld(pos: { x: number; y: number; z: number }): boolean {
   return (
     pos.y < VOID_KILL_Y ||
-    Math.abs(pos.x) > WORLD_HALF ||
-    Math.abs(pos.z) > WORLD_HALF
+    pos.x < -WORLD_HALF || pos.x >= WORLD_HALF ||
+    pos.z < -WORLD_HALF || pos.z >= WORLD_HALF
   );
 }
 
@@ -1383,7 +1383,7 @@ export function clampCustomMatchValue(key: keyof CustomMatchSettings, val: numbe
 
 /** Return a copy of the settings with every value clamped to its minimum. */
 export function normalizeCustomMatchSettings(s: CustomMatchSettings): CustomMatchSettings {
-  const out: CustomMatchSettings = { ...s };
+  const out: CustomMatchSettings = { ...s, respawnBlocks: s.respawnBlocks ?? null };
   (Object.keys(out) as (keyof CustomMatchSettings)[]).forEach((k) => {
     if (k === 'respawnBlocks') {
       if (out.respawnBlocks !== null) out.respawnBlocks = Math.max(0, Math.floor(out.respawnBlocks as number));

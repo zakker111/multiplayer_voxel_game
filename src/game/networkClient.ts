@@ -571,7 +571,6 @@ export class NetworkClient {
     const init = message as { playerId?: string; sessionToken?: unknown };
     if (typeof init.playerId === 'string') this.assignedPlayerId = init.playerId;
     this.sessionToken = typeof init.sessionToken === 'string' ? init.sessionToken : null;
-    this.flushQueuedMessages();
     this.send({
       type: 'join',
       team: this.team,
@@ -581,6 +580,9 @@ export class NetworkClient {
       mapSize: WORLD_SIZE,
       ...(this.password ? { password: this.password } : {}),
     });
+    // Actions queued before init are only valid after the session has joined;
+    // the server rejects every non-join message from an unjoined player.
+    this.flushQueuedMessages();
   }
 
   send(message: ClientMessage): void {

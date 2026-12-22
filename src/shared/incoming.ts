@@ -102,7 +102,8 @@ export function fragThreat(
     const roll = Math.hypot(velocity.x, velocity.z) * 0.25;
     return { ...ring, radius: ring.radius + roll };
   }
-  const remaining = Math.max(0, fuseSeconds - (now - landedAt));
+  const remaining = fuseSeconds - (now - landedAt);
+  if (remaining <= 0) return null;
   const roll = Math.hypot(velocity.x, velocity.z) * remaining * 0.6;
   return { x: position.x, z: position.z, radius: blastRadius + margin + roll };
 }

@@ -194,3 +194,21 @@ test('a mortar aimed at its own position still scatters to a finite point', () =
   assert.ok(Math.abs(impact.x - (from.x + 8)) < 1e-9, 'at least minRange away');
   assert.equal(blastFalloff(CANNON_BLAST_DAMAGE, CANNON_BLAST_RADIUS, NaN), 0, 'NaN distance deals no damage');
 });
+
+
+test('a miss falls to the bedrock floor, not just to y = 0', () => {
+  // A deep mine shaft can have its floor below zero. The default floor must be
+  // the world floor, or the drop ray stops in mid-air and the tracer vanishes.
+  const deep = droppedShotImpact(
+    { x: 0, y: 10, z: 0 },
+    { x: 1, y: 0, z: 0 },
+    130,
+    (o, d, max) => {
+      if (d.y >= -0.5) return null;
+      const distance = o.y - (-35.5);
+      return distance <= max ? { distance, voxelPos: { x: 130, y: -36, z: 0 } } : null;
+    },
+  );
+  assert.ok(deep, 'the round still finds the deep floor');
+  assert.equal(deep.point.y, -35.5, 'it lands on the shaft floor');
+});

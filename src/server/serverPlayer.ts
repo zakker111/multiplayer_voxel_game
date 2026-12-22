@@ -373,7 +373,7 @@ export class ServerPlayer {
       isReloading: this.isReloading,
       aimTransition: this.isAiming ? 1 : 0, // Sync aiming state
       carryingFlag: this.carryingFlag,
-      spawnProtected: this.spawnProtected || undefined,
+      spawnProtected: this.spawnProtected,
       isBot: this.isBotFlag || undefined, // scoreboard "BOT" tag for AI combatants
     };
   }

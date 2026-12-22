@@ -62,6 +62,7 @@ test('the shield expires and damage lands again', () => {
 
   assert.strictEqual(game.isSpawnProtected(aId), false, 'shield must expire');
   assert.strictEqual(a.spawnProtected, false);
+  assert.strictEqual(a.getState().spawnProtected, false, 'clients see the shield clear');
 
   game.applyDamage(aId, 30, bId);
   assert.strictEqual(a.hp, a.maxHp - 30);

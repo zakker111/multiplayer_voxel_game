@@ -130,7 +130,7 @@ const KEY_BINDINGS: { group: string; rows: Array<[string, string]> }[] = [
       ['R', 'Reload / load shell pack'],
       ['1 – 4', 'Rifle, SMG, spade, pickaxe'],
       ['Wheel', 'Cycle equipment'],
-      ['G', 'Throw grenade (Dev Mode / online); contextual at the workshop or a crate'],
+      ['G', 'Throw grenade (Custom Match / online); contextual at the workshop or a crate'],
       ['X (hold)', 'Dismantle build / scuttle jeep'],
     ],
   },
@@ -250,7 +250,7 @@ function HelpPanel({ onClose }: { onClose: () => void }) {
             <p className={`mt-1 ${body}`}>
               Ammunition is bought at the bench with team stock: a rifle magazine for 3 blocks, an SMG magazine for 2
               and a shell pack ({SHELL_PACK_COST} blocks) for five cannon shells or three mortar bombs. A Bot Match
-              keeps unlimited ammo. Dev Mode and online play give you three frag grenades a life —{' '}
+              keeps unlimited ammo. Custom Match and online play give you three frag grenades a life —{' '}
               <b className="text-gray-100">G</b> throws one anywhere except at the workshop or a crate, where G keeps
               its build/draw action.
             </p>
@@ -297,7 +297,7 @@ function HelpPanel({ onClose }: { onClose: () => void }) {
                 <b className="text-gray-100">Bot Match</b> — offline, no server; bots fill both teams.
               </li>
               <li>
-                <b className="text-gray-100">Dev Mode</b> — the offline 20v20 bot battle, the page-side twin of the
+                <b className="text-gray-100">Custom Match</b> — the offline 20v20 bot battle, the page-side twin of the
                 dev server on :3355. It is the only offline mode with the tank and frags, and where you can hand the
                 round over with <b className="text-gray-100">N</b> or run the clock at 60× with{' '}
                 <b className="text-gray-100">K</b>.
@@ -1266,7 +1266,7 @@ function App() {
     }
   };
 
-  const copyInviteLink = (targetTeam?: 'red' | 'blue') => {
+  const copyInviteLink = async (targetTeam?: 'red' | 'blue') => {
     try {
       const origin = window.location.origin;
       const pathname = window.location.pathname.replace(/\/$/, '');
@@ -1278,7 +1278,7 @@ function App() {
       if (address) {
         url += `&server=${encodeURIComponent(address)}`;
       }
-      navigator.clipboard.writeText(url);
+      await navigator.clipboard.writeText(url);
       setCopiedInvite(true);
       setTimeout(() => setCopiedInvite(false), 2500);
     } catch (err) {

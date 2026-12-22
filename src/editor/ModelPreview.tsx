@@ -1023,6 +1023,7 @@ export default function ModelPreview({
         // Second finger down: cancel any one-finger drag and start a pinch.
         dragRef.current.active = false;
         moveRef.current = null;
+        pendingContextRef.current = null;
         const [a, b] = [...pointers.values()];
         pinchDistance = Math.hypot(a.x - b.x, a.y - b.y);
         try { renderer.domElement.setPointerCapture(event.pointerId); } catch { /* ignore */ }

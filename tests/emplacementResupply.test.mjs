@@ -282,6 +282,10 @@ test('firing a gun dry and rebuilding it costs the belt instead of reloading fre
   }
   assert.equal(gun.ammo, 0, 'the belt is empty');
 
+  // A gunner cannot tear down the gun they are sitting in: step out first.
+  game.dismountEmplacement(id, true);
+  assert.equal(gun.gunnerId, null, 'the gunner is out of the seat');
+  player.position = { ...gun.position };
   holdDismantle(game, id, gun.id);
   const afterDismantle = start + 30;
   assert.equal(game.workshopStock.blue, afterDismantle, 'an empty gun refunds only its hardware');

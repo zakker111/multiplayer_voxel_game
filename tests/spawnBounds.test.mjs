@@ -82,4 +82,6 @@ test('genuinely out-of-world positions are still detected', () => {
   assert.strictEqual(isOutOfWorld({ x: 0, y: VOID_KILL_Y - 1, z: 0 }), true, 'below void floor');
   assert.strictEqual(isOutOfWorld({ x: WORLD_HALF + 1, y: GROUND_LEVEL, z: 0 }), true, 'past +x edge');
   assert.strictEqual(isOutOfWorld({ x: 0, y: GROUND_LEVEL, z: -WORLD_HALF - 1 }), true, 'past -z edge');
+  assert.strictEqual(isOutOfWorld({ x: WORLD_HALF, y: GROUND_LEVEL, z: 0 }), true, '+half is not a generated cell');
+  assert.strictEqual(isOutOfWorld({ x: -WORLD_HALF, y: GROUND_LEVEL, z: 0 }), false, '-half is a generated cell');
 });
