@@ -134,6 +134,7 @@ const manGun = (game, kind, team = 'blue') => {
   const [spot] = findSpots(game, 1);
   game.workshopStock[team] = 400;
   game.handleMessage(gunner.id, { type: 'craftBlueprint', kind, slot: 0 });
+  gunner.player.position = { x: spot.x - 3.5, y: spot.y, z: spot.z };
   game.handleMessage(gunner.id, { type: 'placeEmplacement', kind, position: spot, yaw: 0, slot: 0 });
   const gun = [...game.emplacements.values()][0];
   assert.ok(gun, `the ${kind} was placed`);
@@ -432,6 +433,7 @@ test('the nest cone opens with the distance the burst has to cover', () => {
   const target = join(game, 'red');
   game.workshopStock.blue = 400;
   game.handleMessage(gunner.id, { type: 'craftBlueprint', kind: 'mgNest', slot: 0 });
+  gunner.player.position = { x: lane.x - 3.5, y: lane.y, z: lane.z };
   game.handleMessage(gunner.id, {
     type: 'placeEmplacement', kind: 'mgNest', position: { x: lane.x, y: lane.y, z: lane.z }, yaw: lane.yaw, slot: 0,
   });
@@ -502,6 +504,7 @@ test('an 88m burst still kills a 130 HP bot inside the 200-round belt', () => {
   const gunner = join(game, 'blue', frames);
   game.workshopStock.blue = 400;
   game.handleMessage(gunner.id, { type: 'craftBlueprint', kind: 'mgNest', slot: 0 });
+  gunner.player.position = { x: lane.x - 3.5, y: lane.y, z: lane.z };
   game.handleMessage(gunner.id, {
     type: 'placeEmplacement', kind: 'mgNest', position: { x: lane.x, y: lane.y, z: lane.z }, yaw: lane.yaw, slot: 0,
   });
@@ -614,6 +617,7 @@ test('the cannon preview ring bursts on the jeep it draws the arc through', () =
   const gunner = join(game, 'blue', frames);
   game.workshopStock.blue = 400;
   game.handleMessage(gunner.id, { type: 'craftBlueprint', kind: 'cannon', slot: 0 });
+  gunner.player.position = { x: lane.spot.x - 3.5, y: lane.spot.y, z: lane.spot.z };
   game.handleMessage(gunner.id, {
     type: 'placeEmplacement',
     kind: 'cannon',

@@ -41,10 +41,6 @@ export interface JointDef {
   /** False when the pivot cannot move on its own, like the pitch half of a
    *  one-node mount. Default true. */
   pivotEditable?: boolean;
-  /** Old flat saved rig field to read for files written before the tree. */
-  legacyField?: string;
-  /** Old saved wheel index to read for files written before the tree. */
-  legacyWheel?: number;
 }
 
 export interface JointTree {
@@ -52,26 +48,12 @@ export interface JointTree {
   joints: JointDef[];
 }
 
-/** Source joint in a model file: its pivot is written as `at`. */
-export interface JointSource {
-  name: string;
-  parent?: string;
-  at: readonly number[] | RigVec3;
-  axis: JointAxis;
-  label?: string;
-  group?: string;
-  node?: string;
-  pivotEditable?: boolean;
-  legacyField?: string;
-  legacyWheel?: number;
-}
-
 /** Shortest signed angle, used for joint yaw subtraction. */
 export function wrapAngle(angle: number): number {
   return Math.atan2(Math.sin(angle), Math.cos(angle));
 }
 
-export function addJointVec(a: RigVec3, b: RigVec3): RigVec3 {
+function addJointVec(a: RigVec3, b: RigVec3): RigVec3 {
   return [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
 }
 
@@ -86,33 +68,29 @@ export function cloneJointVec(value: RigVec3): RigVec3 {
   return [value[0], value[1], value[2]];
 }
 
-/** Joints in parent-before-child order. A bad cycle keeps source order. */
+/** Joints in parent-before-child order. */
 export function orderedJoints(tree: JointTree): JointDef[] {
   const byName = new Map(tree.joints.map(joint => [joint.name, joint]));
   const placed = new Set<string>();
   const result: JointDef[] = [];
-  while (result.length < tree.joints.length) {
-    let progressed = false;
-    for (const joint of tree.joints) {
-      if (placed.has(joint.name)) continue;
-      if (joint.parent && byName.has(joint.parent) && !placed.has(joint.parent)) continue;
-      placed.add(joint.name);
-      result.push(joint);
-      progressed = true;
-    }
-    if (!progressed) {
-      for (const joint of tree.joints) {
-        if (placed.has(joint.name)) continue;
-        placed.add(joint.name);
-        result.push(joint);
-      }
-    }
-  }
+  const add = (joint: JointDef) => {
+    if (placed.has(joint.name)) return;
+    placed.add(joint.name);
+    const parent = joint.parent ? byName.get(joint.parent) : undefined;
+    if (parent) add(parent);
+    result.push(joint);
+  };
+  for (const joint of tree.joints) add(joint);
   return result;
 }
 
 export function jointByName(tree: JointTree, name: string): JointDef | undefined {
   return tree.joints.find(joint => joint.name === name);
+}
+
+/** Free wheel joints, in parent-before-child order. */
+export function wheelJoints(tree: JointTree): JointDef[] {
+  return orderedJoints(tree).filter(joint => /^wheel\d+$/.test(joint.name));
 }
 
 /** Why a tree is invalid. An empty list means it is a valid parent tree. */
@@ -202,7 +180,7 @@ export function applyJointAim(
 ): void {
   const jointYaw = new Map<string, number>();
   for (const joint of orderedJoints(tree)) {
-    const node = nodes[jointNodeName(joint)] ?? nodes[joint.name];
+    const node = nodes[jointNodeName(joint)];
     const target = values[joint.name];
     if (joint.axis === 'y') {
       const parentYaw = joint.parent ? (jointYaw.get(joint.parent) ?? 0) : baseYaw;
@@ -219,37 +197,4 @@ export function applyJointAim(
       else node.rotation.z = target;
     }
   }
-}
-
-/** Build a joint in a resolved tree from a model source entry. */
-export function jointFromSource(
-  source: JointSource,
-  pivot?: RigVec3,
-  limits?: JointLimits,
-): JointDef {
-  const at = finiteJointVec(source.at) ?? [0, 0, 0];
-  return {
-    name: source.name,
-    ...(source.parent ? { parent: source.parent } : {}),
-    pivot: pivot ?? at,
-    axis: source.axis,
-    ...(limits ? { limits } : {}),
-    ...(source.label ? { label: source.label } : {}),
-    ...(source.group ? { group: source.group } : {}),
-    ...(source.node ? { node: source.node } : {}),
-    ...(source.pivotEditable === false ? { pivotEditable: false } : {}),
-    ...(source.legacyField ? { legacyField: source.legacyField } : {}),
-    ...(source.legacyWheel !== undefined ? { legacyWheel: source.legacyWheel } : {}),
-  };
-}
-
-/** Copy a tree so callers cannot change shared definitions. */
-export function cloneJointTree(tree: JointTree): JointTree {
-  return {
-    joints: tree.joints.map(joint => ({
-      ...joint,
-      pivot: cloneJointVec(joint.pivot),
-      ...(joint.limits ? { limits: { ...joint.limits } } : {}),
-    })),
-  };
 }

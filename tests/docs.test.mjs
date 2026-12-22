@@ -90,10 +90,10 @@ test('the docs quote the Dev Mode roster from the code, not from memory', () => 
     assert.deepEqual([left, right], [DEV_MODE_BOTS_PER_TEAM, DEV_MODE_BOTS_PER_TEAM],
       `App.tsx says "${left}v${right}" about Dev Mode: ${line}`);
   }
-  const label = `Dev Mode — ${DEV_MODE_BOTS_PER_TEAM}v${DEV_MODE_BOTS_PER_TEAM} bots`;
+  const label = 'Custom Match';
   assert.ok(app.includes(label), `the landing button should read "${label}"`);
   assert.ok(docs['DEPLOYMENT.md'].includes(label), `DEPLOYMENT.md should quote the button as "${label}"`);
-  const badge = `DEV MODE — ${DEV_MODE_BOTS_PER_TEAM}v${DEV_MODE_BOTS_PER_TEAM} BOTS`;
+  const badge = 'CUSTOM MATCH';
   assert.ok(app.includes(badge), `the HUD badge should read "${badge}"`);
   assert.ok(docs['AGENTS.md'].includes(badge), `AGENTS.md should quote the badge as "${badge}"`);
 

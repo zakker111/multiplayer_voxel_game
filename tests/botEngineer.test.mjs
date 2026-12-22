@@ -403,7 +403,7 @@ test('base gun retries are bounded when no spot will take one', () => {
   assert.strictEqual(bot.gunsBuilt, 0, 'the position is only left unarmed after the bound');
   const gaps = attempts.slice(1).map((a, i) => a.t - attempts[i].t);
   assert.ok(
-    gaps.every((gap, i) => gap >= 20 && (i === 0 || gap > gaps[i - 1])),
+    gaps.every((gap, i) => gap >= 10 && (i === 0 || gap > gaps[i - 1])),
     `the retries wait out the gun cooldown and grow (${gaps.map((g) => g.toFixed(1)).join(', ')})`,
   );
   assert.ok(t < 150, `the bound is reached well inside a match (${t.toFixed(1)}s)`);

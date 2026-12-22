@@ -23,8 +23,9 @@ import {
   cloneJointVec,
   finiteJointVec,
   jointByName,
-  jointFromSource,
+  jointWorldPivots,
   orderedJoints,
+  wheelJoints,
   type JointDef,
   type JointLimits,
   type JointTree,
@@ -34,12 +35,10 @@ export type {
   JointAxis,
   JointDef,
   JointLimits,
-  JointSource,
   JointTree,
 } from './joints';
 export {
   applyJointAim,
-  cloneJointTree,
   jointAimControls,
   jointAimLabel,
   jointByName,
@@ -47,6 +46,7 @@ export {
   jointWorldPivots,
   orderedJoints,
   validateJointTree,
+  wheelJoints,
   wrapAngle,
 } from './joints';
 export type { RigVec3 };
@@ -57,56 +57,12 @@ export interface StructureRig {
   muzzle?: RigVec3;
 }
 
-/** Editor pivots of a vehicle. Gun and MG pivots are relative to the turret. */
-export interface VehicleRig {
-  turretAt?: RigVec3;
-  gunAt?: RigVec3;
-  mgMountAt?: RigVec3;
-  wheels?: RigVec3[];
-}
-
-/** A vehicle joint in a source model or resolved tree. */
+/** A vehicle joint in a source model. */
 export interface VehicleJointDef extends Omit<JointDef, 'pivot' | 'limits'> {
   /** Source pivot in parent joint space. */
   at: readonly number[] | RigVec3;
   /** Weapon slot on VEHICLES[kind] that gives the turn limits. */
   weapon?: string;
-  /** Limit range to use. Default: yaw for a Y joint, pitch for an X joint. */
-  limit?: 'yaw' | 'pitch';
-}
-
-/** Shape of a source vehicle model needed to read its default joints. */
-export interface VehicleRigSource {
-  joints?: readonly VehicleJointDef[];
-  turret?: { at: readonly number[] };
-  gun?: { at: readonly number[] };
-  mgMount?: { at: readonly number[] };
-  wheels?: ReadonlyArray<ReadonlyArray<number>>;
-}
-
-/** World positions of every legacy vehicle joint, in vehicle space. */
-export interface VehicleJointLayout {
-  turret: RigVec3;
-  gun: RigVec3;
-  mgMount: RigVec3;
-  wheels: RigVec3[];
-}
-
-export interface RigPlacement {
-  at?: RigVec3;
-  placements?: RigVec3[];
-}
-
-export interface AimLimits {
-  yawMin: number;
-  yawMax: number;
-  pitchMin: number;
-  pitchMax: number;
-}
-
-export interface TankAimLimits {
-  cannon: AimLimits;
-  mg: AimLimits | null;
 }
 
 /** World aim yaws and local pitches for a tank crew. */
@@ -123,7 +79,7 @@ export interface TankRigNodes {
   mgMount?: THREE.Object3D | null;
 }
 
-export interface StructurePartPose {
+interface StructurePartPose {
   position: RigVec3;
   quaternion: THREE.Quaternion;
 }
@@ -133,323 +89,163 @@ const Y_AXIS = new THREE.Vector3(0, 1, 0);
 
 /** Name of the single turning joint on an armed structure. */
 export const STRUCTURE_GUN_JOINT = 'gunPivot';
-
-function finiteVec3(value: unknown): RigVec3 | undefined {
-  return finiteJointVec(value);
-}
-
-function cloneVec(value: RigVec3): RigVec3 {
-  return cloneJointVec(value);
-}
+/** Reserved joint-map key for a structure muzzle point. */
+export const STRUCTURE_MUZZLE_POINT = 'muzzle';
 
 function looseVec3(value: unknown): RigVec3 {
   const list = Array.isArray(value) ? value : [];
   return [Number(list[0]) || 0, Number(list[1]) || 0, Number(list[2]) || 0];
 }
 
-export function addRigVec(a: RigVec3, b: RigVec3): RigVec3 {
-  return [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+/** Saved value for a named joint or point. */
+function savedRigValue(source: ModelRigOverride | undefined, name: string): RigVec3 | undefined {
+  const joints = source?.joints;
+  return joints && typeof joints === 'object' && !Array.isArray(joints)
+    ? finiteJointVec(joints[name])
+    : undefined;
 }
 
-export function subtractRigVec(a: RigVec3, b: RigVec3): RigVec3 {
-  return [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-}
-
-function jointPivotFromSource(
-  source: ModelRigOverride | Record<string, unknown> | undefined,
-  name: string,
-  legacyField?: string,
-): RigVec3 | undefined {
-  const data = source as Record<string, unknown> | undefined;
-  const joints = data?.joints;
-  if (joints && typeof joints === 'object' && !Array.isArray(joints)) {
-    const value = finiteVec3((joints as Record<string, unknown>)[name]);
-    if (value) return value;
+/** First joint that moves the parts of one editor group. */
+export function jointForGroup(tree: JointTree, groupKey: string): JointDef | undefined {
+  let fallback: JointDef | undefined;
+  for (const joint of orderedJoints(tree)) {
+    if (joint.group !== groupKey) continue;
+    if (joint.pivotEditable !== false) return joint;
+    fallback ??= joint;
   }
-  return legacyField ? finiteVec3(data?.[legacyField]) : undefined;
+  return fallback;
+}
+
+/** World pivot of every wheel joint for a wheel editor group. */
+export function wheelGroupPivots(tree: JointTree, groupKey: string): RigVec3[] | undefined {
+  if (groupKey !== 'wheelTire' && groupKey !== 'wheelHub') return undefined;
+  const world = jointWorldPivots(tree);
+  const wheels = wheelJoints(tree)
+    .map(joint => world[joint.name])
+    .filter((at): at is RigVec3 => Boolean(at));
+  return wheels.length > 0 ? wheels : undefined;
+}
+
+/** World pivots for one editor group: wheels use wheel joints, other groups use their moving joint. */
+export function groupJointWorldPivots(tree: JointTree, groupKey: string): RigVec3[] {
+  const wheels = wheelGroupPivots(tree, groupKey);
+  if (wheels) return wheels;
+  const world = jointWorldPivots(tree);
+  const joint = jointForGroup(tree, groupKey);
+  const at = joint ? world[joint.name] : undefined;
+  return at ? [at] : [];
 }
 
 /* --------------------------------------------------------------------------
- * Rig resolution (flat, compatibility)
+ * Structure rig and joint tree
  * ------------------------------------------------------------------------ */
 
-export function structureRigDefaults(baseMuzzle?: readonly number[] | null): StructureRig {
-  const muzzle = finiteVec3(baseMuzzle);
-  return muzzle ? { pivot: [0, 0, 0], muzzle } : { pivot: [0, 0, 0] };
-}
-
-/** Merge saved or live rig fields over a structure's source rig. */
-export function mergeStructureRig(
-  source: ModelRigOverride | StructureRig | undefined,
-  fallback: StructureRig,
-): StructureRig {
-  const data = source as { pivot?: unknown; muzzle?: unknown } | undefined;
-  const pivot = jointPivotFromSource(data, STRUCTURE_GUN_JOINT, 'pivot') ?? cloneVec(fallback.pivot);
-  const muzzle = finiteVec3(data?.muzzle) ?? (fallback.muzzle ? cloneVec(fallback.muzzle) : undefined);
-  return muzzle ? { pivot, muzzle } : { pivot };
+export function structureRigDefaults(baseMuzzle?: readonly number[] | null): ModelRigOverride {
+  const muzzle = finiteJointVec(baseMuzzle);
+  return {
+    joints: {
+      [STRUCTURE_GUN_JOINT]: [0, 0, 0],
+      ...(muzzle ? { [STRUCTURE_MUZZLE_POINT]: cloneJointVec(muzzle) } : {}),
+    },
+  };
 }
 
 /** Structure rig used by the game and the editor, including the override store. */
 export function resolveStructureRig(
   kind: EmplacementKind,
   baseMuzzle?: readonly number[] | null,
-  override?: ModelRigOverride | StructureRig,
+  override?: ModelRigOverride,
 ): StructureRig {
-  const fallback = structureRigDefaults(baseMuzzle);
-  const source = override ?? getModelRig<ModelRigOverride>(`structure:${kind}`, fallback);
-  return mergeStructureRig(source, fallback);
+  const source = override ?? getModelRig<ModelRigOverride>(`structure:${kind}`, {});
+  const pivot = jointByName(structureJointTree(kind, source), STRUCTURE_GUN_JOINT)?.pivot ?? ZERO;
+  const muzzle = savedRigValue(source, STRUCTURE_MUZZLE_POINT) ?? finiteJointVec(baseMuzzle);
+  return muzzle ? { pivot, muzzle: cloneJointVec(muzzle) } : { pivot };
 }
 
 /** One named gun joint for an armed structure. */
 export function structureJointTree(
   kind: EmplacementKind,
-  override?: ModelRigOverride | StructureRig,
+  override?: ModelRigOverride,
 ): JointTree {
-  const limits = structureAimLimits(kind);
-  if (!limits) return { joints: [] };
+  if (!MANNED_EMPLACEMENTS.includes(kind)) return { joints: [] };
   const source = override ?? getModelRig<ModelRigOverride>(`structure:${kind}`, {});
-  const pivot = jointPivotFromSource(source, STRUCTURE_GUN_JOINT, 'pivot') ?? ZERO;
+  const pivot = savedRigValue(source, STRUCTURE_GUN_JOINT) ?? ZERO;
+  const half = Math.abs(EMPLACEMENTS[kind].arc) / 2;
   return {
     joints: [{
       name: STRUCTURE_GUN_JOINT,
-      pivot: cloneVec(pivot),
+      pivot: cloneJointVec(pivot),
       axis: 'y',
-      limits: { min: limits.yawMin, max: limits.yawMax },
+      limits: { min: -half, max: half },
       label: 'Gun',
       group: 'parts',
     }],
   };
 }
 
-function finiteWheels(value: unknown): RigVec3[] | undefined {
-  if (!Array.isArray(value)) return undefined;
-  return value
-    .map(wheel => finiteVec3(wheel))
-    .filter((wheel): wheel is RigVec3 => Boolean(wheel));
-}
-
-export function vehicleRigDefaults(source: VehicleRigSource | null | undefined): VehicleRig {
-  const jointAt = (name: string): RigVec3 | undefined =>
-    finiteVec3(source?.joints?.find(joint => joint.name === name)?.at);
-  const turretAt = jointAt('turret') ?? finiteVec3(source?.turret?.at);
-  const gunAt = jointAt('gun') ?? finiteVec3(source?.gun?.at);
-  const mgMountAt = jointAt('mgMount') ?? finiteVec3(source?.mgMount?.at);
-  const wheels = finiteWheels(source?.wheels);
-  return {
-    ...(turretAt ? { turretAt } : {}),
-    ...(gunAt ? { gunAt } : {}),
-    ...(mgMountAt ? { mgMountAt } : {}),
-    ...(wheels ? { wheels } : {}),
-  };
-}
-
-/** Merge saved or live rig fields over a vehicle's source rig. */
-export function mergeVehicleRig(
-  source: ModelRigOverride | VehicleRig | undefined,
-  fallback: VehicleRig,
-): VehicleRig {
-  const data = source as Record<string, unknown> | undefined;
-  const turretAt = jointPivotFromSource(data, 'turret', 'turretAt')
-    ?? (fallback.turretAt ? cloneVec(fallback.turretAt) : undefined);
-  const gunAt = jointPivotFromSource(data, 'gun', 'gunAt')
-    ?? (fallback.gunAt ? cloneVec(fallback.gunAt) : undefined);
-  const mgMountAt = jointPivotFromSource(data, 'mgMount', 'mgMountAt')
-    ?? (fallback.mgMountAt ? cloneVec(fallback.mgMountAt) : undefined);
-  const baseWheels = fallback.wheels ? fallback.wheels.map(cloneVec) : [];
-  let wheels: RigVec3[] | undefined;
-  if (Array.isArray(data?.wheels)) {
-    wheels = finiteWheels(data!.wheels);
-  } else if (baseWheels.length > 0) {
-    wheels = baseWheels.map((wheel, index) =>
-      jointPivotFromSource(data, `wheel${index + 1}`) ?? wheel);
-  } else {
-    const generic = (data?.joints && typeof data.joints === 'object')
-      ? Object.keys(data.joints as Record<string, unknown>)
-          .map(name => /^wheel(\d+)$/.exec(name))
-          .filter((match): match is RegExpExecArray => Boolean(match))
-          .sort((a, b) => Number(a[1]) - Number(b[1]))
-          .map(match => jointPivotFromSource(data, `wheel${match[1]}`))
-          .filter((wheel): wheel is RigVec3 => Boolean(wheel))
-      : [];
-    if (generic.length > 0) wheels = generic;
-  }
-  return {
-    ...(turretAt ? { turretAt } : {}),
-    ...(gunAt ? { gunAt } : {}),
-    ...(mgMountAt ? { mgMountAt } : {}),
-    ...(wheels ? { wheels } : {}),
-  };
-}
-
-/** Vehicle rig used by the game and the editor, including the override store. */
-export function resolveVehicleRig(
-  kind: string,
-  base: VehicleRig,
-  override?: ModelRigOverride | VehicleRig,
-): VehicleRig {
-  const source = override ?? getModelRig<ModelRigOverride>(`vehicle:${kind}`, base);
-  return mergeVehicleRig(source, base);
-}
-
 /* --------------------------------------------------------------------------
- * Named joint trees
+ * Vehicle joint tree
  * ------------------------------------------------------------------------ */
 
-function vehicleJointLimits(kind: string, joint: VehicleJointDef): JointLimits | undefined {
+function vehicleJointLimits(
+  kind: string,
+  axis: VehicleJointDef['axis'],
+  weapon?: string,
+): JointLimits | undefined {
   const specs = VEHICLES as unknown as Record<
     string,
     Record<string, { arc?: number; minPitch?: number; maxPitch?: number } | undefined> | undefined
   >;
-  const spec = joint.weapon ? specs[kind]?.[joint.weapon] : undefined;
+  const spec = weapon ? specs[kind]?.[weapon] : undefined;
   if (!spec) return undefined;
   const arc = Number(spec.arc);
   if (!Number.isFinite(arc)) return undefined;
-  const pitch = joint.limit === 'pitch' || (joint.limit === undefined && joint.axis === 'x');
-  if (pitch) {
-    return { min: Number(spec.minPitch) || 0, max: Number(spec.maxPitch) || 0 };
-  }
+  if (axis === 'x') return { min: Number(spec.minPitch) || 0, max: Number(spec.maxPitch) || 0 };
   const half = Math.abs(arc) / 2;
   return { min: -half, max: half };
-}
-
-function legacyVehicleJoints(source: VehicleRigSource | null | undefined): VehicleJointDef[] {
-  const joints: VehicleJointDef[] = [];
-  if (source?.turret) {
-    joints.push({
-      name: 'turret', group: 'turret', at: source.turret.at, axis: 'y',
-      weapon: 'cannon', label: 'Turret', legacyField: 'turretAt',
-    });
-  }
-  if (source?.gun) {
-    joints.push({
-      name: 'gun', parent: 'turret', group: 'gun', at: source.gun.at, axis: 'x',
-      weapon: 'cannon', label: 'Cannon', legacyField: 'gunAt',
-    });
-  }
-  if (source?.mgMount) {
-    joints.push({
-      name: 'mgMount', parent: 'turret', group: 'mgMount', at: source.mgMount.at, axis: 'y',
-      weapon: 'mg', label: 'MG', legacyField: 'mgMountAt',
-    });
-    joints.push({
-      name: 'mgPitch', parent: 'mgMount', node: 'mgMount', group: 'mgMount', at: ZERO, axis: 'x',
-      weapon: 'mg', label: 'MG', pivotEditable: false,
-    });
-  }
-  return joints;
 }
 
 /**
  * Resolve the named joint tree for a vehicle model.
  *
- * The source model declares its joints (pivots, parents, axes and weapon
- * limits). Saved pivots are read from the generic `joints` map first, then
- * from the legacy flat fields for old files. Wheels become `wheel1`, `wheel2`
- * ... joints so every moving part is in the same tree.
+ * The source model declares every moving joint, including wheels (pivots,
+ * parents, axes and weapon limits). Saved pivots come from the named `joints`
+ * map. Old flat saved fields are migrated into that map when rigs are loaded.
  */
 export function vehicleJointTree(
   kind: string,
-  source?: VehicleRigSource | null,
-  override?: ModelRigOverride | VehicleRig,
+  source?: { joints?: readonly VehicleJointDef[] } | null,
+  override?: ModelRigOverride,
 ): JointTree {
-  const data = (override ?? getModelRig<ModelRigOverride>(`vehicle:${kind}`, {})) as ModelRigOverride;
-  const sourceJoints = source?.joints && source.joints.length > 0
-    ? source.joints
-    : legacyVehicleJoints(source);
+  const data = override ?? getModelRig<ModelRigOverride>(`vehicle:${kind}`, {});
   const joints: JointDef[] = [];
   const names = new Set<string>();
-  for (const sourceJoint of sourceJoints) {
-    if (!sourceJoint?.name || names.has(sourceJoint.name)) continue;
-    const pivot = jointPivotFromSource(data, sourceJoint.name, sourceJoint.legacyField)
-      ?? finiteVec3(sourceJoint.at)
-      ?? ZERO;
-    joints.push(jointFromSource(sourceJoint, cloneVec(pivot), vehicleJointLimits(kind, sourceJoint)));
-    names.add(sourceJoint.name);
-  }
 
-  const sourceWheels = finiteWheels(source?.wheels) ?? [];
-  const savedWheels = Array.isArray(data.wheels) ? finiteWheels(data.wheels) ?? [] : [];
-  const wheelCount = Math.max(sourceWheels.length, savedWheels.length);
-  for (let index = 0; index < wheelCount; index++) {
-    const name = `wheel${index + 1}`;
-    if (names.has(name)) continue;
-    const pivot = jointPivotFromSource(data, name)
-      ?? savedWheels[index]
-      ?? sourceWheels[index]
-      ?? ZERO;
+  for (const sourceJoint of source?.joints ?? []) {
+    if (!sourceJoint?.name || names.has(sourceJoint.name)) continue;
+    const { at, weapon, ...base } = sourceJoint;
+    const pivot = savedRigValue(data, sourceJoint.name) ?? finiteJointVec(at) ?? ZERO;
+    const limits = vehicleJointLimits(kind, sourceJoint.axis, weapon);
     joints.push({
-      name,
-      pivot: cloneVec(pivot),
-      axis: 'x',
-      label: `Wheel ${index + 1}`,
-      legacyWheel: index,
+      ...base,
+      pivot: cloneJointVec(pivot),
+      ...(limits ? { limits } : {}),
     });
-    names.add(name);
+    names.add(sourceJoint.name);
   }
   return { joints };
 }
 
-/** Flat compatibility rig built from a resolved joint tree. */
-export function vehicleRigFromJointTree(tree: JointTree): VehicleRig {
-  const turret = jointByName(tree, 'turret')?.pivot;
-  const gun = jointByName(tree, 'gun')?.pivot;
-  const mgMount = jointByName(tree, 'mgMount')?.pivot;
-  const wheels = orderedJoints(tree)
-    .filter(joint => /^wheel\d+$/.test(joint.name))
-    .map(joint => cloneVec(joint.pivot));
-  return {
-    ...(turret ? { turretAt: cloneVec(turret) } : {}),
-    ...(gun ? { gunAt: cloneVec(gun) } : {}),
-    ...(mgMount ? { mgMountAt: cloneVec(mgMount) } : {}),
-    ...(wheels.length > 0 ? { wheels } : {}),
-  };
-}
-
-/* --------------------------------------------------------------------------
- * Joint layout and aim limits (flat, compatibility)
- * ------------------------------------------------------------------------ */
-
-/** Where one editable group sits, relative to its parent joint. */
-export function vehicleRigPlacement(rig: VehicleRig | undefined, groupKey: string): RigPlacement | null {
-  if (!rig) return null;
-  if (groupKey === 'turret' && rig.turretAt) return { at: cloneVec(rig.turretAt) };
-  if (groupKey === 'gun' && rig.gunAt) return { at: cloneVec(rig.gunAt) };
-  if (groupKey === 'mgMount' && rig.mgMountAt) return { at: cloneVec(rig.mgMountAt) };
-  if ((groupKey === 'wheelTire' || groupKey === 'wheelHub') && rig.wheels) {
-    return { placements: rig.wheels.map(cloneVec) };
-  }
-  return null;
-}
-
-/** World positions of every legacy vehicle joint: turret, gun, MG and wheels. */
-export function vehicleJointLayout(rig: VehicleRig | undefined): VehicleJointLayout {
-  const turret: RigVec3 = rig?.turretAt ? cloneVec(rig.turretAt) : [0, 0, 0];
-  return {
-    turret,
-    gun: addRigVec(turret, rig?.gunAt ?? ZERO),
-    mgMount: addRigVec(turret, rig?.mgMountAt ?? ZERO),
-    wheels: (rig?.wheels ?? []).map(cloneVec),
-  };
-}
-
-/** Turn and lift range of a manned structure's mesh. The mesh yaws; it does not tilt. */
-export function structureAimLimits(kind: EmplacementKind): AimLimits | null {
-  if (!MANNED_EMPLACEMENTS.includes(kind)) return null;
-  const arc = EMPLACEMENTS[kind].arc;
-  return { yawMin: -arc / 2, yawMax: arc / 2, pitchMin: 0, pitchMax: 0 };
-}
-
-/** Turn and lift ranges of the tank cannon and cupola MG. */
-export function tankAimLimits(): TankAimLimits {
-  const limits = (spec: { arc: number; minPitch: number; maxPitch: number } | undefined): AimLimits => (
-    spec
-      ? { yawMin: -spec.arc / 2, yawMax: spec.arc / 2, pitchMin: spec.minPitch, pitchMax: spec.maxPitch }
-      : { yawMin: 0, yawMax: 0, pitchMin: 0, pitchMax: 0 }
-  );
-  return {
-    cannon: limits(VEHICLES.tank.cannon),
-    mg: VEHICLES.tank.mg ? limits(VEHICLES.tank.mg) : null,
-  };
+/** Source wheel joints for a vehicle with a list of wheel pivots. */
+export function wheelJointSource(
+  wheels: ReadonlyArray<ReadonlyArray<number>>,
+): VehicleJointDef[] {
+  return wheels.map((at, index) => ({
+    name: `wheel${index + 1}`,
+    at,
+    axis: 'x',
+    label: `Wheel ${index + 1}`,
+  }));
 }
 
 /* --------------------------------------------------------------------------
@@ -464,15 +260,15 @@ const STRUCTURE_AIM_TREE: JointTree = {
 const TANK_JOINT_SHAPE: Array<Omit<VehicleJointDef, 'at'>> = [
   {
     name: 'turret', group: 'turret', axis: 'y', weapon: 'cannon',
-    label: 'Turret', legacyField: 'turretAt',
+    label: 'Turret',
   },
   {
     name: 'gun', parent: 'turret', group: 'gun', axis: 'x', weapon: 'cannon',
-    label: 'Cannon', legacyField: 'gunAt',
+    label: 'Cannon',
   },
   {
     name: 'mgMount', parent: 'turret', group: 'mgMount', axis: 'y', weapon: 'mg',
-    label: 'MG', legacyField: 'mgMountAt',
+    label: 'MG',
   },
   {
     name: 'mgPitch', parent: 'mgMount', node: 'mgMount', group: 'mgMount',
@@ -488,26 +284,17 @@ export function tankJointSource(pivots: {
 }): VehicleJointDef[] {
   return TANK_JOINT_SHAPE.map(joint => ({
     ...joint,
-    at: joint.name === 'turret'
-      ? pivots.turret
-      : joint.name === 'gun'
-        ? pivots.gun
-        : joint.name === 'mgMount'
-          ? pivots.mgMount
-          : ZERO,
+    at: pivots[joint.name as keyof typeof pivots] ?? ZERO,
   }));
 }
 
 const TANK_AIM_TREE: JointTree = {
-  joints: tankJointSource({ turret: ZERO, gun: ZERO, mgMount: ZERO }).map(joint => ({
+  joints: TANK_JOINT_SHAPE.map(joint => ({
     name: joint.name,
     ...(joint.parent ? { parent: joint.parent } : {}),
     pivot: ZERO,
     axis: joint.axis,
-    ...(joint.label ? { label: joint.label } : {}),
-    ...(joint.group ? { group: joint.group } : {}),
     ...(joint.node ? { node: joint.node } : {}),
-    ...(joint.pivotEditable === false ? { pivotEditable: false } : {}),
   })),
 };
 
@@ -524,12 +311,7 @@ export function applyStructureAim(gunPivot: THREE.Object3D | null | undefined, y
 export function applyTankAim(nodes: TankRigNodes, aim: TankAimValues, hullYaw = 0): void {
   applyJointAim(
     TANK_AIM_TREE,
-    {
-      turret: nodes.turret,
-      gun: nodes.gun,
-      mgMount: nodes.mgMount,
-      mgPitch: nodes.mgMount,
-    },
+    { turret: nodes.turret, gun: nodes.gun, mgMount: nodes.mgMount },
     {
       turret: aim.turretYaw,
       gun: aim.turretPitch,
@@ -540,8 +322,12 @@ export function applyTankAim(nodes: TankRigNodes, aim: TankAimValues, hullYaw = 
   );
 }
 
+/* --------------------------------------------------------------------------
+ * Structure aim and muzzle transforms
+ * ------------------------------------------------------------------------ */
+
 /** Rotate a model-space point around a structure's gun pivot. */
-export function structureAimPoint(point: RigVec3, pivot: RigVec3, yaw: number): RigVec3 {
+function structureAimPoint(point: RigVec3, pivot: RigVec3, yaw: number): RigVec3 {
   const dx = point[0] - pivot[0];
   const dz = point[2] - pivot[2];
   const cos = Math.cos(yaw);
@@ -571,16 +357,7 @@ export function structurePartPose(
   const rot = looseVec3(part?.rot);
   const quat = new THREE.Quaternion().setFromEuler(new THREE.Euler(rot[0], rot[1], rot[2]));
   if (rig && part?.pivot === true) return structureAimTransform(at, quat, rig, yaw);
-  return { position: cloneVec(at), quaternion: quat };
-}
-
-/* --------------------------------------------------------------------------
- * Muzzle
- * ------------------------------------------------------------------------ */
-
-/** Muzzle position inside the gun pivot group (the game's marker offset). */
-export function structureMuzzleLocal(rig: StructureRig): RigVec3 | undefined {
-  return rig.muzzle ? subtractRigVec(rig.muzzle, rig.pivot) : undefined;
+  return { position: cloneJointVec(at), quaternion: quat };
 }
 
 /** Muzzle position in model space after the gun turns to `yaw`. */
@@ -606,10 +383,13 @@ export function structureMuzzleDirection(rig: StructureRig, yaw = 0): RigVec3 | 
 
 /** The `emplacementMuzzle` marker attached to a structure's gun pivot group. */
 export function createStructureMuzzleMarker(rig: StructureRig): THREE.Object3D | undefined {
-  const local = structureMuzzleLocal(rig);
-  if (!local) return undefined;
+  if (!rig.muzzle) return undefined;
   const marker = new THREE.Object3D();
   marker.name = 'emplacementMuzzle';
-  marker.position.set(local[0], local[1], local[2]);
+  marker.position.set(
+    rig.muzzle[0] - rig.pivot[0],
+    rig.muzzle[1] - rig.pivot[1],
+    rig.muzzle[2] - rig.pivot[2],
+  );
   return marker;
 }

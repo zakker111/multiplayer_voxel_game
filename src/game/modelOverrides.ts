@@ -12,10 +12,13 @@
  * a builder that asks for the same override hundreds of times (every bot rig,
  * every vehicle, every frame of the editor) does not re-walk every part.
  *
- * Moving pivots and the muzzle point live in a second store with the same key
- * style. A structure rig is keyed `structure:<kind>` and a vehicle rig is
- * keyed `vehicle:<kind>`. Both stores accept the editor's Download JSON
- * envelope, so one file shares parts and rigs together.
+ * Moving rig values live in a second store with the same key style. All saved
+ * rig values, including a structure muzzle point (the reserved `muzzle` key),
+ * live in one generic `joints` map keyed by joint name. A structure rig is
+ * keyed `structure:<kind>` and a vehicle rig is keyed `vehicle:<kind>`. Old
+ * flat rig fields are migrated into that map when entries load. Both stores
+ * accept the editor's Download JSON envelope, so one file shares parts and
+ * rigs together.
  */
 
 import { normalizeVoxelParts } from './models/voxel';
@@ -27,23 +30,11 @@ export const MODEL_OVERRIDE_SEED_URL = 'model-overrides.json';
 
 export type RigVec3 = [number, number, number];
 
-/** Editable pivot and muzzle values for a model. Every field is optional:
- *  a missing field keeps the source model's value. */
+/** Editable rig values for a model, keyed by joint name. A structure muzzle
+ *  point uses the reserved `muzzle` key. Missing names keep the source values.
+ *  New model movement adds named joints to its joint tree, never a field here. */
 export interface ModelRigOverride {
-  /** Named joint pivots, in parent joint space. New models use this map only. */
   joints?: Record<string, RigVec3>;
-  /** Structure gun pivot in model space. Legacy flat field. */
-  pivot?: RigVec3;
-  /** Structure muzzle point in model space. */
-  muzzle?: RigVec3;
-  /** Vehicle turret pivot in vehicle space. Legacy flat field. */
-  turretAt?: RigVec3;
-  /** Vehicle main-gun pivot in turret space. Legacy flat field. */
-  gunAt?: RigVec3;
-  /** Vehicle cupola-MG pivot in turret space. Legacy flat field. */
-  mgMountAt?: RigVec3;
-  /** Vehicle wheel pivots in vehicle space. Legacy flat field. */
-  wheels?: RigVec3[];
 }
 
 let memory: Record<string, unknown[]> | null = null;
@@ -96,37 +87,45 @@ function rigVec3(value: unknown): RigVec3 | undefined {
   return numbers.map(item => Math.round(item * 10000) / 10000) as RigVec3;
 }
 
-/** Normalize one saved rig object. Unknown fields and broken numbers are
- *  dropped so the game always reads three finite coordinates. */
+/** Normalize one saved rig object into the generic `joints` map. Old flat rig
+ *  fields are the only migration path; unknown fields and broken numbers are
+ *  dropped so the game always reads finite coordinates. */
 export function normalizeRigEntry(raw: unknown): ModelRigOverride | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const data = raw as Record<string, unknown>;
-  const out: ModelRigOverride = {};
-  for (const field of ['pivot', 'muzzle', 'turretAt', 'gunAt', 'mgMountAt'] as const) {
-    const vec = rigVec3(data[field]);
-    if (vec) out[field] = vec;
+  const joints: Record<string, RigVec3> = {};
+  let count = 0;
+  const addJoint = (name: string, value: unknown): void => {
+    if (!name || name.length > 64 || count >= 64) return;
+    if (name === '__proto__' || name === 'constructor' || name === 'prototype') return;
+    if (Object.prototype.hasOwnProperty.call(joints, name)) return;
+    const vec = rigVec3(value);
+    if (!vec) return;
+    joints[name] = vec;
+    count++;
+  };
+
+  if (data.joints && typeof data.joints === 'object' && !Array.isArray(data.joints)) {
+    for (const [name, value] of Object.entries(data.joints as Record<string, unknown>)) {
+      addJoint(name, value);
+    }
   }
+
+  // Old flat saved rig fields: structure pivot, muzzle, vehicle joints and wheels.
+  addJoint('gunPivot', data.pivot);
+  addJoint('muzzle', data.muzzle);
+  addJoint('turret', data.turretAt);
+  addJoint('gun', data.gunAt);
+  addJoint('mgMount', data.mgMountAt);
   if (Array.isArray(data.wheels)) {
     const wheels = data.wheels
       .map(rigVec3)
       .filter((vec): vec is RigVec3 => Boolean(vec))
       .slice(0, 8);
-    if (wheels.length > 0) out.wheels = wheels;
+    wheels.forEach((wheel, index) => addJoint(`wheel${index + 1}`, wheel));
   }
-  if (data.joints && typeof data.joints === 'object' && !Array.isArray(data.joints)) {
-    const joints: Record<string, RigVec3> = {};
-    let count = 0;
-    for (const [name, value] of Object.entries(data.joints as Record<string, unknown>)) {
-      if (!name || name.length > 64 || count >= 64) continue;
-      if (name === '__proto__' || name === 'constructor' || name === 'prototype') continue;
-      const vec = rigVec3(value);
-      if (!vec) continue;
-      joints[name] = vec;
-      count++;
-    }
-    if (count > 0) out.joints = joints;
-  }
-  return Object.keys(out).length > 0 ? out : undefined;
+
+  return count > 0 ? { joints } : undefined;
 }
 
 /** Read rig overrides from an editor envelope (`rigs` object) or from a flat
@@ -321,11 +320,15 @@ export function restoreModelOverrides(snapshot: Record<string, unknown[]>): void
   writeStore();
 }
 
-/** Saved rig for one model, merged over the source values. Callers must not
- *  mutate the returned arrays. */
+/** Saved rig for one model, merged over the source values by joint name.
+ *  Callers must not mutate the returned arrays. */
 export function getModelRig<T extends object>(key: string, fallback: T): T {
   const saved = readRigStore()[key];
   if (!saved) return fallback;
+  const base = fallback as { joints?: Record<string, RigVec3> };
+  if (base.joints && saved.joints) {
+    return { ...fallback, ...saved, joints: { ...base.joints, ...saved.joints } };
+  }
   return { ...fallback, ...saved };
 }
 

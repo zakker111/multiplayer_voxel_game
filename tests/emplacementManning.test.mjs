@@ -55,9 +55,12 @@ const join = (game, team, frames = []) => {
 
 /** Build a manned-ready nest for `team` at `spot` and stand the owner next to it. */
 const nestAt = (game, id, player, spot, yaw = 0) => {
+  const saved = { ...player.position };
   game.workshopStock[player.team] = 400;
   game.handleMessage(id, { type: 'craftBlueprint', kind: 'mgNest', slot: 0 });
+  player.position = { x: spot.x - 3.5, y: spot.y, z: spot.z };
   game.handleMessage(id, { type: 'placeEmplacement', kind: 'mgNest', position: spot, yaw, slot: 0 });
+  player.position = saved;
   const nest = [...game.emplacements.values()][0];
   assert.ok(nest, 'the nest was placed');
   return nest;

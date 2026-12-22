@@ -9,6 +9,7 @@ import {
   applyJointAim,
   jointAimControls,
   jointByName,
+  jointForGroup,
   jointNodeName,
   jointWorldPivots,
   orderedJoints,
@@ -19,11 +20,9 @@ import {
   structureMuzzlePosition,
   structurePartPose,
   vehicleJointTree,
-  vehicleRigFromJointTree,
-  type JointDef,
+  wheelGroupPivots,
   type JointTree,
   type StructureRig,
-  type VehicleRig,
 } from '../game/models/rig';
 import {
   resolvePartColor,
@@ -75,8 +74,8 @@ export interface PreviewAim {
 
 interface ResolvedPreviewRig {
   structure?: StructureRig;
-  vehicle?: VehicleRig;
-  jointTree?: JointTree;
+  structureTree?: JointTree;
+  vehicleTree?: JointTree;
 }
 
 /** Resolve the live editor rig through the same joint trees the game uses. */
@@ -85,14 +84,13 @@ function resolvePreviewRig(modelId: string, rig: ModelRigOverride | undefined): 
     const kind = modelId.slice('structure-'.length) as EmplacementKind;
     if (!MANNED_EMPLACEMENTS.includes(kind)) return {};
     const structure = resolveStructureRig(kind, STRUCTURE_MODELS[kind]?.muzzle, rig);
-    return { structure, jointTree: structureJointTree(kind, rig) };
+    return { structure, structureTree: structureJointTree(kind, rig) };
   }
   if (modelId.startsWith('vehicle-')) {
     const kind = modelId.slice('vehicle-'.length) as VehicleKind;
     const base = VEHICLE_MODELS[kind];
     if (!base) return {};
-    const jointTree = vehicleJointTree(kind, base, rig);
-    return { vehicle: vehicleRigFromJointTree(jointTree), jointTree };
+    return { vehicleTree: vehicleJointTree(kind, base, rig) };
   }
   return {};
 }
@@ -312,32 +310,17 @@ function buildAssembledPreview(
     { group: activeGroup, parts: activeParts, selectable: true },
     ...context.map(item => ({ group: item.group, parts: item.parts, selectable: false })),
   ];
-  const vehicleTree = resolvedRig.vehicle ? resolvedRig.jointTree : undefined;
-  const jointForGroup = new Map<string, JointDef>();
-  if (vehicleTree) {
-    for (const joint of orderedJoints(vehicleTree)) {
-      if (!joint.group || jointForGroup.has(joint.group)) continue;
-      jointForGroup.set(joint.group, joint);
-    }
-  }
-  const groupParents = new Map<string, string | undefined>();
-  for (const entry of entries) {
-    const joint = jointForGroup.get(entry.group.key);
-    if (joint) {
-      const parentJoint = joint.parent && vehicleTree ? jointByName(vehicleTree, joint.parent) : undefined;
-      groupParents.set(entry.group.key, parentJoint?.group);
-    } else {
-      groupParents.set(entry.group.key, entry.group.previewParent);
-    }
-  }
+  const vehicleTree = resolvedRig.vehicleTree;
+  const placed = entries.map(entry => {
+    const joint = vehicleTree ? jointForGroup(vehicleTree, entry.group.key) : undefined;
+    const parentJoint = vehicleTree && joint?.parent ? jointByName(vehicleTree, joint.parent) : undefined;
+    const placements = (vehicleTree ? wheelGroupPivots(vehicleTree, entry.group.key) : undefined)
+      ?? entry.group.previewPlacements;
+    return { entry, joint, parentKey: parentJoint?.group, placements };
+  });
   const holders = new Map<string, THREE.Group[]>();
-  for (const entry of entries) {
+  for (const { entry, joint, placements } of placed) {
     const list: THREE.Group[] = [];
-    const isWheelGroup = entry.group.key === 'wheelTire' || entry.group.key === 'wheelHub';
-    const joint = jointForGroup.get(entry.group.key);
-    const placements = isWheelGroup
-      ? (resolvedRig.vehicle?.wheels ?? entry.group.previewPlacements)
-      : entry.group.previewPlacements;
     if (placements && placements.length > 0) {
       for (const at of placements) {
         const holder = new THREE.Group();
@@ -346,8 +329,7 @@ function buildAssembledPreview(
       }
     } else {
       const holder = new THREE.Group();
-      const at = joint?.pivot ?? entry.group.previewAt;
-      if (at) holder.position.set(at[0], at[1], at[2]);
+      if (joint) holder.position.set(joint.pivot[0], joint.pivot[1], joint.pivot[2]);
       list.push(holder);
     }
     holders.set(entry.group.key, list);
@@ -357,17 +339,15 @@ function buildAssembledPreview(
     for (const joint of orderedJoints(vehicleTree)) {
       const nodeName = jointNodeName(joint);
       if (rigNodes[nodeName]) continue;
-      const holder = (joint.group ? holders.get(joint.group)?.[0] : undefined)
-        ?? holders.get(nodeName)?.[0];
+      const holder = joint.group ? holders.get(joint.group)?.[0] : undefined;
       if (holder) rigNodes[nodeName] = holder;
     }
   }
   const activeEntries: BuiltEntry[] = activeParts.map(() => ({
     holders: [], meshes: [], normalMat: null, highlightMat: null,
   }));
-  for (const entry of entries) {
+  for (const { entry, parentKey } of placed) {
     const list = holders.get(entry.group.key) ?? [];
-    const parentKey = groupParents.get(entry.group.key);
     const parent = parentKey ? holders.get(parentKey)?.[0] : undefined;
     for (const holder of list) {
       (parent ?? content).add(holder);
@@ -504,8 +484,6 @@ interface PreviewMarker {
   axis?: 'x' | 'y' | 'z';
   front?: boolean;
   direction?: RigVec3;
-  /** Label stack level; null keeps the marker order. */
-  level?: number;
 }
 
 interface MarkerLabelItem {
@@ -545,23 +523,22 @@ function collectMarkers(
     return markers;
   }
   if (modelId.startsWith('vehicle-')) {
-    const tree = resolvedRig.jointTree;
+    const tree = resolvedRig.vehicleTree;
     if (!tree) return markers;
     const world = jointWorldPivots(tree);
     const ordered = orderedJoints(tree);
-    ordered.forEach((joint, index) => {
-      if (joint.pivotEditable === false) return;
+    for (const joint of ordered) {
+      if (joint.pivotEditable === false) continue;
       const at = world[joint.name];
-      if (!at) return;
+      if (!at) continue;
       markers.push({
         label: `${joint.label ?? joint.name} ${coordText(at)}`,
         at,
         kind: 'pivot',
         axis: joint.axis,
         front: joint.axis === 'y' && !joint.parent,
-        ...(index < 4 ? { level: index } : {}),
       });
-    });
+    }
     return markers;
   }
   if (modelId === 'body') {
@@ -668,16 +645,15 @@ function addJointTreeGhost(
   const byName = new Map(ordered.map(joint => [joint.name, joint]));
   for (const joint of ordered) {
     const nodeName = jointNodeName(joint);
-    if (nodes[nodeName]) {
-      if (joint.group && !groupNode.has(joint.group)) groupNode.set(joint.group, nodes[nodeName]);
-      continue;
+    let node = nodes[nodeName];
+    if (!node) {
+      node = new THREE.Group();
+      node.position.set(joint.pivot[0], joint.pivot[1], joint.pivot[2]);
+      const parentJoint = joint.parent ? byName.get(joint.parent) : undefined;
+      const parentNode = parentJoint ? (nodes[jointNodeName(parentJoint)] ?? ghost) : ghost;
+      parentNode.add(node);
+      nodes[nodeName] = node;
     }
-    const node = new THREE.Group();
-    node.position.set(joint.pivot[0], joint.pivot[1], joint.pivot[2]);
-    const parentJoint = joint.parent ? byName.get(joint.parent) : undefined;
-    const parentNode = parentJoint ? (nodes[jointNodeName(parentJoint)] ?? ghost) : ghost;
-    parentNode.add(node);
-    nodes[nodeName] = node;
     if (joint.group && !groupNode.has(joint.group)) groupNode.set(joint.group, node);
   }
   for (const [groupKey, node] of groupNode) {
@@ -759,8 +735,7 @@ function rebuildGuides(
           ? 'bg-rose-950/85 text-rose-100 ring-rose-700/70'
           : 'bg-slate-950/85 text-slate-100 ring-slate-700/80'
       }`;
-      const level = marker.level ?? markerIndex;
-      el.style.transform = `translate(-50%, ${markers.length > 2 ? -175 - (level % 4) * 115 : -175}%)`;
+      el.style.transform = `translate(-50%, ${markers.length > 2 ? -175 - (markerIndex % 4) * 115 : -175}%)`;
       el.textContent = marker.label;
       labelsRoot.appendChild(el);
       items.push({ at, el });
@@ -770,9 +745,9 @@ function rebuildGuides(
   // Ghost copies at both ends of every yaw joint range, posed by the shared
   // joint tree.
   if (aim?.showGhosts) {
-    const tree = resolvedRig.jointTree;
-    if (resolvedRig.structure && tree) {
-      const gunJoint = jointByName(tree, STRUCTURE_GUN_JOINT);
+    const structureTree = resolvedRig.structureTree;
+    if (resolvedRig.structure && structureTree) {
+      const gunJoint = jointByName(structureTree, STRUCTURE_GUN_JOINT);
       if (gunJoint?.limits) {
         const movingParts = parts.filter(part => part?.pivot === true);
         if (movingParts.length > 0) {
@@ -780,14 +755,14 @@ function rebuildGuides(
           addGhostStructure(guides, movingParts, resolvedRig.structure, gunJoint.limits.max);
         }
       }
-    } else if (resolvedRig.vehicle && tree) {
+    } else if (resolvedRig.vehicleTree) {
       const byGroup = new Map<string, EditorPart[]>();
       byGroup.set(group.key, parts);
       for (const item of context) byGroup.set(item.group.key, item.parts);
-      for (const joint of jointAimControls(tree)) {
+      for (const joint of jointAimControls(resolvedRig.vehicleTree)) {
         if (joint.axis !== 'y' || !joint.limits) continue;
         for (const angle of [joint.limits.min, joint.limits.max]) {
-          addJointTreeGhost(guides, tree, byGroup, { [joint.name]: angle });
+          addJointTreeGhost(guides, resolvedRig.vehicleTree, byGroup, { [joint.name]: angle });
         }
       }
     }
@@ -828,8 +803,8 @@ function applyAimToContent(
     if (!entry || !part) continue;
     placePartHolders(entry.holders, part, resolvedRig.structure, yaw);
   }
-  if (resolvedRig.vehicle && resolvedRig.jointTree) {
-    applyJointAim(resolvedRig.jointTree, rigNodes, angles);
+  if (resolvedRig.vehicleTree) {
+    applyJointAim(resolvedRig.vehicleTree, rigNodes, angles);
   }
 }
 

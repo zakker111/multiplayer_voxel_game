@@ -335,6 +335,7 @@ test('two players drive the bench, every limit refusal, placement and dismantle 
       const reasons = [];
       for (const candidate of candidates) {
         if (placed.some((p) => distanceXZ(p.position, candidate) < 6)) continue;
+        walk(client, { x: candidate.x - 3.5, y: candidate.y, z: candidate.z });
         const { frames, hit } = await request(client,
           { type: 'placeEmplacement', kind: 'supplyCrate', position: candidate, yaw: 0, slot }, isPlaceReply);
         if (hit.type === 'emplacementMessage') {
@@ -378,6 +379,7 @@ test('two players drive the bench, every limit refusal, placement and dismantle 
     assert.equal(ghost.hit.ok, true, `the ghost spot is valid (${ghost.hit.reason ?? 'ok'})`);
 
     const raised = { ...ghost.hit.position, y: ghost.hit.position.y + 0.6 };
+    walk(clientB, { x: ghost.hit.position.x - 3.5, y: ghost.hit.position.y, z: ghost.hit.position.z });
     const placedB = await request(clientB,
       { type: 'placeEmplacement', kind: 'supplyCrate', position: raised, yaw: ghost.hit.yaw, slot: 0 }, isPlaceReply);
     assert.equal(placedB.hit.type, 'workshopsUpdated', 'placing at the ghosted spot is accepted');
@@ -393,6 +395,7 @@ test('two players drive the bench, every limit refusal, placement and dismantle 
     assert.equal(placed.length, 3, 'all three crates stand');
 
     // ---------- builds limit: the placed crates fill the team allowance ----------
+    walk(clientA, bench);
     const fullRefusal = await craft(clientA, 'supplyCrate', 0);
     expectRefusal(fullRefusal.frames, /Team already has 3\/3 Supply crate/, 'three builds fill the team limit',
       { stock: stockAtLimit, slots: [null, null, null], crates: 3 });

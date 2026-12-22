@@ -39,9 +39,9 @@ import {
   type RigVec3,
 } from '../game/modelOverrides';
 import {
+  STRUCTURE_MUZZLE_POINT,
   jointAimControls,
   jointAimLabel,
-  jointByName,
   jointWorldPivots,
   orderedJoints,
   type JointTree,
@@ -354,11 +354,14 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
   };
 
   const jointTree = useMemo<JointTree | undefined>(
-    () => (model.rigKey ? model.jointTreeFor?.(rig) : undefined),
+    () => model.jointTreeFor?.(rig),
     [model, rig],
   );
   const joints = useMemo(() => (jointTree ? orderedJoints(jointTree) : []), [jointTree]);
-  const jointWorld = useMemo(() => (jointTree ? jointWorldPivots(jointTree) : {}), [jointTree]);
+  const editableJoints = useMemo(
+    () => joints.filter(joint => joint.pivotEditable !== false),
+    [joints],
+  );
 
   const applyRig = (next: ModelRigOverride, coalesceKey?: string) => {
     if (!model.rigKey) return;
@@ -370,7 +373,7 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
 
   const editJointPivot = (name: string, axis: number, value: number) => {
     if (!model.rigKey) return;
-    const joint = jointTree ? jointByName(jointTree, name) : undefined;
+    const joint = joints.find(item => item.name === name);
     if (!joint) return;
     const current: RigVec3 = [joint.pivot[0], joint.pivot[1], joint.pivot[2]];
     current[axis] = round4(value);
@@ -381,7 +384,9 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
   };
 
   const muzzleValue = (): [number, number, number] => {
-    const value = rig.muzzle ?? model.rigDefaults?.muzzle ?? [0, 0, 0];
+    const value = rig.joints?.[STRUCTURE_MUZZLE_POINT]
+      ?? model.rigDefaults?.joints?.[STRUCTURE_MUZZLE_POINT]
+      ?? [0, 0, 0];
     return [Number(value[0]) || 0, Number(value[1]) || 0, Number(value[2]) || 0];
   };
 
@@ -389,7 +394,10 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
     if (!model.rigKey) return;
     const current = muzzleValue();
     current[axis] = round4(value);
-    applyRig({ ...rig, muzzle: current }, `rig:${model.rigKey}:muzzle:${axis}`);
+    applyRig(
+      { ...rig, joints: { ...(rig.joints ?? {}), [STRUCTURE_MUZZLE_POINT]: current } },
+      `rig:${model.rigKey}:muzzle:${axis}`,
+    );
   };
 
   const resetRig = () => {
@@ -421,10 +429,10 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
 
   const centerOn = useMemo<[number, number, number] | undefined>(() => {
     if (model.id === 'body') return [0, 1.1, 0];
-    const first = joints.find(joint => joint.pivotEditable !== false);
-    const at = first ? jointWorld[first.name] : undefined;
+    if (!jointTree || editableJoints.length === 0) return undefined;
+    const at = jointWorldPivots(jointTree)[editableJoints[0].name];
     return at ? [at[0], at[1], at[2]] : undefined;
-  }, [model.id, joints, jointWorld]);
+  }, [model.id, jointTree, editableJoints]);
 
   const loadPartsFor = (targetGroup: EditorGroup): EditorPart[] => loadGroupParts(targetGroup);
 
@@ -1073,26 +1081,20 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
                 </div>
                 {model.rigKey && joints.length > 0 && (
                   <div className="space-y-2">
-                    {joints.filter(joint => joint.pivotEditable !== false).map(joint => {
-                      const parent = joint.parent ? jointByName(jointTree!, joint.parent) : undefined;
+                    {editableJoints.map(joint => {
+                      const parent = joint.parent ? joints.find(item => item.name === joint.parent) : undefined;
                       const label = `${joint.label ?? joint.name} pivot (m${parent ? `, in ${(parent.label ?? parent.name).toLowerCase()}` : ''})`;
                       return (
-                        <div key={joint.name}>
-                          <VectorRow
-                            label={label}
-                            values={[Number(joint.pivot[0]) || 0, Number(joint.pivot[1]) || 0, Number(joint.pivot[2]) || 0]}
-                            step={0.05}
-                            onChange={(axis, value) => editJointPivot(joint.name, axis, value)}
-                          />
-                          {parent && jointWorld[joint.name] && (
-                            <p className="mt-0.5 text-[10px] text-slate-500">
-                              Model position: [{jointWorld[joint.name].map(item => fmtNum(item)).join(', ')}]
-                            </p>
-                          )}
-                        </div>
+                        <VectorRow
+                          key={joint.name}
+                          label={label}
+                          values={[Number(joint.pivot[0]) || 0, Number(joint.pivot[1]) || 0, Number(joint.pivot[2]) || 0]}
+                          step={0.05}
+                          onChange={(axis, value) => editJointPivot(joint.name, axis, value)}
+                        />
                       );
                     })}
-                    {model.rigDefaults?.muzzle && (
+                    {model.rigDefaults?.joints?.[STRUCTURE_MUZZLE_POINT] && (
                       <VectorRow
                         label="Muzzle point (m)"
                         values={muzzleValue()}

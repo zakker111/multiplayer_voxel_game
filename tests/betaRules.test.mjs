@@ -13,7 +13,8 @@ const sharedLayout = require('../dist/tests/sharedTypes.cjs');
 // Match the layout ServerGame applies for the default arena.
 sharedLayout.applyWorldSize(sharedLayout.DEFAULT_WORLD_SIZE);
 const {
-  EMPLACEMENTS, emplacementSpec, emplacementTeamLimit, emplacementAmmoCap,
+  EMPLACEMENTS, emplacementSpec, emplacementTeamLimit, customEmplacementLimit,
+  DEFAULT_CUSTOM_MATCH_SETTINGS, emplacementAmmoCap,
   AMMO_CACHE_RADIUS, BETA_STRUCTURE_LIMIT, GROUND_LEVEL,
 } = sharedLayout;
 process.env.SERVER_BOT_COUNT = '0';
@@ -66,6 +67,20 @@ test('beta caps every structure at four per team but the cannon at three', () =>
   }
   assert.equal(BETA_STRUCTURE_LIMIT, 4);
   assert.equal(emplacementTeamLimit('cannon', true), 3, 'the beta rule does not lift the cannon past three');
+});
+
+test('the Custom Match beta checkbox applies the beta caps over custom limits', () => {
+  const beta = {
+    ...DEFAULT_CUSTOM_MATCH_SETTINGS,
+    betaRules: true,
+    mgNestTeamLimit: 9,
+    cannonTeamLimit: 9,
+  };
+  assert.equal(customEmplacementLimit(beta, 'mgNest', false), 4, 'beta caps the nest at 4');
+  assert.equal(customEmplacementLimit(beta, 'cannon', false), 3, 'beta keeps the cannon at 3');
+  const custom = { ...beta, betaRules: false };
+  assert.equal(customEmplacementLimit(custom, 'mgNest', false), 9, 'without beta the custom limit wins');
+  assert.equal(customEmplacementLimit(custom, 'cannon', false), 9, 'including the cannon limit');
 });
 
 test('the ammo cache is beta-only at the bench', () => {

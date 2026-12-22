@@ -196,13 +196,14 @@ async function startServer() {
     res.json({
       status: 'online',
       serverTime: Date.now(),
-      connectedPlayers: wss.clients.size,
+      connectedPlayers: wss.clients.size + sseSessions.size,
       tickRate: 20,
       version: GAME_VERSION,
       // Arena side length, so a client can size its own world before joining.
       mapSize: activeSettings.mapSize,
-      // Live head-count (bots included): `connectedPlayers` is sockets only, so
-      // an active bot match would otherwise look empty to monitoring.
+      // Live head-count (bots included): `connectedPlayers` is human sessions
+      // (WebSocket and SSE), so an active bot match would otherwise look empty
+      // to monitoring.
       roster: game.getRosterCounts(),
       activeBots: game.getActiveBotCount(),
       // Host policy: the lobby asks for a password only when this says so, and

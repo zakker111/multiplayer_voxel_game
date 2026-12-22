@@ -98,6 +98,8 @@ import {
   INTERMISSION_SECONDS,
   SPAWN_PROTECTION_SECONDS,
   FLAG_PICKUP_RADIUS,
+  FLAG_BASE_GROUND_TOLERANCE,
+  FLAG_DROPPED_GROUND_TOLERANCE,
   CAPTURE_ESCAPE_SECONDS,
   healedHp,
   VOXEL_AIR,
@@ -128,7 +130,7 @@ import {
   Workshops,
   JeepSnapshot,
   WORLD_HALF, WORLD_SIZE, applyWorldSize, DEFAULT_WORLD_SIZE, vehicleSpec, emplacementSpec, EMPLACEMENTS, BENCH_REACH, benchPosition, EmplacementKind,
-  MANNED_EMPLACEMENTS, EMPLACEMENT_MOUNT_REACH, EMPLACEMENT_USE_REACH,
+  MANNED_EMPLACEMENTS, EMPLACEMENT_MOUNT_REACH, EMPLACEMENT_USE_REACH, EMPLACEMENT_PLACE_REACH,
   SUPPLY_CRATE_CAPACITY, SUPPLY_CRATE_DRAW, SPOTTING_POST_RADIUS, STARTING_BUILD_BLOCKS,
   SHELL_PACK_COST, SHELL_PACK_LIMIT, SHELL_PACK_ROUNDS, WRECK_LIFETIME_SECONDS, JEEP_IDLE_LIFETIME_SECONDS,
   emplacementAmmoCap, emplacementDismantleRefund, EMPLACEMENT_DISMANTLE_SECONDS,
@@ -663,6 +665,9 @@ export class ServerGame {
     if (!player) return;
     const verdict = this.emplacementVerdict(playerId, kind, position, yaw, slot);
     if (!verdict.ok) return this.emplacementMessage(playerId, verdict.reason);
+    if (Math.hypot(verdict.spot.x - player.position.x, verdict.spot.z - player.position.z) > EMPLACEMENT_PLACE_REACH) {
+      return this.emplacementMessage(playerId, 'Too far away — walk closer');
+    }
 
     this.consumeBlueprint(playerId, verdict.slot);
     this.createEmplacement(player.team, verdict.spec, verdict.spot, verdict.rotation);
@@ -2920,8 +2925,9 @@ export class ServerGame {
    *  and total roster size stays constant (e.g. 15 per side in a 15v15). */
   private makeRoomForHuman(team: 'red' | 'blue'): void {
     if (!team) return;
+    const standIns = new Set(this.spectatorReplacements.values());
     const bots = [...this.players.values()].filter(
-      (p): p is ServerBot => p instanceof ServerBot && p.team === team,
+      (p): p is ServerBot => p instanceof ServerBot && p.team === team && !standIns.has(p.id),
     );
     if (bots.length === 0) return; // no bots left on this team — allow overflow
     // Remove the most recently added bot (last spawned) for a stable feel.
@@ -3088,6 +3094,11 @@ export class ServerGame {
     this.reportedLatency.delete(botId);
     this.latencyByPlayer.delete(botId);
     this.latencySeenAt.delete(botId);
+    // A removed stand-in must not leave a stale slot on its spectator: the
+    // roster would keep skipping that human and the seat would read as filled.
+    for (const [playerId, standIn] of this.spectatorReplacements) {
+      if (standIn === botId) this.spectatorReplacements.delete(playerId);
+    }
     this.broadcast({ type: 'playerLeft', playerId: botId });
   }
 
@@ -3222,7 +3233,7 @@ export class ServerGame {
         // A shell gunner leads a running body by its own speed.
         velocity: { ...p.velocity },
         emplacement: undefined,
-        manningGun: bot ? this.gunnerEmplacement(id) !== null : false,
+        manningGun: bot ? !!this.gunnerEmplacement(id) : false,
         squadId: bot ? bot.squadId : undefined,
         squadLeaderId: bot ? bot.squadLeaderId : undefined,
       });
@@ -4563,13 +4574,14 @@ export class ServerGame {
       this.endBotLogisticsTask(bot);
       return false;
     }
-    if (stock >= BOT_LOGISTICS_MIN_STOCK && carried === 0) {
+    const watermark = this.botLogisticsWatermark(bot.team);
+    if (stock >= watermark && carried === 0) {
       this.endBotLogisticsTask(bot);
       return false;
     }
     if (task.phase === 'gather' && carried > 0 && (
       carried >= BOT_LOGISTICS_CAPACITY ||
-      stock >= BOT_LOGISTICS_MIN_STOCK - 1
+      stock >= watermark - 1
     )) {
       // Head for the workshop, not the old dig spot: a full load must not pull
       // the miner back to the column it already finished.
@@ -5618,6 +5630,9 @@ export class ServerGame {
   private handleShoot(playerId: string, origin: Position, direction: Position, clientTargetId?: string, clientIsHeadshot?: boolean, clientLatencyMs?: number): void {
     const player = this.players.get(playerId);
     if (!player || player.isDead || player.isSpectating || this.roundPhase !== 'live' || !this.isRosterBody(playerId, player) || this.driverJeep(playerId)) return;
+    // A mounted gunner owns only the emplacement gun: personal weapons, tools
+    // and building stay locked until they step out.
+    if (this.gunnerEmplacement(playerId)) return;
     // Tank crew weapons live on the vehicle; a personal rifle must never fire
     // from either seat.
     if (this.jeepOf(playerId)?.jeep.kind === 'tank') return;
@@ -5894,7 +5909,7 @@ export class ServerGame {
 
   private handleUseTool(playerId: string, tool: 'pickaxe' | 'spade', target: Position): void {
     const player = this.players.get(playerId);
-    if (!player || player.isDead || player.isSpectating || this.roundPhase !== 'live' || this.jeepOf(playerId)) return;
+    if (!player || player.isDead || player.isSpectating || this.roundPhase !== 'live' || this.jeepOf(playerId) || this.gunnerEmplacement(playerId)) return;
 
     if ((tool !== 'pickaxe' && tool !== 'spade') || player.equipment !== tool) return;
     const { x, y, z } = target;
@@ -6051,7 +6066,7 @@ export class ServerGame {
 
   private handleBuild(playerId: string, position: Position): void {
     const player = this.players.get(playerId);
-    if (!player || player.isDead || player.isSpectating || this.roundPhase !== 'live' || this.jeepOf(playerId)) return;
+    if (!player || player.isDead || player.isSpectating || this.roundPhase !== 'live' || this.jeepOf(playerId) || this.gunnerEmplacement(playerId)) return;
 
     const inventory = this.inventories.get(playerId) ?? 0;
     const depositable = this.depositableBlocks.get(playerId) ?? 0;
@@ -6096,7 +6111,7 @@ export class ServerGame {
   /** True when a body stands on the floor of a flag stand, not under or over it. */
   private isOnFlagGround(player: ServerPlayer, stand: { x: number; z: number }): boolean {
     const groundY = this.world.getGroundHeight(stand.x, stand.z);
-    return Math.abs(player.position.y - groundY) <= 2.0;
+    return Math.abs(player.position.y - groundY) <= FLAG_BASE_GROUND_TOLERANCE;
   }
 
   private handleFlagPickup(playerId: string): void {
@@ -6160,7 +6175,7 @@ export class ServerGame {
       const dx = player.position.x - droppedFlag.position.x;
       const dz = player.position.z - droppedFlag.position.z;
       const distance = Math.sqrt(dx * dx + dz * dz);
-      const inReach = Math.abs(player.position.y - droppedFlag.position.y) <= 2.5;
+      const inReach = Math.abs(player.position.y - droppedFlag.position.y) <= FLAG_DROPPED_GROUND_TOLERANCE;
 
       if (inReach && distance < this.CAPTURE_DISTANCE) {
         if (droppedFlag.team === enemyFlagTeam) {

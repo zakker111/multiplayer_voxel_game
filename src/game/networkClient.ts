@@ -497,9 +497,11 @@ export class NetworkClient {
 
     try {
       const sseUrl = `${this.httpBaseUrl()}/api/game/events`;
-      this.sse = new EventSource(sseUrl);
+      const stream = new EventSource(sseUrl);
+      this.sse = stream;
 
-      this.sse.onopen = () => {
+      stream.onopen = () => {
+        if (this.sse !== stream) return;
         // A socket that took the session while this stream was handshaking
         // outranks it: close the stream instead of keeping two server sessions.
         if (this.wsConnected) {
@@ -516,7 +518,8 @@ export class NetworkClient {
         else if (!wasConnected) this.onConnectCallback?.();
       };
 
-      this.sse.onmessage = (event) => {
+      stream.onmessage = (event) => {
+        if (this.sse !== stream) return;
         try {
           if (!event.data || event.data.startsWith(':')) return;
           this.handleMessage(JSON.parse(event.data) as ServerMessage);
@@ -528,13 +531,14 @@ export class NetworkClient {
       // EventSource reopens by itself, but a reopened stream is a *new* server
       // session: the old player leaves and a fresh one joins. Behind a proxy that
       // cuts long-lived streams that is an endless join/leave loop, so drop the
-      // dead stream and go back to the WebSocket transport instead.
-      this.sse.onerror = () => {
-        if (this.closedByUser) return;
-        console.warn('SSE stream status update');
-        if (!this.sse || this.sse.readyState !== EventSource.CLOSED) return;
+      // dead stream and go back to the WebSocket transport instead. The error
+      // fires while EventSource is still auto-reconnecting (readyState
+      // CONNECTING), so waiting for CLOSED never closed it and the loop ran on.
+      stream.onerror = () => {
+        if (this.closedByUser || this.sse !== stream) return;
+        console.warn('SSE stream interrupted — closing it and retrying');
         const hadSession = this.sseConnected;
-        try { this.sse.close(); } catch { /* already closed */ }
+        try { stream.close(); } catch { /* already closed */ }
         this.sse = null;
         this.sseConnected = false;
         if (hadSession) this.notifyDisconnect();

@@ -27,7 +27,7 @@ test('offline bots build and crew the whole emplacement catalogue', () => {
   const game = read('src/game/game.ts');
   assert.match(
     game,
-    /const LOCAL_SPEND_ORDER: LocalPurchase\[\] = \['mgNest', 'cannon', 'mortar', 'spottingPost', 'jeep', 'supplyCrate'\]/,
+    /const LOCAL_SPEND_ORDER: LocalPurchase\[\] = \['jeep', 'mgNest', 'cannon', 'mortar', 'spottingPost', 'supplyCrate'\]/,
     'the shop funds the guns and the spotting post, not only nests and crates',
   );
 

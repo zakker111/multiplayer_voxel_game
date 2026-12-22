@@ -3,13 +3,12 @@ import { EMPLACEMENTS, MANNED_EMPLACEMENTS, type EmplacementKind } from '../shar
 import type { ModelRigOverride, RigVec3 } from '../game/modelOverrides';
 import {
   STRUCTURE_GUN_JOINT,
+  STRUCTURE_MUZZLE_POINT,
+  groupJointWorldPivots,
   jointByName,
   jointWorldPivots,
-  mergeStructureRig,
-  mergeVehicleRig,
-  orderedJoints,
   validateJointTree,
-  vehicleJointLayout,
+  type JointTree,
 } from '../game/models/rig';
 import type { EditorGroup, EditorModel, EditorPart } from './modelCatalog';
 
@@ -143,38 +142,16 @@ function rigidAabb(part: EditorPart, offset: THREE.Vector3): THREE.Box3 | null {
   return box.isEmpty() ? null : box;
 }
 
-/** Where one editable group sits in model space, used by the ground check. */
-function groupOffsets(model: EditorModel, group: EditorGroup, rig: ModelRigOverride): THREE.Vector3[] {
+function groupOffsets(model: EditorModel, group: EditorGroup, tree: JointTree | undefined): THREE.Vector3[] {
   if (!model.id.startsWith('vehicle-')) return [new THREE.Vector3()];
   if (group.key === 'crew' && group.previewPlacements) {
     return group.previewPlacements.map(at => new THREE.Vector3(at[0], at[1], at[2]));
   }
-  const tree = model.jointTreeFor?.(rig);
-  if (tree) {
-    const world = jointWorldPivots(tree);
-    const ordered = orderedJoints(tree);
-    if (group.key === 'wheelTire' || group.key === 'wheelHub') {
-      const wheels = ordered
-        .filter(joint => /^wheel\d+$/.test(joint.name))
-        .map(joint => world[joint.name])
-        .filter((at): at is RigVec3 => Boolean(at));
-      if (wheels.length > 0) return wheels.map(at => new THREE.Vector3(at[0], at[1], at[2]));
-    }
-    const joint = ordered.find(item => item.group === group.key && item.pivotEditable !== false)
-      ?? ordered.find(item => item.group === group.key);
-    const at = joint ? world[joint.name] : undefined;
-    if (at) return [new THREE.Vector3(at[0], at[1], at[2])];
-  }
-  const layout = vehicleJointLayout(mergeVehicleRig(rig, model.rigDefaults ?? {}));
-  if (group.key === 'turret') return [new THREE.Vector3(...layout.turret)];
-  if (group.key === 'gun') return [new THREE.Vector3(...layout.gun)];
-  if (group.key === 'mgMount') return [new THREE.Vector3(...layout.mgMount)];
-  if (group.key === 'wheelTire' || group.key === 'wheelHub') {
-    return layout.wheels.map(at => new THREE.Vector3(at[0], at[1], at[2]));
-  }
-  return [new THREE.Vector3()];
+  const pivots = tree ? groupJointWorldPivots(tree, group.key) : [];
+  return pivots.length > 0
+    ? pivots.map(at => new THREE.Vector3(at[0], at[1], at[2]))
+    : [new THREE.Vector3()];
 }
-
 
 /** Compare the muzzle with the actual moving geometry. The source muzzle sets
  *  the expected barrel direction; the frontmost moving face is the barrel tip.
@@ -236,8 +213,8 @@ export function validateEditorModel(
   const warnings: string[] = [];
   const kind = model.id.startsWith('structure-') ? model.id.slice('structure-'.length) as EmplacementKind : null;
   const armed = kind !== null && MANNED_EMPLACEMENTS.includes(kind);
-  const offsets = groupOffsets(model, group, rig);
   const jointTree = model.jointTreeFor?.(rig);
+  const offsets = groupOffsets(model, group, jointTree);
   if (jointTree) {
     for (const problem of validateJointTree(jointTree).slice(0, 3)) {
       warnings.push(`Joint tree: ${problem}`);
@@ -267,14 +244,10 @@ export function validateEditorModel(
     // Only fixed gun-metal parts are checked for a turn collision. Team-paint
     // base plates and pintles are allowed to sit under the turning gun.
     const fixedGun = fixed.filter(item => item.part.role === 'gun');
-    const resolved = mergeStructureRig(rig, {
-      pivot: model.rigDefaults?.pivot ?? [0, 0, 0],
-      muzzle: model.rigDefaults?.muzzle,
-    });
     const gunJoint = jointTree ? jointByName(jointTree, STRUCTURE_GUN_JOINT) : undefined;
     const treePivot = jointTree ? jointWorldPivots(jointTree)[STRUCTURE_GUN_JOINT] : undefined;
-    const pivot = treePivot ?? resolved.pivot;
-    const muzzle = resolved.muzzle;
+    const pivot = treePivot ?? model.rigDefaults?.joints?.[STRUCTURE_GUN_JOINT] ?? [0, 0, 0];
+    const muzzle = rig.joints?.[STRUCTURE_MUZZLE_POINT] ?? model.rigDefaults?.joints?.[STRUCTURE_MUZZLE_POINT];
 
     if (moving.length === 0) {
       warnings.push('No part turns with aim. Turn on Turns with aim for the gun parts.');
@@ -339,7 +312,7 @@ export function validateEditorModel(
       const problem = muzzleProblem(
         moving.map(item => item.part).filter(Boolean),
         muzzle,
-        model.rigDefaults?.muzzle,
+        model.rigDefaults?.joints?.[STRUCTURE_MUZZLE_POINT],
       );
       if (problem) warnings.push(problem);
     }

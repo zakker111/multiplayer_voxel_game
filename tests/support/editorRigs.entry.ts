@@ -10,36 +10,22 @@ export { readImportedModel } from '../../src/editor/modelFile';
 export { EDITOR_MODELS, findEditorModel } from '../../src/editor/modelCatalog';
 export { validateEditorModel } from '../../src/editor/modelChecks';
 export { buildStructureModel, structureRig, STRUCTURE_MODELS } from '../../src/game/models/structures';
-export { createVehicleModel, VEHICLE_MODELS, vehicleRig } from '../../src/game/models/vehicles';
+export { createVehicleModel, VEHICLE_MODELS } from '../../src/game/models/vehicles';
 export {
   STRUCTURE_GUN_JOINT,
   applyJointAim,
   applyStructureAim,
   applyTankAim,
-  createStructureMuzzleMarker,
   jointAimControls,
   jointAimLabel,
   jointByName,
-  jointNodeName,
   jointWorldPivots,
-  mergeStructureRig,
-  mergeVehicleRig,
   orderedJoints,
   resolveStructureRig,
-  resolveVehicleRig,
-  structureAimLimits,
   structureJointTree,
-  structureMuzzleDirection,
-  structureMuzzleLocal,
   structureMuzzlePosition,
   structurePartPose,
-  structureRigDefaults,
-  tankAimLimits,
   validateJointTree,
-  vehicleJointLayout,
   vehicleJointTree,
-  vehicleRigDefaults,
-  vehicleRigFromJointTree,
-  vehicleRigPlacement,
   wrapAngle,
 } from '../../src/game/models/rig';

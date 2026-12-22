@@ -72,8 +72,15 @@ const setup = (team = 'blue') => {
 const craft = (game, id, kind, slot) =>
   game.handleMessage(id, { type: 'craftBlueprint', kind, slot });
 
-const place = (game, id, kind, spot, yaw = 0, slot = 0) =>
+const place = (game, id, kind, spot, yaw = 0, slot = 0) => {
+  // The server refuses remote placement; step the owner onto the spot while
+  // placing, then restore them to wherever the test had them.
+  const player = game.players.get(id);
+  const saved = player ? { ...player.position } : null;
+  if (player) player.position = { x: spot.x - 3.5, y: spot.y, z: spot.z };
   game.handleMessage(id, { type: 'placeEmplacement', kind, position: spot, yaw, slot });
+  if (player && saved) player.position = saved;
+};
 
 /** X is five seconds of hands-on work with the key held: refresh every hold,
  *  then run the server clock. Releasing X longer than the grace drops the work. */
@@ -221,7 +228,7 @@ test('the offline bench refuses a craft at the team limit before charging', () =
   // the two statements is the guarantee that no stock is spent.
   const src = readFileSync(new URL('../src/game/game.ts', import.meta.url), 'utf8');
   const craft = src.slice(src.indexOf('private craftLocalBlueprint'));
-  const guard = craft.indexOf('emplacementTeamLimit(spec.kind, this.betaDev)');
+  const guard = craft.indexOf('customEmplacementLimit(spec.kind)');
   const charge = craft.indexOf('workshop.stock -= spec.cost');
   assert.ok(guard !== -1, 'the offline craft reads the same team limit as the server');
   assert.ok(charge !== -1, 'the offline craft still charges the bench');

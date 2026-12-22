@@ -55,9 +55,12 @@ const join = (game, team) => {
 /** Craft and place one build for `team`; returns the live emplacement. */
 const build = (game, team, kind, spot, yaw = 0) => {
   const owner = join(game, team);
+  const saved = { ...owner.player.position };
   game.workshopStock[team] = 400;
   game.handleMessage(owner.id, { type: 'craftBlueprint', kind, slot: 0 });
+  owner.player.position = { x: spot.x - 3.5, y: spot.y, z: spot.z };
   game.handleMessage(owner.id, { type: 'placeEmplacement', kind, position: spot, yaw, slot: 0 });
+  owner.player.position = saved;
   const emplacement = [...game.emplacements.values()].find((e) => e.kind === kind && e.team === team);
   assert.ok(emplacement, `the ${team} ${kind} was placed`);
   return { emplacement, owner };
@@ -163,6 +166,7 @@ test('a smoking wreck no longer counts against the team limit', () => {
   const owner = join(game, 'blue');
   game.workshopStock.blue = 400;
   game.handleMessage(owner.id, { type: 'craftBlueprint', kind: 'cannon', slot: 0 });
+  owner.player.position = { x: second.x - 3.5, y: second.y, z: second.z };
   game.handleMessage(owner.id, { type: 'placeEmplacement', kind: 'cannon', position: second, yaw: 0, slot: 0 });
 
   const live = [...game.emplacements.values()].filter((e) => e.kind === 'cannon' && !e.wreck);

@@ -196,7 +196,7 @@ test('offline bots run the server\u2019s mining logistics and forward crates', (
   const crate = methodBody(game, 'private botBuildsSupplyCrate(');
   assert.match(crate, /bot\.archetype !== 'engineer'/, 'only an engineer places it, like the server');
   assert.match(crate, /emplacementSpec\('supplyCrate'\)/, 'the shared crate spec sets cost, hp and limit');
-  assert.match(crate, /emplacementTeamLimit\('supplyCrate'/, 'the shared 3-per-team cap is enforced');
+  assert.match(crate, /this\.customEmplacementLimit\('supplyCrate'\)/, 'the shared cap (or custom override) is enforced');
   assert.match(crate, /localEmplacementSpot\('supplyCrate'/, 'placement goes through the shared ghost rules');
   assert.match(crate, /workshop\.stock -= spec\.cost/, 'the team stock pays for the build');
   assert.match(crate, /this\.localSpendTurnIs\(bot\.team, 'supplyCrate'\)/,
@@ -206,8 +206,8 @@ test('offline bots run the server\u2019s mining logistics and forward crates', (
     'a bot jeep errand buys only on the team\u2019s jeep turn');
   assert.match(nest, /this\.localHardwareKind\(bot\.team\)/,
     'hardware is built only on a hardware turn');
-  assert.match(game, /const LOCAL_SPEND_ORDER: LocalPurchase\[\] = \['mgNest', 'cannon', 'mortar', 'spottingPost', 'jeep', 'supplyCrate'\]/,
-    'the rotation opens on the nest, then fields the catalogue before jeep and crate');
+  assert.match(game, /const LOCAL_SPEND_ORDER: LocalPurchase\[\] = \['jeep', 'mgNest', 'cannon', 'mortar', 'spottingPost', 'supplyCrate'\]/,
+    'the rotation opens on the jeep, then fields the catalogue and ends with the crate');
   assert.match(crate, /advanceLocalSpendTurn\(bot\.team\)/, 'a crate purchase hands the turn on');
   assert.match(nest, /advanceLocalSpendTurn\(bot\.team\)/, 'a nest purchase hands the turn on');
   const mission = methodBody(game, 'private updateBotJeepMission(');
@@ -243,8 +243,8 @@ test('offline bots run the server\u2019s mining logistics and forward crates', (
   const spawn = methodBody(game, 'private spawnTeamBots(');
   assert.match(game, /const DEV_MODE_SPECIAL_BOT_NAME = 'seppo'/,
     'the special bot is named seppo');
-  assert.match(spawn, /devGuest = this\.devMode && team === 'blue' && i === 0/,
-    'the guest takes blue\u2019s first body, not a slot from another team');
+  assert.match(spawn, /devGuest = \(this\.devMode \|\| !!this\.customSettings\) && team === 'blue' && i === 0/,
+    'the guest takes blue\u2019s first body in Dev Mode and Custom Match, not a slot from another team');
   assert.match(spawn, /botName = DEV_MODE_SPECIAL_BOT_NAME;/,
     'only the guest drops the numbering');
   assert.match(spawn, /botName = `bot\$\{this\.bots\.length \+ 1\}`;/,
@@ -329,8 +329,8 @@ test('the offline workshop opens with the server opening stock', () => {
   const body = methodBody(game, 'private startLocalWorkshops(');
   assert.match(body, /stock: WORKSHOP_START_STOCK/,
     'local matches must open at the server opening stock, not at capacity');
-  assert.match(body, /this\.localSpendTurn = \{ red: 'mgNest', blue: 'mgNest' \}/,
-    'each round opens the spend rotation on the nest, never on the tank');
+  assert.match(body, /this\.localSpendTurn = \{ red: 'jeep', blue: 'jeep' \}/,
+    'each round opens the spend rotation on the jeep, as LOCAL_SPEND_ORDER says');
   assert.doesNotMatch(body, /stock: WORKSHOP_CAPACITY/,
     'a full local stockpile is the drift this guard exists for');
 });
@@ -497,7 +497,11 @@ test('a bot is as tough, and grabs a flag from as close, as on the server', () =
   const brain = read('src/shared/botBrain.ts');
   assert.match(brain, /export const BOT_DEFAULT_MAX_HP = 130;/, 'one bot HP for both hosts');
   const game = read('src/game/game.ts');
-  assert.match(game, /hp: BOT_DEFAULT_MAX_HP, maxHp: BOT_DEFAULT_MAX_HP,/, 'the offline bot spawns with it');
+  assert.match(
+    game,
+    /hp: this\.customSettings\?\.botHp \?\? BOT_DEFAULT_MAX_HP, maxHp: this\.customSettings\?\.botHp \?\? BOT_DEFAULT_MAX_HP,/,
+    'the offline bot spawns with it (or the custom match override)',
+  );
   assert.equal([...game.matchAll(/distTo(?:Player|Bot) < FLAG_PICKUP_RADIUS/g)].length, 2,
     'the player and the bots grab at the shared radius');
   assert.match(

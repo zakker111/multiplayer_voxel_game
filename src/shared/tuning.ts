@@ -57,7 +57,7 @@ export const BOT_SORTIE = {
 
 /** Gun work: retry pace for a refused gun, and how much each kind is wanted. */
 export const BOT_GUNS = {
-  buildCooldownSeconds: 20,
+  buildCooldownSeconds: 10,
   weights: {
     base: { mgNest: 2.2, spottingPost: 1.2, cannon: 1.6, mortar: 1.5, supplyCrate: 0.6 } as Record<string, number>,
     support: { mgNest: 2.4, cannon: 1.2, mortar: 1.1, spottingPost: 1.1, supplyCrate: 0.9 } as Record<string, number>,

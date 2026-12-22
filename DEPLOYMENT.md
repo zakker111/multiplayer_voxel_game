@@ -225,7 +225,7 @@ prints the shutdown summary.
     `reuse:` lines.
 
     The same dev battle is also available **without any server**: the landing
-    page's **Dev Mode — 20v20 bots** button (`?mode=dev`) runs an offline match
+    page's **Custom Match** button (`?mode=dev`) runs an offline match
     with 20 bots a side and no network, which is how a change is checked from
     the static GitHub Pages client.
 

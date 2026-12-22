@@ -771,6 +771,10 @@ export const MANNED_EMPLACEMENTS: EmplacementKind[] = ['mgNest', 'cannon', 'mort
 export const EMPLACEMENT_MOUNT_REACH = 3.5;
 /** How close a team must stand to fill or draw from a supply crate. */
 export const EMPLACEMENT_USE_REACH = 4;
+/** Farthest a player may place a blueprint from where they stand. The client
+ *  ghost raycast stops at 8 m; the server allows a little margin for lag and
+ *  camera offset, and refuses remote placement. */
+export const EMPLACEMENT_PLACE_REACH = 10;
 /** Hands-on work before a build comes apart. The HUD bar and the server's own
  *  teardown timer read the same number, so the bar ends as the build drops. */
 export const EMPLACEMENT_DISMANTLE_SECONDS = 5;
@@ -1006,6 +1010,13 @@ export const CAPTURE_ESCAPE_SECONDS = 3;
  *  read this one number; they used to disagree (7 m on the server, 5.2 m
  *  offline, so a Dev Mode grab tested a smaller stand). */
 export const FLAG_PICKUP_RADIUS = 7.0;
+
+/** Vertical reach for a flag standing on a base floor. Both hosts read this
+ *  one value so a body above or below the stand cannot take it. */
+export const FLAG_BASE_GROUND_TOLERANCE = 2.0;
+
+/** Vertical reach for a dropped flag, which can lie on ground of any height. */
+export const FLAG_DROPPED_GROUND_TOLERANCE = 2.5;
 
 /** Health regenerates only after this long without taking damage (long enough
  *  that a firefight is still decided by aim, short enough that a survivor can
@@ -1289,6 +1300,8 @@ export const DEV_MODE_BOTS_PER_TEAM = 20;
  * than in each side's own file. */
 export const DEV_MODE_PLAYER_BLOCKS = 200;
 export const DEV_MODE_BOT_BLOCKS = 100;
+/** Beta development bots spawn with this many blocks instead of the custom budget. */
+export const BETA_BOT_BLOCKS = 50;
 
 /** Settings for a Custom (offline dev) match. Every field defaults to the
  *  values the old Dev Mode used, so a match started with the defaults plays
@@ -1397,9 +1410,12 @@ export function customEmplacementLimit(
   kind: EmplacementKind,
   beta: boolean,
 ): number {
-  if (settings) {
+  // Beta rules are a fixed ruleset (cap 4, cannon 3, ammo cache): the custom
+  // per-kind limit fields do not override them while the box is checked.
+  const betaOn = beta || Boolean(settings?.betaRules);
+  if (settings && !betaOn) {
     const key = CUSTOM_EMPLACEMENT_LIMIT_KEY[kind];
     if (key) return Math.max(1, settings[key] as number);
   }
-  return emplacementTeamLimit(kind, beta);
+  return emplacementTeamLimit(kind, betaOn);
 }

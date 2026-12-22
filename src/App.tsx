@@ -460,7 +460,7 @@ const MODE_LOADING: Record<StartMode, { name: string; blurb: string; tips: strin
     name: 'Custom Match',
     blurb: 'Offline custom bot match — configure every setting, then battle',
     tips: [
-      'Fifteen bots a side, no server and no other players: test anything from the page.',
+      'Default 20 bots a side, no server and no other players: test anything from the page.',
               'Mine blocks, bank them at your workshop (E), craft at the bench (B). G throws a frag; at the workshop or a supply crate, G keeps its build/draw action.',
       'Works exactly like the dev server on :3355, so a change can be checked from GitHub Pages.',
     ],
@@ -1444,7 +1444,7 @@ function App() {
                   <p>🏗️ <b>How to build:</b> Harvest blocks with pickaxe (4), press E at your workshop to bank them, then press B at the blueprint bench and craft a build into slot 5, 6 or 7. G builds a jeep at the workshop.</p>
                   <p>💥 All terrain is destroyable by gunfire (3 shots per voxel)</p>
                   <p>🧪 Singleplayer mode: No bots, test building & combat freely</p>
-                  <p>🧪 Dev Mode: offline 20v20 bot match — the dev server's roster without a server, so it runs on GitHub Pages too</p>
+                  <p>🧪 Custom Match: offline 20v20 bot match — configurable settings, no server, so it runs on GitHub Pages too</p>
                 </div>
               </div>
             </div>
@@ -1456,7 +1456,7 @@ function App() {
         <div className="absolute inset-0 z-[60] flex items-center justify-center bg-black/80 p-4">
           <div className="bg-gray-900 rounded-xl border border-gray-700 p-6 w-full max-w-2xl max-h-[85vh] overflow-y-auto">
             <h2 className="text-2xl font-bold text-white mb-4">🧪 Custom Match Settings</h2>
-            <p className="text-sm text-gray-400 mb-4">Adjust every setting, then start the battle. Defaults match the old Dev Mode.</p>
+            <p className="text-sm text-gray-400 mb-4">Adjust every setting, then start the battle. Defaults give a 20v20 bot match.</p>
             <div className="grid grid-cols-2 gap-4">
               {CUSTOM_FIELDS.map(([key, label]) => (
                 <label key={key} className="flex flex-col gap-1">
@@ -1476,7 +1476,7 @@ function App() {
                   checked={customSettings.betaRules}
                   onChange={(e) => setCustomSettings((prev) => ({ ...prev, betaRules: e.target.checked }))}
                 />
-                <span className="text-xs text-gray-300">Beta rules (cap 4, cannon 3, ammo cache)</span>
+                <span className="text-xs text-gray-300">Beta rules (cap 4, cannon 3, ammo cache, 50-block bots)</span>
               </label>
               <label className="flex flex-col gap-1 col-span-2">
                 <span className="text-xs text-gray-300">Respawn blocks (null = same as spawn)</span>

@@ -21,13 +21,14 @@ import {
   VEHICLE_TEAM_COLORS,
   vehicleColor,
 } from '../game/models/vehicles';
-import { MANNED_EMPLACEMENTS, type EmplacementKind, type EquipmentId, type VehicleKind } from '../shared/types';
+import { type EmplacementKind, type EquipmentId, type VehicleKind } from '../shared/types';
 import type { ModelRigOverride } from '../game/modelOverrides';
 import {
+  orderedJoints,
   structureJointTree,
   structureRigDefaults,
   vehicleJointTree,
-  vehicleRigDefaults,
+  wheelJoints,
   type JointTree,
 } from '../game/models/rig';
 
@@ -52,11 +53,7 @@ export interface EditorGroup {
   /** Extra controls shown for this kind of model. */
   extras?: 'structure' | 'gunMaterial' | 'workshop';
   hint?: string;
-  /** Where this group sits in the assembled vehicle/character preview. */
-  previewAt?: [number, number, number];
-  /** Key of the parent group in the assembled preview (e.g. gun inside turret). */
-  previewParent?: string;
-  /** Repeated copies in the assembled preview (e.g. wheels at each wheel pivot). */
+  /** Repeated positions in the assembled preview (e.g. seated crew). */
   previewPlacements?: Array<[number, number, number]>;
   /** Snap a dragged voxel down to the ground plane (default true). Turn this
    *  off for held models (first-person guns, tools): their floor is not y = 0. */
@@ -90,8 +87,6 @@ export interface EditorModel {
   rigKey?: string;
   /** Source pivot and muzzle values shown before any edit. */
   rigDefaults?: ModelRigOverride;
-  /** Named joint tree with the source pivots, for inspection and tests. */
-  jointTree?: JointTree;
   /** Resolve the named joint tree for a live or saved rig. */
   jointTreeFor?: (rig: ModelRigOverride) => JointTree;
 }
@@ -123,10 +118,17 @@ function safeVehicleColor(team: EditorTeam, slot: unknown): number {
   return vehicleColor(team, typeof slot === 'string' ? slot : undefined);
 }
 
+/** Turn a model key like `mgNest` into a readable label when no label exists. */
+function humanizeKind(kind: string): string {
+  const words = kind.replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/[-_]+/g, ' ').trim();
+  return words ? words[0].toUpperCase() + words.slice(1) : kind;
+}
+
 function structureGroup(kind: EmplacementKind, label: string): EditorModel {
-  // Every manned gun pins its gunner to the build origin, facing -Z (the model
-  // front). Non-manned builds (crates, spotting post) have no occupant.
-  const armed = MANNED_EMPLACEMENTS.includes(kind);
+  // A gun joint means the build is manned. Every manned gun pins its gunner to
+  // the build origin, facing -Z (the model front). Other builds have no occupant.
+  const tree = structureJointTree(kind, {});
+  const armed = tree.joints.length > 0;
   const occupants: EditorOccupant[] | undefined = armed
     ? [{ label: 'Gunner', at: [0, 0, 0], pose: 'stand' }]
     : undefined;
@@ -134,6 +136,7 @@ function structureGroup(kind: EmplacementKind, label: string): EditorModel {
   const rigDefaults: ModelRigOverride | undefined = armed
     ? structureRigDefaults(muzzle)
     : undefined;
+  const groupKey = tree.joints.find(joint => joint.group)?.group ?? 'parts';
   return {
     id: `structure-${kind}`,
     category: 'structures',
@@ -141,10 +144,9 @@ function structureGroup(kind: EmplacementKind, label: string): EditorModel {
     occupants,
     rigKey: armed ? `structure:${kind}` : undefined,
     rigDefaults,
-    jointTree: armed ? structureJointTree(kind, {}) : undefined,
     jointTreeFor: armed ? rigValue => structureJointTree(kind, rigValue) : undefined,
     groups: [{
-      key: 'parts',
+      key: groupKey,
       label: 'Voxel parts',
       overrideKey: `structure:${kind}`,
       sourceFile: 'src/game/models/structures.ts',
@@ -161,35 +163,29 @@ function structureGroup(kind: EmplacementKind, label: string): EditorModel {
 
 function vehicleGroup(
   model: EditorModel,
+  vehicleKind: VehicleKind,
   groupKey: string,
   label: string,
-  overrideKey: string,
   defaults: EditorPart[],
   makePart: () => EditorPart,
-  preview?: { at?: [number, number, number]; parent?: string; placements?: Array<[number, number, number]> },
 ): void {
-  const vehicleKind = overrideKey.split(':')[1];
-  const vehicleTables: Record<string, string> = {
-    hull: `VEHICLE_DESIGN.${vehicleKind}.hull`,
-    turret: `VEHICLE_DESIGN.${vehicleKind}.turret.parts`,
-    gun: `VEHICLE_DESIGN.${vehicleKind}.gun.parts`,
-    mgMount: `VEHICLE_DESIGN.${vehicleKind}.mgMount.parts`,
-    wheelTire: `VEHICLE_DESIGN.${vehicleKind}.wheel.tire`,
-    wheelHub: `VEHICLE_DESIGN.${vehicleKind}.wheel.hub`,
-  };
+  const table = groupKey === 'hull'
+    ? 'hull'
+    : groupKey === 'wheelTire'
+      ? 'wheel.tire'
+      : groupKey === 'wheelHub'
+        ? 'wheel.hub'
+        : `${groupKey}.parts`;
   model.groups.push({
     key: groupKey,
     label,
-    overrideKey,
+    overrideKey: `vehicle:${vehicleKind}:${groupKey}`,
     sourceFile: 'src/game/models/vehicles.ts',
-    sourceTable: vehicleTables[groupKey],
+    sourceTable: `VEHICLE_DESIGN.${vehicleKind}.${table}`,
     defaults,
     colorOf: (part, team) => safeVehicleColor(team, part.color),
     makePart,
     canDelete: () => true,
-    previewAt: preview?.at,
-    previewParent: preview?.parent,
-    previewPlacements: preview?.placements,
   });
 }
 
@@ -216,15 +212,14 @@ function buildModels(): EditorModel[] {
     }],
   });
 
-  // Structures and the workshop / blueprint bench.
-  models.push(
-    structureGroup('mgNest', 'MG Nest'),
-    structureGroup('cannon', 'Cannon'),
-    structureGroup('mortar', 'Mortar'),
-    structureGroup('supplyCrate', 'Supply Crate'),
-    structureGroup('ammoCache', 'Ammo Cache'),
-    structureGroup('spottingPost', 'Spotting Post'),
-  );
+  // Structures and guns: every model in the table appears without edits here.
+  const structureLabels: Partial<Record<EmplacementKind, string>> = {
+    mgNest: 'MG Nest', cannon: 'Cannon', mortar: 'Mortar',
+    supplyCrate: 'Supply Crate', ammoCache: 'Ammo Cache', spottingPost: 'Spotting Post',
+  };
+  for (const kind of Object.keys(STRUCTURE_MODELS) as EmplacementKind[]) {
+    models.push(structureGroup(kind, structureLabels[kind] ?? humanizeKind(kind)));
+  }
   models.push({
     id: 'workshop',
     category: 'structures',
@@ -245,31 +240,32 @@ function buildModels(): EditorModel[] {
   });
 
   // First-person guns and tools. Players and bots share the same guns.
-  const fpLabels: Record<EquipmentId, string> = {
+  const fpLabels: Partial<Record<EquipmentId, string>> = {
     rifle: 'Rifle (player + bots)',
     smg: 'SMG (player + bots)',
     spade: 'Spade (first person)',
     pickaxe: 'Pickaxe (first person)',
   };
   for (const type of Object.keys(FIRST_PERSON_MODELS) as EquipmentId[]) {
+    const gunModel = FIRST_PERSON_MODELS[type];
     const gunColor = (part: EditorPart) => hexColor(GUN_MATERIALS[part.mat as GunMaterialKey]?.color);
-    const hasSights = type === 'rifle' || type === 'smg';
-    const gunSourceFile = hasSights
-      ? `models/fp-${type}.json + models/fp-${type}-sights.json`
+    const sights = gunModel.sights;
+    const gunSourceFile = sights
+      ? `models/fp-${sights}.json + models/fp-${sights}-sights.json`
       : `models/fp-${type}.json`;
     models.push({
       id: `fp-${type}`,
       category: 'guns',
-      label: fpLabels[type],
+      label: fpLabels[type] ?? humanizeKind(type),
       groups: [{
         key: 'parts',
         label: 'Voxel parts',
         overrideKey: `fp:${type}`,
         sourceFile: gunSourceFile,
         sourceTable: 'parts',
-        defaults: (hasSights ? gunDefaultParts(type) : FIRST_PERSON_MODELS[type].parts) as unknown as EditorPart[],
-        loadParts: hasSights ? () => gunModelParts(type) as unknown as EditorPart[] : undefined,
-        legacyOverrideKeys: hasSights ? [`fp:${type}:sights`] : undefined,
+        defaults: (sights ? gunDefaultParts(sights) : gunModel.parts) as unknown as EditorPart[],
+        loadParts: sights ? () => gunModelParts(sights) as unknown as EditorPart[] : undefined,
+        legacyOverrideKeys: sights ? [`fp:${type}:sights`] : undefined,
         colorOf: gunColor,
         makePart: () => ({
           shape: 'box', size: [0.05, 0.05, 0.05], at: [0, 0, -0.1], mat: 'gunMetal' as GunMaterialKey,
@@ -277,7 +273,7 @@ function buildModels(): EditorModel[] {
         canDelete: () => true,
         extras: 'gunMaterial',
         groundSnap: false,
-        hint: hasSights
+        hint: sights
           ? 'All gun boxes, including the iron sights, are in this one list. Drag any rectangle freely; keep the sight parts on the aim line.'
           : 'Drag any box freely. Tools have no ground plane.',
       }],
@@ -316,19 +312,18 @@ function buildModels(): EditorModel[] {
   // Vehicles: hull, moving groups and wheels are separate editable groups.
   for (const kind of Object.keys(VEHICLE_MODELS) as VehicleKind[]) {
     const base = VEHICLE_MODELS[kind];
-    const rigDefaults: ModelRigOverride = vehicleRigDefaults(base);
+    const tree = vehicleJointTree(kind, base, {});
+    const wheels = wheelJoints(tree).map(joint => joint.pivot);
     const model: EditorModel = {
       id: `vehicle-${kind}`,
       category: 'vehicles',
-      label: kind === 'jeep' ? 'Jeep' : 'Tank',
+      label: humanizeKind(kind),
       // Seats come from the same table the game builds the crew figures from.
       occupants: [
         { label: 'Driver', at: [...base.seats.driver] as [number, number, number], pose: 'seat' },
         { label: 'Passenger', at: [...base.seats.passenger] as [number, number, number], pose: 'seat' },
       ],
       rigKey: `vehicle:${kind}`,
-      rigDefaults,
-      jointTree: vehicleJointTree(kind, base, {}),
       jointTreeFor: rigValue => vehicleJointTree(kind, base, rigValue),
       groups: [],
     };
@@ -336,45 +331,53 @@ function buildModels(): EditorModel[] {
     const makePaintBox = (): EditorPart => ({
       shape: 'box', size: [voxel, voxel, voxel], at: [0, kind === 'tank' ? 1.5 : 1.2, 0], color: 'team',
     });
-    vehicleGroup(model, 'hull', 'Hull', `vehicle:${kind}:hull`, base.hull as unknown as EditorPart[], makePaintBox);
-    if (base.turret) {
+    vehicleGroup(model, kind, 'hull', 'Hull', base.hull as unknown as EditorPart[], makePaintBox);
+
+    // Moving groups come from the joint tree. A part group uses the model
+    // field with the same name, so a new joint group needs no catalog entry.
+    const seenGroups = new Set<string>();
+    const groupLabels: Record<string, string> = {
+      turret: 'Turret', gun: 'Main gun', mgMount: 'MG mount',
+    };
+    const groupSources = base as unknown as Record<string, { parts?: EditorPart[] } | undefined>;
+    for (const joint of orderedJoints(tree)) {
+      const groupKey = joint.group;
+      if (!groupKey || seenGroups.has(groupKey)) continue;
+      seenGroups.add(groupKey);
+      const parts = base.groups?.[groupKey]?.parts ?? groupSources[groupKey]?.parts;
+      if (!Array.isArray(parts)) continue;
+      const makePart = (): EditorPart => {
+        if (groupKey === 'gun') {
+          return { shape: 'box', size: [voxel, voxel, voxel], at: [0, 0, -0.8], color: 'gunMetal' };
+        }
+        if (groupKey === 'mgMount') {
+          return { shape: 'box', size: [voxel, voxel, voxel], at: [0, 0.2, 0], color: 'darkMetal' };
+        }
+        return { shape: 'box', size: [voxel, voxel, voxel], at: [0, 0.4, 0], color: 'team' };
+      };
       vehicleGroup(
-        model, 'turret', 'Turret', `vehicle:${kind}:turret`,
-        base.turret.parts as unknown as EditorPart[],
-        () => ({ shape: 'box', size: [voxel, voxel, voxel], at: [0, 0.4, 0], color: 'team' }),
-        { at: base.turret.at },
+        model,
+        kind,
+        groupKey,
+        groupLabels[groupKey] ?? joint.label ?? humanizeKind(groupKey),
+        parts as unknown as EditorPart[],
+        makePart,
       );
     }
-    if (base.gun) {
+
+    if (base.wheel && wheels.length > 0) {
       vehicleGroup(
-        model, 'gun', 'Main gun', `vehicle:${kind}:gun`,
-        base.gun.parts as unknown as EditorPart[],
-        () => ({ shape: 'box', size: [voxel, voxel, voxel], at: [0, 0, -0.8], color: 'gunMetal' }),
-        { at: base.gun.at, parent: 'turret' },
-      );
-    }
-    if (base.mgMount) {
-      vehicleGroup(
-        model, 'mgMount', 'MG mount', `vehicle:${kind}:mgMount`,
-        base.mgMount.parts as unknown as EditorPart[],
-        () => ({ shape: 'box', size: [voxel, voxel, voxel], at: [0, 0.2, 0], color: 'darkMetal' }),
-        { at: base.mgMount.at, parent: 'turret' },
-      );
-    }
-    if (base.wheel) {
-      vehicleGroup(
-        model, 'wheelTire', 'Wheel tire', `vehicle:${kind}:wheelTire`,
+        model, kind, 'wheelTire', 'Wheel tire',
         base.wheel.tire as unknown as EditorPart[],
         () => ({ shape: 'box', size: [0.45, 0.45, 0.45], at: [0, 0, 0], color: 'darkMetal', material: 'tire' }),
-        { placements: base.wheels },
       );
       vehicleGroup(
-        model, 'wheelHub', 'Wheel hub', `vehicle:${kind}:wheelHub`,
+        model, kind, 'wheelHub', 'Wheel hub',
         base.wheel.hub as unknown as EditorPart[],
         () => ({ shape: 'box', size: [0.45, 0.45, 0.45], at: [0, 0, 0], color: 'midMetal', material: 'hub' }),
-        { placements: base.wheels },
       );
     }
+
     model.groups.push({
       key: 'crew',
       label: 'Seated crew',

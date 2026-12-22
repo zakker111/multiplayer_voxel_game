@@ -1,8 +1,9 @@
 // Saved rig overrides, rig export/import and live editor model checks.
 //
-// Pivots and muzzles are stored apart from part lists so the editor and game
-// can share them. These checks cover the browser store, shared file, import
-// envelope, and the structure, tank and jeep builders that read saved values.
+// Saved rig values live in one generic joints map so the editor and game can
+// share them, including a structure muzzle under the reserved `muzzle` key.
+// These checks cover the browser store, shared file, import envelope, the small
+// migration from old flat fields, and the builders that read saved values.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
@@ -20,9 +21,14 @@ globalThis.localStorage = {
 };
 const STORAGE_KEY = 'voxelModelRigOverridesV1';
 const COLD_RIGS = {
-  'structure:cannon': { pivot: [0.25, 0.1, 0], muzzle: [0.25, 1.6, -2.35] },
+  'structure:cannon': {
+    joints: { gunPivot: [0.25, 0.1, 0], muzzle: [0.25, 1.6, -2.35] },
+  },
   'vehicle:jeep': {
-    wheels: [[-1.1, 0.5, -1.05], [1.1, 0.5, -1.05], [-1.1, 0.5, 1.05], [1.1, 0.5, 1.05]],
+    joints: {
+      wheel1: [-1.1, 0.5, -1.05], wheel2: [1.1, 0.5, -1.05],
+      wheel3: [-1.1, 0.5, 1.05], wheel4: [1.1, 0.5, 1.05],
+    },
   },
 };
 storageData.set(STORAGE_KEY, JSON.stringify(COLD_RIGS));
@@ -38,17 +44,11 @@ const {
   STRUCTURE_MODELS,
   createVehicleModel,
   VEHICLE_MODELS,
-  vehicleRig,
   applyStructureAim,
   applyTankAim,
   resolveStructureRig,
-  resolveVehicleRig,
-  structureAimLimits,
   structureMuzzlePosition,
   structurePartPose,
-  tankAimLimits,
-  vehicleJointLayout,
-  vehicleRigDefaults,
   wrapAngle,
   EMPLACEMENTS,
   VEHICLES,
@@ -62,7 +62,6 @@ const {
   structureJointTree,
   validateJointTree,
   vehicleJointTree,
-  vehicleRigFromJointTree,
 } = require('../dist/tests/editorRigs.cjs');
 
 const part = (at, extra = {}) => ({
@@ -106,10 +105,17 @@ async function resetOverrides() {
 
 test('saved browser rigs load at startup and feed structure and jeep builders', async () => {
   assert.equal(overrides.MODEL_RIG_STORAGE_KEY, STORAGE_KEY);
-  const fallback = { pivot: [0, 0, 0], muzzle: STRUCTURE_MODELS.cannon.muzzle };
+  const fallback = {
+    joints: { gunPivot: [0, 0, 0], muzzle: STRUCTURE_MODELS.cannon.muzzle },
+  };
   const cannonRig = overrides.getModelRig('structure:cannon', fallback);
-  assert.deepStrictEqual(cannonRig, COLD_RIGS['structure:cannon']);
-  assert.deepStrictEqual(structureRig('cannon'), cannonRig);
+  assert.deepStrictEqual(cannonRig, {
+    joints: { gunPivot: [0.25, 0.1, 0], muzzle: [0.25, 1.6, -2.35] },
+  });
+  assert.deepStrictEqual(structureRig('cannon'), {
+    pivot: [0.25, 0.1, 0],
+    muzzle: [0.25, 1.6, -2.35],
+  });
 
   const cannon = buildStructure('cannon');
   assert.deepStrictEqual(cannon.getObjectByName('gunPivot').position.toArray(), [0.25, 0.1, 0]);
@@ -118,35 +124,50 @@ test('saved browser rigs load at startup and feed structure and jeep builders', 
   const jeep = buildVehicle('jeep');
   assert.deepStrictEqual(
     jeep.wheels.map(wheel => wheel.position.toArray()),
-    COLD_RIGS['vehicle:jeep'].wheels,
+    Object.values(COLD_RIGS['vehicle:jeep'].joints),
   );
   await resetOverrides();
 });
 
-test('rig normalization keeps valid fields and drops broken ones', () => {
+test('rig normalization migrates old flat fields into joints and drops broken ones', () => {
   assert.deepStrictEqual(overrides.normalizeRigEntry({
     pivot: ['1.234567', 2, 3],
+    muzzle: [0.1, 1.2, -2.8],
     turretAt: [0, 2, 0],
-    muzzle: [0, 'bad', 0],
+    gunAt: [0, 1, -1],
+    mgMountAt: [1, 1, 0],
     wheels: [[1, 2, 3], [4, 5], 'x', [1, 2, 'NaN']],
     bogus: [1, 2, 3],
   }), {
-    pivot: [1.2346, 2, 3],
-    turretAt: [0, 2, 0],
-    wheels: [[1, 2, 3]],
+    joints: {
+      gunPivot: [1.2346, 2, 3],
+      muzzle: [0.1, 1.2, -2.8],
+      turret: [0, 2, 0],
+      gun: [0, 1, -1],
+      mgMount: [1, 1, 0],
+      wheel1: [1, 2, 3],
+    },
   });
   assert.equal(overrides.normalizeRigEntry({ bogus: 1, muzzle: [1, 2] }), undefined);
+  // Existing generic joints win over old flat fields and broken values drop.
+  assert.deepStrictEqual(overrides.normalizeRigEntry({
+    joints: { turret: [0, 9, 0], muzzle: [0, 9, -2], bad: [0, 1] },
+    turretAt: [0, 2, 0],
+    muzzle: [0, 1, -2],
+  }), { joints: { turret: [0, 9, 0], muzzle: [0, 9, -2] } });
   const manyWheels = Array.from({ length: 10 }, (_, index) => [index, 0, 0]);
-  assert.equal(overrides.normalizeRigEntry({ wheels: manyWheels }).wheels.length, 8);
+  const migratedWheels = overrides.normalizeRigEntry({ wheels: manyWheels });
+  assert.equal(Object.keys(migratedWheels.joints).length, 8);
+  assert.deepStrictEqual(migratedWheels.joints.wheel8, [7, 0, 0]);
   assert.deepStrictEqual(overrides.normalizeRigMap(null), {});
   assert.deepStrictEqual(overrides.normalizeRigMap([]), {});
   assert.deepStrictEqual(overrides.normalizeRigMap({
-    rigs: { bad: {}, 'vehicle:tank': { gunAt: [0, 1, -1] } },
-  }), { 'vehicle:tank': { gunAt: [0, 1, -1] } });
+    rigs: { bad: {}, 'vehicle:tank': { joints: { gun: [0, 1, -1] } } },
+  }), { 'vehicle:tank': { joints: { gun: [0, 1, -1] } } });
   assert.deepStrictEqual(overrides.normalizeRigMap({
     'fp:rifle': [],
-    'structure:mgNest': { pivot: [0, 0.1, 0] },
-  }), { 'structure:mgNest': { pivot: [0, 0.1, 0] } });
+    'structure:mgNest': { joints: { gunPivot: [0, 0.1, 0], muzzle: [0, 0.1, -2] } },
+  }), { 'structure:mgNest': { joints: { gunPivot: [0, 0.1, 0], muzzle: [0, 0.1, -2] } } });
 });
 
 test('saved structure pivots and muzzles move aim and keep parts in place', async () => {
@@ -162,7 +183,7 @@ test('saved structure pivots and muzzles move aim and keep parts in place', asyn
       round4(defaults.muzzle[1] + pivot[1]),
       round4(defaults.muzzle[2] + pivot[2]),
     ];
-    overrides.setModelRig(`structure:${kind}`, { pivot, muzzle });
+    overrides.setModelRig(`structure:${kind}`, { joints: { gunPivot: pivot, muzzle } });
     assert.deepStrictEqual(structureRig(kind), { pivot, muzzle });
 
     const after = buildStructure(kind);
@@ -184,7 +205,7 @@ test('saved structure pivots and muzzles move aim and keep parts in place', asyn
     closeVec(worldPos(marker), structureMuzzlePosition(structureRig(kind), Math.PI / 2));
   }
 
-  overrides.setModelRig('structure:mortar', { pivot: [0.1, 0, 0.2] });
+  overrides.setModelRig('structure:mortar', { joints: { gunPivot: [0.1, 0, 0.2] } });
   assert.deepStrictEqual(structureRig('mortar'), {
     pivot: [0.1, 0, 0.2],
     muzzle: STRUCTURE_MODELS.mortar.muzzle,
@@ -197,12 +218,14 @@ test('saved structure pivots and muzzles move aim and keep parts in place', asyn
   await resetOverrides();
 });
 
-test('saved tank and jeep rigs move only their joint groups', async () => {
+test('saved tank and jeep joints move only their joint groups', async () => {
   await resetOverrides();
   const tankRig = {
-    turretAt: [0, 2.5, 0.5],
-    gunAt: [0, 1, -1],
-    mgMountAt: [1, 1, 0],
+    joints: {
+      turret: [0, 2.5, 0.5],
+      gun: [0, 1, -1],
+      mgMount: [1, 1, 0],
+    },
   };
   overrides.setModelRig('vehicle:tank', tankRig);
   assert.deepStrictEqual(overrides.getModelRig('vehicle:tank', {}), tankRig);
@@ -214,8 +237,8 @@ test('saved tank and jeep rigs move only their joint groups', async () => {
   closeVec(worldPos(tank.gun), [0, 3.5, -0.5]);
   closeVec(worldPos(tank.mgMount), [1, 3.5, 0.5]);
 
-  // A rig with one field changed keeps the source values for the other joints.
-  overrides.setModelRig('vehicle:tank', { turretAt: [0, 3, 0] });
+  // A rig with one joint changed keeps the source values for the other joints.
+  overrides.setModelRig('vehicle:tank', { joints: { turret: [0, 3, 0] } });
   const partial = buildVehicle('tank');
   assert.deepStrictEqual(partial.turret.position.toArray(), [0, 3, 0]);
   assert.deepStrictEqual(partial.gun.position.toArray(), VEHICLE_MODELS.tank.gun.at);
@@ -227,7 +250,9 @@ test('saved tank and jeep rigs move only their joint groups', async () => {
     [-1.05, 0.6, 1.0],
     [1.05, 0.6, 1.0],
   ];
-  overrides.setModelRig('vehicle:jeep', { wheels: jeepWheels });
+  overrides.setModelRig('vehicle:jeep', {
+    joints: Object.fromEntries(jeepWheels.map((at, index) => [`wheel${index + 1}`, at])),
+  });
   const jeep = buildVehicle('jeep');
   assert.deepStrictEqual(jeep.wheels.map(wheel => wheel.position.toArray()), jeepWheels);
   assert.equal(jeep.turret, undefined);
@@ -245,26 +270,27 @@ test('saved tank and jeep rigs move only their joint groups', async () => {
 
 test('undo, clear and all-rig snapshots keep local rigs separate', async () => {
   await resetOverrides();
-  overrides.setModelRig('structure:mgNest', { pivot: [0.2, 0, 0], muzzle: [0.2, 1.23, -2.872] });
-  overrides.setModelRig('vehicle:tank', { turretAt: [0, 2.2, 0.2] });
+  overrides.setModelRig('structure:mgNest', {
+    joints: { gunPivot: [0.2, 0, 0], muzzle: [0.2, 1.23, -2.872] },
+  });
+  overrides.setModelRig('vehicle:tank', { joints: { turret: [0, 2.2, 0.2] } });
   const snapshot = overrides.getAllModelRigs();
   assert.deepStrictEqual(Object.keys(snapshot).sort(), ['structure:mgNest', 'vehicle:tank']);
   assert.ok(overrides.getModelRigKeys().includes('vehicle:tank'));
 
   // Snapshots are copies: changing one cannot change the saved rig.
   const original = JSON.parse(JSON.stringify(snapshot));
-  snapshot['vehicle:tank'].turretAt[1] = 99;
-  assert.deepStrictEqual(overrides.getModelRig('vehicle:tank', {}).turretAt, [0, 2.2, 0.2]);
+  snapshot['vehicle:tank'].joints.turret[1] = 99;
+  assert.deepStrictEqual(overrides.getModelRig('vehicle:tank', {}).joints.turret, [0, 2.2, 0.2]);
 
   const stored = JSON.parse(storageData.get(STORAGE_KEY));
   assert.deepStrictEqual(stored['structure:mgNest'], {
-    pivot: [0.2, 0, 0],
-    muzzle: [0.2, 1.23, -2.872],
+    joints: { gunPivot: [0.2, 0, 0], muzzle: [0.2, 1.23, -2.872] },
   });
 
-  overrides.setModelRig('vehicle:tank', { turretAt: [0, 4, 0] });
+  overrides.setModelRig('vehicle:tank', { joints: { turret: [0, 4, 0] } });
   overrides.clearModelRig('structure:mgNest');
-  assert.deepStrictEqual(overrides.getModelRig('vehicle:tank', {}).turretAt, [0, 4, 0]);
+  assert.deepStrictEqual(overrides.getModelRig('vehicle:tank', {}).joints.turret, [0, 4, 0]);
   assert.deepStrictEqual(structureRig('mgNest'), {
     pivot: [0, 0, 0],
     muzzle: STRUCTURE_MODELS.mgNest.muzzle,
@@ -272,7 +298,7 @@ test('undo, clear and all-rig snapshots keep local rigs separate', async () => {
 
   overrides.restoreModelRigs(original);
   assert.deepStrictEqual(structureRig('mgNest').pivot, [0.2, 0, 0]);
-  assert.deepStrictEqual(overrides.getModelRig('vehicle:tank', {}).turretAt, [0, 2.2, 0.2]);
+  assert.deepStrictEqual(overrides.getModelRig('vehicle:tank', {}).joints.turret, [0, 2.2, 0.2]);
 
   overrides.clearAllModelRigs();
   assert.deepStrictEqual(overrides.getAllModelRigs(), {});
@@ -281,17 +307,22 @@ test('undo, clear and all-rig snapshots keep local rigs separate', async () => {
   await resetOverrides();
 });
 
-test('shared model-overrides.json loads rigs and local edits win', async () => {
+test('shared model-overrides.json loads joint rigs and local edits win', async () => {
   await resetOverrides();
-  overrides.setModelRig('vehicle:tank', { turretAt: [0, 9, 0] });
+  overrides.setModelRig('vehicle:tank', { joints: { turret: [0, 9, 0] } });
   const sharedFile = {
     format: 'voxel-model-edit-v1',
     overrides: { 'structure:cannon': [part([0, 0, 0])] },
     rigs: {
-      'structure:cannon': { pivot: [0.1, 0.2, 0.3], muzzle: [0.1, 1.5, -2.35] },
-      'vehicle:tank': { turretAt: [0, 2.2, 0.2], gunAt: [0, 0.9, -0.85], mgMountAt: [0.72, 0.92, 0.15] },
+      'structure:cannon': { joints: { gunPivot: [0.1, 0.2, 0.3], muzzle: [0.1, 1.5, -2.35] } },
+      'vehicle:tank': {
+        joints: { turret: [0, 2.2, 0.2], gun: [0, 0.9, -0.85], mgMount: [0.72, 0.92, 0.15] },
+      },
       'vehicle:jeep': {
-        wheels: [[-1.15, 0.5, -1.1], [1.15, 0.5, -1.1], [-1.15, 0.5, 1.1], [1.15, 0.5, 1.1]],
+        joints: {
+          wheel1: [-1.15, 0.5, -1.1], wheel2: [1.15, 0.5, -1.1],
+          wheel3: [-1.15, 0.5, 1.1], wheel4: [1.15, 0.5, 1.1],
+        },
       },
     },
   };
@@ -299,8 +330,16 @@ test('shared model-overrides.json loads rigs and local edits win', async () => {
   const count = await overrides.loadSharedModelOverrides('model-overrides.json');
   assert.equal(count, 4, 'one shared part group plus three shared rigs');
 
-  // Existing local edit wins; other shared rigs load.
-  assert.deepStrictEqual(overrides.getModelRig('vehicle:tank', {}).turretAt, [0, 9, 0]);
+  // Existing local edit wins; other shared rigs load as named joints.
+  assert.deepStrictEqual(overrides.getModelRig('vehicle:tank', {}), { joints: { turret: [0, 9, 0] } });
+  assert.deepStrictEqual(overrides.getModelRig('vehicle:jeep', {}), {
+    joints: {
+      wheel1: [-1.15, 0.5, -1.1],
+      wheel2: [1.15, 0.5, -1.1],
+      wheel3: [-1.15, 0.5, 1.1],
+      wheel4: [1.15, 0.5, 1.1],
+    },
+  });
   assert.deepStrictEqual(structureRig('cannon'), {
     pivot: [0.1, 0.2, 0.3],
     muzzle: [0.1, 1.5, -2.35],
@@ -313,14 +352,20 @@ test('shared model-overrides.json loads rigs and local edits win', async () => {
   const jeep = buildVehicle('jeep');
   assert.deepStrictEqual(
     jeep.wheels.map(wheel => wheel.position.toArray()),
-    sharedFile.rigs['vehicle:jeep'].wheels,
+    Object.values(sharedFile.rigs['vehicle:jeep'].joints),
   );
   const tank = buildVehicle('tank');
   assert.deepStrictEqual(tank.turret.position.toArray(), [0, 9, 0]);
 
   // Clearing the local tank edit brings the shared tank rig back.
   overrides.clearModelRig('vehicle:tank');
-  assert.deepStrictEqual(overrides.getModelRig('vehicle:tank', {}).turretAt, [0, 2.2, 0.2]);
+  assert.deepStrictEqual(overrides.getModelRig('vehicle:tank', {}), {
+    joints: {
+      turret: [0, 2.2, 0.2],
+      gun: [0, 0.9, -0.85],
+      mgMount: [0.72, 0.92, 0.15],
+    },
+  });
   const sharedTank = buildVehicle('tank');
   assert.deepStrictEqual(sharedTank.turret.position.toArray(), [0, 2.2, 0.2]);
 
@@ -328,8 +373,8 @@ test('shared model-overrides.json loads rigs and local edits win', async () => {
   overrides.clearAllModelRigs();
   assert.deepStrictEqual(structureRig('cannon').pivot, [0.1, 0.2, 0.3]);
   assert.deepStrictEqual(
-    overrides.getModelRig('vehicle:jeep', {}).wheels,
-    sharedFile.rigs['vehicle:jeep'].wheels,
+    Object.values(overrides.getModelRig('vehicle:jeep', {}).joints),
+    Object.values(sharedFile.rigs['vehicle:jeep'].joints),
   );
   await resetOverrides();
 });
@@ -345,17 +390,19 @@ test('rig export envelope and flat shared files import parts and rigs together',
       { key: 'parts', label: 'MG Nest', overrideKey: 'structure:mgNest', parts: [part([0, 0, 0])] },
     ],
     rigs: {
-      'structure:mgNest': { pivot: [0.2, 0, 0], muzzle: [0.2, 1.23, -2.872] },
+      'structure:mgNest': {
+        joints: { gunPivot: [0.2, 0, 0], muzzle: [0.2, 1.23, -2.872] },
+      },
       'vehicle:tank': {
-        turretAt: [0, 2.1, 0.2],
-        gunAt: [0, 0.9, -0.85],
-        mgMountAt: [0.72, 0.92, 0.15],
+        joints: { turret: [0, 2.1, 0.2], gun: [0, 0.9, -0.85], mgMount: [0.72, 0.92, 0.15] },
         extra: 'drop me',
       },
       'vehicle:jeep': {
-        wheels: [
-          [-1.1, 0.5, -1.05], [1.1, 0.5, -1.05], [-1.1, 0.5, 1.05], [1.1, 0.5, 1.05], ['bad', 0, 0],
-        ],
+        joints: {
+          wheel1: [-1.1, 0.5, -1.05], wheel2: [1.1, 0.5, -1.05],
+          wheel3: [-1.1, 0.5, 1.05], wheel4: [1.1, 0.5, 1.05],
+          wheel5: ['bad', 0, 0], bad: [0, 1],
+        },
       },
     },
   };
@@ -363,33 +410,45 @@ test('rig export envelope and flat shared files import parts and rigs together',
   assert.equal(imported.modelId, 'structure-mgNest');
   assert.deepStrictEqual([...imported.entries.keys()], ['structure:mgNest']);
   assert.deepStrictEqual(imported.rigs, {
-    'structure:mgNest': { pivot: [0.2, 0, 0], muzzle: [0.2, 1.23, -2.872] },
-    'vehicle:tank': { turretAt: [0, 2.1, 0.2], gunAt: [0, 0.9, -0.85], mgMountAt: [0.72, 0.92, 0.15] },
+    'structure:mgNest': {
+      joints: { gunPivot: [0.2, 0, 0], muzzle: [0.2, 1.23, -2.872] },
+    },
+    'vehicle:tank': {
+      joints: { turret: [0, 2.1, 0.2], gun: [0, 0.9, -0.85], mgMount: [0.72, 0.92, 0.15] },
+    },
     'vehicle:jeep': {
-      wheels: [[-1.1, 0.5, -1.05], [1.1, 0.5, -1.05], [-1.1, 0.5, 1.05], [1.1, 0.5, 1.05]],
+      joints: {
+        wheel1: [-1.1, 0.5, -1.05],
+        wheel2: [1.1, 0.5, -1.05],
+        wheel3: [-1.1, 0.5, 1.05],
+        wheel4: [1.1, 0.5, 1.05],
+      },
     },
   });
 
   // Apply imported rigs as the editor does, then check the game builders read them.
   for (const [key, value] of Object.entries(imported.rigs)) overrides.setModelRig(key, value);
-  assert.deepStrictEqual(structureRig('mgNest'), imported.rigs['structure:mgNest']);
+  assert.deepStrictEqual(structureRig('mgNest'), {
+    pivot: [0.2, 0, 0],
+    muzzle: [0.2, 1.23, -2.872],
+  });
   assert.deepStrictEqual(buildVehicle('tank').turret.position.toArray(), [0, 2.1, 0.2]);
   assert.deepStrictEqual(
     buildVehicle('jeep').wheels.map(wheel => wheel.position.toArray()),
-    imported.rigs['vehicle:jeep'].wheels,
+    Object.values(imported.rigs['vehicle:jeep'].joints),
   );
 
   // A flat shared map keeps part lists and rig objects in their own stores.
   const flat = {
     'structure:cannon': [part([0, 0, 0])],
-    'structure:mgNest': { pivot: [0.05, 0, 0] },
-    'vehicle:tank': { turretAt: [0, 2.0, 0.1] },
+    'structure:mgNest': { joints: { gunPivot: [0.05, 0, 0] } },
+    'vehicle:tank': { joints: { turret: [0, 2.0, 0.1] } },
   };
   const flatImported = readImportedModel(flat, 'custom:blank');
   assert.deepStrictEqual([...flatImported.entries.keys()], ['structure:cannon']);
   assert.deepStrictEqual(flatImported.rigs, {
-    'structure:mgNest': { pivot: [0.05, 0, 0] },
-    'vehicle:tank': { turretAt: [0, 2.0, 0.1] },
+    'structure:mgNest': { joints: { gunPivot: [0.05, 0, 0] } },
+    'vehicle:tank': { joints: { turret: [0, 2.0, 0.1] } },
   });
   const envelopeParts = overrides.normalizeOverrideMap(envelope);
   assert.deepStrictEqual(Object.keys(envelopeParts), ['structure:mgNest']);
@@ -398,7 +457,10 @@ test('rig export envelope and flat shared files import parts and rigs together',
 
   // Broken rig blocks do not become parts or throw.
   const bad = readImportedModel({
-    rigs: { 'structure:cannon': { pivot: 'nope' }, 'vehicle:jeep': { wheels: 'nope' } },
+    rigs: {
+      'structure:cannon': { joints: { gunPivot: 'nope' } },
+      'vehicle:jeep': { joints: { wheel1: 'nope' } },
+    },
   }, 'custom:blank');
   assert.deepStrictEqual(bad.rigs, {});
   await resetOverrides();
@@ -410,7 +472,7 @@ test('default editor models pass every live check', () => {
     assert.equal(model.rigKey, `structure:${kind}`);
     const group = model.groups[0];
     assert.deepStrictEqual(
-      validateEditorModel(model, group, group.defaults, model.rigDefaults),
+      validateEditorModel(model, group, group.defaults, model.rigDefaults ?? {}),
       [],
       `structure-${kind} defaults should have no warnings`,
     );
@@ -420,7 +482,7 @@ test('default editor models pass every live check', () => {
     assert.equal(model.rigKey, `vehicle:${kind}`);
     for (const group of model.groups) {
       assert.deepStrictEqual(
-        validateEditorModel(model, group, group.defaults, model.rigDefaults),
+        validateEditorModel(model, group, group.defaults, model.rigDefaults ?? {}),
         [],
         `vehicle-${kind}/${group.key} defaults should have no warnings`,
       );
@@ -432,22 +494,23 @@ test('structure live checks catch muzzle, ground and fixed-part problems', () =>
   const model = findEditorModel('structure-mgNest');
   const group = model.groups[0];
   const base = model.rigDefaults;
+  const withMuzzle = muzzle => ({ joints: { ...base.joints, muzzle } });
 
   assert.deepStrictEqual(validateEditorModel(model, group, group.defaults, base), []);
   assert.deepStrictEqual(
-    validateEditorModel(model, group, group.defaults, { ...base, muzzle: [0.3, 1.23, -2.872] }),
+    validateEditorModel(model, group, group.defaults, withMuzzle([0.3, 1.23, -2.872])),
     ['Muzzle is 0.3 m off the barrel centre line.'],
   );
   assert.deepStrictEqual(
-    validateEditorModel(model, group, group.defaults, { ...base, muzzle: [0, 1.23, -2.0] }),
+    validateEditorModel(model, group, group.defaults, withMuzzle([0, 1.23, -2.0])),
     ['Muzzle is behind the barrel tip (inside the barrel).'],
   );
   assert.deepStrictEqual(
-    validateEditorModel(model, group, group.defaults, { ...base, muzzle: [0, 1.23, -3.5] }),
+    validateEditorModel(model, group, group.defaults, withMuzzle([0, 1.23, -3.5])),
     ['Muzzle is 0.62 m past the barrel tip.'],
   );
 
-  const noMuzzleModel = { ...model, rigDefaults: { pivot: [0, 0, 0] } };
+  const noMuzzleModel = { ...model, rigDefaults: { joints: { gunPivot: [0, 0, 0] } } };
   assert.deepStrictEqual(
     validateEditorModel(noMuzzleModel, group, group.defaults, {}),
     ['Muzzle point is missing. Add muzzle coordinates.'],
@@ -488,88 +551,96 @@ test('tank and jeep live checks use saved joint and wheel positions', () => {
   const gun = tankGroup('gun');
   const mgMount = tankGroup('mgMount');
   for (const group of tank.groups) {
-    assert.deepStrictEqual(validateEditorModel(tank, group, group.defaults, tank.rigDefaults), []);
+    assert.deepStrictEqual(validateEditorModel(tank, group, group.defaults, {}), []);
   }
 
   const turretLow = validateEditorModel(tank, turret, turret.defaults, {
-    ...tank.rigDefaults, turretAt: [0, -5, 0.15],
+    joints: { turret: [0, -5, 0.15] },
   });
   assert.equal(turretLow.length, 1);
   assert.match(turretLow[0], /below the ground/);
 
   const gunLow = validateEditorModel(tank, gun, gun.defaults, {
-    ...tank.rigDefaults, gunAt: [0, -5, -0.85],
+    joints: { gun: [0, -5, -0.85] },
   });
   assert.equal(gunLow.length, 1);
   assert.match(gunLow[0], /below the ground/);
 
   const mgLow = validateEditorModel(tank, mgMount, mgMount.defaults, {
-    ...tank.rigDefaults, mgMountAt: [0, -5, 0.15],
+    joints: { mgMount: [0, -5, 0.15] },
   });
   assert.equal(mgLow.length, 1);
   assert.match(mgLow[0], /below the ground/);
 
   // Gun and MG positions are relative to the turret pivot.
   const gunLowTurret = validateEditorModel(tank, gun, gun.defaults, {
-    ...tank.rigDefaults, turretAt: [0, -5, 0.15],
+    joints: { turret: [0, -5, 0.15] },
   });
   assert.ok(gunLowTurret.some(text => text.includes('below the ground')));
   const mgLowTurret = validateEditorModel(tank, mgMount, mgMount.defaults, {
-    ...tank.rigDefaults, turretAt: [0, -5, 0.15],
+    joints: { turret: [0, -5, 0.15] },
   });
   assert.ok(mgLowTurret.some(text => text.includes('below the ground')));
 
   const jeep = findEditorModel('vehicle-jeep');
   const jeepGroup = key => jeep.groups.find(group => group.key === key);
   for (const group of jeep.groups) {
-    assert.deepStrictEqual(validateEditorModel(jeep, group, group.defaults, jeep.rigDefaults), []);
+    assert.deepStrictEqual(validateEditorModel(jeep, group, group.defaults, {}), []);
   }
   const tire = jeepGroup('wheelTire');
   const hub = jeepGroup('wheelHub');
-  const lowWheels = jeep.rigDefaults.wheels.map(wheel => [...wheel]);
+  const lowWheels = VEHICLE_MODELS.jeep.wheels.map(wheel => [...wheel]);
   lowWheels[0][1] = -1;
+  const lowWheelJoints = Object.fromEntries(lowWheels.map((at, index) => [`wheel${index + 1}`, at]));
   assert.match(
-    validateEditorModel(jeep, tire, tire.defaults, { ...jeep.rigDefaults, wheels: lowWheels })[0],
+    validateEditorModel(jeep, tire, tire.defaults, { joints: lowWheelJoints })[0],
     /below the ground/,
   );
   assert.match(
-    validateEditorModel(jeep, hub, hub.defaults, { ...jeep.rigDefaults, wheels: lowWheels })[0],
+    validateEditorModel(jeep, hub, hub.defaults, { joints: lowWheelJoints })[0],
     /below the ground/,
   );
-  const highWheels = jeep.rigDefaults.wheels.map(wheel => [wheel[0], 1.0, wheel[2]]);
+  const highWheels = VEHICLE_MODELS.jeep.wheels.map(wheel => [wheel[0], 1.0, wheel[2]]);
+  const highWheelJoints = Object.fromEntries(highWheels.map((at, index) => [`wheel${index + 1}`, at]));
   assert.deepStrictEqual(
-    validateEditorModel(jeep, tire, tire.defaults, { ...jeep.rigDefaults, wheels: highWheels }),
+    validateEditorModel(jeep, tire, tire.defaults, { joints: highWheelJoints }),
     [],
   );
 });
 
-test('preview rig helpers resolve the same tank and jeep joints as the game builders', async () => {
+test('saved vehicle joints resolve the same preview and game pivots', async () => {
   await resetOverrides();
   const cases = [
-    ['tank', { turretAt: [0, 2.5, 0.5], gunAt: [0, 1, -1], mgMountAt: [1, 1, 0] }],
+    ['tank', { joints: { turret: [0, 2.5, 0.5], gun: [0, 1, -1], mgMount: [1, 1, 0] } }],
     ['jeep', {
-      wheels: [[-1.05, 0.6, -1], [1.05, 0.6, -1], [-1.05, 0.6, 1], [1.05, 0.6, 1]],
+      joints: {
+        wheel1: [-1.05, 0.6, -1], wheel2: [1.05, 0.6, -1],
+        wheel3: [-1.05, 0.6, 1], wheel4: [1.05, 0.6, 1],
+      },
     }],
   ];
   for (const [kind, rigValue] of cases) {
     overrides.setModelRig(`vehicle:${kind}`, rigValue);
-    const base = vehicleRigDefaults(VEHICLE_MODELS[kind]);
-    const editorRig = overrides.getModelRig(`vehicle:${kind}`, base);
-    const previewRig = resolveVehicleRig(kind, base, editorRig);
-    const gameRig = resolveVehicleRig(kind, base);
-    assert.deepStrictEqual(previewRig, gameRig, `${kind}: preview and game resolve the same rig`);
-    assert.deepStrictEqual(vehicleRig(kind), gameRig, `${kind}: builder uses the resolved rig`);
-    const layout = vehicleJointLayout(gameRig);
+    const editor = findEditorModel(`vehicle-${kind}`);
+    const tree = editor.jointTreeFor(overrides.getModelRig(`vehicle:${kind}`, {}));
+    const world = jointWorldPivots(tree);
     const built = buildVehicle(kind);
     if (kind === 'tank') {
-      assert.deepStrictEqual(built.turret.position.toArray(), layout.turret);
-      closeVec(worldPos(built.gun), layout.gun);
-      closeVec(worldPos(built.mgMount), layout.mgMount);
+      assert.deepStrictEqual(built.turret.position.toArray(), world.turret);
+      closeVec(worldPos(built.gun), world.gun);
+      closeVec(worldPos(built.mgMount), world.mgMount);
+      assert.deepStrictEqual(jointByName(tree, 'turret').pivot, rigValue.joints.turret);
+      assert.deepStrictEqual(jointByName(tree, 'gun').pivot, rigValue.joints.gun);
+      assert.deepStrictEqual(jointByName(tree, 'mgMount').pivot, rigValue.joints.mgMount);
     } else {
+      const wheels = orderedJoints(tree)
+        .filter(joint => /^wheel\d+$/.test(joint.name))
+        .map(joint => world[joint.name]);
       assert.deepStrictEqual(
         built.wheels.map(wheel => wheel.position.toArray()),
-        layout.wheels,
+        wheels,
       );
+      assert.deepStrictEqual(Object.values(rigValue.joints), wheels);
     }
   }
   await resetOverrides();
@@ -577,7 +648,7 @@ test('preview rig helpers resolve the same tank and jeep joints as the game buil
 
 test('shared structure aim and muzzle match the built game scene at every turn', async () => {
   await resetOverrides();
-  overrides.setModelRig('structure:cannon', { pivot: [0.3, 0.2, 0.1] });
+  overrides.setModelRig('structure:cannon', { joints: { gunPivot: [0.3, 0.2, 0.1] } });
   const rig = structureRig('cannon');
   assert.deepStrictEqual(
     resolveStructureRig('cannon', STRUCTURE_MODELS.cannon.muzzle, overrides.getModelRig('structure:cannon', {})),
@@ -624,19 +695,21 @@ test('shared tank aim keeps turret, cannon and MG world directions correct', () 
     'the cupola MG points at its own world aim even when the turret turns',
   );
 
-  // Aim limits come from the same shared weapon table the game uses.
-  const tankLimits = tankAimLimits();
-  assert.ok(Math.abs(tankLimits.cannon.yawMax - VEHICLES.tank.cannon.arc / 2) < 1e-9);
-  assert.equal(tankLimits.cannon.pitchMin, VEHICLES.tank.cannon.minPitch);
-  assert.equal(tankLimits.cannon.pitchMax, VEHICLES.tank.cannon.maxPitch);
-  assert.ok(tankLimits.mg);
-  assert.ok(Math.abs(tankLimits.mg.yawMax - VEHICLES.tank.mg.arc / 2) < 1e-9);
-  assert.equal(tankLimits.mg.pitchMin, VEHICLES.tank.mg.minPitch);
-  assert.equal(tankLimits.mg.pitchMax, VEHICLES.tank.mg.maxPitch);
-  const mgNestLimits = structureAimLimits('mgNest');
-  assert.ok(mgNestLimits);
-  assert.ok(Math.abs(mgNestLimits.yawMax - EMPLACEMENTS.mgNest.arc / 2) < 1e-9);
-  assert.equal(structureAimLimits('supplyCrate'), null);
+  // Aim limits come from the same shared joint tree and weapon table the game uses.
+  const tankTree = vehicleJointTree('tank', VEHICLE_MODELS.tank);
+  const turretJoint = jointByName(tankTree, 'turret');
+  const cannonJoint = jointByName(tankTree, 'gun');
+  const mgJoint = jointByName(tankTree, 'mgMount');
+  const mgPitchJoint = jointByName(tankTree, 'mgPitch');
+  assert.ok(Math.abs(turretJoint.limits.max - VEHICLES.tank.cannon.arc / 2) < 1e-9);
+  assert.equal(cannonJoint.limits.min, VEHICLES.tank.cannon.minPitch);
+  assert.equal(cannonJoint.limits.max, VEHICLES.tank.cannon.maxPitch);
+  assert.ok(Math.abs(mgJoint.limits.max - VEHICLES.tank.mg.arc / 2) < 1e-9);
+  assert.equal(mgPitchJoint.limits.min, VEHICLES.tank.mg.minPitch);
+  assert.equal(mgPitchJoint.limits.max, VEHICLES.tank.mg.maxPitch);
+  const mgNestTree = structureJointTree('mgNest');
+  assert.ok(Math.abs(jointByName(mgNestTree, STRUCTURE_GUN_JOINT).limits.max - EMPLACEMENTS.mgNest.arc / 2) < 1e-9);
+  assert.deepStrictEqual(structureJointTree('supplyCrate').joints, []);
 });
 
 test('the shared joint tree gives every tank and gun joint a name, parent, pivot, axis and limits', async () => {
@@ -685,11 +758,11 @@ test('the shared joint tree gives every tank and gun joint a name, parent, pivot
   );
 
   assert.deepStrictEqual(
-    orderedJoints(findEditorModel('vehicle-tank').jointTree).map(joint => joint.name),
+    orderedJoints(vehicleJointTree('tank', VEHICLE_MODELS.tank)).map(joint => joint.name),
     ['turret', 'gun', 'mgMount', 'mgPitch'],
   );
   assert.deepStrictEqual(
-    orderedJoints(findEditorModel('structure-cannon').jointTree).map(joint => joint.name),
+    orderedJoints(structureJointTree('cannon')).map(joint => joint.name),
     [STRUCTURE_GUN_JOINT],
   );
 
@@ -741,11 +814,12 @@ test('named joint overrides move joints without adding model-specific rig fields
       turret: [0, 3, 0],
       gun: [0, 1.2, -1],
       wheel1: [-1.2, 0.5, -1.1],
+      muzzle: [0, 1.2, -2.8],
       bad: [0, 1],
       ['__proto__']: [9, 9, 9],
     },
   }), {
-    joints: { turret: [0, 3, 0], gun: [0, 1.2, -1], wheel1: [-1.2, 0.5, -1.1] },
+    joints: { turret: [0, 3, 0], gun: [0, 1.2, -1], wheel1: [-1.2, 0.5, -1.1], muzzle: [0, 1.2, -2.8] },
   });
 
   overrides.setModelRig('vehicle:tank', {
@@ -764,11 +838,10 @@ test('named joint overrides move joints without adding model-specific rig fields
   );
   const tankTree = vehicleJointTree('tank', VEHICLE_MODELS.tank);
   closeVec(jointWorldPivots(tankTree).gun, [0, 4.2, -1]);
-  assert.deepStrictEqual(vehicleRig('tank').turretAt, [0, 3, 0]);
-  assert.deepStrictEqual(vehicleRigFromJointTree(tankTree).turretAt, [0, 3, 0]);
+  assert.deepStrictEqual(jointByName(tankTree, 'turret').pivot, [0, 3, 0]);
   const editorTank = findEditorModel('vehicle-tank');
   const editorTree = editorTank.jointTreeFor(
-    overrides.getModelRig('vehicle:tank', editorTank.rigDefaults),
+    overrides.getModelRig('vehicle:tank', {}),
   );
   closeVec(jointByName(editorTree, 'turret').pivot, [0, 3, 0]);
 

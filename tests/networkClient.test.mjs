@@ -195,9 +195,12 @@ test('a dropped session notifies the game once, and a healthy one stays quiet', 
   assert.equal(client.isConnected(), true);
   assert.equal(notices.length, 0, 'a healthy stream never reports a disconnect');
 
-  // The proxy caps the response and the stream is gone: the session with it.
-  stream.readyState = FakeEventSource.CLOSED;
+  // The proxy caps the response and the stream is gone. EventSource is still
+  // auto-reconnecting (CONNECTING), not CLOSED: the client must close it itself
+  // or the library's retry loop turns into repeated join/leave sessions.
+  stream.readyState = 0; // CONNECTING
   stream.onerror();
+  assert.equal(stream.readyState, FakeEventSource.CLOSED, 'the client closed the stream');
   assert.equal(notices.length, 1, 'the game hears about the dropped session');
   assert.equal(client.isConnected(), false);
 

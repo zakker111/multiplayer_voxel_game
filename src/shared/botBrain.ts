@@ -41,7 +41,7 @@ export const BOT_LOS_TOLERANCE = 0.1;
 
 /**
  * A bot's max HP on every host. A server can still tune its own with
- * `SERVER_BOT_HP`; the offline match always takes this default.
+ * `SERVER_BOT_HP`; Custom Match can override it for offline bots.
  */
 export const BOT_DEFAULT_MAX_HP = 130;
 

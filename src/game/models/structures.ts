@@ -63,7 +63,6 @@ export interface StructureModel {
 export type Team = 'red' | 'blue';
 
 /** Structure paint and gun-metal tints. */
-export type { StructureRig } from './rig';
 
 /** Editor and game share these values. The pivot and muzzle are in model space;
  *  every `pivot: true` part turns around the pivot. */

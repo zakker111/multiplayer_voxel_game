@@ -4,13 +4,11 @@ import { finiteColor, geometryKey, geometryOf, ownValue, place, type GeometrySpe
 import { getModelParts } from '../modelOverrides';
 import {
   jointByName,
-  orderedJoints,
+  wheelJoints,
   tankJointSource,
   vehicleJointTree,
-  vehicleRigFromJointTree,
+  wheelJointSource,
   type VehicleJointDef,
-  type VehicleRig,
-  type VehicleRigSource,
 } from './rig';
 import { voxelizeParts } from './voxel';
 
@@ -142,6 +140,8 @@ export interface VehicleModel {
   wheel?: { tire: VehiclePart[]; hub: VehiclePart[] };
   /** Named joint tree source. Omit for a vehicle with no moving joints. */
   joints?: VehicleJointDef[];
+  /** Extra movable part groups, keyed by joint group name. */
+  groups?: Record<string, { parts: VehiclePart[] }>;
   /** Seat positions [x, baseY, z] in vehicle space. */
   seats: { driver: Vec3; passenger: Vec3 };
 }
@@ -271,12 +271,18 @@ function voxelizeVehicleModel(model: VehicleModel, voxel: number): VehicleModel 
       tire: voxelizeParts(model.wheel.tire, 0.45) as unknown as VehiclePart[],
       hub: voxelizeParts(model.wheel.hub, 0.45) as unknown as VehiclePart[],
     },
+    groups: model.groups && Object.fromEntries(
+      Object.entries(model.groups).map(([key, group]) => [
+        key,
+        { ...group, parts: voxelizeParts(group.parts, voxel) as unknown as VehiclePart[] },
+      ]),
+    ),
   };
 }
 
 /** Named joints of each vehicle source model, in parent-before-child order. */
 const VEHICLE_JOINTS: Record<VehicleKind, VehicleJointDef[]> = {
-  jeep: [],
+  jeep: wheelJointSource(VEHICLE_DESIGN.jeep.wheels ?? []),
   tank: tankJointSource({
     turret: VEHICLE_DESIGN.tank.turret!.at,
     gun: VEHICLE_DESIGN.tank.gun!.at,
@@ -289,12 +295,6 @@ export const VEHICLE_MODELS: Record<VehicleKind, VehicleModel> = {
   jeep: { ...voxelizeVehicleModel(VEHICLE_DESIGN.jeep, 0.5), joints: VEHICLE_JOINTS.jeep },
   tank: { ...voxelizeVehicleModel(VEHICLE_DESIGN.tank, 0.75), joints: VEHICLE_JOINTS.tank },
 };
-
-/** Resolved flat rig for one vehicle kind, read from its named joint tree. */
-export function vehicleRig(kind: VehicleKind): VehicleRig {
-  const baseKind: VehicleKind = VEHICLE_MODELS[kind] ? kind : 'jeep';
-  return vehicleRigFromJointTree(vehicleJointTree(baseKind, VEHICLE_MODELS[baseKind]));
-}
 
 /** Batched vehicles get a shared instanced part per kind. */
 export type VehiclePartFactory = (
@@ -340,7 +340,7 @@ export function createVehicleModel(
   };
   // Saved pivots move the named joints without touching the part lists.
   // Missing fields keep the source pivots.
-  const jointTree = vehicleJointTree(baseKind, baseModel as VehicleRigSource);
+  const jointTree = vehicleJointTree(baseKind, baseModel);
   const jointAt = (name: string): Vec3 | undefined => {
     const pivot = jointByName(jointTree, name)?.pivot;
     return pivot ? [pivot[0], pivot[1], pivot[2]] : undefined;
@@ -389,37 +389,27 @@ export function createVehicleModel(
   };
   const seats = { driver: seatFigure(model.seats.driver), passenger: seatFigure(model.seats.passenger) };
 
-  let turret: THREE.Group | undefined;
-  let gun: THREE.Group | undefined;
-  let mgMount: THREE.Group | undefined;
-  if (model.turret) {
-    const turretAt = jointAt('turret') ?? model.turret.at;
-    turret = new THREE.Group();
-    turret.position.set(turretAt[0], turretAt[1], turretAt[2]);
-    mesh.add(turret);
-    for (const spec of model.turret.parts) addPart(turret, 'tank-turret', spec);
-    if (model.gun) {
-      const gunAt = jointAt('gun') ?? model.gun.at;
-      gun = new THREE.Group();
-      gun.position.set(gunAt[0], gunAt[1], gunAt[2]);
-      turret.add(gun);
-      for (const spec of model.gun.parts) addPart(gun, 'tank-gun', spec);
-    }
-    if (model.mgMount) {
-      const mgMountAt = jointAt('mgMount') ?? model.mgMount.at;
-      mgMount = new THREE.Group();
-      mgMount.position.set(mgMountAt[0], mgMountAt[1], mgMountAt[2]);
-      turret.add(mgMount);
-      for (const spec of model.mgMount.parts) addPart(mgMount, 'tank-mg', spec);
-    }
-  }
+  const jointGroup = (
+    jointName: string,
+    parent: THREE.Object3D,
+    parts: VehiclePart[],
+    prefix: string,
+  ): THREE.Group | undefined => {
+    const at = jointAt(jointName);
+    if (!at) return undefined;
+    const group = new THREE.Group();
+    group.position.set(at[0], at[1], at[2]);
+    parent.add(group);
+    for (const spec of parts) addPart(group, prefix, spec);
+    return group;
+  };
+  const turret = model.turret ? jointGroup('turret', mesh, model.turret.parts, 'tank-turret') : undefined;
+  const gun = turret && model.gun ? jointGroup('gun', turret, model.gun.parts, 'tank-gun') : undefined;
+  const mgMount = turret && model.mgMount ? jointGroup('mgMount', turret, model.mgMount.parts, 'tank-mg') : undefined;
 
   const wheels: THREE.Object3D[] = [];
-  const treeWheels = orderedJoints(jointTree)
-    .filter(joint => /^wheel\d+$/.test(joint.name))
-    .map(joint => joint.pivot as Vec3);
-  const wheelPivots = treeWheels.length > 0 ? treeWheels : model.wheels;
-  if (wheelPivots && model.wheel) {
+  const wheelPivots = wheelJoints(jointTree).map(joint => joint.pivot as Vec3);
+  if (wheelPivots.length > 0 && model.wheel) {
     const tireParts = getModelParts(`vehicle:${baseKind}:wheelTire`, model.wheel.tire);
     const hubParts = getModelParts(`vehicle:${baseKind}:wheelHub`, model.wheel.hub);
     for (const at of wheelPivots) {

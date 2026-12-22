@@ -72,7 +72,9 @@ const craftAndPlace = (game, ctx, kind, spot) => {
   game.workshopStock.blue = WORKSHOP_CAPACITY;
   game.handleMessage(ctx.id, { type: 'craftBlueprint', kind, slot: 0 });
   assert.equal(game.craftedBlueprints.get(ctx.id)?.[0], kind, `${kind} blueprints at the bench`);
+  ctx.player.position = { x: spot.x - 3.5, y: spot.y, z: spot.z };
   game.handleMessage(ctx.id, { type: 'placeEmplacement', kind, position: spot, yaw: 0, slot: 0 });
+  ctx.player.position = { ...ctx.bench };
   const built = [...game.emplacements.values()].find(
     (e) => e.kind === kind && !e.wreck && Math.hypot(e.position.x - spot.x, e.position.z - spot.z) < 2,
   );

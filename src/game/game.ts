@@ -6,8 +6,8 @@ import { FallingBlocks } from './fallingBlocks';
 import { RagdollSystem } from './ragdoll';
 import { createBotRig } from './botRig';
 import { buildFirstPersonWeapon, IRON_SIGHTS, ironSightAdsPosition } from './models/guns';
-import { createVehicleModel, JEEP_WHEEL_RADIUS, vehicleRig } from './models/vehicles';
-import { applyStructureAim, applyTankAim } from './models/rig';
+import { createVehicleModel, JEEP_WHEEL_RADIUS, VEHICLE_MODELS } from './models/vehicles';
+import { applyStructureAim, applyTankAim, jointByName, vehicleJointTree } from './models/rig';
 import {
   buildFlagVoxels, FLAG_POLE_MODEL, FLAG_CLOTH_MODEL, FLAG_BEACON_MODEL,
   FLAG_PEDESTAL_MODEL, FLAG_BACKPACK_MODEL,
@@ -47,6 +47,7 @@ import {
   DEV_MODE_BOTS_PER_TEAM,
   DEV_MODE_PLAYER_BLOCKS,
   DEV_MODE_BOT_BLOCKS,
+  BETA_BOT_BLOCKS,
   type CustomMatchSettings,
   DEFAULT_CUSTOM_MATCH_SETTINGS,
   MAX_BUILD_UP,
@@ -75,7 +76,7 @@ import {
   WORKSHOP_REACH, JEEP_ENTER_REACH, BENCH_REACH, BENCH_OFFSET, benchPosition, TOOLS,
   WORKSHOP_CENTERS, WORKSHOP_START_STOCK, WORKSHOP_CAPACITY, WORKSHOP_TRICKLE_PER_SECOND, CAPTURE_BLOCK_REWARD,
   SHELL_PACK_COST, SHELL_PACK_LIMIT, SHELL_PACK_ROUNDS, MAX_RESERVE_MAGAZINES,
-  CAPTURE_ESCAPE_SECONDS, FLAG_PICKUP_RADIUS, INTEREST_RADIUS, SPAWN_PROTECTION_SECONDS,
+  CAPTURE_ESCAPE_SECONDS, FLAG_PICKUP_RADIUS, FLAG_BASE_GROUND_TOLERANCE, FLAG_DROPPED_GROUND_TOLERANCE, INTEREST_RADIUS, SPAWN_PROTECTION_SECONDS,
   healedHp,
   WORLD_HALF, applyWorldSize, DEFAULT_WORLD_SIZE, vehicleSpec, WRECK_LIFETIME_SECONDS, JEEP_IDLE_LIFETIME_SECONDS, JEEP_SCUTTLE_WARNING_SECONDS, isOutOfWorld,
   VOXEL_AIR, VOXEL_DIRT, VOXEL_GRASS, GROUND_LEVEL, WORLD_FLOOR_Y,
@@ -353,22 +354,22 @@ const BOT_LOGISTICS_MINE_RADIUS = 8;
 
 /** What the offline shop can spend a team's stock on. */
 type LocalPurchase = EmplacementKind | 'jeep' | 'tank';
-/** The offline shop's spending order (see localSpendTurnIs). The opening turn
- *  is the MG nest, so the 80-block start stock arms the line before a jeep or
- *  a crate can spend it; the guns and the spotting post follow, so the squad
- *  fields the catalogue the way the server's bots do. */
-const LOCAL_SPEND_ORDER: LocalPurchase[] = ['mgNest', 'cannon', 'mortar', 'spottingPost', 'jeep', 'supplyCrate'];
+/** The offline shop's spending order (see localSpendTurnIs). The jeep turn
+ *  comes first so bots build and drive jeeps sooner in Custom Match, instead
+ *  of waiting behind the MG nest, cannon, mortar and spotting post; the guns
+ *  and the spotting post follow, and the supply crate is last. */
+const LOCAL_SPEND_ORDER: LocalPurchase[] = ['jeep', 'mgNest', 'cannon', 'mortar', 'spottingPost', 'supplyCrate'];
 /** The offline squads only start saving for a tank after the opening minutes.
  *  Early on the shop's 80 blocks belong to the nest and the first jeep, and a
  *  120-block tank at the whistle would starve the line and be waiting at the
  *  pad before anyone has a position. Late enough to let the opening play out,
  *  early enough that a 30-minute round still fields one. */
 const BOT_TANK_EARLIEST_SECONDS = 100;
-/** A turn that has not bought in this long is skipped: long enough for any one
- *  purchase to be funded from the 0.4 blocks/s trickle (the nest's 70 takes
- *  175 s) plus spot retries, short enough that a dead engineer or a blocked
- *  crate spot cannot stop the shop for the rest of the round. */
-const LOCAL_SPEND_TURN_TIMEOUT_SECONDS = 240;
+/** A turn that has not bought in this long is skipped: long enough for most
+ *  purchases to be funded from the 0.4 blocks/s trickle (the nest's 70 takes
+ *  175 s) when it can, but short enough to keep the rotation moving so bots
+ *  build more cannons, MGs and mortars instead of waiting on one stuck turn. */
+const LOCAL_SPEND_TURN_TIMEOUT_SECONDS = 120;
 /** Offline Beta runs one bot jeep errand per team at a time, like the server. */
 const BOT_JEEP_MAX_DRIVERS_PER_TEAM = 1;
 /** Seconds between speculative rounds from a shell gun that has nothing it can
@@ -1096,7 +1097,7 @@ export class Game {
   private localEmplacements: EmplacementSnapshot[] = [];
   private localEmplacementSeq = 0;
   /** Each team's turn in the offline shop's spend rotation (localSpendTurnIs). */
-  private localSpendTurn: Record<Team, LocalPurchase> = { red: 'mgNest', blue: 'mgNest' };
+  private localSpendTurn: Record<Team, LocalPurchase> = { red: 'jeep', blue: 'jeep' };
   /** Local clock when the current turn was handed out, so one stuck kind (a
    *  dead engineer, a crowded crate spot) cannot freeze the shop. */
   private localSpendTurnAt: Record<Team, number> = { red: 0, blue: 0 };
@@ -2323,7 +2324,7 @@ export class Game {
       };
     };
     this.workshops = { blue: snapshot('blue'), red: snapshot('red') };
-    this.localSpendTurn = { red: 'mgNest', blue: 'mgNest' };
+    this.localSpendTurn = { red: 'jeep', blue: 'jeep' };
     this.localSpendTurnAt = { red: 0, blue: 0 };
     this.botLogistics.clear();
     this.botGunSupply.clear();
@@ -2469,7 +2470,7 @@ export class Game {
    *  the gun it aims. Offsets are local to the turret, +Z being behind it. */
   private tankSeatEye(mesh: THREE.Object3D, yaw: number, x: number, y: number, z: number): THREE.Vector3 {
     const up = new THREE.Vector3(0, 1, 0);
-    const turretAt = vehicleRig('tank').turretAt ?? [0, 2.05, 0.15];
+    const turretAt = jointByName(vehicleJointTree('tank', VEHICLE_MODELS.tank), 'turret')?.pivot ?? [0, 2.05, 0.15];
     const pivot = new THREE.Vector3(turretAt[0], turretAt[1], turretAt[2]).applyAxisAngle(up, mesh.rotation.y);
     const eye = new THREE.Vector3(x, y, z).applyAxisAngle(up, yaw);
     return new THREE.Vector3(
@@ -4096,7 +4097,7 @@ export class Game {
    *  kind at a time and rotates. Without the rotation whichever buyer runs most
    *  often spends every refill — jeeps at 40 every ~100 s, crates at 20 every
    *  ~50 s — and the 70-block MG nest is never funded. The rotation opens on the
-   *  nest, which is what keeps the 80-block opening stock pointed at the line. */
+   *  jeep, as LOCAL_SPEND_ORDER says, then works through the guns and the crate. */
   private localSpendTurnIs(team: Team, buyer: LocalPurchase): boolean {
     this.skipUnusableLocalSpendTurns(team);
     return this.localSpendTurn[team] === buyer;
@@ -4131,7 +4132,10 @@ export class Game {
           ? this.localJeeps.filter(jeep => !jeep.wreck && jeep.team === team && jeep.kind === 'jeep').length < this.customVehicleLimit('jeep')
           : this.localEmplacements.filter(e => !e.wreck && e.team === team && e.kind === turn).length
             < this.customEmplacementLimit(turn);
-      if (usable && this.localTime - this.localSpendTurnAt[team] < LOCAL_SPEND_TURN_TIMEOUT_SECONDS) return;
+      // Tank saves keep the longer original timeout so a team can mine to 120.
+      const timeout = turn === 'tank' ? 240 : LOCAL_SPEND_TURN_TIMEOUT_SECONDS;
+      const timedOut = this.localTime - this.localSpendTurnAt[team] >= timeout;
+      if (usable && !timedOut) return;
       this.localSpendTurn[team] = LOCAL_SPEND_ORDER[(LOCAL_SPEND_ORDER.indexOf(turn) + 1) % LOCAL_SPEND_ORDER.length];
       this.localSpendTurnAt[team] = this.localTime;
     }
@@ -6226,7 +6230,7 @@ export class Game {
           // Scoring is a live-round action, as it is on the server: a flag run
           // that finishes during the intermission waits for the next round (the
           // flags go back to their stands at round start anyway).
-          if (this.roundPhase === 'live' && distToHome < 7.0 && Math.abs(carrierPos.y - baseGroundY) < 6.5) {
+          if (this.roundPhase === 'live' && distToHome < 7.0 && Math.abs(carrierPos.y - baseGroundY) <= FLAG_BASE_GROUND_TOLERANCE) {
             // CAPTURE OCCURRED!
             // This branch is the offline match (online returns above and lets the
             // server own the stockpile, which reports its reward in its own
@@ -6292,7 +6296,8 @@ export class Game {
         // Check if local player picks it up
         if (!this.player.isDead) {
           const distToPlayer = Math.hypot(this.player.position.x - flag.currentPos.x, this.player.position.z - flag.currentPos.z);
-          if (distToPlayer < FLAG_PICKUP_RADIUS && Math.abs(this.player.position.y - flag.currentPos.y) < 5.5) {
+          const flagGround = flag.isDropped ? FLAG_DROPPED_GROUND_TOLERANCE : FLAG_BASE_GROUND_TOLERANCE;
+          if (distToPlayer < FLAG_PICKUP_RADIUS && Math.abs(this.player.position.y - flag.currentPos.y) <= flagGround) {
             if (this.playerTeam !== flag.team) {
               // Enemy flag - pick it up! Flag disappears until returned
               flag.carrier = { isPlayer: true, name: 'You' };
@@ -6318,7 +6323,8 @@ export class Game {
             if (bot.isDead || bot.carryingFlag) continue;
             const distToBot = Math.hypot(bot.position.x - flag.currentPos.x, bot.position.z - flag.currentPos.z);
             const vertDist = Math.abs(bot.position.y - flag.currentPos.y);
-            if (distToBot < FLAG_PICKUP_RADIUS && vertDist < 5.5) {
+            const flagGround = flag.isDropped ? FLAG_DROPPED_GROUND_TOLERANCE : FLAG_BASE_GROUND_TOLERANCE;
+            if (distToBot < FLAG_PICKUP_RADIUS && vertDist <= flagGround) {
               if (bot.team !== flag.team) {
                 // Enemy bot picks up flag! Flag disappears until returned
                 flag.carrier = { isPlayer: false, bot, name: bot.name };
@@ -6469,7 +6475,7 @@ export class Game {
         hasSpade: true, // All combatants carry entrenching tools
         hasBlocks: true, // All combatants have building resources
         inventoryBlocks: this.customSettings
-          ? this.customSettings.botStartingBlocks
+          ? (this.customSettings.betaRules ? BETA_BOT_BLOCKS : this.customSettings.botStartingBlocks)
           : (this.devMode
             ? DEV_MODE_BOT_BLOCKS
             : (archetype === 'engineer' ? 26 : (archetype === 'breacher' ? 20 : 14))),
@@ -12544,10 +12550,10 @@ export class Game {
           bot.escapeSwingAt = 0;
           bot.pitProbeAt = 0;
           bot.inventoryBlocks = this.customSettings
-            ? this.customSettings.botStartingBlocks
+            ? (this.customSettings.betaRules ? BETA_BOT_BLOCKS : this.customSettings.botStartingBlocks)
             : (this.devMode
               ? DEV_MODE_BOT_BLOCKS
-              : (this.betaDev ? 50 : 14 + Math.floor(Math.random() * 10)));
+              : (this.betaDev ? BETA_BOT_BLOCKS : 14 + Math.floor(Math.random() * 10)));
           bot.tacticalState = bot.role === 'defender' ? 'defending' : 'capturing';
           bot.tacticalStateTimer = 8 + Math.random() * 4;
           bot.buildCooldown = 2.0;

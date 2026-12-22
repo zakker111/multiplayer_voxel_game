@@ -174,7 +174,11 @@ A vehicle is built from:
   `parts` relative to that offset. The tank uses all three; the animate loop
   aims those groups.
 - `wheels`: wheel pivot positions `[x, y, z]`; `wheel.tire` and `wheel.hub` are
-  arrays of shared voxel parts placed at each pivot.
+  arrays of shared voxel parts placed at each pivot. `wheelJointSource` turns
+  these into named `wheel1`, `wheel2`, ... joints in `VEHICLE_JOINTS`.
+- `joints`: the named joint tree source (`VehicleJointDef[]`). All moving parts,
+  including wheels, are declared here. A new model adds its own joint names to
+  this tree; builders and the editor read those names.
 - `seats`: `driver` and `passenger` positions `[x, baseY, z]` for the seated
   crew stand-in figures (`CREW_MODEL`).
 
@@ -235,8 +239,10 @@ are the six placeable builds: `mgNest`, `cannon`, `mortar`, `supplyCrate`,
 - The model is built on ground level `y = 0`; `at` is the part centre.
 - The gun pivot sits at the build origin; `-Z` is the front.
 - Each build gets a group named `gunPivot` for aiming. Weapon builds also need
-  `muzzle: [x, y, z]` in `gunPivot` space; that becomes the
-  `emplacementMuzzle` marker where flashes and shells start.
+  a source `muzzle: [x, y, z]` in `gunPivot` space; that becomes the
+  `emplacementMuzzle` marker where flashes and shells start. This is a source
+  model value; saved editor rigs store it in the generic `joints` map under the
+  reserved `muzzle` key.
 
 Example: add a sandbag to the MG nest parapet:
 
@@ -258,6 +264,41 @@ sign, bench pad and blueprint crate. Parts use colour slots from
 `WORKSHOP_COLORS` (`team`, `floor`, `roof`, `sign`, `pad`, `bench`). Keep the
 bench crate near `BENCH_OFFSET` (from `src/shared/types.ts`) so the spot you
 stand on to press B still matches where the crate is drawn.
+
+## Joint trees and saved rigs
+
+Every movable model part is described by a named joint tree. Vehicle models
+declare `joints: VehicleJointDef[]` (parent name, pivot, axis, optional limits,
+label and editor group). Manned guns use the shared `structureJointTree` with
+the `gunPivot` joint. Builders, aim, the editor preview and live checks all read
+these trees, so a new model's moving parts use the same rules with no new code.
+
+Saved editor rig overrides use one generic map per model:
+
+```json
+{
+  "structure:cannon": {
+    "joints": { "gunPivot": [0, 0, 0], "muzzle": [0, 1.5, -2.35] }
+  },
+  "vehicle:tank": {
+    "joints": {
+      "turret": [0, 3, 0],
+      "gun": [0, 0.9, -0.85],
+      "mgMount": [0.72, 0.92, 0.15]
+    }
+  }
+}
+```
+
+- `joints` holds every editable rig value, keyed by joint name. A missing name
+  keeps the source value.
+- `muzzle` is the reserved joint-map key for a structure's muzzle point.
+- Never add a model-specific field to `ModelRigOverride`, editor rig defaults,
+  saved JSON or tests. To make a new part group movable, add a named joint to
+  the model's joint tree and save values under that joint name.
+- Old flat fields (`pivot`, `turretAt`, `gunAt`, `mgMountAt`, `wheels`,
+  `muzzle`) are accepted only by the small migration in `normalizeRigEntry`.
+  All new saves write only the generic `joints` map.
 
 ## What changes in gameplay (and what does not)
 
