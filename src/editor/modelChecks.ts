@@ -21,6 +21,10 @@ function partLabel(part: EditorPart, index: number): string {
 }
 
 function partHalf(part: EditorPart): THREE.Vector3 {
+  if (part.shape === 'sphere') {
+    const radius = Math.max(0.01, Math.abs(Number(part.radius) || 0.3));
+    return new THREE.Vector3(radius, radius, radius);
+  }
   if (part.shape === 'cylinder') {
     const radius = Math.max(0.01, Math.abs(Number(part.radius) || 0.2));
     return new THREE.Vector3(radius, Math.max(0.01, Math.abs(Number(part.height) || 0.5) / 2), radius);

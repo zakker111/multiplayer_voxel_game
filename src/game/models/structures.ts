@@ -134,18 +134,19 @@ const STRUCTURE_DESIGN: Record<EmplacementKind, StructureModel> = {
 
   cannon: {
     parts: [
-      { shape: 'box', size: [1.9, 0.3, 1.9], at: [0, 0.15, 0] }, // base plate
-      // Fixed side cheeks, then the gun that turns on the pivot: shield,
-      // breech and barrel.
-      { shape: 'box', size: [0.28, 0.85, 0.85], at: [-1, 0.575, 0.35], role: 'gun' },
-      { shape: 'box', size: [0.28, 0.85, 0.85], at: [1, 0.575, 0.35], role: 'gun' },
-      { shape: 'box', size: [1.7, 0.9, 0.14], at: [0, 0.8, -0.75], role: 'gun', pivot: true }, // shield
-      // The breech reaches the raised barrel; the barrel's centre is on the
-      // 1.5 gun line so the visible muzzle and the shell share one origin.
-      { shape: 'box', size: [0.55, 0.55, 0.7], at: [0, 1.075, 0.05], role: 'gun', pivot: true },
-      { shape: 'box', size: [0.28, 0.28, 2.2], at: [0, 1.5, -1.25], role: 'gun', pivot: true },
+      // The gun carriage (side cheeks, cradle, post and barrel) turns on the
+      // gun pivot at the base centre. The gun sits in front of the gunner at
+      // [0, 0, 0], so the breech clears the gunner. The base plate stays
+      // fixed and sits on the ground (y = 0).
+      { shape: 'box', size: [0.28, 0.28, 2.61], at: [0, 1.5, -1.65], role: 'gun', pivot: true },
+      { shape: 'box', size: [1.41, 0.36, 0.4], at: [0, 1.15, -1], role: 'base', pivot: true }, // cradle
+      { shape: 'box', size: [0.21, 1.51, 0.16], at: [0, 0.755, -1], role: 'base', pivot: true }, // post
+      { shape: 'box', size: [2.06, 0.11, 2.46], at: [0, 0.055, 0], role: 'base' }, // base plate
+      { shape: 'box', size: [0.11, 1.36, 2.41], at: [0.75, 0.68, -0.05], role: 'base', pivot: true }, // side cheek
+      { shape: 'box', size: [0.11, 1.36, 2.41], at: [-0.76, 0.68, 0], role: 'base', pivot: true }, // side cheek
     ],
-    muzzle: [0, 1.5, -2.35],
+    // Barrel tip: centre -1.65 minus half the 2.61 m length.
+    muzzle: [0, 1.5, -2.955],
   },
 
   mortar: {

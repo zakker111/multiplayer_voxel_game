@@ -53,6 +53,20 @@ function assertVoxelParts(parts, label) {
   parts.forEach((part, index) => assertVoxelPart(part, `${label}[${index}]`));
 }
 
+function boundsOf(parts) {
+  const min = [Infinity, Infinity, Infinity];
+  const max = [-Infinity, -Infinity, -Infinity];
+  for (const part of parts) {
+    for (let axis = 0; axis < 3; axis++) {
+      const half = part.size[axis] / 2;
+      min[axis] = Math.min(min[axis], part.at[axis] - half);
+      max[axis] = Math.max(max[axis], part.at[axis] + half);
+    }
+  }
+  const round = (values) => values.map((n) => Math.round(n * 1e6) / 1e6);
+  return { min: round(min), max: round(max) };
+}
+
 test('every game model is voxel based', () => {
   assertVoxelParts(BODY_MODEL, 'BODY_MODEL');
   for (const [type, model] of Object.entries(FIRST_PERSON_MODELS)) {
@@ -201,38 +215,60 @@ test('legacy non-box and repeated parts become box voxels', () => {
     { shape: 'torus', radius: 0.2, tube: 0.05, at: [0, 1, 0] },
     { shape: 'box', size: [0.2, 0.2, 0.2], at: [0, 2, 0], repeat: { count: 2, step: [0.5, 0, 0] } },
   ]);
-  assert.equal(normalized.length, 4, 'repeat copies are expanded');
   normalized.forEach((part, index) => assertVoxelPart(part, `normalized[${index}]`));
-  assert.deepEqual(normalized[0].size, [0.2, 0.4, 0.2], 'cylinder keeps its outer size');
-  assert.deepEqual(normalized[1].size, [0.5, 0.5, 0.1], 'torus keeps its outer size');
-  assert.deepEqual(normalized[2].at, [0, 2, 0], 'first repeat copy stays in place');
-  assert.deepEqual(normalized[3].at, [0.5, 2, 0], 'second repeat copy is shifted');
+  const cylinder = normalized.filter((part) => part.at[1] < 0.5);
+  const torus = normalized.filter((part) => part.at[1] > 0.5 && part.at[1] < 1.5);
+  const copies = normalized.filter((part) => part.at[1] > 1.5);
+  assert.ok(cylinder.length > 1, 'cylinder is a cluster of voxels, not one box');
+  assert.deepEqual(boundsOf(cylinder), { min: [-0.1, -0.2, -0.1], max: [0.1, 0.2, 0.1] },
+    'cylinder keeps its outer size');
+  assert.ok(torus.length > 1, 'torus is a cluster of voxels, not one box');
+  assert.deepEqual(boundsOf(torus), { min: [-0.25, 0.75, -0.05], max: [0.25, 1.25, 0.05] },
+    'torus keeps its outer size');
+  assert.equal(copies.length, 2, 'repeat copies are expanded');
+  assert.deepEqual(copies[0].at, [0, 2, 0], 'first repeat copy stays in place');
+  assert.deepEqual(copies[1].at, [0.5, 2, 0], 'second repeat copy is shifted');
 
   clearAllModelParts();
   assert.deepEqual(getModelOverrideKeys(), [], 'no override keys after a clear');
   setModelParts('test:legacy', [{ shape: 'cylinder', radius: 0.1, height: 0.4, at: [0, 0, 0] }]);
   assert.deepEqual(getModelOverrideKeys(), ['test:legacy'], 'saved override key is listed');
   const saved = getModelParts('test:legacy', []);
-  assert.equal(saved.length, 1, 'saved override is kept');
-  assertVoxelPart(saved[0], 'saved legacy override');
-  assert.equal(saved[0].shape, 'box', 'saved override is a box voxel');
+  assert.ok(saved.length > 1, 'saved override becomes a cluster of voxels');
+  saved.forEach((part, index) => assertVoxelPart(part, `saved legacy override ${index}`));
+  assert.deepEqual(boundsOf(saved), { min: [-0.1, -0.2, -0.1], max: [0.1, 0.2, 0.1] },
+    'saved override keeps the cylinder outer size');
   clearAllModelParts();
 });
 
-test('a saved cylinder or torus keeps its shape for the editor fields', () => {
+test('a saved sphere, cylinder or torus keeps its shape for the editor fields', () => {
   clearAllModelParts();
   setModelParts('test:shapes', [
-    { shape: 'cylinder', radius: 0.1, height: 0.4, at: [0, 0, 0] },
-    { shape: 'torus', radius: 0.2, tube: 0.05, at: [0, 1, 0] },
+    { shape: 'sphere', radius: 0.3, at: [0, 0, 0] },
+    { shape: 'cylinder', radius: 0.1, height: 0.4, at: [0, 1, 0] },
+    { shape: 'torus', radius: 0.2, tube: 0.05, at: [0, 2, 0] },
   ]);
   const editable = getEditableParts('test:shapes', []);
-  assert.equal(editable.length, 2, 'both design parts are saved');
-  assert.equal(editable[0].shape, 'cylinder', 'the cylinder keeps its shape, so Radius and Height show');
-  assert.equal(editable[0].radius, 0.1, 'the cylinder keeps its radius');
-  assert.equal(editable[0].height, 0.4, 'the cylinder keeps its height');
-  assert.equal(editable[1].shape, 'torus', 'the torus keeps its shape, so Radius and Tube show');
-  assert.equal(editable[1].tube, 0.05, 'the torus keeps its tube');
+  assert.equal(editable.length, 3, 'all design parts are saved');
+  assert.equal(editable[0].shape, 'sphere', 'the sphere keeps its shape, so Radius shows');
+  assert.equal(editable[0].radius, 0.3, 'the sphere keeps its radius');
+  assert.equal(editable[1].shape, 'cylinder', 'the cylinder keeps its shape, so Radius and Height show');
+  assert.equal(editable[1].radius, 0.1, 'the cylinder keeps its radius');
+  assert.equal(editable[1].height, 0.4, 'the cylinder keeps its height');
+  assert.equal(editable[2].shape, 'torus', 'the torus keeps its shape, so Radius and Tube show');
+  assert.equal(editable[2].tube, 0.05, 'the torus keeps its tube');
   const game = getModelParts('test:shapes', []);
   game.forEach((part, index) => assertVoxelPart(part, `game part ${index}`));
+  const sphere = game.filter((part) => part.at[1] < 0.5);
+  const cylinder = game.filter((part) => part.at[1] > 0.5 && part.at[1] < 1.5);
+  const torus = game.filter((part) => part.at[1] > 1.5);
+  assert.ok(sphere.length > 8, 'saved sphere becomes a cluster of voxels');
+  assert.ok(cylinder.length > 1 && torus.length > 1, 'saved cylinder and torus become voxel clusters');
+  assert.deepEqual(boundsOf(sphere), { min: [-0.3, -0.3, -0.3], max: [0.3, 0.3, 0.3] },
+    'saved sphere keeps its outer size');
+  assert.ok(
+    sphere.every((part) => !part.at.every((n) => Math.abs(Math.abs(n) - 0.25) < 1e-6)),
+    'the sphere corners are cut off, so the sphere is round',
+  );
   clearAllModelParts();
 });

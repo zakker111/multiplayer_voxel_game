@@ -57,7 +57,7 @@ export function normalizeOverrideMap(raw: unknown): Record<string, unknown[]> {
   const data = raw as Record<string, unknown>;
   const add = (key: unknown, value: unknown): void => {
     if (typeof key !== 'string' || key.length === 0 || !Array.isArray(value)) return;
-    // Keep design shapes (cylinder, torus) so the editor can edit them. The
+    // Keep design shapes (sphere, cylinder, torus) so the editor can edit them. The
     // game converts saved parts to box voxels in getModelParts.
     out[key] = value.filter(part => !!part && typeof part === 'object' && !Array.isArray(part));
   };

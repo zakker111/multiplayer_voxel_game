@@ -21,6 +21,19 @@ function atOf(part: Record<string, any> | undefined): Vec3 {
 
 export function halfExtents(part: Record<string, any> | undefined): Vec3 {
   if (!part) return [0.2, 0.2, 0.2];
+  if (part.shape === 'sphere') {
+    const radius = Math.max(0.005, Math.abs(finite(part.radius, 0.3)));
+    return [radius, radius, radius];
+  }
+  if (part.shape === 'cylinder') {
+    const radius = Math.max(0.005, Math.abs(finite(part.radius, 0.2)));
+    return [radius, Math.max(0.005, Math.abs(finite(part.height, 0.5)) / 2), radius];
+  }
+  if (part.shape === 'torus') {
+    const radius = Math.max(0.005, Math.abs(finite(part.radius, 0.25)));
+    const tube = Math.max(0.005, Math.abs(finite(part.tube, 0.07)));
+    return [radius + tube, radius + tube, tube];
+  }
   const size = Array.isArray(part.size) ? part.size : [0.4, 0.4, 0.4];
   return [
     Math.max(0.005, Math.abs(finite(size[0], 0.4))) / 2,

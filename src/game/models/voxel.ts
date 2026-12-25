@@ -51,6 +51,10 @@ function expandRepeat<T extends Record<string, any>>(part: T): T[] {
 }
 
 function boxSizeOf(part: Record<string, any>): Vec3 {
+  if (part.shape === 'sphere') {
+    const radius = Math.max(0.0005, Math.abs(finite(part.radius, 0.3)));
+    return [round6(radius * 2), round6(radius * 2), round6(radius * 2)];
+  }
   if (part.shape === 'cylinder') {
     const radius = Math.max(0.0005, Math.abs(finite(part.radius, 0.2)));
     const height = Math.max(0.0005, Math.abs(finite(part.height, 0.5)));
@@ -70,9 +74,16 @@ function boxSizeOf(part: Record<string, any>): Vec3 {
   ];
 }
 
+/** Saved round parts become box voxels. A 0.1 m cell keeps small parts
+ *  light; a part more than 12 cells across its longest side gets a larger
+ *  cell, so the voxel count stays small. */
+const ROUND_CELL = 0.1;
+const ROUND_MAX_CELLS = 12;
+
 /**
- * Make saved/legacy parts safe for the voxel rule: expand repeat copies and
- * turn any old cylinder/torus part into one box with the same outer bounds.
+ * Make saved/legacy parts safe for the voxel rule: expand repeat copies, split
+ * every saved sphere, cylinder and torus into small box voxels that keep the
+ * round shape, and turn plain boxes into box voxels with the same outer bounds.
  */
 export function normalizeVoxelParts<T extends Record<string, any>>(parts: T[]): VoxelPart<T>[] {
   const out: VoxelPart<T>[] = [];
@@ -80,6 +91,11 @@ export function normalizeVoxelParts<T extends Record<string, any>>(parts: T[]): 
     if (!part || typeof part !== 'object') continue;
     for (const copy of expandRepeat(part)) {
       if (!copy || typeof copy !== 'object') continue;
+      if (copy.shape === 'sphere' || copy.shape === 'cylinder' || copy.shape === 'torus') {
+        const longest = Math.max(...boxSizeOf(copy));
+        out.push(...voxelizePart(copy, Math.max(ROUND_CELL, longest / ROUND_MAX_CELLS)));
+        continue;
+      }
       const next: Record<string, any> = { ...copy, shape: 'box', size: boxSizeOf(copy) };
       const at = Array.isArray(copy.at) ? copy.at : [0, 0, 0];
       next.at = [round6(finite(at[0], 0)), round6(finite(at[1], 0)), round6(finite(at[2], 0))];
@@ -140,7 +156,7 @@ function voxelCopy<T extends Record<string, any>>(
   return out as VoxelPart<T>;
 }
 
-/** Convert one source part (box, cylinder or torus) into box voxels. */
+/** Convert one source part (box, sphere, cylinder or torus) into box voxels. */
 export function voxelizePart<T extends Record<string, any>>(part: T, voxel: number): VoxelPart<T>[] {
   if (!part || typeof part !== 'object') return [];
   const copies = expandRepeat(part);
@@ -152,6 +168,27 @@ export function voxelizePart<T extends Record<string, any>>(part: T, voxel: numb
   }
   const cell = Math.max(0.0001, Math.abs(finite(voxel, 0.1)) || 0.1);
   const out: VoxelPart<T>[] = [];
+
+  if (part.shape === 'sphere') {
+    const radius = Math.max(0.0005, Math.abs(finite(part.radius, 0.3)));
+    const diameter = radius * 2;
+    const n = axisCount(diameter, cell);
+    const size: Vec3 = [diameter / n, diameter / n, diameter / n];
+    let first = true;
+    for (let i = 0; i < n; i++) {
+      const px = ((i + 0.5) / n - 0.5) * diameter;
+      for (let j = 0; j < n; j++) {
+        const py = ((j + 0.5) / n - 0.5) * diameter;
+        for (let k = 0; k < n; k++) {
+          const pz = ((k + 0.5) / n - 0.5) * diameter;
+          if (px * px + py * py + pz * pz > radius * radius + 1e-9) continue;
+          out.push(voxelCopy(part, size, [px, py, pz], first));
+          first = false;
+        }
+      }
+    }
+    return out;
+  }
 
   if (part.shape === 'cylinder') {
     const radius = Math.max(0.0005, Math.abs(finite(part.radius, 0.2)));

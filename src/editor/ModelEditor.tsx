@@ -19,7 +19,7 @@ import {
 import ModelPreview, { type PreviewAim } from './ModelPreview';
 import { validateEditorModel } from './modelChecks';
 import { readImportedModel } from './modelFile';
-import { attachOffset, placeNewVoxel, round4, snapRootPosition, type Vec3 } from './snap';
+import { attachOffset, halfExtents, placeNewVoxel, round4, snapRootPosition, type Vec3 } from './snap';
 import {
   clearAllModelParts,
   clearAllModelRigs,
@@ -51,6 +51,16 @@ import { WORKSHOP_COLORS, type WorkshopColors } from '../game/models/structures'
 
 const inputCls = 'w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-slate-100 outline-none focus:border-sky-400';
 const smallBtn = 'rounded border border-slate-700 bg-slate-800 px-2 py-1 text-xs font-medium text-slate-200 hover:border-sky-400 hover:text-white disabled:cursor-not-allowed disabled:opacity-40';
+
+type RoundShape = 'sphere' | 'cylinder' | 'torus';
+/** Round shapes the editor can add, with their default size in metres. */
+const ROUND_PARTS: Record<RoundShape, { label: string; defaults: Record<string, number> }> = {
+  sphere: { label: 'Sphere', defaults: { radius: 0.3 } },
+  cylinder: { label: 'Cylinder', defaults: { radius: 0.2, height: 0.5 } },
+  torus: { label: 'Torus', defaults: { radius: 0.25, tube: 0.07 } },
+};
+/** Round parts show Radius and Height/Tube fields instead of Size. */
+const ROUND_SHAPES = new Set<string>(Object.keys(ROUND_PARTS));
 
 function fmtNum(value: number): string {
   return String(Math.round(value * 1000) / 1000);
@@ -481,18 +491,28 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
     setStatus('Blank model ready. Press Add voxel to place the first voxel.');
   };
 
-  const addPart = () => {
-    const base = group.makePart();
-    const nextPart = setField(base, 'at', placeNewVoxel(parts, selected, base));
-    // A voxel added on an animated body part joins that part's joint group.
-    if (selectedPart && typeof selectedPart.group === 'string' && typeof nextPart.group !== 'string') {
-      nextPart.group = selectedPart.group;
-      if (Array.isArray(selectedPart.pivot)) nextPart.pivot = [...selectedPart.pivot];
+  /** Add one new part on top of the selected voxel and select it. */
+  const addPartToSelection = (base: EditorPart, status: string) => {
+    const part = setField(base, 'at', placeNewVoxel(parts, selected, base));
+    // A part added on an animated body part joins that part's joint group.
+    if (selectedPart && typeof selectedPart.group === 'string' && typeof part.group !== 'string') {
+      part.group = selectedPart.group;
+      if (Array.isArray(selectedPart.pivot)) part.pivot = [...selectedPart.pivot];
     }
-    const next = [...parts, nextPart];
+    const next = [...parts, part];
     applyParts(next);
     setSelected(next.length - 1);
-    setStatus('Added a voxel on top of the selected voxel. Drag it to move it.');
+    setStatus(status);
+  };
+
+  const addPart = () => {
+    addPartToSelection(group.makePart(), 'Added a voxel on top of the selected voxel. Drag it to move it.');
+  };
+
+  const addShapePart = (shape: RoundShape) => {
+    const part: EditorPart = { ...group.makePart(), shape, ...ROUND_PARTS[shape].defaults };
+    delete part.size;
+    addPartToSelection(part, `Added a ${shape}. Drag it to move it, or change its size below.`);
   };
 
   const movePartTo = (index: number, localAt: [number, number, number]) => {
@@ -550,9 +570,8 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
   const duplicateSelected = () => {
     if (selected === null || !selectedPart) return;
     const copy = cloneParts([selectedPart])[0];
-    const size = Array.isArray(copy.size) ? copy.size : [0.4, 0.4, 0.4];
     const at = Array.isArray(copy.at) ? copy.at : [0, 0, 0];
-    const width = Math.abs(Number(size[0]) || 0.4);
+    const width = halfExtents(copy)[0] * 2;
     copy.at = [round4((Number(at[0]) || 0) + width), Number(at[1]) || 0, Number(at[2]) || 0];
     if (typeof copy.name === 'string') delete copy.name;
     const next = [...parts, copy];
@@ -1233,7 +1252,7 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
             <section className="rounded-lg border border-slate-800 bg-slate-900/60 p-2">
               <div className="mb-1 flex items-center justify-between gap-2">
                 <div className="text-xs font-semibold">Parts ({parts.length})</div>
-                <div className="flex items-center gap-1">
+                <div className="flex flex-wrap items-center justify-end gap-1">
                   {canMirrorGroup && (
                     <button
                       type="button"
@@ -1248,6 +1267,16 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
                   <button type="button" onClick={addPart} className="rounded bg-emerald-500 px-2 py-1 text-xs font-semibold text-white hover:bg-emerald-400">
                     + Add voxel
                   </button>
+                  {(Object.keys(ROUND_PARTS) as RoundShape[]).map(shape => (
+                    <button
+                      key={shape}
+                      type="button"
+                      onClick={() => addShapePart(shape)}
+                      className="rounded bg-sky-500 px-2 py-1 text-xs font-semibold text-white hover:bg-sky-400"
+                    >
+                      + {ROUND_PARTS[shape].label}
+                    </button>
+                  ))}
                 </div>
               </div>
               <p className="mb-1 text-[10px] text-slate-400">Add voxel stacks a new voxel on the selected one.</p>
@@ -1360,7 +1389,7 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
                     <p className="mt-1 text-[10px] text-slate-500">Drag a voxel in the view to snap it to nearby faces (hold Shift to move it up or down). Arrow keys nudge, Delete removes.</p>
                   </div>
 
-                  {selectedPart.shape === 'cylinder' || selectedPart.shape === 'torus' ? (
+                  {ROUND_SHAPES.has(selectedPart.shape) ? (
                     <div className="grid grid-cols-2 gap-2">
                       <NumField
                         label="Radius (m)"
@@ -1370,15 +1399,17 @@ export default function ModelEditor({ onClose }: { onClose: () => void }) {
                         onChange={value => editSelected(part => setField(part, 'radius', value),
                           `radius:${group.overrideKey}:${selected}`)}
                       />
-                      <NumField
-                        label={selectedPart.shape === 'cylinder' ? 'Height (m)' : 'Tube (m)'}
-                        value={Number(selectedPart.shape === 'cylinder' ? selectedPart.height : selectedPart.tube) || 0.1}
-                        step={0.05}
-                        min={0.01}
-                        onChange={value => editSelected(part => setField(
-                          part, selectedPart.shape === 'cylinder' ? 'height' : 'tube', value,
-                        ), `${selectedPart.shape}:${group.overrideKey}:${selected}:${selectedPart.shape === 'cylinder' ? 'height' : 'tube'}`)}
-                      />
+                      {selectedPart.shape !== 'sphere' && (
+                        <NumField
+                          label={selectedPart.shape === 'cylinder' ? 'Height (m)' : 'Tube (m)'}
+                          value={Number(selectedPart.shape === 'cylinder' ? selectedPart.height : selectedPart.tube) || 0.1}
+                          step={0.05}
+                          min={0.01}
+                          onChange={value => editSelected(part => setField(
+                            part, selectedPart.shape === 'cylinder' ? 'height' : 'tube', value,
+                          ), `${selectedPart.shape}:${group.overrideKey}:${selected}:${selectedPart.shape === 'cylinder' ? 'height' : 'tube'}`)}
+                        />
+                      )}
                     </div>
                   ) : (
                     <VectorRow

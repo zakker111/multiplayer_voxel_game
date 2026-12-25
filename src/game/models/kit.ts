@@ -5,11 +5,12 @@ export type Vec3 = [number, number, number];
 
 /**
  * The primitives a model part can be made from. Every builder in this folder
- * reads the same three shapes, so moving a part or changing its size is always
+ * reads the same four shapes, so moving a part or changing its size is always
  * the same small edit.
  */
 export type GeometrySpec =
   | { shape: 'box'; size: Vec3 }
+  | { shape: 'sphere'; radius: number; segments?: number }
   | { shape: 'cylinder'; radius: number; height: number; segments?: number }
   | { shape: 'torus'; radius: number; tube: number; radialSegments?: number; tubularSegments?: number };
 
@@ -45,6 +46,7 @@ function boxSize(spec: unknown): [number, number, number] {
 
 type NormalizedGeometry =
   | { shape: 'box'; w: number; h: number; d: number }
+  | { shape: 'sphere'; radius: number; segments: number }
   | { shape: 'cylinder'; radius: number; height: number; segments: number }
   | { shape: 'torus'; radius: number; tube: number; radialSegments: number; tubularSegments: number };
 
@@ -56,6 +58,13 @@ function normalizeGeometry(spec: unknown): NormalizedGeometry {
       radius: extent(raw.radius, 0.2),
       height: extent(raw.height, 0.5),
       segments: Math.max(3, Math.round(Number(raw.segments) || 10)),
+    };
+  }
+  if (raw.shape === 'sphere') {
+    return {
+      shape: 'sphere',
+      radius: extent(raw.radius, 0.3),
+      segments: Math.max(6, Math.round(Number(raw.segments) || 16)),
     };
   }
   if (raw.shape === 'torus') {
@@ -75,6 +84,7 @@ function normalizeGeometry(spec: unknown): NormalizedGeometry {
 export function geometryOf(spec: GeometrySpec): THREE.BufferGeometry {
   const g = normalizeGeometry(spec);
   if (g.shape === 'cylinder') return new THREE.CylinderGeometry(g.radius, g.radius, g.height, g.segments);
+  if (g.shape === 'sphere') return new THREE.SphereGeometry(g.radius, g.segments, Math.max(4, Math.round(g.segments / 2)));
   if (g.shape === 'torus') return new THREE.TorusGeometry(g.radius, g.tube, g.radialSegments, g.tubularSegments);
   return new THREE.BoxGeometry(g.w, g.h, g.d);
 }
@@ -83,6 +93,7 @@ export function geometryOf(spec: GeometrySpec): THREE.BufferGeometry {
 export function geometryKey(spec: GeometrySpec): string {
   const g = normalizeGeometry(spec);
   if (g.shape === 'cylinder') return `cyl-${g.radius}x${g.height}-${g.segments}`;
+  if (g.shape === 'sphere') return `sphere-${g.radius}-${g.segments}`;
   if (g.shape === 'torus') return `torus-${g.radius}x${g.tube}-${g.radialSegments}x${g.tubularSegments}`;
   return `${g.w}x${g.h}x${g.d}`;
 }

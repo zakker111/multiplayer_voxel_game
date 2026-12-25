@@ -49,12 +49,13 @@ Every part is one line with a shape and a placement:
 - `rot` is optional Euler rotation in radians, `[x, y, z]`.
 - Design shapes:
   - `{ shape: 'box', size: [width, height, depth] }`
+  - `{ shape: 'sphere', radius, segments? }`
   - `{ shape: 'cylinder', radius, height, segments? }` (cylinder axis is Y
     before rotation; add `rot: [Math.PI / 2, 0, 0]` to point it along Z)
   - `{ shape: 'torus', radius, tube, radialSegments?, tubularSegments? }`
-- **Exported models are boxes only (voxel rule).** A cylinder or torus may be
-  used in a design table, but run it through `voxelizePart` / `voxelizeParts`
-  before export. Never export a non-box part.
+- **Exported models are boxes only (voxel rule).** A sphere, cylinder or torus
+  may be used in a design table, but run it through `voxelizePart` /
+  `voxelizeParts` before export. Never export a non-box part.
 - To add a part, copy a line and change it. To remove one, delete the line.
 
 Colours:
@@ -234,8 +235,9 @@ are the six placeable builds: `mgNest`, `cannon`, `mortar`, `supplyCrate`,
   Roughness and metalness come from `STRUCTURE_MATERIALS`.
 - Add `pivot: true` to parts that must turn with the gun when it aims (shield,
   receiver, barrel). Fixed parts such as the MG nest's pintle post, cannon
-  cheeks and mortar legs omit `pivot` and stay on the base, even when they use
-  `role: 'gun'` paint.
+  base plate and mortar legs omit `pivot` and stay on the base, even when they
+  use `role: 'gun'` paint. Keep the gun in front of the gunner at the build
+  origin: the cannon carriage turns with the gun.
 - The model is built on ground level `y = 0`; `at` is the part centre.
 - The gun pivot sits at the build origin; `-Z` is the front.
 - Each build gets a group named `gunPivot` for aiming. Weapon builds also need
