@@ -136,3 +136,76 @@ test('a server bot climbs out of a deep hole with the spade', () => {
   assert.ok(outAt !== null, `the bot left the crater (y=${bot.position.y}, rim at ${top + 1})`);
   assert.ok(changesAfter > changesBefore, 'the spade cut at least one rim block');
 });
+
+test('a base engineer waiting for the next base task walks its site, not frozen', () => {
+  // A refused gun spot waits out the bench cooldown (up to 30s) on the site.
+  // The hold used to set both velocity parts to zero, so the body stood still,
+  // could not dodge and looked stuck to every player at the base.
+  const previous = process.env.SERVER_BOT_COUNT;
+  process.env.SERVER_BOT_COUNT = '0';
+  let game;
+  try {
+    game = new ServerGame();
+  } finally {
+    if (previous === undefined) delete process.env.SERVER_BOT_COUNT;
+    else process.env.SERVER_BOT_COUNT = previous;
+  }
+  game.workshopIncomeRate = 0;
+  const bot = game.players.get(game.addBot('blue', 'Sapper'));
+  bot.baseEngineer = true;
+  bot.baseStage = 2;
+  bot.botState = 'ADVANCE';
+  bot.basePost = { x: bot.position.x, y: bot.position.y, z: bot.position.z };
+  bot.stateUntil = game.world.serverTime + 30;
+  bot.baseGunRetryAt = game.world.serverTime + 30;
+  bot.siteHoldSince = game.world.serverTime;
+  bot.siteHoldStamp = '2:1:false:0';
+
+  let travelled = 0;
+  let furthest = 0;
+  let last = { ...bot.position };
+  for (let tick = 0; tick < 20 * 8; tick++) {
+    game.update(1 / 20);
+    travelled += Math.hypot(bot.position.x - last.x, bot.position.z - last.z);
+    last = { ...bot.position };
+    furthest = Math.max(furthest, Math.hypot(bot.position.x - bot.basePost.x, bot.position.z - bot.basePost.z));
+    if (bot.hasPendingWork) break;
+  }
+
+  assert.ok(travelled > 2, `the waiting engineer must walk, not freeze (moved ${travelled.toFixed(1)} m)`);
+  assert.ok(furthest <= 6, `it must stay on its site while it waits (${furthest.toFixed(1)} m away)`);
+});
+
+test('a hurt base engineer walks on instead of holding the site', () => {
+  // chooseObjective skips the base job below half HP. doAdvance used to hold
+  // the site anyway, so a hurt engineer sent on a sortie stood frozen for up
+  // to the 55s hold.
+  const previous = process.env.SERVER_BOT_COUNT;
+  process.env.SERVER_BOT_COUNT = '0';
+  let game;
+  try {
+    game = new ServerGame();
+  } finally {
+    if (previous === undefined) delete process.env.SERVER_BOT_COUNT;
+    else process.env.SERVER_BOT_COUNT = previous;
+  }
+  game.workshopIncomeRate = 0;
+  const bot = game.players.get(game.addBot('blue', 'Sapper'));
+  bot.baseEngineer = true;
+  bot.baseStage = 2;
+  bot.hp = Math.floor(bot.maxHp * 0.3);
+  bot.botState = 'ADVANCE';
+  bot.basePost = { x: bot.position.x, y: bot.position.y, z: bot.position.z };
+  bot.stateUntil = game.world.serverTime + 8;
+  bot.baseGunRetryAt = game.world.serverTime + 30;
+  bot.siteHoldSince = game.world.serverTime;
+
+  const start = { ...bot.position };
+  let furthest = 0;
+  for (let tick = 0; tick < 20 * 6; tick++) {
+    game.update(1 / 20);
+    furthest = Math.max(furthest, Math.hypot(bot.position.x - start.x, bot.position.z - start.z));
+  }
+
+  assert.ok(furthest > 2, `the hurt engineer must move away from the site (${furthest.toFixed(1)} m)`);
+});

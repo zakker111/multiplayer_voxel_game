@@ -1373,7 +1373,10 @@ export class ServerBot extends ServerPlayer {
     // walk home is part of the job, and the generic advance would retarget the
     // bot at the enemy stand within a few seconds (measured: the garrison
     // marched 300m past its own base and never built a block).
-    if (this.baseEngineer && this.baseStage < 3 && !this.carryingFlag) {
+    // Only a healthy engineer holds the site. chooseObjective skips the base
+    // job below half HP, but this branch did not, so a hurt engineer sent on
+    // a sortie (ADVANCE) stood frozen on the site for up to the 55s hold.
+    if (this.baseEngineer && this.baseStage < 3 && this.hp > this.maxHp * 0.5 && !this.carryingFlag) {
       const home = this.team === 'blue' ? BLUE_FLAG_POS : RED_FLAG_POS;
       const towardEnemy = this.team === 'blue' ? 1 : -1;
       const site = this.basePost ?? { x: home.x, y: GROUND_LEVEL, z: home.z + towardEnemy * 14 };
@@ -1400,9 +1403,21 @@ export class ServerBot extends ServerPlayer {
         // standing on an empty site for minutes. After this long the position
         // finishes unarmed and the engineer goes back to the fight.
         if (ctx.serverTime - this.siteHoldSince < BASE_SITE_HOLD_SECONDS) {
-          this.velocity.x = 0;
-          this.velocity.z = 0;
-          this.snapToGround(ctx);
+          // Wait on the site, but do not freeze on it: a refused gun spot waits
+          // out the bench cooldown for up to half a minute, and a body that
+          // stands that long looks stuck (and cannot dodge a shot). Walk a
+          // short ring around the site so the engineer keeps its ground and
+          // stays inside the 2 m arrival test for the next base task.
+          if (!this.waypoint || ctx.serverTime >= this.wanderUntil) {
+            const angle = Math.random() * Math.PI * 2;
+            this.waypoint = {
+              x: site.x + Math.cos(angle) * 1.5,
+              y: GROUND_LEVEL,
+              z: site.z + Math.sin(angle) * 1.5,
+            };
+            this.wanderUntil = ctx.serverTime + 1.5 + Math.random();
+          }
+          this.moveTo(this.waypoint, dtOf(ctx), ctx, false);
           return;
         }
         this.baseStage = 3;
