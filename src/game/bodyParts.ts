@@ -65,6 +65,11 @@ export interface PartBatch {
   /** Last world rotation (upper 3x3) written to each part slot, so a part that
    *  only translates (or keeps its pose) skips the normal pass and its upload. */
   slotRot: Float64Array;
+  /** Object that wrote each slot last bake and the translation it wrote, so a
+   *  part that only moves shifts its stored vertices by the delta instead of
+   *  running the full matrix over every vertex again. */
+  slotObject: Int32Array;
+  slotTrans: Float64Array;
   colorDirty: boolean;
   emissiveDirty: boolean;
   normalsDirty: boolean;
@@ -198,10 +203,13 @@ export function createPartBatch(
   slotColors.fill(1);
   const slotEmissive = new Float32Array(capacity * 3);
   const slotRot = new Float64Array(capacity * 9);
+  const slotObject = new Int32Array(capacity);
+  slotObject.fill(-1);
+  const slotTrans = new Float64Array(capacity * 3);
   const batch: PartBatch = {
     mesh, used: 0, capacity, vertexCount, indexCount,
     positions, normals, colors, emissive,
-    basePositions, baseNormals, slotColors, slotEmissive, slotRot,
+    basePositions, baseNormals, slotColors, slotEmissive, slotRot, slotObject, slotTrans,
     colorDirty: false, emissiveDirty: false, normalsDirty: false,
     positionAttribute, normalAttribute, colorAttribute, emissiveAttribute,
   };
@@ -258,41 +266,63 @@ function writeBatchPart(
   slot: number,
   world: THREE.Matrix4,
   userData: Record<string, unknown>,
+  objectId: number,
 ): void {
-  const { positions, normals, basePositions, baseNormals, vertexCount, slotRot } = batch;
+  const { positions, normals, basePositions, baseNormals, vertexCount, slotRot, slotObject, slotTrans } = batch;
   const out = slot * vertexCount * 3;
   const e = world.elements;
   const e0 = e[0], e1 = e[1], e2 = e[2];
   const e4 = e[4], e5 = e[5], e6 = e[6];
   const e8 = e[8], e9 = e[9], e10 = e[10];
   const tx = e[12], ty = e[13], tz = e[14];
-  for (let i = 0, o = out; i < vertexCount * 3; i += 3, o += 3) {
-    const x = basePositions[i], y = basePositions[i + 1], z = basePositions[i + 2];
-    positions[o] = e0 * x + e4 * y + e8 * z + tx;
-    positions[o + 1] = e1 * x + e5 * y + e9 * z + ty;
-    positions[o + 2] = e2 * x + e6 * y + e10 * z + tz;
-  }
   const rot = slot * 9;
   const sameRot = slotRot[rot] === e0 && slotRot[rot + 1] === e1 && slotRot[rot + 2] === e2
     && slotRot[rot + 3] === e4 && slotRot[rot + 4] === e5 && slotRot[rot + 5] === e6
     && slotRot[rot + 6] === e8 && slotRot[rot + 7] === e9 && slotRot[rot + 8] === e10;
-  if (!sameRot) {
-    slotRot[rot] = e0; slotRot[rot + 1] = e1; slotRot[rot + 2] = e2;
-    slotRot[rot + 3] = e4; slotRot[rot + 4] = e5; slotRot[rot + 5] = e6;
-    slotRot[rot + 6] = e8; slotRot[rot + 7] = e9; slotRot[rot + 8] = e10;
-    batch.normalsDirty = true;
+  const trans = slot * 3;
+  const sameSlot = sameRot && slotObject[slot] === objectId;
+  if (sameSlot) {
+    // Same part and rotation: only the translation can differ, so shift the
+    // vertices already in the slot by the delta instead of rotating them again.
+    const dx = tx - slotTrans[trans];
+    const dy = ty - slotTrans[trans + 1];
+    const dz = tz - slotTrans[trans + 2];
+    if (dx !== 0 || dy !== 0 || dz !== 0) {
+      for (let i = 0, o = out; i < vertexCount * 3; i += 3, o += 3) {
+        positions[o] += dx;
+        positions[o + 1] += dy;
+        positions[o + 2] += dz;
+      }
+    }
+  } else {
+    if (!sameRot) {
+      slotRot[rot] = e0; slotRot[rot + 1] = e1; slotRot[rot + 2] = e2;
+      slotRot[rot + 3] = e4; slotRot[rot + 4] = e5; slotRot[rot + 5] = e6;
+      slotRot[rot + 6] = e8; slotRot[rot + 7] = e9; slotRot[rot + 8] = e10;
+      batch.normalsDirty = true;
+      for (let i = 0, o = out; i < vertexCount * 3; i += 3, o += 3) {
+        const nx = baseNormals[i], ny = baseNormals[i + 1], nz = baseNormals[i + 2];
+        const wx = e0 * nx + e4 * ny + e8 * nz;
+        const wy = e1 * nx + e5 * ny + e9 * nz;
+        const wz = e2 * nx + e6 * ny + e10 * nz;
+        const len = Math.sqrt(wx * wx + wy * wy + wz * wz);
+        const inv = len > 0 ? 1 / len : 0;
+        normals[o] = wx * inv;
+        normals[o + 1] = wy * inv;
+        normals[o + 2] = wz * inv;
+      }
+    }
     for (let i = 0, o = out; i < vertexCount * 3; i += 3, o += 3) {
-      const nx = baseNormals[i], ny = baseNormals[i + 1], nz = baseNormals[i + 2];
-      const wx = e0 * nx + e4 * ny + e8 * nz;
-      const wy = e1 * nx + e5 * ny + e9 * nz;
-      const wz = e2 * nx + e6 * ny + e10 * nz;
-      const len = Math.sqrt(wx * wx + wy * wy + wz * wz);
-      const inv = len > 0 ? 1 / len : 0;
-      normals[o] = wx * inv;
-      normals[o + 1] = wy * inv;
-      normals[o + 2] = wz * inv;
+      const x = basePositions[i], y = basePositions[i + 1], z = basePositions[i + 2];
+      positions[o] = e0 * x + e4 * y + e8 * z + tx;
+      positions[o + 1] = e1 * x + e5 * y + e9 * z + ty;
+      positions[o + 2] = e2 * x + e6 * y + e10 * z + tz;
     }
   }
+  slotObject[slot] = objectId;
+  slotTrans[trans] = tx;
+  slotTrans[trans + 1] = ty;
+  slotTrans[trans + 2] = tz;
 
   const slotOffset = slot * 3;
   const tint = userData[INSTANCE_COLOR_KEY];
@@ -387,7 +417,7 @@ export function bakePartSources(
       // Merged geometry can skip a hidden part outright, unlike an instanced
       // batch that had to keep a zero-scale slot for it.
       if (!partVisible(object)) continue;
-      writeBatchPart(batch, batch.used++, object.matrixWorld, object.userData);
+      writeBatchPart(batch, batch.used++, object.matrixWorld, object.userData, object.id);
     }
   }
   for (const batch of batches.values()) {
