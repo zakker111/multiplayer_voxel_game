@@ -4519,25 +4519,15 @@ export class Game {
     const speed = isMortar ? MORTAR_SHELL_SPEED : CANNON_SHELL_SPEED;
     const launchPitch = isMortar ? Math.max(pitch, Math.PI / 4) : pitch;
     const cosPitch = Math.cos(launchPitch);
-    // Leave from the barrel the player can see. The marker sits on the aiming
-    // pivot, so it already carries the build's yaw; the fixed offset is only
-    // the fallback for a build whose model is already gone.
-    const gunMesh = this.emplacementMeshes.get(emplacement.id);
-    const muzzleMarker = gunMesh?.getObjectByName('emplacementMuzzle');
-    let position: THREE.Vector3;
-    if (gunMesh && muzzleMarker) {
-      gunMesh.updateMatrixWorld(true);
-      position = muzzleMarker.getWorldPosition(new THREE.Vector3());
-    } else {
-      const fallback = isMortar ? 1.0 : 1.6;
-      position = new THREE.Vector3(
-        emplacement.position.x + forward.x * fallback,
-        emplacement.position.y + (isMortar ? 1.2 : EMPLACEMENT_GUN_HEIGHT),
-        emplacement.position.z + forward.z * fallback,
-      );
-    }
-    // The cannon barrel and this marker share the 1.5 gun line, which also
-    // clears a 1-block wall in front of the build.
+    // Start where the server and the preview arc start: 1.6 m ahead on the gun
+    // line for a cannon, 1.0 m ahead and lower for a mortar. A saved model can
+    // move the muzzle marker, so the marker drives only the flash.
+    const muzzleOffset = isMortar ? 1.0 : 1.6;
+    const position = new THREE.Vector3(
+      emplacement.position.x + forward.x * muzzleOffset,
+      emplacement.position.y + (isMortar ? 1.2 : EMPLACEMENT_GUN_HEIGHT),
+      emplacement.position.z + forward.z * muzzleOffset,
+    );
     const solved = isMortar && aim
       ? ballisticVelocity(position, aim, MORTAR_SHELL_SPEED, EMPLACEMENT_SHELL_GRAVITY, 'high')
       : null;
@@ -4566,7 +4556,12 @@ export class Game {
       firedAt: this.localTime,
     });
     this.sounds.collapse();
-    this.createMuzzleFlash(position, velocity.clone().normalize());
+    const muzzleMarker = this.emplacementMeshes.get(emplacement.id)
+      ?.getObjectByName('emplacementMuzzle');
+    const flashAt = muzzleMarker
+      ? muzzleMarker.getWorldPosition(new THREE.Vector3())
+      : position;
+    this.createMuzzleFlash(flashAt, velocity.clone().normalize());
   }
 
   /** A flight mesh for one cannon or mortar round, from the shared box and
