@@ -1104,7 +1104,7 @@ test('a server bot crew builds, boards and drives the tank', () => {
   const bots = ['Tank driver', 'Tank gunner', 'Spare bot'].map((name) => {
     const id = game.addBot('blue', name);
     const bot = game.players.get(id);
-    bot.role = 'assault'; bot.engineer = false;
+    bot.job = 'patrol'; bot.engineer = false;
     bot.position = { ...pad };
     return bot;
   });

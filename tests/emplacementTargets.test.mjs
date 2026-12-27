@@ -523,12 +523,12 @@ const engageNest = (manned, ticks, startDist = 20) => {
 
 test('a bot engaging a manned nest out-ranges it instead of walking into the muzzle', () => {
   // A manned nest outguns a rifle inside its reach, so a bot that finds itself
-  // in the kill zone backs out past maxRange and answers with rifle fire
-  // (140m full range) instead of charging the muzzle.
+  // in the kill zone backs out past maxRange instead of charging the muzzle.
   const reach = emplacementSpec('mgNest').maxRange;
-  // Enough ticks to walk out from 60m to the (now 110m) standoff ring: the bot
-  // covers ~0.28m a tick, so the retreat alone needs ~180.
-  const { closest, final } = engageNest(true, 300, 60);
+  // Enough ticks to walk out from 60m to the standoff ring at maxRange + 12:
+  // the bot covers ~0.28m a tick, so the retreat alone needs (reach - 48) / 0.28.
+  const ticks = Math.ceil((reach + 12 - 60) / 0.28) + 40;
+  const { closest, final } = engageNest(true, ticks, 60);
   assert.ok(closest >= 59.5, `the bot never dives on the gun (closest ${closest.toFixed(1)}m)`);
   assert.ok(final >= reach, `it pulls back outside the gun's reach (final ${final.toFixed(1)}m)`);
 });
@@ -539,11 +539,12 @@ test('a bot that breaks off and re-engages the same nest gets a fresh standoff w
   // already past the 6s cap on its first tick back, so it charged the muzzle
   // it had just backed away from.
   const reach = emplacementSpec('mgNest').maxRange;
-  const { bot, ctx, target, nestPos, final } = engageNest(true, 300, 60);
+  const retreatTicks = Math.ceil((reach + 12 - 60) / 0.28) + 40;
+  const { bot, ctx, target, nestPos, final } = engageNest(true, retreatTicks, 60);
   assert.ok(final >= reach, `the first fight backs out past the gun (final ${final.toFixed(1)}m)`);
 
-  // Break off, then meet the same gun again from far out — the range a bot
-  // actually sights a build at (130m). With the stale clock the old code saw
+  // Break off, then meet the same gun again from far out — beyond the nest
+  // reach a bot sights a build at (212m). With the stale clock the old code saw
   // "already waited 6s" and walked straight at the muzzle; a fresh window has
   // it walk to the standoff ring and hold.
   bot.transition('ADVANCE', ctx.serverTime, 1);

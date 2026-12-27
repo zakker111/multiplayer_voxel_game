@@ -35,8 +35,8 @@ import {
 } from '../shared/botTactics';
 import { BOT_STEP_UP } from '../shared/tunnel';
 import { ledShellPoint, measuredVelocity } from '../shared/ballistics';
-import { BOT_ACCURACY, BOT_GUNS, BOT_ROLE_MIX, BOT_SORTIE } from '../shared/tuning';
-import { stanceAccuracyFactor } from '../shared/accuracy';
+import { BOT_ACCURACY, BOT_ADAPT, BOT_GUNS, BOT_ROLE_MIX, BOT_SORTIE, BOT_TRENCH } from '../shared/tuning';
+import { botHitChance, stanceAccuracyFactor, stanceDistanceWeight } from '../shared/accuracy';
 
 import {
   Position,
@@ -57,6 +57,7 @@ import {
   emplacementSpec,
   EMPLACEMENTS,
   isWorkshopProtectedCell,
+  VOXEL_BUILT,
 } from '../shared/types';
 
 export type BotState =
@@ -164,6 +165,9 @@ export interface BotContext {
    *  price of its next gun and mines the difference instead of standing at an
    *  unarmed position. */
   teamStock?: (bot: ServerBot) => number;
+  /** Match capture count per team. A team that is behind pushes its spare
+   *  builders instead of only digging. */
+  captures?: { red: number; blue: number };
   canSee: (from: Position, to: Position) => boolean; // LOS check (terrain raycast)
   fireWeapon: (bot: ServerBot, target: BotTargetInfo, aimDir: Position, eyeY: number) => void;
   /** Fire the bot's weapon at an emplacement (used when the target is a build). */
@@ -238,6 +242,10 @@ const OBJECTIVE_PUSH_RANGE = 45;
 // its lane and its anti-defender swing right up to the flag, so a runner 12m out
 // with a defender nearby curved 14-34m off the stand and never touched it.
 const FLAG_GRAB_RANGE = 14;
+// Ground a walking bot must cover in one progress second, or it is a crawler.
+// A real walk on rough ground is about 3-4 m/s; a body pressed against a wall
+// or sliding along a ridge stays under 1.5.
+const CRAWL_STEP_METRES = 1.5;
 // How close a bot must be to the enemy carrying our flag before it breaks off
 // to chase the carrier down. Humans hear the "flag taken" call and react.
 const CARRIER_HUNT_RANGE = 85;
@@ -273,8 +281,8 @@ const ESCORT_COVER_RANGE = 60;
 const EMPLACEMENT_STANDOFF_RANGE = 12;
 // A manned nest outguns a rifle inside 90m, so a bot that only "sees" targets at
 // 75m walked blind into its kill zone. Builds are sighted further out instead
-// (`BOT_BUILD_SIGHT_RANGE`), letting the rifle (140m full range) answer the gun
-// from beyond its reach.
+// (`BOT_BUILD_SIGHT_RANGE`, beyond the nest's 200 m reach), so the bot backs
+// out instead of walking blind into the kill zone.
 // How long a bot plinks at a manned gun from outside its range before giving up
 // on the standoff and committing. Without a cap, a squad could stall at 100m
 // forever trading misses with a 300 HP build.
@@ -296,6 +304,23 @@ type TrenchCell = { x: number; y: number; z: number; roof?: boolean };
 
 /** Defensive structures a builder may choose from. */
 export type StructureKind = 'trench' | 'l-trench' | 'bunker' | 'bunker-ports';
+
+/** What a bot does with its whole life: see BOT_ROLE_MIX.jobs. */
+export type BotJob = 'rusher' | 'patrol' | 'holder' | 'builder';
+
+/** Unit-ish steering probes relative to the heading: straight, then ±22.5°,
+ *  ±45°, ±67.5° and hard left/right. Consumed as (ax, ay): left = ax*x - ay*z. */
+const MOVE_PROBES: ReadonlyArray<readonly [number, number]> = [
+  [1, 0],
+  [0.92, 0.38],
+  [0.92, -0.38],
+  [0.7, 0.7],
+  [0.7, -0.7],
+  [0.38, 0.92],
+  [0.38, -0.92],
+  [0, 1],
+  [0, -1],
+];
 
 export class ServerBot extends ServerPlayer {
   private botState: BotState = 'ADVANCE';
@@ -321,6 +346,8 @@ export class ServerBot extends ServerPlayer {
   private lastAttackedAt: number = -100;
   // Trench construction plan (list of cells to wall, consumed over ticks)
   private trenchPlan: TrenchCell[] | null = null;
+  /** Half-width of the wall a trench plan was laid out with. */
+  private trenchWallHalf = 0;
   private lastTrenchCell: number = 0;
   private trenchPaceTick: number = 0;
   private trenchCenter: Position | null = null;
@@ -334,9 +361,13 @@ export class ServerBot extends ServerPlayer {
   /** Cells to excavate before the parapet goes up (a dug-in position, not a
    *  wall standing in the open). Soil dug out pays for the wall. */
   private digPlan: TrenchCell[] | null = null;
-  // Assault/support split, fixed for the bot's lifetime. Deterministic from the
-  // id so it costs no RNG draw and stays stable across respawns.
-  private readonly role: 'assault' | 'support';
+  /** Field job for life: rushers and patrols attack, holders and builders hold.
+   *  It fixes the tactical side, so there is no second role to keep in step.
+   *  Tests may pin it; the server sets it once at spawn. */
+  public job: BotJob;
+  /** The server pinned this body to the defence (garrison engineer, gun crew),
+   *  even when its hashed job is an attacking one. */
+  private readonly pinnedSupport: boolean;
   /** Perpendicular offset (-1..1) used to spread the assault wave on approach. */
   private readonly laneSeed: number;
   /** Carrier escape waypoint + when to re-roll the jink. */
@@ -363,7 +394,22 @@ export class ServerBot extends ServerPlayer {
   private escortCarrierPos: Position | null = null;
   /** Where this support bot holds the line (in front of our own flag). */
   private defendPost: Position | null = null;
-  /** Support engineers build a main structure plus one annex (0 = main, 1 = annex). */
+  /** True when the post was pulled out toward a nearby fight (BOT_ADAPT). */
+  private defendPostScreen = false;
+  /** The post was moved to answer our flag carrier: rebuild it once the threat
+   *  is gone (see doDefend). */
+  private defendPostThreat = false;
+  /** A builder with a spare spade: when the team is behind on captures it
+   *  pushes the enemy flag instead of digging (BOT_ADAPT). */
+  private readonly spareBuilder: boolean;
+  /** The spare builder is on the wave this match (team behind on captures). */
+  private pushingAsBuilder = false;
+  /** What the match made of this bot's job this tick: hold a post, cut off our
+   *  flag carrier, or push with the wave. The soak reports the split. */
+  public adaptMode: 'hold' | 'intercept' | 'push' = 'hold';
+  /** Structures started while answering our flag carrier. */
+  public trenchesAtThreat = 0;
+  /** Support firebase plan: 0 main structure, 1 annex, 2 spent for this life. */
   private fortifyStage: number = 0;
   /** Dedicated engineer: only these bots start firebases (panic cover stays universal). */
   private readonly engineer: boolean;
@@ -460,6 +506,14 @@ export class ServerBot extends ServerPlayer {
   private buildBias: number;
   /** Throw accuracy, 0.65..0.95, derived from the id like the offline bots. */
   skill: number = 0.8;
+  /** Stable tick phase used to spread per-bot periodic work. */
+  readonly idPhase: number;
+  /** Per-tick memo for findFlagThreat (a bot asks up to three times a tick). */
+  private flagThreatCtx: BotContext | null = null;
+  private flagThreatTime = -1;
+  private flagThreatHomeX = 0;
+  private flagThreatHomeZ = 0;
+  private flagThreatValue: { pos: Position; carried: boolean; target: BotTargetInfo | null } | null = null;
 
   constructor(
     id: string,
@@ -468,8 +522,8 @@ export class ServerBot extends ServerPlayer {
     name: string,
     engineer?: boolean,
     logistics?: boolean,
-    /** Pin the role instead of hashing it (see addBot's firebase engineer). */
-    roleOverride?: 'assault' | 'support',
+    /** Pin the tactical side to support (see addBot's garrison engineer). */
+    supportOverride?: boolean,
     /** Pin the base job instead of hashing it (see addBot). */
     baseEngineer?: boolean,
     squadId: number = -1,
@@ -490,19 +544,29 @@ export class ServerBot extends ServerPlayer {
     this.hp = BOT_MAX_HP;
     this.botBlockBudget = spawnBlocks();
     this.botBlocks = this.botBlockBudget;
-    // Smarter default personalities (higher aggression/building than before)
-    this.aggroBias = BOT_ROLE_MIX.aggroMin + Math.random() * BOT_ROLE_MIX.aggroSpread;
-    this.campBias = BOT_ROLE_MIX.campMin + Math.random() * BOT_ROLE_MIX.campSpread;
-    this.buildBias = BOT_ROLE_MIX.buildMin + Math.random() * BOT_ROLE_MIX.buildSpread;
     let hash = 0;
     for (const ch of id) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
     this.skill = 0.65 + ((hash % 31) / 30) * 0.3;
-    // ~70% commit to the flag run; the rest hold the defensive ring. With the
-    // 20v20 roster and the 768 m arena, a 60/40 split left too few runners to
-    // pass the defensive line: measured 4 pickups and 1 capture in 10 simulated
-    // minutes at 20v20. 70% restored the attack wave while the garrison, the
-    // engineers and the gun-crew squad still hold the base. Tune in tuning.ts.
-    this.role = roleOverride ?? (hash % 100 < BOT_ROLE_MIX.assaultPercent ? 'assault' : 'support');
+    // Stable tick on which this bot runs its frag aim scan (1 in 4 ticks).
+    this.idPhase = hash % 4;
+    // Field job, fixed for life from the same id hash (no extra RNG draw, so a
+    // bot keeps its job across respawns). The assault/support split falls out
+    // of the job: rushers and patrols run, holders and builders hold. Tune the
+    // mix in BOT_ROLE_MIX.jobs.
+    const jobs = BOT_ROLE_MIX.jobs;
+    const slot = hash % 100;
+    const assaultJobs = jobs.rusherPercent + jobs.patrolPercent;
+    const hashedJob: BotJob = slot < jobs.rusherPercent ? 'rusher'
+      : slot < assaultJobs ? 'patrol'
+      : slot < assaultJobs + jobs.holderPercent ? 'holder'
+      : 'builder';
+    this.job = hashedJob;
+    this.pinnedSupport = supportOverride === true;
+    // Personality is one spread for every job. The job itself supplies the
+    // behaviour, so it does not also shift the random weights.
+    this.aggroBias = BOT_ROLE_MIX.aggroMin + Math.random() * BOT_ROLE_MIX.aggroSpread;
+    this.campBias = BOT_ROLE_MIX.campMin + Math.random() * BOT_ROLE_MIX.campSpread;
+    this.buildBias = BOT_ROLE_MIX.buildMin + Math.random() * BOT_ROLE_MIX.buildSpread;
     // The server normally assigns a guaranteed two engineers per team; the
     // hash is the fallback for standalone/test bots. Engineers build the
     // firebase while the rest of the squad fights and screens it.
@@ -513,8 +577,13 @@ export class ServerBot extends ServerPlayer {
     this.baseEngineer = baseEngineer === true;
     // The server's third squad (slots 6-8) is pinned to support: let it emplace
     // the cannon and mortar it crews instead of waiting for an engineer.
-    this.gunCrew = roleOverride === 'support' && squadId === 2;
+    this.gunCrew = this.pinnedSupport && squadId === 2;
     this.laneSeed = (hash % 97) / 48.5 - 1; // -1..1, stable per bot
+    // A second hash slice, independent of the job slot: when the team is
+    // behind on captures this builder swaps the spade for the flag.
+    this.spareBuilder = !this.pinnedSupport
+      && this.job === 'builder'
+      && (((hash >>> 8) % 100) / 100) < BOT_ADAPT.pushBuilderShare;
   }
 
   get stateName(): BotState {
@@ -546,9 +615,21 @@ export class ServerBot extends ServerPlayer {
     this.suppressSince = 0;
   }
 
+  /** The tactical side: a holder or builder defends, and so does a pinned
+   *  garrison body. The role is not stored; it is read from those two facts. */
+  get role(): 'assault' | 'support' {
+    return this.pinnedSupport || this.job === 'holder' || this.job === 'builder'
+      ? 'support' : 'assault';
+  }
+
   /** Assault bots push the objective; support bots hold and dig in. */
   get roleName(): 'assault' | 'support' {
     return this.role;
+  }
+
+  /** What this bot was made to do (diagnostics and crew picks). */
+  get jobName(): BotJob {
+    return this.job;
   }
 
   /** Kind of the last defensive structure this bot started. */
@@ -672,6 +753,7 @@ export class ServerBot extends ServerPlayer {
    */
   botUpdate(_dt: number, ctx: BotContext): void {
     if (this.isDead) return;
+    this.adaptMode = this.pushingAsBuilder ? 'push' : 'hold';
     // The aimed pose fades out once no shot has been aimed for a moment, so a
     // bot that leaves a fight does not walk the map with its rifle raised.
     if (ctx.serverTime - this.lastAimAt > 0.5) this.isAiming = false;
@@ -704,6 +786,7 @@ export class ServerBot extends ServerPlayer {
     let friendlyCarrier: BotTargetInfo | null = null;
     let enemyCarrier: BotTargetInfo | null = null;
     const selfX = this.position.x, selfY = this.position.y, selfZ = this.position.z;
+    const eye = this.eyePos();
     for (const cand of ctx.targets) {
       if (friendlyCarrier === null && !cand.isDead && cand.team === this.team && cand.carryingFlag) {
         friendlyCarrier = cand;
@@ -719,7 +802,6 @@ export class ServerBot extends ServerPlayer {
       if (dx * dx + dy * dy + dz * dz > reach * reach * (1 + 1e-12) + 1e-9) continue;
       const d = Math.hypot(dx, dy, dz);
       if (d > reach) continue;
-      if (!ctx.canSee(this.eyePos(), cand.position)) continue;
       // Smart targeting: flag carriers are priority; recent attackers get a
       // distance discount so bots "hunt back" toward whoever hurt them.
       let score = d;
@@ -729,13 +811,19 @@ export class ServerBot extends ServerPlayer {
       // within sight tunnel onto the carrier and abandon the fight in front of
       // it (carriers died ~7s after pickup).
       if (cand.carryingFlag) score *= 0.65;
-      if (score < nearestDist) {
+      // Emplacements are valid targets too: a manned nest is worth pushing
+      // toward (it outguns a rifle), and any enemy build is a thing to fight.
+      const menacing = !!cand.emplacement && cand.emplacement.manned;
+      const canBeNearest = score < nearestDist;
+      const canBeEmplacement = menacing && d < nearestEmplacementDist;
+      // A target that cannot win either slot needs no line-of-sight ray.
+      if (!canBeNearest && !canBeEmplacement) continue;
+      if (!ctx.canSee(eye, cand.position)) continue;
+      if (canBeNearest) {
         nearestDist = score;
         nearest = cand;
       }
-      // Emplacements are valid targets too: a manned nest is worth pushing
-      // toward (it outguns a rifle), and any enemy build is a thing to fight.
-      if (cand.emplacement && cand.emplacement.manned && d < nearestEmplacementDist) {
+      if (canBeEmplacement) {
         nearestEmplacementDist = d;
         nearestEmplacement = cand;
       }
@@ -839,6 +927,24 @@ export class ServerBot extends ServerPlayer {
       Math.hypot(this.escortCarrierPos.x - this.position.x, this.escortCarrierPos.z - this.position.z) < 120
     ) {
       this.transition('ESCORT', t, 8);
+    } else if (
+      // A holder or builder does not leave its post to chase while our flag is
+      // out: its post is the cut-off line, it digs there, and doDefend fires
+      // from it. Without this the carrier branch or a visible rifleman pulled
+      // the defender off the post every time and the threat trench never went
+      // up (BOT_ADAPT).
+      this.role === 'support' &&
+      !this.pushingAsBuilder &&
+      (this.job === 'holder' || this.job === 'builder') &&
+      !this.carryingFlag &&
+      this.botState !== 'RETREAT' &&
+      this.botState !== 'RETURN' &&
+      this.botState !== 'MAN_GUN' &&
+      this.botState !== 'TRENCH' &&
+      this.botState !== 'BUILD' &&
+      this.findFlagThreat(ctx, homeBase) !== null
+    ) {
+      if (this.botState !== 'DEFEND') this.transition('DEFEND', t, 10);
     } else if (nearest && this.botState !== 'RETREAT') {
       // A visible manned nest is a concrete threat, not distant scenery: fight
       // it even while on the objective run, because it outguns a rifle.
@@ -902,6 +1008,9 @@ export class ServerBot extends ServerPlayer {
       }
     } else if (
       enemyCarrier &&
+      // Holders and builders keep the cut-off post instead (doDefend): leaving
+      // the post to chase was the reason their threat trench never went up.
+      this.job !== 'holder' && this.job !== 'builder' &&
       Math.hypot(enemyCarrier.position.x - selfX, enemyCarrier.position.z - selfZ) < CARRIER_HUNT_RANGE &&
       this.botState !== 'RETREAT' &&
       this.botState !== 'RETURN' &&
@@ -1081,9 +1190,18 @@ export class ServerBot extends ServerPlayer {
   }
 
   private chooseObjective(ctx: BotContext, t: number, enemyFlag: { x: number; z: number }): void {
+    // Battlefield state: a team behind on captures needs bodies on the flag,
+    // not more earth. Most builders have a second duty for such a match.
+    const caps = ctx.captures;
+    const behind = caps !== undefined
+      && (this.team === 'blue' ? caps.red - caps.blue : caps.blue - caps.red) >= BOT_ADAPT.behindBy;
+    const pushAsBuilder = this.spareBuilder && behind;
+    this.pushingAsBuilder = pushAsBuilder;
+    if (pushAsBuilder) this.adaptMode = 'push';
     // Support role: hold the defensive ring instead of joining the attack.
-    // (Returning our own dropped flag is still handled first.)
-    const supportDefend = this.role === 'support';
+    // (Returning our own dropped flag is still handled first.) A spare builder
+    // on a team that is behind pushes with the wave instead.
+    const supportDefend = this.role === 'support' && !pushAsBuilder;
 
     // Priority 1: return a friendly dropped flag if one exists nearby-ish
     if (ctx.friendlyDroppedFlagPos) {
@@ -1159,12 +1277,16 @@ export class ServerBot extends ServerPlayer {
       // comes back the moment the base is threatened. Standing on the post for
       // a whole round was 53% of a support bot's life.
       const home = this.team === 'blue' ? BLUE_FLAG_POS : RED_FLAG_POS;
-      const homeThreatened = ctx.targets.some((p) =>
+      // Our flag in enemy hands is a home threat too, even before the carrier
+      // reaches the 110 m ring, so no defender sorties while it is out.
+      const homeThreatened = this.findFlagThreat(ctx, home) !== null || ctx.targets.some((p) =>
         !p.isDead &&
         p.team !== this.team &&
         Math.hypot(p.position.x - home.x, p.position.z - home.z) < BOT_SORTIE.homeThreatRadius,
       );
+      // A holder is a rifle on a post: it never sorties, it waits for the wave.
       if (
+        this.job !== 'holder' &&
         !homeThreatened &&
         this.hp > this.maxHp * BOT_SORTIE.minHpFraction &&
         !this.carryingFlag &&
@@ -1193,10 +1315,11 @@ export class ServerBot extends ServerPlayer {
       return;
     }
 
-    // Assault role: keep pressure on the stand. The only detours are a friendly
-    // flag to return (handled above) and an occasional forward firebase dug
-    // 40-95m short of the stand, so the last push starts from cover.
-    if (this.role === 'assault') {
+    // Assault role, and a spare builder on a team that is behind: keep pressure
+    // on the stand. The only detours are a friendly flag to return (handled
+    // above) and an occasional forward firebase dug 40-95m short of the stand,
+    // so the last push starts from cover.
+    if (!supportDefend) {
       if (
         this.engineer &&
         this.fortifyStage === 0 &&
@@ -1265,7 +1388,7 @@ export class ServerBot extends ServerPlayer {
       // A build is a fixed target: hold a ring instead of closing on it.
       // blockedBy already keeps bots out of the pad, but walking up to the
       // footprint put them in the muzzle of a manned nest. A manned gun is
-      // answered from outside its range: the rifle reaches 140m, the nest 110m.
+      // answered from outside its range (`spec.maxRange`, up to 200 m).
       if (enemy.emplacement.manned) {
         const spec = emplacementSpec(enemy.emplacement.kind as Parameters<typeof emplacementSpec>[0]);
         // Never time out while still inside the gun's reach: a bot that starts
@@ -1498,12 +1621,16 @@ export class ServerBot extends ServerPlayer {
     // next wave can form up. The pause must happen *outside* the nest's reach:
     // at 90m it stood in the MG's 90m kill zone for 2.5s and was shot dead
     // before moving (measured: 130 HP to 0 in 0.75s, 0 pickups in 30 min).
-    const mateNear = ctx.targets.some((mate) =>
-      mate.id !== this.id &&
-      !mate.isDead &&
-      mate.team === this.team &&
-      Math.hypot(mate.position.x - this.position.x, mate.position.z - this.position.z) < 18,
-    );
+    const mateReach2 = 18 * 18;
+    let mateNear = false;
+    for (const mate of ctx.targets) {
+      if (mate.id === this.id || mate.isDead || mate.team !== this.team) continue;
+      const mx = mate.position.x - this.position.x, mz = mate.position.z - this.position.z;
+      if (mx * mx + mz * mz < mateReach2) {
+        mateNear = true;
+        break;
+      }
+    }
     const threatNear = enemy !== null && dist < 25;
     if (!mateNear && !threatNear && startDist > 110 && startDist < 200) {
       if (this.stagingSince === null) this.stagingSince = t;
@@ -1540,7 +1667,7 @@ export class ServerBot extends ServerPlayer {
       const cross = ex * fz - ez * fx; // >0: the threat is to our left
       flankShift = (cross > 0 ? -1 : 1) * Math.min(34, 14 + dist * 0.35);
     }
-    const approachLen = Math.hypot(enemyFlag.x - this.position.x, enemyFlag.z - this.position.z) || 1;
+    const approachLen = startDist || 1;
     const perpX = -(enemyFlag.z - this.position.z) / approachLen;
     const perpZ = (enemyFlag.x - this.position.x) / approachLen;
     const wp: Position = {
@@ -1658,6 +1785,101 @@ export class ServerBot extends ServerPlayer {
     if (carrierDist > 110) this.transition(this.role === 'assault' ? 'GRABFLAG' : 'ADVANCE', t, 5);
   }
 
+  /** Our flag is out and answerable: an enemy carries it, or it lies on our
+   *  side of the field. A carrier deep in enemy country is left to the wave. */
+  private findFlagThreat(
+    ctx: BotContext,
+    home: { x: number; z: number },
+  ): { pos: Position; carried: boolean; target: BotTargetInfo | null } | null {
+    if (this.flagThreatCtx === ctx && this.flagThreatTime === ctx.serverTime
+      && this.flagThreatHomeX === home.x && this.flagThreatHomeZ === home.z) {
+      return this.flagThreatValue;
+    }
+    let best: { pos: Position; carried: boolean; target: BotTargetInfo | null } | null = null;
+    let bestDist = Infinity;
+    const radius2 = BOT_ADAPT.threatRadiusMetres * BOT_ADAPT.threatRadiusMetres;
+    for (const p of ctx.targets) {
+      if (p.isDead || p.team === this.team || !p.carryingFlag) continue;
+      const onOurSide = this.team === 'blue' ? p.position.z >= home.z - 12 : p.position.z <= home.z + 12;
+      if (!onOurSide) continue;
+      const hx = p.position.x - home.x, hz = p.position.z - home.z;
+      if (hx * hx + hz * hz > radius2) continue;
+      const d = Math.hypot(p.position.x - this.position.x, p.position.z - this.position.z);
+      if (d < bestDist) {
+        bestDist = d;
+        best = { pos: p.position, carried: true, target: p };
+      }
+    }
+    if (!best) {
+      const drop = ctx.friendlyDroppedFlagPos;
+      if (drop) {
+        const onOurSide = this.team === 'blue' ? drop.z >= home.z - 12 : drop.z <= home.z + 12;
+        const hx = drop.x - home.x, hz = drop.z - home.z;
+        if (onOurSide && hx * hx + hz * hz <= radius2) {
+          best = { pos: drop, carried: false, target: null };
+        }
+      }
+    }
+    this.flagThreatCtx = ctx;
+    this.flagThreatTime = ctx.serverTime;
+    this.flagThreatHomeX = home.x;
+    this.flagThreatHomeZ = home.z;
+    this.flagThreatValue = best;
+    return best;
+  }
+
+  /** The post a holder uses when a fight is near: a point toward the closest
+   *  enemy inside `holderScreenRange` of our stand, never further out than
+   *  `holderScreenMetres`. It is leashed, so the holder screens the fight and
+   *  does not join the wave. */
+  private holderScreenPoint(
+    ctx: BotContext,
+    home: { x: number; z: number },
+  ): Position | null {
+    let best: Position | null = null;
+    let bestDist = Infinity;
+    const outer2 = BOT_ADAPT.holderScreenRange * BOT_ADAPT.holderScreenRange;
+    const inner2 = BOT_ADAPT.holderScreenInner * BOT_ADAPT.holderScreenInner;
+    for (const p of ctx.targets) {
+      if (p.isDead || p.team === this.team || p.carryingFlag) continue;
+      const hx = p.position.x - home.x, hz = p.position.z - home.z;
+      const d2 = hx * hx + hz * hz;
+      if (d2 > outer2) continue;
+      if (d2 < inner2) continue;
+      if (d2 < bestDist) {
+        bestDist = d2;
+        best = p.position;
+      }
+    }
+    if (!best) return null;
+    const dx = best.x - home.x;
+    const dz = best.z - home.z;
+    const len = Math.hypot(dx, dz) || 1;
+    // Stop short of the enemy, so the post is cover between it and the stand.
+    const standoff = Math.min(len - 8, BOT_ADAPT.holderScreenMetres);
+    return {
+      x: home.x + (dx / len) * standoff + this.laneSeed * 6,
+      y: GROUND_LEVEL,
+      z: home.z + (dz / len) * standoff,
+    };
+  }
+
+  /** The spot a defender digs when our flag is out: a standing line on the
+   *  carrier's path, `threatLineMetres` out from our own stand. It does not run
+   *  with the carrier, so the post is reached and the trench is finished. */
+  private cutOffPoint(threat: Position, home: { x: number; z: number }): Position {
+    const dx = threat.x - home.x;
+    const dz = threat.z - home.z;
+    const len = Math.hypot(dx, dz) || 1;
+    // With the carrier closer than the line, the post is the carrier itself.
+    const standoff = Math.min(len, BOT_ADAPT.threatLineMetres);
+    return {
+      x: home.x + (dx / len) * standoff,
+      y: GROUND_LEVEL,
+      z: home.z + (dz / len) * standoff,
+    };
+  }
+
   /**
    * Hold the line: stand on a prepared post in front of our own flag, shoot the
    * approach, dig in when shot at, and break off to intercept a carrier.
@@ -1670,43 +1892,96 @@ export class ServerBot extends ServerPlayer {
     t: number,
   ): void {
     const towardEnemy = this.team === 'blue' ? 1 : -1;
+    // Our flag is out: an enemy carries it, or it lies on our side of the
+    // field. A holder or builder answers that first: it walks to a cut-off
+    // point ahead of the carrier and digs its post there, so the trench line
+    // lands on the threat instead of at the old standing spot (BOT_ADAPT).
+    const threat = this.findFlagThreat(ctx, homeBase);
+    const cut = threat ? this.cutOffPoint(threat.pos, homeBase) : null;
+    const cutsOff = cut !== null && !this.pinnedSupport
+      && (this.job === 'holder' || this.job === 'builder');
     // A gun crew squad holds the gun, not a separate post: if a squadmate is
     // manning a friendly cannon or mortar, the rest of the squad guards it and
     // runs packs to it when it runs low (supplyGun above).
-    const crewGun = ctx.targets.find((mate) =>
-      mate.id !== this.id && !mate.isDead && mate.team === this.team
-      && mate.squadId === this.squadId && mate.manningGun
-      && Math.hypot(mate.position.x - this.position.x, mate.position.z - this.position.z) < 45);
-    if (crewGun) {
-      this.defendPost = {
-        x: crewGun.position.x + this.laneSeed * 4,
-        y: GROUND_LEVEL,
-        z: crewGun.position.z + towardEnemy * 4,
-      };
-    } else if (!this.defendPost) {
-      this.defendPost = {
-        x: homeBase.x + this.laneSeed * 22,
-        y: GROUND_LEVEL,
-        z: homeBase.z + towardEnemy * 26,
-      };
+    let crewGun: BotTargetInfo | undefined;
+    for (const mate of ctx.targets) {
+      if (mate.id === this.id || mate.isDead || mate.team !== this.team) continue;
+      if (mate.squadId !== this.squadId || !mate.manningGun) continue;
+      const mx = mate.position.x - this.position.x, mz = mate.position.z - this.position.z;
+      if (mx * mx + mz * mz < 45 * 45) { crewGun = mate; break; }
+    }
+    if (cutsOff) {
+      // Rebuild the post only after the threat has moved well clear of it: a
+      // post that follows the carrier every tick would never finish a trench.
+      if (!this.defendPostThreat || !this.defendPost
+        || Math.hypot(this.defendPost.x - cut.x, this.defendPost.z - cut.z) > BOT_ADAPT.postRebuildMetres) {
+        this.defendPost = { x: cut.x + this.laneSeed * 5, y: GROUND_LEVEL, z: cut.z };
+        this.defendPostThreat = true;
+        this.defendPostScreen = false;
+      }
+      this.adaptMode = 'intercept';
+    } else {
+      if (this.defendPostThreat) {
+        this.defendPost = null;
+        this.defendPostThreat = false;
+        this.defendPostScreen = false;
+      }
+      if (crewGun) {
+        this.defendPostScreen = false;
+        this.defendPost = {
+          x: crewGun.position.x + this.laneSeed * 4,
+          y: GROUND_LEVEL,
+          z: crewGun.position.z + towardEnemy * 4,
+        };
+      } else {
+        // The home post sits on one shared line in front of the stand. Lanes
+        // snap to a trench-width grid, so a squad's 9-wide walls touch and read
+        // as one long trench instead of separate sheds. A holder's screen moves
+        // it out when a fight is near; a builder holds here and digs.
+        const lane = Math.round(
+          (this.laneSeed * BOT_TRENCH.laneSpreadMetres) / BOT_TRENCH.lineSpacingMetres,
+        ) * BOT_TRENCH.lineSpacingMetres;
+        const basePost = {
+          x: homeBase.x + lane,
+          y: GROUND_LEVEL,
+          z: homeBase.z + towardEnemy * BOT_TRENCH.homeLineMetres,
+        };
+        // A holder follows the fight without chasing it: when an enemy is in
+        // the forward band around our stand, the post steps out toward that
+        // enemy, leashed to holderScreenMetres. The squad digs where the fight
+        // is, then walks back when the band is clear. The post moves only after
+        // a real shift, so a trench on it still gets finished.
+        const screen = this.job === 'holder' ? this.holderScreenPoint(ctx, homeBase) : null;
+        if (screen) {
+          if (!this.defendPostScreen || !this.defendPost
+            || Math.hypot(this.defendPost.x - screen.x, this.defendPost.z - screen.z)
+              > BOT_ADAPT.holderScreenRebuildMetres) {
+            this.defendPost = screen;
+            this.defendPostScreen = true;
+          }
+        } else if (this.defendPostScreen) {
+          this.defendPost = basePost;
+          this.defendPostScreen = false;
+        } else if (!this.defendPost) {
+          this.defendPost = basePost;
+        }
+      }
     }
     const post = this.defendPost;
 
-    // A carrier heading for our flag outranks the post: cut it off. It need
-    // not be the nearest visible enemy: the flag is the objective, not the
-    // rifleman standing beside the runner.
-    const carrier = enemy?.carryingFlag
-      ? enemy
-      : ctx.targets.find((p) =>
-          !p.isDead && p.team !== this.team && p.carryingFlag &&
-          Math.hypot(p.position.x - this.position.x, p.position.z - this.position.z) < CARRIER_HUNT_RANGE,
-        );
-    if (carrier) {
+    // A carrier heading for our flag outranks the post: cut it off at the
+    // point between it and our stand. It need not be the nearest visible
+    // enemy: the flag is the objective, not the rifleman beside the runner.
+    const carrier = threat?.carried ? threat.target : null;
+    if (carrier && cut && cutsOff) {
+      this.adaptMode = 'intercept';
       const carrierDist = Math.hypot(carrier.position.x - this.position.x, carrier.position.z - this.position.z);
-      this.moveTo(carrier.position, dtOf(ctx), ctx, true);
-      // aimAndShoot turns the body toward the target and checks line of sight.
+      // Rifle fire from the post while the carrier closes.
       if (carrierDist < 50) this.aimAndShoot(carrier, ctx, t);
-      return;
+      // A holder or builder does not sprint into the carrier: its post has
+      // already moved to the cut-off point, so it walks there and digs. The
+      // trench sits where the carrier must pass, and the wave still chases.
+      // A pinned gun crew or garrison member keeps its own post or gun.
     }
 
     const dPost = Math.hypot(post.x - this.position.x, post.z - this.position.z);
@@ -2097,23 +2372,43 @@ export class ServerBot extends ServerPlayer {
   ): void {
     const enemyFlag = this.team === 'blue' ? RED_FLAG_POS : BLUE_FLAG_POS;
     const towardEnemy = enemyFlag.z > this.position.z ? 1 : -1;
-    const center = centerOverride ?? { x: Math.round(this.position.x), z: Math.round(this.position.z) };
-    const plan = this.chooseStructure(ctx, center, towardEnemy, forced, preferred);
+    const wanted = centerOverride ?? { x: Math.round(this.position.x), z: Math.round(this.position.z) };
+    // A new wall links onto the nearest wall on its own row, so separate
+    // pieces grow into one trench line. Only a defending holder or builder
+    // joins a line: an assault engineer builds its own firebase, and a bunker
+    // there must stay a bunker. A caller that pins the centre (base work,
+    // threat line, extension) keeps it.
+    const defender = this.job === 'holder' || this.job === 'builder';
+    const linked = centerOverride || !defender
+      ? null
+      : this.linkTrenchCenter(ctx, wanted, towardEnemy);
+    const center = linked ?? wanted;
+    // A linked structure always continues the line as a straight trench. A
+    // random bunker beside a wall would only make another short piece.
+    const plan = this.chooseStructure(
+      ctx, center, towardEnemy, linked ? 'trench' : forced, preferred,
+    );
     this.lastTrenchAt = ctx.serverTime;
     if (!plan) {
       // Nothing affordable or valid on this ground: don't stand around "digging".
       this.transition('ADVANCE', ctx.serverTime, 3);
       return;
     }
+    // The whole structure keeps its width even when a squadmate takes half.
+    const planHalf = plan.half;
     // Co-work: a nearby free squad follower takes the far half of the plan,
     // so the position rises from both ends at the same paced beat.
     const shared = ctx.squadAssist?.(this, plan.cells, center, ctx.serverTime) ?? null;
     if (shared && shared.length > 0) plan.cells = shared;
     this.lastStructureKind = plan.kind;
+    // A trench dug while our flag is out is a trench on the threat (and the
+    // soak reports how many the defenders raised there).
+    if (this.adaptMode === 'intercept') this.trenchesAtThreat++;
     this.assistingBuild = false;
     this.structuresStarted[plan.kind]++;
     this.structureBlocksPlaced = 0;
     this.trenchPlan = plan.cells;
+    this.trenchWallHalf = planHalf;
     this.digPlan = plan.dig.length > 0 ? [...plan.dig] : null;
     this.lastTrenchCell = 0;
     this.trenchPaceTick = 0;
@@ -2441,6 +2736,43 @@ export class ServerBot extends ServerPlayer {
       && target.team === this.team && !target.isDead && target.squadId === this.squadId) ?? null;
   }
 
+  /** The nearest built wall on this plan's front row, shifted one wall-width
+   *  to its side. Returns null when no wall is close enough to join. */
+  private linkTrenchCenter(
+    ctx: BotContext,
+    center: { x: number; z: number },
+    towardEnemy: number,
+  ): { x: number; z: number } | null {
+    const wallZ = center.z + towardEnemy * 2;
+    // Never join a wall on the enemy half: it is the other team's line, and a
+    // link across the middle would build onto their trench.
+    const homeZ = this.team === 'blue' ? BLUE_FLAG_POS.z : RED_FLAG_POS.z;
+    if (wallZ * homeZ < 0) return null;
+    // Count the built blocks of each nearby column on that row in one pass.
+    const heights = new Map<number, number>();
+    for (const v of ctx.world.getModifiedVoxels?.() ?? []) {
+      if (v.type !== VOXEL_BUILT || v.z !== wallZ) continue;
+      const d = Math.abs(v.x - center.x);
+      if (d < 4 || d > 20) continue;
+      heights.set(v.x, (heights.get(v.x) ?? 0) + 1);
+    }
+    // Join the closest two-high column: one block is not a wall.
+    let bestX: number | null = null;
+    let bestDist = Infinity;
+    for (const [x, height] of heights) {
+      if (height < 2) continue;
+      const d = Math.abs(x - center.x);
+      if (d < bestDist) {
+        bestDist = d;
+        bestX = x;
+      }
+    }
+    if (bestX === null) return null;
+    const side = Math.sign(center.x - bestX) || (this.laneSeed >= 0 ? 1 : -1);
+    // Start one column past the wall we join, so the two runs touch.
+    return { x: bestX + side * (this.trenchHalfWidth() + 1), z: center.z };
+  }
+
   /** Random valid structure for this ground and block budget (null = none). */
   private chooseStructure(
     ctx: BotContext,
@@ -2448,10 +2780,10 @@ export class ServerBot extends ServerPlayer {
     towardEnemy: number,
     forced?: StructureKind,
     preferred?: StructureKind[],
-  ): { kind: StructureKind; cells: TrenchCell[]; dig: TrenchCell[] } | null {
+  ): { kind: StructureKind; cells: TrenchCell[]; dig: TrenchCell[]; half: number } | null {
     const budget = this.remainingBlocks;
     const kinds = forced ? [forced] : preferred ?? ServerBot.STRUCTURE_KINDS;
-    const options: Array<{ kind: StructureKind; cells: TrenchCell[]; dig: TrenchCell[] }> = [];
+    const options: Array<{ kind: StructureKind; cells: TrenchCell[]; dig: TrenchCell[]; half: number }> = [];
     for (const kind of kinds) {
       const cells = this.planStructure(ctx, kind, center, towardEnemy);
       if (cells.length === 0) continue;
@@ -2460,13 +2792,28 @@ export class ServerBot extends ServerPlayer {
       // The trench kinds are dug in behind their parapet; bunkers are built
       // above ground and get no pit.
       const dig = kind === 'trench' || kind === 'l-trench' ? this.planFoxhole(ctx, center) : [];
-      options.push({ kind, cells, dig });
+      options.push({ kind, cells, dig, half: this.frontRowHalfWidth(cells, center, towardEnemy) });
     }
     if (options.length === 0) return null;
     // An ordered preference (base work) takes the strongest cover the ground
     // supports; the generic pool stays random so a squad fields variety.
     if (preferred && !forced) return options[0];
     return options[Math.floor(Math.random() * options.length)];
+  }
+
+  /** Half-width of the plan's front wall row, measured from its centre. */
+  private frontRowHalfWidth(
+    cells: TrenchCell[],
+    center: { x: number; z: number },
+    towardEnemy: number,
+  ): number {
+    const wallZ = center.z + towardEnemy * 2;
+    let half = 0;
+    for (const c of cells) {
+      if (c.roof || c.z !== wallZ) continue;
+      half = Math.max(half, Math.abs(c.x - center.x));
+    }
+    return half;
   }
 
   /**
@@ -2514,8 +2861,20 @@ export class ServerBot extends ServerPlayer {
   private structureIsViable(ctx: BotContext, kind: StructureKind, cells: TrenchCell[]): boolean {
     const walls = cells.filter((c) => !c.roof);
     if (walls.length === 0) return false;
+    // Cells are built bottom-up, so an upper wall cell is viable when the
+    // planned cell under it is. Checking the whole plan against the empty
+    // world made the 3-high firing-port bunker fail on flat ground (1/3
+    // "placeable", under the 0.5 limit) even though its base row supports it.
     let placeable = 0;
-    for (const c of walls) if (ctx.world.canBuild(c.x, c.y, c.z)) placeable++;
+    const planned = new Set<string>();
+    for (const c of walls) {
+      const key = `${c.x},${c.y},${c.z}`;
+      const below = `${c.x},${c.y - 1},${c.z}`;
+      if (ctx.world.canBuild(c.x, c.y, c.z) || planned.has(below)) {
+        placeable++;
+        planned.add(key);
+      }
+    }
     const ratio = placeable / walls.length;
     if (kind === 'bunker' || kind === 'bunker-ports') {
       if (ratio < 0.5) return false;
@@ -2523,6 +2882,12 @@ export class ServerBot extends ServerPlayer {
       return Math.max(...grounds) - Math.min(...grounds) <= 2;
     }
     return ratio >= 0.4;
+  }
+
+  /** Half-width of a straight trench wall the current block budget can pay for. */
+  private trenchHalfWidth(): number {
+    const budget = this.remainingBlocks;
+    return budget >= 24 ? 4 : budget >= 16 ? 3 : budget >= 10 ? 2 : 1;
   }
 
   /**
@@ -2538,7 +2903,7 @@ export class ServerBot extends ServerPlayer {
     const cells: TrenchCell[] = [];
     const underFire = ctx.serverTime < this.pinnedDownUntil;
     const budget = this.remainingBlocks;
-    const half = budget >= 24 ? 4 : budget >= 16 ? 3 : budget >= 10 ? 2 : 1;
+    const half = this.trenchHalfWidth();
     // The wall goes BETWEEN the bot and the enemy; the bot crouches behind it.
     const wallZ = center.z + towardEnemy * 2;
     for (let dx = -half; dx <= half; dx++) {
@@ -2671,19 +3036,23 @@ export class ServerBot extends ServerPlayer {
       this.botState === 'MAN_GUN' ||
       waitingAtStand ||
       stagingPause;
-    // A body that wants to walk but covers less than half its stride is not
+    // A body that wants to walk but covers almost no ground is not
     // travelling: sliding along a ridge at a crawl still measured as progress,
     // so the recovery never fired and the body ground along the rough ground
-    // for the whole round. `wanted` is the speed the last movement asked for;
-    // a body deliberately holding position has none, which keeps posts and
-    // duels out of this test.
+    // for the whole round. The step is compared with a fixed slow-walk floor,
+    // not a share of the commanded speed: the server caps walking speed on
+    // rough ground, so a bot climbing at 3 m/s against a commanded 8 m/s was
+    // called a crawler and re-planned out of its run (measured: most of the
+    // soak's stuck recoveries). A blocked body covers well under 1.5 m/s.
+    // `wanted` stays a guard so a body that holds position on purpose, with no
+    // speed asked for, is never called a crawler.
     const wanted = Math.hypot(this.velocity.x, this.velocity.z);
     // A duelist strafes sideways and swaps sides, so its net step is small
     // while it moves at full speed. An ENGAGE bot is never called a crawler:
     // counting strafing as a crawl sent fighters into stuck recovery
     // (measured: 63 ENGAGE recoveries in 5 minutes), which re-planned them out
     // of the fight. One that truly stops still recovers below.
-    const crawling = this.botState !== 'ENGAGE' && wanted > 1 && moved < wanted * 0.5;
+    const crawling = this.botState !== 'ENGAGE' && wanted > 1 && moved < CRAWL_STEP_METRES;
     if (moved > 0.6 && !crawling) {
       this.stuckStrikes = 0;
       this.recoveryAttempts = 0;
@@ -2861,6 +3230,8 @@ export class ServerBot extends ServerPlayer {
     this.trenchPlan = null;
     this.buildPlan = null;
     this.defendPost = null;
+    this.defendPostThreat = false;
+    this.defendPostScreen = false;
     // A retreat or a duel keeps its state: switching it to ADVANCE sent a
     // withdrawn bot back toward the enemy flag after a run of failed escapes.
     if (this.botState !== 'RETREAT' && this.botState !== 'ENGAGE') {
@@ -3009,8 +3380,11 @@ export class ServerBot extends ServerPlayer {
   /** Cleanly exit the dig: clear the plan and transition onward. */
   private finishTrench(ctx: BotContext, t: number): void {
     const assisted = this.assistingBuild;
+    const finishedCenter = this.trenchCenter;
+    const finishedHalf = this.trenchWallHalf;
     this.assistingBuild = false;
     this.trenchPlan = null;
+    this.trenchWallHalf = 0;
     this.digPlan = null;
     this.trenchCenter = null;
     const enemyFlag = this.team === 'blue' ? RED_FLAG_POS : BLUE_FLAG_POS;
@@ -3025,8 +3399,8 @@ export class ServerBot extends ServerPlayer {
 
     // A support engineer's job is a position, not a single wall. When the
     // first structure is finished and the site is quiet, add an annex 10m to
-    // the side using the remaining blocks. This turns a single small wall
-    // into a real two-part firebase instead of one shed.
+    // the side using the remaining blocks. The annex comes first: the line
+    // extension below must not replace it.
     if (
       !assisted &&
       this.engineer &&
@@ -3039,6 +3413,28 @@ export class ServerBot extends ServerPlayer {
       this.startStructure(ctx, undefined, {
         x: Math.round(this.position.x) + 10,
         z: Math.round(this.position.z),
+      });
+      return;
+    }
+
+    // A defender with blocks left extends the line it just built: one more
+    // straight wall beside the finished one, on the same Z row and overlapping
+    // a column. The squad leaves a long trench, not a row of sheds. Stage 2
+    // spends the one extension of this life.
+    if (
+      !assisted &&
+      finishedCenter &&
+      this.role === 'support' &&
+      this.fortifyStage <= 1 &&
+      this.remainingBlocks >= 10 &&
+      !this.hasNearbyEnemy(ctx, 28)
+    ) {
+      const side = this.laneSeed >= 0 ? 1 : -1;
+      this.fortifyStage = 2;
+      this.startStructure(ctx, 'trench', {
+        x: Math.round(finishedCenter.x)
+          + side * (finishedHalf + 1 + this.trenchHalfWidth()),
+        z: Math.round(finishedCenter.z),
       });
       return;
     }
@@ -3093,28 +3489,18 @@ export class ServerBot extends ServerPlayer {
     const nx = dx / dist;
     const nz = dz / dist;
 
-    const probes: Array<[number, number]> = [
-      [nx, nz],
-      [nx * 0.92 - nz * 0.38, nz * 0.92 + nx * 0.38], // left 22.5
-      [nx * 0.92 + nz * 0.38, nz * 0.92 - nx * 0.38], // right 22.5
-      [nx * 0.7 + 0.7 * -nz, nz * 0.7 + 0.7 * nx], // left 45
-      [nx * 0.7 - 0.7 * -nz, nz * 0.7 - 0.7 * nx], // right 45
-      [nx * 0.38 - nz * 0.92, nz * 0.38 + nx * 0.92], // left 67.5
-      [nx * 0.38 + nz * 0.92, nz * 0.38 - nx * 0.92], // right 67.5
-      [-nz, nx], // hard left
-      [nz, -nx], // hard right
-    ];
-
     const lookAhead = 1.4;
     const now = ctx.serverTime;
     // Only a bot that is actually pacing should commit to a detour side. A bot
     // that is travelling may zig-zag freely; forcing commitment there would
     // change its line around every wall, not just break a deadlock.
     const pacing = now - this.lastStuckAt < 1.5;
-    let chosen: [number, number] | null = null;
+    let chosenX = 0, chosenZ = 0, hasChosen = false;
     let chosenSide = 0; // -1/+1 while the step is sideways rather than progress
-    for (const [px, pz] of probes) {
-      if (this.stepBlocked(ctx, [px, pz], lookAhead)) continue; // structures and vehicles are not steppable
+    for (const [ax, ay] of MOVE_PROBES) {
+      const px = nx * ax - nz * ay;
+      const pz = nz * ax + nx * ay;
+      if (this.stepBlockedDir(ctx, px, pz, lookAhead)) continue; // structures and vehicles are not steppable
       // A pure sideways step is a detour, not progress. Commit to one side
       // for a moment: without the hold, the next tick's mirror probe wins,
       // the two steps cancel out and the bot paces in front of a crate or
@@ -3125,10 +3511,10 @@ export class ServerBot extends ServerPlayer {
         if (pacing && now < this.detourUntil && side !== this.detourDir) continue;
         chosenSide = side;
       }
-      chosen = [px, pz];
+      chosenX = px; chosenZ = pz; hasChosen = true;
       break;
     }
-    if (!chosen) {
+    if (!hasChosen) {
       // Fully blocked (wall / trench / vehicle). Pressing straight into it just
       // pins the bot against the body, so slide along it and look for a gap.
       // The side is held for a beat even when the bot is not pacing: re-rolling
@@ -3143,19 +3529,19 @@ export class ServerBot extends ServerPlayer {
       // 1.4m anticipation probe: a bot a step away from a jeep or wall is not
       // blocked, and stopping there is what turned a graze into a stuck sample.
       const slideAhead = Math.min(lookAhead, Math.max(0.35, speed * dt));
-      const slide: [number, number] = [-nz * this.detourDir, nx * this.detourDir];
-      if (!this.stepBlocked(ctx, slide, slideAhead)) {
-        chosen = slide;
+      const slideX = -nz * this.detourDir, slideZ = nx * this.detourDir;
+      if (!this.stepBlockedDir(ctx, slideX, slideZ, slideAhead)) {
+        chosenX = slideX; chosenZ = slideZ; hasChosen = true;
         chosenSide = this.detourDir;
       } else {
-        const mirror: [number, number] = [nz * this.detourDir, -nx * this.detourDir];
-        if (!this.stepBlocked(ctx, mirror, slideAhead)) {
-          chosen = mirror;
+        const mirrorX = nz * this.detourDir, mirrorZ = -nx * this.detourDir;
+        if (!this.stepBlockedDir(ctx, mirrorX, mirrorZ, slideAhead)) {
+          chosenX = mirrorX; chosenZ = mirrorZ; hasChosen = true;
           chosenSide = -this.detourDir;
           this.detourDir = -this.detourDir;
         }
       }
-      if (!chosen) {
+      if (!hasChosen) {
         // The shared heading planner reads the ground around the body and
         // picks the flattest line toward the goal: a crater lip or a parapet
         // that blocks every fixed probe is walked round instead of ground into.
@@ -3166,10 +3552,10 @@ export class ServerBot extends ServerPlayer {
           (x, y, z) => !!ctx.blockedBy?.(x, z, y) || ctx.world.isSolid(x, y, z),
         );
         if (heading && !heading.blocked && heading.rise <= BOT_STEP_UP) {
-          chosen = [heading.x, heading.z];
+          chosenX = heading.x; chosenZ = heading.z; hasChosen = true;
         }
       }
-      if (!chosen) {
+      if (!hasChosen) {
         this.velocity.x = 0;
         this.velocity.z = 0;
         this.snapToGround(ctx);
@@ -3181,8 +3567,8 @@ export class ServerBot extends ServerPlayer {
       this.detourUntil = now + 0.8;
     }
 
-    this.velocity.x = chosen[0] * speed;
-    this.velocity.z = chosen[1] * speed;
+    this.velocity.x = chosenX * speed;
+    this.velocity.z = chosenZ * speed;
     this.position.x += this.velocity.x * dt;
     this.position.z += this.velocity.z * dt;
     this.snapToGround(ctx);
@@ -3223,6 +3609,10 @@ export class ServerBot extends ServerPlayer {
   }
 
   private stepBlocked(ctx: BotContext, [dx, dz]: [number, number], lookAhead: number): boolean {
+    return this.stepBlockedDir(ctx, dx, dz, lookAhead);
+  }
+
+  private stepBlockedDir(ctx: BotContext, dx: number, dz: number, lookAhead: number): boolean {
     const x = this.position.x + dx * lookAhead;
     const z = this.position.z + dz * lookAhead;
     return !!ctx.blockedBy?.(x, z, this.position.y) || !this.stepClear(ctx, x, z);
@@ -3422,21 +3812,25 @@ export class ServerBot extends ServerPlayer {
     if (!ctx.canSee(eye, aimPoint)) return;
     if (acquiring) return; // still reacting; do not fire until the beat elapses
 
-    // Accuracy: hit chance falls off with distance; rifles are more accurate.
-    // The shared stance rule scales it: crouching helps, walking spoils it.
+    // Accuracy: a range curve from the shared rules, with the shared stance
+    // rule weighted by distance. Crouching helps and running spoils the shot,
+    // but only where a wobble can miss: inside a doorway a moving bot is still
+    // deadly, and at 40 m a settled crouch is the only way to land anything.
     // A rolled miss must really miss: the aim vector is pushed sideways by
     // 2-3 m at the target plane, so the server's shot ray passes beside the
-    // body. (Before, both branches fired the same straight aim vector and the
-    // server always applied damage, so the accuracy roll did nothing.)
+    // body.
     const baseAcc = this.equipment === 'rifle' ? BOT_ACCURACY.rifleHitChance : BOT_ACCURACY.smgHitChance;
-    const stanceAcc = stanceAccuracyFactor({
+    const stanceAcc = Math.max(BOT_ACCURACY.movingAccuracyFloor, Math.min(BOT_ACCURACY.stanceBonusCap, stanceAccuracyFactor({
       aimed: this.isAiming,
       crouched: this.isCrouching,
       speed,
-    });
-    const acc = Math.max(0.05, Math.min(0.95,
-      baseAcc * stanceAcc - Math.max(0,
-        (dist - BOT_ACCURACY.distanceFalloffStart) / BOT_ACCURACY.distanceFalloffRange)));
+      sprinting: this.isSprinting,
+    })));
+    const stanceFactor = 1 + (stanceAcc - 1) * stanceDistanceWeight(dist);
+    const falloffRange = this.equipment === 'rifle'
+      ? BOT_ACCURACY.rifleFalloffRange : BOT_ACCURACY.smgFalloffRange;
+    const hitChance = botHitChance(baseAcc, dist, falloffRange, stanceFactor);
+    const acc = Math.min(1, hitChance);
     let aimDir = { x: dx / dist, y: dy / dist, z: dz / dist };
     if (Math.random() > acc) {
       const side = Math.random() * Math.PI * 2;
@@ -3581,6 +3975,7 @@ export class ServerBot extends ServerPlayer {
     this.aimTargetId = null;
     this.isShooting = false;
     this.trenchPlan = null; // drop any half-built trench on death/respawn
+    this.trenchWallHalf = 0;
     this.buildPlan = null; // ...and any unfinished bastion blueprint
     this.digPlan = null;
     this.assistingBuild = false;

@@ -40,7 +40,7 @@ function run(bot, ctx, ticks) {
 test('an assault runner flanks a contact on its lane instead of duelling', () => {
   const world = new ServerWorld();
   const bot = new ServerBot('assault-test', { x: 0, y: GROUND_Y, z: -40 }, 'blue', 'Runner');
-  bot.role = 'assault';
+  bot.job = 'patrol';
   const enemy = { id: 'e1', position: { x: 0, y: GROUND_Y, z: -5 }, team: 'red', isDead: false, carryingFlag: false };
   const ctx = ctxFor(world, [enemy]);
 
@@ -97,7 +97,7 @@ test('a runner waiting at the rally point is not mistaken for a stuck bot', () =
   // run for a 4s ADVANCE (measured: 86% of all recoveries on blue flag runs).
   const world = new ServerWorld();
   const bot = new ServerBot('staging-test', { x: 0, y: GROUND_Y, z: -40 }, 'blue', 'Waiter');
-  bot.role = 'assault';
+  bot.job = 'patrol';
   const ctx = ctxFor(world);
   ctx.blockedBy = () => false;
   const tick = (t) => {
@@ -138,7 +138,7 @@ test('a bot at the stand walks onto the flag instead of duelling beside it', () 
 test('support bots hold a defensive post in front of their own flag', () => {
   const world = new ServerWorld();
   const bot = new ServerBot('support-test', { x: 0, y: GROUND_Y, z: -120 }, 'blue', 'Holder');
-  bot.role = 'support';
+  bot.job = 'holder';
   const ctx = ctxFor(world);
 
   run(bot, ctx, 3);
@@ -192,7 +192,7 @@ test('a carrier shoots a chaser behind it without breaking stride', () => {
 test('an empty magazine reloads instead of triggering a retreat', () => {
   const world = new ServerWorld();
   const bot = new ServerBot('reload-test', { x: 0, y: GROUND_Y, z: 0 }, 'blue', 'Shooter');
-  bot.role = 'assault';
+  bot.job = 'patrol';
   bot.currentAmmo = 0;
   bot.isReloading = false;
   const enemy = { id: 'e3', position: { x: 0, y: GROUND_Y, z: 30 }, team: 'red', isDead: false, carryingFlag: false };
@@ -207,7 +207,7 @@ test('an empty magazine reloads instead of triggering a retreat', () => {
 test('a teammate carrying our flag pulls nearby bots into ESCORT', () => {
   const world = new ServerWorld();
   const bot = new ServerBot('escort-test', { x: 0, y: GROUND_Y, z: 100 }, 'blue', 'Escort');
-  bot.role = 'support';
+  bot.job = 'holder';
   const carrier = { id: 'mate', position: { x: 4, y: GROUND_Y, z: 96 }, team: 'blue', isDead: false, carryingFlag: true };
   const ctx = ctxFor(world, [carrier]);
 
@@ -240,7 +240,7 @@ test('a duellist changing strafe side is not treated as stuck', () => {
 test('a rough-ground recovery keeps a retreat heading home, not to the enemy flag', () => {
   const flat = { getGroundHeight: () => GROUND_Y, getGroundHeightBelow: () => GROUND_Y, isSolid: () => false };
   const bot = new ServerBot('retreat-recover', { x: 0, y: GROUND_Y, z: 0 }, 'blue', 'Wounded');
-  bot.role = 'assault';
+  bot.job = 'patrol';
   bot.botState = 'RETREAT';
   bot.stateUntil = 100;
   bot.hp = 30;
@@ -265,7 +265,7 @@ test('a rough-ground recovery keeps a retreat heading home, not to the enemy fla
 test('a bot near an enemy carrying our flag turns to chase the carrier', () => {
   const world = new ServerWorld();
   const bot = new ServerBot('carrier-hunt', { x: 0, y: GROUND_Y, z: 0 }, 'blue', 'Hunter');
-  bot.role = 'assault';
+  bot.job = 'patrol';
   bot.stateUntil = 999;
   // 80 m away: past sight range (75 m), inside the 85 m flag-taken call.
   const carrier = { id: 'e-carrier', position: { x: 0, y: GROUND_Y, z: 80 }, team: 'red', isDead: false, carryingFlag: true };
@@ -281,7 +281,7 @@ test('a bot near an enemy carrying our flag turns to chase the carrier', () => {
 test('a carrier across the map does not pull a defender off its post', () => {
   const world = new ServerWorld();
   const bot = new ServerBot('post-holder', { x: 0, y: GROUND_Y, z: 0 }, 'blue', 'Watcher');
-  bot.role = 'support';
+  bot.job = 'holder';
   bot.botState = 'DEFEND';
   bot.stateUntil = 999;
   bot.defendPost = { x: 0, y: GROUND_Y, z: 0 };
@@ -294,24 +294,77 @@ test('a carrier across the map does not pull a defender off its post', () => {
   assert.ok(Math.hypot(bot.position.x, bot.position.z) < 1.5, 'the guard stays on its post');
 });
 
-test('a defender walks to cut off a carrier even when another enemy is closer', () => {
+test('a defender walks to its cut-off post even when another enemy is closer', () => {
   const world = new ServerWorld();
   const bot = new ServerBot('cutoff-test', { x: 0, y: GROUND_Y, z: 0 }, 'blue', 'Guard');
-  bot.role = 'support';
+  bot.job = 'holder';
   bot.botState = 'DEFEND';
   bot.stateUntil = 999;
+  const home = { x: 0, z: types.BLUE_FLAG_POS.z };
   const rifleman = { id: 'e-rifle', position: { x: 0, y: GROUND_Y, z: 30 }, team: 'red', isDead: false, carryingFlag: false };
   const carrier = { id: 'e-carrier', position: { x: 60, y: GROUND_Y, z: 10 }, team: 'red', isDead: false, carryingFlag: true };
   const ctx = ctxFor(world, [rifleman, carrier]);
-  const before = Math.hypot(carrier.position.x - bot.position.x, carrier.position.z - bot.position.z);
+  const postDist = () => Math.hypot(bot.defendPost.x - bot.position.x, bot.defendPost.z - bot.position.z);
+  // One tick picks the post; the rest walk to it.
+  bot.doDefend(ctx, home, rifleman, 30, ctx.serverTime);
+  const first = postDist();
 
-  for (let i = 0; i < 20; i++) {
+  for (let i = 0; i < 40; i++) {
     ctx.serverTime += 0.05;
-    bot.doDefend(ctx, { x: 0, z: types.BLUE_FLAG_POS.z }, rifleman, 30, ctx.serverTime);
+    bot.doDefend(ctx, home, rifleman, 30, ctx.serverTime);
   }
 
-  const after = Math.hypot(carrier.position.x - bot.position.x, carrier.position.z - bot.position.z);
-  assert.ok(after < before - 3, `the guard closes on the carrier (${before.toFixed(1)} -> ${after.toFixed(1)})`);
+  assert.ok(bot.defendPost, 'the threat moves the post');
+  // The post is a standing line on the carrier's path: between the carrier and
+  // our stand, so the carrier must pass it on the way home.
+  const homeToCarrier = Math.hypot(carrier.position.x - home.x, carrier.position.z - home.z);
+  const postFromHome = Math.hypot(bot.defendPost.x - home.x, bot.defendPost.z - home.z);
+  const postFromCarrier = Math.hypot(bot.defendPost.x - carrier.position.x, bot.defendPost.z - carrier.position.z);
+  assert.ok(postFromHome < homeToCarrier && postFromCarrier < homeToCarrier,
+    'the cut-off post sits between the carrier and our stand');
+  assert.ok(postDist() < first, `the guard walks to the post (${first.toFixed(1)} -> ${postDist().toFixed(1)})`);
+});
+
+test('a pinned support builder does not push or leave its post for a cut-off', () => {
+  // pin-builder-50 hashes to the builder job with a spare-spade roll below the
+  // push share. A support pin (base engineer / gun crew) must still keep it on
+  // the defensive side.
+  const pinned = new ServerBot(
+    'pin-builder-50', { x: 0, y: GROUND_Y, z: types.BLUE_FLAG_POS.z + 26 },
+    'blue', 'Gun Crew', false, false, true, false, 2,
+  );
+  assert.strictEqual(pinned.job, 'builder');
+  assert.strictEqual(pinned.role, 'support');
+  assert.strictEqual(pinned.spareBuilder, false, 'pinned support never becomes a spare builder');
+
+  const plain = new ServerBot(
+    'pin-builder-50', { x: 0, y: GROUND_Y, z: types.BLUE_FLAG_POS.z + 26 },
+    'blue', 'Builder',
+  );
+  assert.strictEqual(plain.job, 'builder');
+  assert.strictEqual(plain.spareBuilder, true, 'the unpinned job keeps its push duty');
+
+  const world = new ServerWorld();
+  const home = { x: 0, z: types.BLUE_FLAG_POS.z };
+  const post = { x: 0, y: GROUND_Y, z: home.z + 26 };
+  pinned.engineer = false;
+  pinned.fortifyStage = 2;
+  pinned.botState = 'DEFEND';
+  pinned.stateUntil = 999;
+  pinned.defendPost = { ...post };
+  const carrier = {
+    id: 'e-pin-carry', position: { x: 40, y: GROUND_Y, z: home.z + 60 },
+    team: 'red', isDead: false, carryingFlag: true,
+  };
+  const ctx = ctxFor(world, [carrier]);
+  ctx.serverTime = 1;
+  for (let i = 0; i < 20; i++) {
+    ctx.serverTime += 0.05;
+    pinned.doDefend(ctx, home, carrier, 50, ctx.serverTime);
+  }
+  assert.notStrictEqual(pinned.adaptMode, 'intercept', 'pinned support does not cut off a carrier');
+  assert.ok(Math.hypot(pinned.position.x - post.x, pinned.position.z - post.z) < 2.5,
+    'pinned support stays on its own post');
 });
 
 test('a duellist that truly stops still recovers', () => {
@@ -353,14 +406,14 @@ test('a carrier or a falling-back bot does not turn to chase the enemy carrier',
   const carrier = { id: 'e-carrier', position: { x: 0, y: GROUND_Y, z: 20 }, team: 'red', isDead: false, carryingFlag: true };
 
   const runner = new ServerBot('flag-runner', { x: 0, y: GROUND_Y, z: 0 }, 'blue', 'Runner');
-  runner.role = 'assault';
+  runner.job = 'patrol';
   runner.carryingFlag = true;
   runner.stateUntil = 999;
   run(runner, ctxFor(world, [carrier]), 4);
   assert.strictEqual(runner.stateName, 'RETURN', 'a carrier with our flag runs home');
 
   const hurt = new ServerBot('falling-back', { x: 0, y: GROUND_Y, z: 0 }, 'blue', 'Wounded');
-  hurt.role = 'assault';
+  hurt.job = 'patrol';
   hurt.botState = 'RETREAT';
   hurt.stateUntil = 999;
   hurt.hp = 30;
@@ -414,7 +467,7 @@ test('repeated recovery failures do not cancel a retreat or a duel', () => {
 test('a bot answering a dropped friendly flag keeps the drop leg after the state change', () => {
   const world = new ServerWorld();
   const bot = new ServerBot('drop-return', { x: 0, y: GROUND_Y, z: 0 }, 'blue', 'Guard');
-  bot.role = 'support';
+  bot.job = 'holder';
   bot.botState = 'DEFEND';
   bot.stateUntil = 0;
   bot.wanderUntil = 1; // stale leg clock from an older run
@@ -436,7 +489,7 @@ test('a bot answering a dropped friendly flag keeps the drop leg after the state
 
 test('a bot that dies mid-build starts the next life with a clean state', () => {
   const bot = new ServerBot('respawn-clean', { x: 0, y: GROUND_Y, z: 0 }, 'blue', 'Engineer');
-  bot.role = 'support';
+  bot.job = 'holder';
   bot.engineer = true;
   bot.botState = 'TRENCH';
   bot.stateUntil = 500;

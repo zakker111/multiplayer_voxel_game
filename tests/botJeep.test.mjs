@@ -16,7 +16,7 @@ function fixture() {
   game.workshopIncomeRate = 0;
   const id = game.addBot('blue', 'Driver');
   const bot = game.players.get(id);
-  bot.role = 'assault'; bot.engineer = false;
+  bot.job = 'patrol'; bot.engineer = false;
   bot.position = { ...game.getWorkshops().blue.position };
   return { game, id, bot };
 }
@@ -26,11 +26,11 @@ test('bots build, board and drive; engineers and support stay on foot', () => {
   const { game, id, bot } = fixture();
   const supportId = game.addBot('blue', 'Support');
   const support = game.players.get(supportId);
-  support.role = 'support'; support.engineer = false;
+  support.job = 'holder'; support.engineer = false;
   support.position = { ...bot.position, x: bot.position.x - 5 };
   const engineerId = game.addBot('blue', 'Engineer');
   const engineer = game.players.get(engineerId);
-  engineer.role = 'assault'; engineer.engineer = true;
+  engineer.job = 'patrol'; engineer.engineer = true;
   engineer.position = { ...bot.position, x: bot.position.x - 5, z: bot.position.z + 3 };
   const stock = game.workshopStock.blue;
   run(game, 7);
@@ -61,7 +61,7 @@ test('each team can drive across real terrain and exit near the enemy objective'
   game.workshopIncomeRate = 0;
     const id = game.addBot(team, 'Route driver');
     const bot = game.players.get(id);
-    bot.role = 'assault'; bot.engineer = false;
+    bot.job = 'patrol'; bot.engineer = false;
     bot.position = { ...game.getWorkshops()[team].position };
     for (let tick = 0; tick < 80 * 20 && game.botJeepStats.arrived === 0 && game.botJeepStats.abandoned === 0; tick++) {
       game.update(0.05);
@@ -243,7 +243,7 @@ test('a bot driver takes a teammate standing beside the jeep', () => {
   assert.ok(jeep, 'a bot is at the wheel');
   const mateId = game.addBot('blue', 'Mate');
   const mate = game.players.get(mateId);
-  mate.role = 'assault';
+  mate.job = 'patrol';
   mate.engineer = false;
   mate.position = { x: jeep.position.x + 2, y: jeep.position.y, z: jeep.position.z };
   game.update(0.05);

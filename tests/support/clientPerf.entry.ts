@@ -39,6 +39,9 @@ export interface ClientPerfOptions {
   props?: number;
   /** Frames of `bakePartSources` to time. */
   frames?: number;
+  /** Spread the bodies over the map the way a full match does, instead of
+   *  stacking them inside the detail radius. */
+  spread?: boolean;
 }
 
 export interface EffectPerfOptions {
@@ -63,6 +66,7 @@ export interface ClientPerfReport {
   bots: number;
   props: number;
   frames: number;
+  spread: boolean;
   drawCalls: number;
   materials: number;
   textures: number;
@@ -136,6 +140,7 @@ export function measureClientScene(options: ClientPerfOptions = {}): ClientPerfR
   const bots = options.bots ?? 13;
   const props = options.props ?? 6;
   const frames = options.frames ?? 120;
+  const spread = options.spread ?? false;
 
   const scene = new THREE.Scene();
   const camera = new THREE.PerspectiveCamera(70, 16 / 9, 0.1, 400);
@@ -180,7 +185,13 @@ export function measureClientScene(options: ClientPerfOptions = {}): ClientPerfR
       i % 2 === 0 ? 'blue' : 'red',
       i % 3 === 0 ? 'smg' : 'rifle',
     );
-    group.position.set((i % 7) * 2 - 6, 0.5, Math.floor(i / 7) * 2.5);
+    if (spread) {
+      // A full match spreads 100 bodies over the map; only the ones near the
+      // camera keep their fine parts, which is what the game's bake culls.
+      group.position.set(((i % 10) - 4.5) * 24, 0.5, (Math.floor(i / 10) - 4.5) * 24);
+    } else {
+      group.position.set((i % 7) * 2 - 6, 0.5, Math.floor(i / 7) * 2.5);
+    }
     scene.add(group);
     sources.push({ group, entries: collectPartEntries(group) });
   }
@@ -223,9 +234,24 @@ export function measureClientScene(options: ClientPerfOptions = {}): ClientPerfR
   }
 
   // Time the per-frame bake the game runs as syncBotPartBatches.
+  // The same culling `syncBotPartBatches` runs: the fog-wall cap, the detail
+  // radius and the camera frustum. A clustered roster still bakes every part
+  // (it is all inside the radius); a spread roster bakes only the bodies a
+  // player can see well, and none of the ones behind the camera.
+  camera.matrixWorldInverse.copy(camera.matrixWorld).invert();
+  const bakeFrustum = new THREE.Frustum();
+  bakeFrustum.setFromProjectionMatrix(
+    new THREE.Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse),
+  );
   const bake = timeSteady(frames, () => {
     for (const source of sources) source.group.position.x += 0.002;
-    bakePartSources(sources, batches);
+    bakePartSources(sources, batches, {
+      x: camera.position.x,
+      z: camera.position.z,
+      maxDistance: 400,
+      detailDistance: 55,
+      frustum: bakeFrustum,
+    });
   });
 
   // Count what the renderer would be asked for: the same checks it makes.
@@ -265,6 +291,7 @@ export function measureClientScene(options: ClientPerfOptions = {}): ClientPerfR
     bots,
     props,
     frames,
+    spread,
     effects,
     drawCalls,
     materials: materials.size,

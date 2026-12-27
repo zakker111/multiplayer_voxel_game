@@ -99,7 +99,7 @@ for (const allowance of [1.5, 3, 6, 10]) {
     for (const d of RANGES) {
       const tx = gun.position.x + dir.x * d;
       const tz = gun.position.z + dir.z * d;
-      if (Math.abs(tx) > 150 || Math.abs(tz) > 150) { ok = false; break; }
+      if (Math.abs(tx) > 300 || Math.abs(tz) > 300) { ok = false; break; }
       const ty = ground(game, tx, tz);
       if (Math.abs(ty - gun.position.y) > allowance) { ok = false; break; }
       if (!laneOpen(gun.position, { x: tx, y: ty, z: tz }, yaw, d)) { ok = false; break; }

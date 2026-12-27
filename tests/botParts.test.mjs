@@ -733,3 +733,42 @@ test('the part bake keeps normals on translation-only frames and refreshes them 
   assert.equal(batch.normalAttribute.updateRanges.length, 0,
     'translation after a rotation marked normals for upload');
 });
+
+
+// A corpse fades by shrinking its root group. The bake's fast path shifts child
+// worlds by the root's translation delta, which is only valid when the root
+// linear basis (rotation and scale) did not change. A scale change must rebuild
+// the parts, or the body keeps its full size and pops at expiry.
+test('the part bake follows a root scale change during corpse fade', () => {
+  const batches = new Map();
+  const batch = createPartBatch(
+    batches, 'fade-kind',
+    () => new THREE.BoxGeometry(2, 2, 2),
+    () => new THREE.MeshLambertMaterial(),
+    4,
+  );
+  const scene = new THREE.Group();
+  const group = new THREE.Group();
+  scene.add(group);
+  const mesh = new THREE.Mesh(new THREE.BoxGeometry(2, 2, 2), new THREE.MeshLambertMaterial());
+  mesh.userData.botPartKind = 'fade-kind';
+  group.add(mesh);
+  const sources = [{ group, entries: collectPartEntries(group) }];
+  const maxX = () => {
+    let max = -Infinity;
+    for (let i = 0; i < batch.vertexCount * 3; i += 3) max = Math.max(max, batch.positions[i]);
+    return max;
+  };
+
+  bakePartSources(sources, batches);
+  assert.ok(Math.abs(maxX() - 1) < 1e-6, `rest body spans to x=1 (got ${maxX()})`);
+  group.position.x = 5;
+  bakePartSources(sources, batches);
+  assert.ok(Math.abs(maxX() - 6) < 1e-6, `translated body spans to x=6 (got ${maxX()})`);
+  group.scale.setScalar(0.5);
+  bakePartSources(sources, batches);
+  assert.ok(Math.abs(maxX() - 5.5) < 1e-6, `faded body spans to x=5.5 (got ${maxX()})`);
+  group.scale.setScalar(0.25);
+  bakePartSources(sources, batches);
+  assert.ok(Math.abs(maxX() - 5.25) < 1e-6, `smaller faded body spans to x=5.25 (got ${maxX()})`);
+});

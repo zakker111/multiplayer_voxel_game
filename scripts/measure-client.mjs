@@ -33,6 +33,7 @@ import path from 'node:path';
 
 const args = process.argv.slice(2);
 const VALUE_FLAGS = new Set(['--bots', '--props', '--frames']);
+const PLAIN_FLAGS = new Set(['--check', '--json', '--spread']);
 const values = new Map();
 const plain = [];
 for (let i = 0; i < args.length; i++) {
@@ -46,8 +47,8 @@ for (let i = 0; i < args.length; i++) {
     values.set(arg, Math.floor(value));
     continue;
   }
-  if (arg !== '--check' && arg !== '--json') {
-    console.error(`unknown option ${arg}\nusage: measure-client.mjs [--check] [--json] [--bots N] [--props N] [--frames N]`);
+  if (!PLAIN_FLAGS.has(arg)) {
+    console.error(`unknown option ${arg}\nusage: measure-client.mjs [--check] [--json] [--spread] [--bots N] [--props N] [--frames N]`);
     process.exit(2);
   }
   plain.push(arg);
@@ -86,6 +87,7 @@ const scene = measureClientScene({
   bots: values.get('--bots') ?? 13,
   props: values.get('--props') ?? 6,
   frames: values.get('--frames') ?? 120,
+  spread: plain.includes('--spread'),
 });
 const light = measureClientScene({ bots: 3, props: scene.props, frames: 20 });
 

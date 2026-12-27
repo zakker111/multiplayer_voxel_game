@@ -176,5 +176,27 @@ export function createBotRig(
   blockGroup.visible = false;
   group.add(blockGroup);
 
+  // Everything but the joints the game animates keeps its local transform for
+  // its whole life, so the part bake can skip its change test every frame.
+  const animated = new Set<THREE.Object3D>([
+    parts.head, parts.helmet, parts.leftArm, parts.rightArm,
+    parts.leftLeg, parts.rightLeg, parts.weaponGroup, parts.spadeGroup, parts.blockGroup,
+  ]);
+  for (const object of [group, ...collectRigNodes(group)]) {
+    if (!animated.has(object)) object.userData.botPartStatic = true;
+  }
+
   return { group, parts };
+}
+
+/** Every object under a rig, parents before children. */
+function collectRigNodes(root: THREE.Object3D): THREE.Object3D[] {
+  const out: THREE.Object3D[] = [];
+  const stack = [...root.children];
+  while (stack.length > 0) {
+    const object = stack.pop()!;
+    out.push(object);
+    for (const child of object.children) stack.push(child);
+  }
+  return out;
 }

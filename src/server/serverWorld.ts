@@ -320,50 +320,59 @@ export class ServerWorld {
     return false;
   }
 
-  raycast(origin: Position, direction: Position, maxDist: number): { voxelPos: Position; distance: number } | null {
+  /** Coords of the first solid cell found by the last `traceRay` call. */
+  private rayHitX = 0;
+  private rayHitY = 0;
+  private rayHitZ = 0;
+
+  /**
+   * The DDA walk shared by `raycast` and `raycastDistanceXYZ`. Returns the hit
+   * distance, or -1 when the ray reaches `maxDist` without a solid cell. The
+   * solid test is inlined and the common clear-ray test (`hasLineOfSight`)
+   * allocates no direction or hit object.
+   */
+  private traceRay(
+    ox: number, oy: number, oz: number,
+    dx: number, dy: number, dz: number,
+    maxDist: number,
+  ): number {
     const EPSILON = 1e-8;
-    const dx = Math.abs(direction.x) < EPSILON ? (direction.x >= 0 ? EPSILON : -EPSILON) : direction.x;
-    const dy = Math.abs(direction.y) < EPSILON ? (direction.y >= 0 ? EPSILON : -EPSILON) : direction.y;
-    const dz = Math.abs(direction.z) < EPSILON ? (direction.z >= 0 ? EPSILON : -EPSILON) : direction.z;
+    dx = Math.abs(dx) < EPSILON ? (dx >= 0 ? EPSILON : -EPSILON) : dx;
+    dy = Math.abs(dy) < EPSILON ? (dy >= 0 ? EPSILON : -EPSILON) : dy;
+    dz = Math.abs(dz) < EPSILON ? (dz >= 0 ? EPSILON : -EPSILON) : dz;
 
     // Shift origin by +0.5 to align centered voxels [-0.5, +0.5] with integer grid boundaries [0, 1]
-    const sx = origin.x + 0.5;
-    const sy = origin.y + 0.5;
-    const sz = origin.z + 0.5;
-
+    const sx = ox + 0.5;
+    const sy = oy + 0.5;
+    const sz = oz + 0.5;
     let voxelX = Math.floor(sx);
     let voxelY = Math.floor(sy);
     let voxelZ = Math.floor(sz);
 
     const types = this.types;
-    const solidAt = (x: number, y: number, z: number): boolean => {
-      if (y < WORLD_MIN_Y || y > WORLD_MAX_Y) return false;
-      const ix = x + WORLD_HALF, iz = z + WORLD_HALF;
-      if (ix < 0 || ix >= WORLD_SIZE || iz < 0 || iz >= WORLD_SIZE) return false;
-      return types[((y - WORLD_MIN_Y) * WORLD_SIZE + iz) * WORLD_SIZE + ix] !== VOXEL_AIR;
-    };
-    if (solidAt(voxelX, voxelY, voxelZ)) {
-      return {
-        voxelPos: { x: voxelX, y: voxelY, z: voxelZ },
-        distance: 0,
-      };
+    const layerStride = WORLD_SIZE * WORLD_SIZE;
+    if (voxelY >= WORLD_MIN_Y && voxelY <= WORLD_MAX_Y) {
+      const ix = voxelX + WORLD_HALF, iz = voxelZ + WORLD_HALF;
+      if (ix >= 0 && ix < WORLD_SIZE && iz >= 0 && iz < WORLD_SIZE
+        && types[(voxelY - WORLD_MIN_Y) * layerStride + iz * WORLD_SIZE + ix] !== VOXEL_AIR) {
+        this.rayHitX = voxelX; this.rayHitY = voxelY; this.rayHitZ = voxelZ;
+        return 0;
+      }
     }
 
     const stepX = dx > 0 ? 1 : -1;
     const stepY = dy > 0 ? 1 : -1;
     const stepZ = dz > 0 ? 1 : -1;
-
     const tDeltaX = Math.abs(1 / dx);
     const tDeltaY = Math.abs(1 / dy);
     const tDeltaZ = Math.abs(1 / dz);
-
     let tMaxX = dx > 0 ? (voxelX + 1 - sx) * tDeltaX : (sx - voxelX) * tDeltaX;
     let tMaxY = dy > 0 ? (voxelY + 1 - sy) * tDeltaY : (sy - voxelY) * tDeltaY;
     let tMaxZ = dz > 0 ? (voxelZ + 1 - sz) * tDeltaZ : (sz - voxelZ) * tDeltaZ;
 
     let distance = 0;
-
-    for (let i = 0; i < maxDist * 3; i++) {
+    const steps = maxDist * 3;
+    for (let i = 0; i < steps; i++) {
       if (tMaxX < tMaxY) {
         if (tMaxX < tMaxZ) {
           voxelX += stepX;
@@ -388,15 +397,38 @@ export class ServerWorld {
 
       if (distance > maxDist) break;
 
-      if (solidAt(voxelX, voxelY, voxelZ)) {
-        return {
-          voxelPos: { x: voxelX, y: voxelY, z: voxelZ },
-          distance,
-        };
+      if (voxelY >= WORLD_MIN_Y && voxelY <= WORLD_MAX_Y) {
+        const ix = voxelX + WORLD_HALF, iz = voxelZ + WORLD_HALF;
+        if (ix >= 0 && ix < WORLD_SIZE && iz >= 0 && iz < WORLD_SIZE
+          && types[(voxelY - WORLD_MIN_Y) * layerStride + iz * WORLD_SIZE + ix] !== VOXEL_AIR) {
+          this.rayHitX = voxelX; this.rayHitY = voxelY; this.rayHitZ = voxelZ;
+          return distance;
+        }
       }
     }
+    return -1;
+  }
 
-    return null;
+  raycast(origin: Position, direction: Position, maxDist: number): { voxelPos: Position; distance: number } | null {
+    const distance = this.traceRay(
+      origin.x, origin.y, origin.z, direction.x, direction.y, direction.z, maxDist,
+    );
+    if (distance < 0) return null;
+    return {
+      voxelPos: { x: this.rayHitX, y: this.rayHitY, z: this.rayHitZ },
+      distance,
+    };
+  }
+
+  /** Distance to the first solid cell, or Infinity when the ray is clear.
+   *  The allocation-free form for line-of-sight checks. */
+  raycastDistanceXYZ(
+    ox: number, oy: number, oz: number,
+    dx: number, dy: number, dz: number,
+    maxDist: number,
+  ): number {
+    const distance = this.traceRay(ox, oy, oz, dx, dy, dz, maxDist);
+    return distance < 0 ? Infinity : distance;
   }
 
   collapseDisconnected(destroyedX?: number, destroyedY?: number, destroyedZ?: number): VoxelChange[] {

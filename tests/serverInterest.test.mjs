@@ -164,3 +164,29 @@ test('a body that never streamed is hidden on the first tick', () => {
   assert.equal(left.filter((m) => m.type === 'playerHidden' && m.playerId === far).length, 1,
     'and is hidden again when it goes back out');
 });
+
+// A tick update is the picture, not the simulation: the server keeps the exact
+// position and the client only needs a millimetre. Rounding there and dropping
+// velocity roughly halved the bytes one client receives at 100 bots, which is
+// what took it back under the 320 KiB/s budget.
+test('a tick update is rounded to 1 mm and carries no velocity', () => {
+  const { game, ids } = match();
+  park(game, ids);
+  const [viewer, other] = ids;
+  game.tickMessagesFor(viewer);
+
+  const body = game.players.get(other).position;
+  body.x += 1.2345678;
+  const sent = updates(game.tickMessagesFor(viewer), other);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].state.position.x, Math.round(body.x * 1000) / 1000,
+    'the wire copy is rounded to the millimetre');
+  assert.equal(sent[0].state.velocity, undefined, 'velocity is not on the tick wire');
+  assert.ok(JSON.stringify(sent[0]).length < 160,
+    `one moving body's update stayed small: ${JSON.stringify(sent[0])}`);
+
+  // A move below the wire precision is not news the client can use.
+  body.y += 0.0004;
+  assert.equal(updates(game.tickMessagesFor(viewer), other).length, 0,
+    'a sub-millimetre move sends nothing');
+});

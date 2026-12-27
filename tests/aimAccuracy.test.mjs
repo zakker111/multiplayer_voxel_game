@@ -9,11 +9,16 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const accuracy = require('../dist/tests/accuracy.cjs');
 const { WEAPONS } = require('../dist/tests/sharedTypes.cjs');
-const { shotSpread, stanceSpreadMultiplier, stanceAccuracyFactor, isSteady, SHOT_STANCE } = accuracy;
+const {
+  shotSpread, stanceSpreadMultiplier, stanceAccuracyFactor, isSteady, SHOT_STANCE,
+  botHitChance, stanceDistanceWeight,
+} = accuracy;
 
 const rifle = WEAPONS.rifle;
 const smg = WEAPONS.smg;
 const stance = (over) => ({ aimed: false, crouched: false, speed: 0, ...over });
+const BOT_MIN = 0.03;
+const smgFar = botHitChance(0.88, 45, 48);
 
 test('aiming is tighter than hip fire from every stance', () => {
   for (const weapon of [rifle, smg]) {
@@ -88,4 +93,29 @@ test('server bots aim, aim lower at crouched bodies, and hold for long shots', (
   assert.match(gameSrc, /crouching: p\.isCrouching/, 'the server fills target stance');
   assert.match(gameSrc, /targetPlayer\.isCrouching \? 0\.8 : 1\.1/, 'the shot check aims at a crouched torso');
   assert.match(gameSrc, /shotSpread\(WEAPONS\[bot\.equipment/, 'the server shot cone is shared');
+});
+
+// The bot's rolled hit chance is the fight's fairness dial: deadly through a
+// doorway, a coin flip in the open at 30 m, and almost nothing at the fog wall,
+// so long-range spraying cannot out-shoot a close push.
+test('bot hit chance is deadly close and rare far out', () => {
+  const close = botHitChance(0.95, 8, 72);
+  const mid = botHitChance(0.95, 30, 72);
+  const far = botHitChance(0.95, 68, 72);
+  const past = botHitChance(0.95, 72, 72);
+  assert.ok(close > 0.9, `a doorway shot lands: ${close}`);
+  assert.ok(mid > 0.6 && mid < 0.85, `a 30 m shot is a coin flip: ${mid}`);
+  assert.ok(far < 0.15, `a 68 m shot rarely lands: ${far}`);
+  assert.ok(past <= BOT_MIN, `past the falloff range only the floor is left: ${past}`);
+  assert.ok(smgFar < 0.15, `an SMG at 45 m is a spray: ${smgFar}`);
+
+  // Stance counts where a wobble matters: not at a doorway, fully past 30 m.
+  assert.equal(stanceDistanceWeight(3), 0);
+  assert.equal(stanceDistanceWeight(45), 1);
+  const movingFactor = (distance) => 1 + (0.68 - 1) * stanceDistanceWeight(distance);
+  const movingClose = botHitChance(0.95, 8, 72, movingFactor(8));
+  const movingMid = botHitChance(0.95, 40, 72, movingFactor(40));
+  const stillMid = botHitChance(0.95, 40, 72);
+  assert.ok(movingClose > 0.85, `moving still lands a close shot: ${movingClose}`);
+  assert.ok(movingMid < stillMid * 0.8, `moving spoils a long shot: ${movingMid} vs ${stillMid}`);
 });

@@ -12,6 +12,7 @@
  * changes together.
  */
 import type { WeaponStats } from './types';
+import { BOT_ACCURACY } from './tuning';
 
 /** What the shooter's body is doing at the moment of the shot. */
 export interface ShotStance {
@@ -59,6 +60,30 @@ export function shotSpread(weapon: WeaponStats, stance: ShotStance): number {
 /** A bot's rolled hit chance scales by the same stance rule. */
 export function stanceAccuracyFactor(stance: ShotStance): number {
   return 1 / stanceSpreadMultiplier(stance);
+}
+
+/**
+ * How much a stance may change a shot at this range: nothing at a doorway,
+ * everything past `stanceFullRange`. A wobble that misses by a hand's width
+ * still hits a body two steps away; it misses by a metre at 40 m.
+ */
+export function stanceDistanceWeight(distance: number): number {
+  const span = Math.max(1, BOT_ACCURACY.stanceFullRange - BOT_ACCURACY.stanceStartRange);
+  return Math.min(1, Math.max(0, (distance - BOT_ACCURACY.stanceStartRange) / span));
+}
+
+/**
+ * A bot's chance to land a shot: the weapon's base, scaled by stance, cut down
+ * by range. `1 - (range / falloffRange)^power` keeps almost all of the base
+ * inside 30 m and reaches zero at the weapon's falloff range, so a close fight
+ * is deadly, a mid-range duel is a coin flip and long-range spraying rarely
+ * lands.
+ */
+export function botHitChance(base: number, distance: number, falloffRange: number, stanceFactor = 1): number {
+  const range = Math.max(0, distance);
+  const reach = Math.min(1, range / Math.max(1, falloffRange));
+  const chance = base * stanceFactor * (1 - Math.pow(reach, BOT_ACCURACY.falloffPower));
+  return Math.max(BOT_ACCURACY.minHitChance, Math.min(BOT_ACCURACY.maxHitChance, chance));
 }
 
 /** True when the body is still enough for a steady aimed shot. */

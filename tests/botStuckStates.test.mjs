@@ -114,7 +114,7 @@ test('a server bot climbs out of a deep hole with the spade', () => {
   bot.baseEngineer = false;
   bot.engineer = false;
   bot.logistics = false;
-  bot.role = 'assault';
+  bot.job = 'patrol';
 
   const { x, z, top } = spot;
   for (let dx = -1; dx <= 1; dx++) {

@@ -21,7 +21,10 @@ export interface PlayerState {
   id: string;
   position: Position;
   rotation: Rotation;
-  velocity: Position;
+  /** Not on the tick wire or `playerUpdated` events: a client places a body
+   *  from its position and never reads another body's velocity, so those bytes
+   *  carried no information. Full join/init states still fill it. */
+  velocity?: Position;
   hp: number;
   team: 'red' | 'blue';
   isDead: boolean;
@@ -611,10 +614,10 @@ export interface EmplacementSpec extends Footprint {
 }
 
 export const EMPLACEMENTS: Record<EmplacementKind, EmplacementSpec> = {
-  // Was 90 m, then 110. The belt-fed hose now reaches 130 m so a nest covers
-  // the same ground the cannon does without out-ranging the mortar; the wide
-  // cone still makes it a sustained hose, not a sniper.
-  mgNest: { kind: 'mgNest', cost: 70, maxHp: 300, teamLimit: 2, halfWidth: 1.1, halfLength: 1.1, height: 1.6, arc: Math.PI, fireInterval: 0.09, ammo: 200, minRange: 0, maxRange: 130 },
+  // Was 90 m, then 110, then 130, now 200. The belt-fed hose covers the far
+  // valley on a tighter cone, and still sprays wider at long range; it remains
+  // a sustained hose, not a precision rifle.
+  mgNest: { kind: 'mgNest', cost: 70, maxHp: 300, teamLimit: 2, halfWidth: 1.1, halfLength: 1.1, height: 1.6, arc: Math.PI, fireInterval: 0.09, ammo: 200, minRange: 0, maxRange: 200 },
   // The ramp: a team may field three cannons and four mortars (was one each).
   cannon: { kind: 'cannon', cost: 90, maxHp: 350, teamLimit: 3, halfWidth: 1.2, halfLength: 1.6, height: 1.5, arc: Math.PI / 3, fireInterval: 2.5, ammo: 10, minRange: 8, maxRange: 120 },
   // The mortar out-ranges the cannon on purpose: it is the lobbed area-fire
@@ -864,16 +867,16 @@ export const EMPLACEMENT_ROUND_DAMAGE = 30;
 export const EMPLACEMENT_MAX_PITCH = 0.6;
 /** Half-angle a belt-fed nest walks each round off the aim line at the muzzle.
  *  A nest hoses an area; it is not a precision rifle, so a burst visibly
- *  sprays. */
-export const EMPLACEMENT_MG_SPREAD = 0.012;
+ *  sprays. The cone is tight enough to drill a body at 30 m and still put a
+ *  burst on a body across the valley. */
+export const EMPLACEMENT_MG_SPREAD = 0.005;
 /** The same half-angle at the far end of the nest's band. A burst committed to
- *  a long shot opens up, so a target across the valley is hosed instead of
- *  drilled, while a close burst stays tight enough to drop what it is pointed
- *  at. Measured through the real fire path (scripts/measure-mg-nest.mjs) at
- *  88/110/130 m against a 130 HP bot over 20 trials: about 28% / 15% / 10% of
- *  rounds hit, and a kill takes about 1.5 s / 3 s / 4.1 s. The old 0.022 far
- *  end hit only ~4.6% at 130 m and made a long burst depend on luck. */
-export const EMPLACEMENT_MG_SPREAD_MAX = 0.014;
+ *  a long shot opens up a little, so a nest on a hill can still work a target
+ *  across the valley. Measured through the real fire path
+ *  (scripts/measure-mg-nest.mjs) at 30/60/88/130/180 m against a 130 HP bot:
+ *  the cone drops from ~97% hits at 30 m to about a third of the rounds at the
+ *  far end of the band. */
+export const EMPLACEMENT_MG_SPREAD_MAX = 0.007;
 
 /** The cone's half-angle for a round aimed `distance` metres out, capped at the
  *  nest's band. The spread is the cost of range, not weaker bullets: a round

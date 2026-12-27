@@ -378,7 +378,7 @@ test('bot bodies are drawn as merged batches, not one mesh each', () => {
     'part batches must be merged geometry, not InstancedMeshes');
   assert.match(read('src/game/bodyParts.ts'), /setDrawRange\(/,
     'a merged batch must draw only its used part range');
-  assert.match(read('src/game/bodyParts.ts'), /if \(!partVisible\(object\)\) continue;/,
+  assert.match(read('src/game/bodyParts.ts'), /if \(!entry \|\| !node\.visible \|\| \(hideFine && entry\.fine\)\) continue;/,
     'hidden parts are skipped by the merged bake');
   assert.match(read('src/game/botRig.ts'), /export function createBotRig\(/,
     'the body rig must stay shared with tests/botParts.test.mjs, which counts the real parts');

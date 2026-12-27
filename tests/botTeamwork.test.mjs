@@ -54,7 +54,7 @@ test('server bots place trench blocks at the shared human build beat', () => {
   const ctx = trenchCtx(world, built, tRef);
   const post = { x: 8, y: GROUND_Y, z: types.BLUE_FLAG_POS.z + 26 };
   const bot = new ServerBot('bot-pace', post, 'blue', 'Pace');
-  bot.role = 'support';
+  bot.job = 'holder';
   bot.pinnedDownUntil = 1e6;
   bot.lastTrenchAt = -100;
   bot.startStructure(ctx, 'trench');
@@ -133,7 +133,7 @@ test('a squad helper keeps its own blueprint and does not own the shared plan', 
   wing.buildPlan = null;
   wing.baseEngineer = false;
   wing.engineer = true;
-  wing.role = 'support';
+  wing.job = 'holder';
   wing.fortifyStage = 0;
   wing.botBlocks = 40;
   wing.structuresCompleted.bunker = 0;

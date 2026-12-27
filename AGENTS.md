@@ -329,12 +329,62 @@ online, attacker/defender/flanker tactics offline. Body sight range is still
 per host (75 m here, 140 m offline) and belongs with that model split. Defaults: **20 per team** (`SERVER_BOT_COUNT`; Render pins 12), **130 HP** (`SERVER_BOT_HP`; the shared `BOT_DEFAULT_MAX_HP`, which the offline match also uses), **36-block** build budget (`SERVER_BOT_BLOCKS`), 4s respawn (same as humans). Healing is one rule for every host: `healedHp` in `src/shared/types.ts` runs in the server's health pass and in the offline match, so a body heals after `REGEN_DELAY_SECONDS` at `REGEN_RATE` wherever the match runs.
 
 ### Roles
-Every bot gets a role for life, derived deterministically from its id (no RNG draw):
-- **`assault` (~60%)** — commits to the enemy flag. Ignores contacts beyond
-  `ASSAULT_IGNORE_RANGE` (9m) instead of duelling, runs a personal lane
+Every bot gets a **job for life**, derived deterministically from the id hash
+(no RNG draw, stable across respawns). The tactical role is read from the job,
+plus one server pin for garrison bodies. The mix lives in
+`BOT_ROLE_MIX.jobs`:
+- **`rusher` (56%)** — assault. Commits to the enemy flag. Ignores contacts
+  beyond `ASSAULT_IGNORE_RANGE` (9m) instead of duelling, runs a personal lane
   (`laneSeed`) up to ±90m wide and converges near the stand.
-- **`support` (~40%)** — holds `DEFEND` on a post ~26m in front of its own flag,
-  digs in when shot at, and intercepts carriers. It does not join the attack.
+- **`patrol` (14%)** — assault. A tank seat is its first pick: `findTankCrew`
+  sorts patrol bots ahead of the rest, so a tank reads as a crew with a job.
+  With no seat free it joins the wave like a rusher. The tank preference stayed:
+  tanks were crewed in every measured run.
+- **`holder` (18%)** — support. Holds `DEFEND` on a post ~26m in front of its
+  own flag, digs in when shot at, and intercepts carriers. It never leaves on a
+  sortie, but it is not bolted down: when the nearest enemy is between
+  `holderScreenInner` and `holderScreenRange` of the stand, the post steps out
+  toward that enemy up to `holderScreenMetres`, and walks back to 26m when the
+  band is clear. The post moves only after a `holderScreenRebuildMetres` shift,
+  so its trench still gets finished.
+- **`builder` (12%)** — support. Holds the same 26m home post and digs. When the
+  team is behind it can hand the spade over and push (see `BOT_ADAPT`). It has
+  no separate forward post: a 70m post measured the same structure count and
+  the same cover spread as 26m, so the extra rule was removed.
+
+`rusher + patrol` is the attack side (70%) and `holder + builder` the defence
+(30%). The job is the stored field; `role` and `roleName` are read from the job
+plus one server pin, so the garrison engineer and the gun crew squad defend even
+when their hashed job attacks. `npm run measure:bots` reports `botJobs`, the job
+mix actually fielded.
+
+The jobs also answer the match, not only the spawn hash (`BOT_ADAPT`). When our
+flag is carried or lies on our side of the field, holders and builders leave the
+standing post, walk to a standing line `threatLineMetres` out from our stand on
+the line to the threat, and dig there, so the trench line lands on the threat.
+The line does not run with the carrier, so the post is reached and the trench is
+finished; with the carrier closer in, the post is the carrier itself.
+The post moves again only after the threat has gone `postRebuildMetres` clear,
+so a trench still gets finished. When the team is `behindBy` captures down, the
+share of builders with a spare spade (`pushBuilderShare`, two in three by a
+second id-hash slice) pushes the enemy flag like a rusher. `npm run measure:bots`
+reports `botAdaptation`: seconds in each mode, the bots that did it, and the
+trenches raised at the threat.
+
+Trench walls join into lines (`BOT_TRENCH`). Defenders on the home line space
+their posts 9 m apart, so full-width walls touch. A new wall links to the
+nearest two-high wall on its front row and continues as a straight trench.
+Only defending holders and builders link: an assault engineer builds its own
+firebase, so its bunkers stay bunkers. A wall on the enemy half is never
+joined. `tests/botTrench.test.mjs` pins both limits.
+After any finished structure, a defender with blocks left adds one straight
+segment at its end, once per life. A support engineer keeps its annex: it
+builds the main structure, then the side annex, and only then the one
+extension. `tests/botEngineer.test.mjs` pins that order. `npm run measure:bots` reports `trenchLines`: built columns, separate
+runs, long runs (6+ columns), mean run and the longest run. `npm run measure:bots` also reports
+`holderDefence`: holder walking distance, the share of defend time still,
+the mean post distance from the stand, and post moves, so a defence that
+stops moving shows up in the soak.
 
 Firebase engineers are assigned separately from the role split. `ServerGame.addBot()`
 makes the first two bots on each team engineers, and gives a newly spawned bot the
@@ -462,7 +512,8 @@ behind the hull does not hide the targets ahead.
 - **`TRENCH`** — dig one structure from the defensive pool **between the bot
   and the enemy** (one cell every other tick). An assault engineer may dig one
   forward firebase 40-95m short of the stand; a support engineer digs its main
-  position, then a side annex 10m away when the site is quiet. The base engineer
+  position, then a side annex 10m away when the site is quiet, then one line
+  extension. The base engineer
   digs its own staged home position instead (see above). Non-engineers keep
   attacking or holding the post.
 - **`RETREAT`** — fall back on low HP or a close-range beating. A dry magazine is
@@ -817,6 +868,11 @@ npm run measure:bots -- 30   # headless bot-only round: captures, pickups, death
 npm run measure:tick        # server hot path, no sockets: ms per simulation tick, ms per
                     #   broadcastState (serialisation), playerUpdated bytes and the KiB/s a
                     #   client receives. `npm run measure:tick -- --check` exits 1 over budget
+npm run measure:tick -- --mix
+                    # the online case: 8 real player joins into a 100-bot field (54 bots a
+                    #   team at start; each join retires one stand-in, ending at 100 bots +
+                    #   8 players = 108 bodies). Reports tick, per-client KiB/s and client
+                    #   draw calls. `-- --humans N` picks the player count instead of 8
 npm run measure:client      # client scene, no browser: draw calls, materials, geometries
                     #   created per part kind, one frame's part bake and one firefight's
                     #   effects (batched vs per-part). Draw calls must not grow with the

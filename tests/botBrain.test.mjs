@@ -19,7 +19,7 @@ const {
 test('the shared numbers are the ones both hosts used to copy', () => {
   assert.strictEqual(BOT_EYE_HEIGHT, 1.6);
   assert.strictEqual(BOT_LOS_TOLERANCE, 0.1);
-  assert.strictEqual(BOT_BUILD_SIGHT_RANGE, 130);
+  assert.strictEqual(BOT_BUILD_SIGHT_RANGE, 212, 'past the nest 200 m reach plus the 12 m standoff');
   assert.strictEqual(GUN_RECRUIT_RANGE, 16);
   assert.strictEqual(GUN_IDLE_SECONDS, 12);
   assert.strictEqual(GUN_LEAVE_HP, 0.35);

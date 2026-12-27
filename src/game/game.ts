@@ -1275,6 +1275,10 @@ export class Game {
   /** Every part object of every body mesh (living or corpse), baked into those
    *  batches by `bakePartSources`. */
   private botPartSources: PartSource[] = [];
+  /** Camera volume for the bake's whole-body cull, rebuilt every frame so it
+   *  matches what this frame renders. */
+  private bakeFrustum = new THREE.Frustum();
+  private bakeFrustumMatrix = new THREE.Matrix4();
   /** First-seen decision per original part kind (shared box batch or own). */
   private partKindCache = new Map<string, PartKindCache>();
   /** Flag pedestals and base rings: hidden past the current view distance. */
@@ -6631,18 +6635,28 @@ export class Game {
 
   /** Bake every body's parts into the shared instanced batches. Bodies past
    *  the fog wall are skipped; past DETAIL_DISTANCE only a bot's body boxes
-   *  stay. */
+   *  stay; a body wholly outside the camera volume is not baked at all. */
   private syncBotPartBatches(): void {
-    const camera = this.player.camera.position;
+    const camera = this.player.camera;
+    const position = camera.position;
+    // The bake culls whole bodies against the camera, so it needs this frame's
+    // camera matrices, not the ones the last render left behind.
+    camera.updateMatrixWorld();
+    this.bakeFrustumMatrix.multiplyMatrices(
+      camera.projectionMatrix,
+      camera.matrixWorldInverse.copy(camera.matrixWorld).invert(),
+    );
+    this.bakeFrustum.setFromProjectionMatrix(this.bakeFrustumMatrix);
     // Props and bots leave the bake at the fog wall; past DETAIL_DISTANCE only
     // a bot's body boxes stay.
     bakePartSources(this.botPartSources, this.botPartBatches, {
-      x: camera.x,
-      z: camera.z,
+      x: position.x,
+      z: position.z,
       maxDistance: this.worldDistance(),
       // Tiny gun/tool voxels only stay within the detail radius; a shorter view
       // pulls that radius in too, so far bots drop ~50 tiny boxes each.
       detailDistance: Math.min(BOT_PART_DETAIL_DISTANCE, this.worldDistance() * 0.34),
+      frustum: this.bakeFrustum,
     });
   }
 

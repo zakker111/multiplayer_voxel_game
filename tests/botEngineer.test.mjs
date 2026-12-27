@@ -88,7 +88,7 @@ test('the server assigns exactly two engineers to each team', () => {
 
 test('an assault engineer starts a forward firebase; a non-engineer keeps running', () => {
   const engineer = botAt(types.RED_FLAG_POS.x, types.RED_FLAG_POS.z - 60, true);
-  engineer.role = 'assault';
+  engineer.job = 'patrol';
   engineer.buildBias = 10; // make the build roll deterministic
   engineer.fortifyStage = 0;
   engineer.lastTrenchAt = -100;
@@ -101,7 +101,7 @@ test('an assault engineer starts a forward firebase; a non-engineer keeps runnin
   assert.ok(engineer.lastStructureKind, 'the chosen structure should be recorded');
 
   const runner = botAt(types.RED_FLAG_POS.x, types.RED_FLAG_POS.z - 60, false);
-  runner.role = 'assault';
+  runner.job = 'patrol';
   runner.buildBias = 10;
   runner.fortifyStage = 0;
   runner.lastTrenchAt = -100;
@@ -117,7 +117,7 @@ test('a support engineer builds a main structure and then an annex', () => {
   const ctx = ctxFor(world);
   const post = { x: 8, y: GROUND, z: types.BLUE_FLAG_POS.z + 26 };
   const bot = new ServerBot('annex-test', post, 'blue', 'Support', true);
-  bot.role = 'support';
+  bot.job = 'holder';
   bot.lastTrenchAt = -100;
   bot.startStructure(ctx, 'trench');
 
@@ -134,6 +134,48 @@ test('a support engineer builds a main structure and then an annex', () => {
   assert.strictEqual(bot.botState, 'TRENCH', 'the annex should enter the construction state');
 });
 
+test('a support engineer finishes its annex before it extends the trench line', () => {
+  const world = new ServerWorld();
+  const ctx = ctxFor(world);
+  const post = { x: 8, y: GROUND, z: types.BLUE_FLAG_POS.z + 26 };
+  const bot = new ServerBot('annex-order', post, 'blue', 'Support', true);
+  bot.job = 'holder';
+  bot.lastTrenchAt = -100;
+  bot.laneSeed = 1;
+  // Three structures need more than one spawn's blocks.
+  bot.botBlockBudget = 60;
+  bot.botBlocks = 60;
+
+  // Record what each started structure asked for: the annex passes no kind,
+  // the line extension forces a straight trench.
+  const starts = [];
+  const startStructure = bot.startStructure.bind(bot);
+  bot.startStructure = (c, forced, center, preferred) => {
+    const before = totalStarts(bot);
+    startStructure(c, forced, center, preferred);
+    if (totalStarts(bot) > before) starts.push({ forced, center: bot.trenchCenter });
+  };
+
+  bot.startStructure(ctx, 'trench');
+
+  let t = 0;
+  for (let i = 0; i < 12000 && totalStarts(bot) < 3; i++) {
+    t += 1 / 20;
+    ctx.serverTime = t;
+    bot.botUpdate(1 / 20, ctx);
+  }
+
+  assert.strictEqual(totalStarts(bot), 3, 'main, annex and line extension should all start');
+  assert.strictEqual(starts[1].forced, undefined, 'the second structure is the annex');
+  assert.strictEqual(starts[2].forced, 'trench', 'the third structure is the line extension');
+  assert.strictEqual(
+    starts[2].center.z,
+    starts[1].center.z,
+    'the extension stays on the annex row',
+  );
+  assert.strictEqual(bot.fortifyStage, 2, 'the line extension is spent for this life');
+});
+
 test('a bot that respawns mid-rally stages again instead of skipping the wait', () => {
   const world = new ServerWorld();
   const ctx = ctxFor(world);
@@ -143,7 +185,7 @@ test('a bot that respawns mid-rally stages again instead of skipping the wait', 
     'blue',
     'Rally',
   );
-  bot.role = 'assault';
+  bot.job = 'patrol';
 
   bot.doGrabFlag(ctx, types.RED_FLAG_POS, null, 999, 100);
   assert.strictEqual(bot.stagingSince, 100, 'a lone runner should start the rally pause');
@@ -209,7 +251,7 @@ test('a base engineer builds cover on the home approach before it attacks', () =
   const home = types.BLUE_FLAG_POS;
   const bot = new ServerBot(
     'base-work-test', { x: home.x, y: GROUND, z: home.z + 10 },
-    'blue', 'Garrison', true, false, 'assault', true,
+    'blue', 'Garrison', true, false, false, true,
   );
   bot.lastTrenchAt = -100;
   const ctx = mockCtx();
@@ -329,9 +371,9 @@ function baseGunEngineer() {
   const home = types.BLUE_FLAG_POS;
   const bot = new ServerBot(
     'base-gun', { x: home.x, y: GROUND, z: home.z + 16 },
-    'blue', 'Sapper', true, false, 'assault', true,
+    'blue', 'Sapper', true, false, false, true,
   );
-  bot.role = 'assault';
+  bot.job = 'patrol';
   bot.lastTrenchAt = -100;
   ctx.availableEmplacements = () => [{ kind: 'mgNest', standing: 0 }];
   ctx.teamStock = () => 500;
@@ -411,7 +453,7 @@ test('base gun retries are bounded when no spot will take one', () => {
 
 test('a gun blocked only by its team limit does not send the engineer mining', () => {
   const bot = new ServerBot(
-    'limit-test', { x: 0, y: GROUND, z: 0 }, 'blue', 'Sapper', true, false, 'assault', true,
+    'limit-test', { x: 0, y: GROUND, z: 0 }, 'blue', 'Sapper', true, false, false, true,
   );
   const ctx = {
     ...mockCtx(),
@@ -432,7 +474,7 @@ test('a gun blocked only by its team limit does not send the engineer mining', (
 test('an idle base engineer in TRENCH still takes the supply trip', () => {
   const bot = new ServerBot(
     'trench-supply', { x: 0, y: GROUND, z: types.BLUE_FLAG_POS.z + 12 },
-    'blue', 'Sapper', true, false, 'assault', true,
+    'blue', 'Sapper', true, false, false, true,
   );
   bot.benchSupplyDue = true;
   bot.botState = 'TRENCH';
@@ -480,7 +522,7 @@ test('an assault base engineer moves out once its position is built', () => {
   const home = types.BLUE_FLAG_POS;
   const bot = new ServerBot(
     'base-wave-test', { x: home.x, y: GROUND, z: home.z + 12 },
-    'blue', 'Sapper', true, false, 'assault', true,
+    'blue', 'Sapper', true, false, false, true,
   );
   bot.baseStage = 3;
   bot.basePost = { x: home.x, y: GROUND, z: home.z + 14 };
@@ -528,7 +570,7 @@ test('a base engineer walks home instead of pushing the enemy flag', () => {
   // while the generic advance would keep pushing toward the enemy flag.
   const bot = new ServerBot(
     'walk-home-test', { x: home.x, y: GROUND, z: home.z + 120 },
-    'blue', 'Garrison', true, false, 'assault', true,
+    'blue', 'Garrison', true, false, false, true,
   );
   bot.chooseObjective(ctx, 5, types.RED_FLAG_POS);
   assert.strictEqual(bot.stateName, 'ADVANCE', 'it heads for the site');

@@ -33,13 +33,72 @@ export const MAX_BOT_PART_INSTANCES = 768;
  *  each in one batch (840), plus wrecks. 2048 covers 73 jeeps. */
 export const MAX_PROP_PART_INSTANCES = 2048;
 
+export interface PartEntry {
+  object: THREE.Object3D;
+  kind: string;
+  fine?: boolean;
+}
+
 export interface PartSource {
   group: THREE.Group;
-  entries: Array<{ object: THREE.Object3D; kind: string; fine?: boolean }>;
+  entries: PartEntry[];
   /** Skip this whole source when its group is farther than this many metres
    *  from the view position. Bots use it so a 40-bot field does not bake 3,700
    *  tiny far boxes into the batches every frame. */
   maxDistance?: number;
+  /** Transform cache, built on the source's first bake. */
+  cache?: PartSourceCache;
+}
+
+/** One node of a body's transform tree: a leaf part or a joint holder above
+ *  one. The nodes of a source sit in parent-before-child order, so one pass
+ *  updates the tree without three's traverse and without a call per node. */
+export interface PartSourceNode {
+  object: THREE.Object3D;
+  /** Index of the parent node, or -1 for the source group (node 0). */
+  parent: number;
+  /** The part this node draws, or null for a joint holder. */
+  entry: PartEntry | null;
+  /** Resolved batch, so the bake never hashes a kind string per part. */
+  batch?: PartBatch;
+  /** Hidden by its own flag or by an ancestor, as of the last bake. */
+  visible: boolean;
+  /** The stored world is the last bake's world plus this frame's root shift
+   *  only, so its children shift by the same amount instead of multiplying. */
+  fast: boolean;
+  /** Not baked for at least one frame, so its stored world is out of date. */
+  stale: boolean;
+  /** The rig says this node's local transform never changes after the build
+   *  (`userData.botPartStatic`), so the bake skips the per-frame compare. Only
+   *  the animated joints are left out. */
+  still: boolean;
+  /** No node hangs under this one, so a fine part can leave the bake alone. */
+  leaf: boolean;
+}
+
+/** Transform numbers per node, stored flat so a body needs one array and not
+ *  one allocation per node: local matrix, last position, quaternion and scale
+ *  (the change test), then the world matrix the last visible bake wrote. */
+export const NODE_STRIDE = 42;
+const LOCAL = 0;
+const LAST_P = 16;
+const LAST_Q = 19;
+const LAST_S = 23;
+const WORLD = 26;
+
+/** A source's flat transform tree and the radius its parts occupy. */
+export interface PartSourceCache {
+  nodes: PartSourceNode[];
+  /** `NODE_STRIDE` numbers per node; see `LOCAL` and `WORLD`. */
+  data: Float64Array;
+  /** Node indices of the parts, in the source's entry order. */
+  parts: number[];
+  /** Radius around the group origin that holds every part. */
+  radius: number;
+  /** The stored worlds are current, so a body root that only moved lets its
+   *  parts shift by the same delta instead of multiplying matrices. Cleared
+   *  whenever a bake skips the body. */
+  fast: boolean;
 }
 
 export interface PartBatch {
@@ -62,6 +121,10 @@ export interface PartBatch {
   /** Last tint/emissive written to each part slot, so unchanged buffers skip uploads. */
   slotColors: Float32Array;
   slotEmissive: Float32Array;
+  /** Tint and glow hex each slot last converted, so a part whose paint did not
+   *  change skips the colour lookup (and the vertex pass) every frame. */
+  slotTint: Float64Array;
+  slotGlow: Float64Array;
   /** Last world rotation (upper 3x3) written to each part slot, so a part that
    *  only translates (or keeps its pose) skips the normal pass and its upload. */
   slotRot: Float64Array;
@@ -202,6 +265,10 @@ export function createPartBatch(
   const slotColors = new Float32Array(capacity * 3);
   slotColors.fill(1);
   const slotEmissive = new Float32Array(capacity * 3);
+  const slotTint = new Float64Array(capacity);
+  slotTint.fill(Number.NaN);
+  const slotGlow = new Float64Array(capacity);
+  slotGlow.fill(Number.NaN);
   const slotRot = new Float64Array(capacity * 9);
   const slotObject = new Int32Array(capacity);
   slotObject.fill(-1);
@@ -209,7 +276,8 @@ export function createPartBatch(
   const batch: PartBatch = {
     mesh, used: 0, capacity, vertexCount, indexCount,
     positions, normals, colors, emissive,
-    basePositions, baseNormals, slotColors, slotEmissive, slotRot, slotObject, slotTrans,
+    basePositions, baseNormals, slotColors, slotEmissive, slotTint, slotGlow,
+    slotRot, slotObject, slotTrans,
     colorDirty: false, emissiveDirty: false, normalsDirty: false,
     positionAttribute, normalAttribute, colorAttribute, emissiveAttribute,
   };
@@ -232,8 +300,8 @@ function colorComponents(hex: number): [number, number, number] {
 }
 
 /** Every part placeholder under `group`, in rig order. */
-export function collectPartEntries(group: THREE.Group): Array<{ object: THREE.Object3D; kind: string; fine?: boolean }> {
-  const entries: Array<{ object: THREE.Object3D; kind: string; fine?: boolean }> = [];
+export function collectPartEntries(group: THREE.Group): PartEntry[] {
+  const entries: PartEntry[] = [];
   group.traverse((object) => {
     const kind = object.userData.botPartKind;
     if (typeof kind === 'string') {
@@ -264,17 +332,17 @@ const NO_GLOW: [number, number, number] = [0, 0, 0];
 function writeBatchPart(
   batch: PartBatch,
   slot: number,
-  world: THREE.Matrix4,
+  world: ArrayLike<number>,
+  worldBase: number,
   userData: Record<string, unknown>,
   objectId: number,
 ): void {
   const { positions, normals, basePositions, baseNormals, vertexCount, slotRot, slotObject, slotTrans } = batch;
   const out = slot * vertexCount * 3;
-  const e = world.elements;
-  const e0 = e[0], e1 = e[1], e2 = e[2];
-  const e4 = e[4], e5 = e[5], e6 = e[6];
-  const e8 = e[8], e9 = e[9], e10 = e[10];
-  const tx = e[12], ty = e[13], tz = e[14];
+  const e0 = world[worldBase], e1 = world[worldBase + 1], e2 = world[worldBase + 2];
+  const e4 = world[worldBase + 4], e5 = world[worldBase + 5], e6 = world[worldBase + 6];
+  const e8 = world[worldBase + 8], e9 = world[worldBase + 9], e10 = world[worldBase + 10];
+  const tx = world[worldBase + 12], ty = world[worldBase + 13], tz = world[worldBase + 14];
   const rot = slot * 9;
   const sameRot = slotRot[rot] === e0 && slotRot[rot + 1] === e1 && slotRot[rot + 2] === e2
     && slotRot[rot + 3] === e4 && slotRot[rot + 4] === e5 && slotRot[rot + 5] === e6
@@ -326,10 +394,10 @@ function writeBatchPart(
 
   const slotOffset = slot * 3;
   const tint = userData[INSTANCE_COLOR_KEY];
-  const color = typeof tint === 'number' ? colorComponents(tint) : WHITE;
-  if (batch.slotColors[slotOffset] !== color[0]
-    || batch.slotColors[slotOffset + 1] !== color[1]
-    || batch.slotColors[slotOffset + 2] !== color[2]) {
+  const tintValue = typeof tint === 'number' ? tint : -1;
+  if (batch.slotTint[slot] !== tintValue) {
+    batch.slotTint[slot] = tintValue;
+    const color = tintValue >= 0 ? colorComponents(tintValue) : WHITE;
     batch.slotColors[slotOffset] = color[0];
     batch.slotColors[slotOffset + 1] = color[1];
     batch.slotColors[slotOffset + 2] = color[2];
@@ -344,10 +412,10 @@ function writeBatchPart(
   }
 
   const glow = userData[INSTANCE_EMISSIVE_KEY];
-  const emissive = typeof glow === 'number' ? colorComponents(glow) : NO_GLOW;
-  if (batch.slotEmissive[slotOffset] !== emissive[0]
-    || batch.slotEmissive[slotOffset + 1] !== emissive[1]
-    || batch.slotEmissive[slotOffset + 2] !== emissive[2]) {
+  const glowValue = typeof glow === 'number' ? glow : -1;
+  if (batch.slotGlow[slot] !== glowValue) {
+    batch.slotGlow[slot] = glowValue;
+    const emissive = glowValue >= 0 ? colorComponents(glowValue) : NO_GLOW;
     batch.slotEmissive[slotOffset] = emissive[0];
     batch.slotEmissive[slotOffset + 1] = emissive[1];
     batch.slotEmissive[slotOffset + 2] = emissive[2];
@@ -365,21 +433,33 @@ function writeBatchPart(
 /**
  * Bake every body's parts into the shared merged batches.
  *
- * Measured in game.ts at 30 bots (dev mode, 1680 body/weapon parts plus props):
- * the bake updates the same transforms the per-bot path runs inside the renderer
- * and writes each visible part's vertices straight into its batch buffers.
- * Hidden parts are skipped entirely (no vertices, no slot). The tint/glow cache
- * keeps the per-frame colour conversion out of the hot loop, and unchanged
- * colour/emissive buffers are not rewritten.
+ * The bake used to call `group.updateMatrixWorld(true)` for every body, which
+ * recomposes every node of the rig (93 parts plus their joint holders) even when
+ * nothing moved. Now each source keeps a flat transform cache: a node's local
+ * matrix is rebuilt only when its position, quaternion or scale changed, its
+ * world matrix is one parent multiply, and a hidden joint skips its whole
+ * subtree (the spade and build block cost nothing while they are stowed).
  *
  * A body that is hidden (dead, before its corpse clone is built) contributes
  * nothing. A body that has left the scene loses its parent, which is checked
- * here rather than remembered at every removal site.
+ * here rather than remembered at every removal site. A part moved to another
+ * body changes its parent, and the affected cache is then rebuilt.
+ *
+ * With `view.frustum` set, a body whose part sphere is wholly outside the camera
+ * volume is skipped before any of that work. Those parts would be clipped on the
+ * GPU anyway, so the frame looks the same.
  */
 export function bakePartSources(
   sources: PartSource[],
   batches: Map<string, PartBatch>,
-  view?: { x: number; z: number; maxDistance?: number; detailDistance?: number },
+  view?: {
+    x: number;
+    z: number;
+    maxDistance?: number;
+    detailDistance?: number;
+    /** Whole bodies outside this volume cost nothing to bake. */
+    frustum?: THREE.Frustum;
+  },
 ): void {
   for (const batch of batches.values()) {
     batch.used = 0;
@@ -387,13 +467,17 @@ export function bakePartSources(
     batch.emissiveDirty = false;
     batch.normalsDirty = false;
   }
+  const frustum = view?.frustum;
   for (let i = sources.length - 1; i >= 0; i--) {
     const source = sources[i];
     if (!source.group.parent) {
       sources.splice(i, 1);
       continue;
     }
-    if (!source.group.visible) continue;
+    if (!source.group.visible) {
+      if (source.cache) source.cache.fast = false;
+      continue;
+    }
     // Distance culling: a source beyond the view cap (or its own cap) leaves
     // the bake whole; inside the detail radius, tiny weapon/tool voxels stay.
     let hideFine = false;
@@ -405,20 +489,27 @@ export function bakePartSources(
       const cap = source.maxDistance !== undefined && view.maxDistance !== undefined
         ? Math.min(source.maxDistance, view.maxDistance)
         : source.maxDistance ?? view.maxDistance;
-      if (cap !== undefined && d2 > cap * cap) continue;
+      if (cap !== undefined && d2 > cap * cap) {
+        if (source.cache) source.cache.fast = false;
+        continue;
+      }
       hideFine = view.detailDistance !== undefined && d2 > view.detailDistance * view.detailDistance;
     }
-    source.group.updateMatrixWorld(true);
-    for (const { object, kind, fine } of source.entries) {
-      if (hideFine && fine) continue;
-      const batch = batches.get(kind);
-      // The batch's own capacity is the limit.
-      if (!batch || batch.used >= batch.capacity) continue;
-      // Merged geometry can skip a hidden part outright, unlike an instanced
-      // batch that had to keep a zero-scale slot for it.
-      if (!partVisible(object)) continue;
-      writeBatchPart(batch, batch.used++, object.matrixWorld, object.userData, object.id);
+    if (frustum) {
+      // The sphere is built around the group origin and covers every part, so a
+      // body that fails this test has no vertex inside the view volume.
+      const p = source.group.position;
+      SPHERE_SCRATCH.center.set(p.x, p.y, p.z);
+      SPHERE_SCRATCH.radius = (source.cache ?? (source.cache = buildPartSourceCache(source))).radius;
+      if (!frustum.intersectsSphere(SPHERE_SCRATCH)) {
+        source.cache.fast = false;
+        continue;
+      }
     }
+    let cache = source.cache;
+    if (!cache) cache = source.cache = buildPartSourceCache(source);
+    else if (!cacheCurrent(cache)) cache = source.cache = buildPartSourceCache(source);
+    bakeSource(cache, source.group, hideFine, batches);
   }
   for (const batch of batches.values()) {
     const used = batch.used;
@@ -431,4 +522,274 @@ export function bakePartSources(
     if (batch.colorDirty) markFullRange(batch.colorAttribute, range);
     if (batch.emissiveDirty) markFullRange(batch.emissiveAttribute, range);
   }
+}
+
+const IDENTITY_WORLD = new Float64Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+/** World matrix of the source group's parent, copied out once per bake. */
+const PARENT_WORLD = new Float64Array(16);
+const SPHERE_SCRATCH = new THREE.Sphere();
+
+/** Compose one node's local matrix and remember the transform it came from. */
+function writeLocal(data: Float64Array, slot: number, object: THREE.Object3D): void {
+  const base = slot * NODE_STRIDE;
+  const p = object.position;
+  const q = object.quaternion;
+  const s = object.scale;
+  const x = q.x, y = q.y, z = q.z, w = q.w;
+  const x2 = x + x, y2 = y + y, z2 = z + z;
+  const xx = x * x2, xy = x * y2, xz = x * z2;
+  const yy = y * y2, yz = y * z2, zz = z * z2;
+  const wx = w * x2, wy = w * y2, wz = w * z2;
+  const sx = s.x, sy = s.y, sz = s.z;
+  data[base + LOCAL] = (1 - (yy + zz)) * sx;
+  data[base + LOCAL + 1] = (xy + wz) * sx;
+  data[base + LOCAL + 2] = (xz - wy) * sx;
+  data[base + LOCAL + 4] = (xy - wz) * sy;
+  data[base + LOCAL + 5] = (1 - (xx + zz)) * sy;
+  data[base + LOCAL + 6] = (yz + wx) * sy;
+  data[base + LOCAL + 8] = (xz + wy) * sz;
+  data[base + LOCAL + 9] = (yz - wx) * sz;
+  data[base + LOCAL + 10] = (1 - (xx + yy)) * sz;
+  data[base + LOCAL + 12] = p.x;
+  data[base + LOCAL + 13] = p.y;
+  data[base + LOCAL + 14] = p.z;
+  data[base + LAST_P] = p.x;
+  data[base + LAST_P + 1] = p.y;
+  data[base + LAST_P + 2] = p.z;
+  data[base + LAST_Q] = x;
+  data[base + LAST_Q + 1] = y;
+  data[base + LAST_Q + 2] = z;
+  data[base + LAST_Q + 3] = w;
+  data[base + LAST_S] = sx;
+  data[base + LAST_S + 1] = sy;
+  data[base + LAST_S + 2] = sz;
+}
+
+/** True while the node's position, quaternion and scale match its cached matrix. */
+function localUnchanged(data: Float64Array, slot: number, object: THREE.Object3D): boolean {
+  const base = slot * NODE_STRIDE;
+  const p = object.position;
+  if (p.x !== data[base + LAST_P] || p.y !== data[base + LAST_P + 1] || p.z !== data[base + LAST_P + 2]) return false;
+  const q = object.quaternion;
+  if (q.x !== data[base + LAST_Q] || q.y !== data[base + LAST_Q + 1]
+    || q.z !== data[base + LAST_Q + 2] || q.w !== data[base + LAST_Q + 3]) return false;
+  const s = object.scale;
+  return s.x === data[base + LAST_S] && s.y === data[base + LAST_S + 1] && s.z === data[base + LAST_S + 2];
+}
+
+/** out = a * b for two affine matrices stored in a flat world array. */
+function multiplyMatrices(
+  out: Float64Array, outBase: number,
+  a: Float64Array, aBase: number,
+  b: Float64Array, bBase: number,
+): void {
+  const a0 = a[aBase], a1 = a[aBase + 1], a2 = a[aBase + 2];
+  const a4 = a[aBase + 4], a5 = a[aBase + 5], a6 = a[aBase + 6];
+  const a8 = a[aBase + 8], a9 = a[aBase + 9], a10 = a[aBase + 10];
+  const a12 = a[aBase + 12], a13 = a[aBase + 13], a14 = a[aBase + 14];
+  const b0 = b[bBase], b1 = b[bBase + 1], b2 = b[bBase + 2];
+  const b4 = b[bBase + 4], b5 = b[bBase + 5], b6 = b[bBase + 6];
+  const b8 = b[bBase + 8], b9 = b[bBase + 9], b10 = b[bBase + 10];
+  const b12 = b[bBase + 12], b13 = b[bBase + 13], b14 = b[bBase + 14];
+  out[outBase] = a0 * b0 + a4 * b1 + a8 * b2;
+  out[outBase + 1] = a1 * b0 + a5 * b1 + a9 * b2;
+  out[outBase + 2] = a2 * b0 + a6 * b1 + a10 * b2;
+  out[outBase + 4] = a0 * b4 + a4 * b5 + a8 * b6;
+  out[outBase + 5] = a1 * b4 + a5 * b5 + a9 * b6;
+  out[outBase + 6] = a2 * b4 + a6 * b5 + a10 * b6;
+  out[outBase + 8] = a0 * b8 + a4 * b9 + a8 * b10;
+  out[outBase + 9] = a1 * b8 + a5 * b9 + a9 * b10;
+  out[outBase + 10] = a2 * b8 + a6 * b9 + a10 * b10;
+  out[outBase + 12] = a0 * b12 + a4 * b13 + a8 * b14 + a12;
+  out[outBase + 13] = a1 * b12 + a5 * b13 + a9 * b14 + a13;
+  out[outBase + 14] = a2 * b12 + a6 * b13 + a10 * b14 + a14;
+}
+
+/** True while every cached node still hangs under the node it was built from. */
+function cacheCurrent(cache: PartSourceCache): boolean {
+  const nodes = cache.nodes;
+  for (let slot = 1; slot < nodes.length; slot++) {
+    const node = nodes[slot];
+    if (node.object.parent !== nodes[node.parent].object) return false;
+  }
+  return true;
+}
+
+/**
+ * Flatten a source's rig into parent-before-child nodes, one array of transform
+ * numbers and the radius of the parts around the group origin. Built once per
+ * body (and again only if a part is moved to another parent).
+ */
+export function buildPartSourceCache(source: PartSource): PartSourceCache {
+  const group = source.group;
+  const wanted = new Set<THREE.Object3D>();
+  const entryOf = new Map<THREE.Object3D, PartEntry>();
+  for (const entry of source.entries) {
+    entryOf.set(entry.object, entry);
+    let node: THREE.Object3D | null = entry.object;
+    while (node && node !== group) {
+      wanted.add(node);
+      node = node.parent;
+    }
+  }
+  const nodes: PartSourceNode[] = [{
+    object: group, parent: -1, entry: null, visible: true, fast: false, stale: true,
+    still: false, leaf: false,
+  }];
+  const index = new Map<THREE.Object3D, number>([[group, 0]]);
+  // Breadth-first over the needed children keeps every parent before its child.
+  for (let cursor = 0; cursor < nodes.length; cursor++) {
+    const parentIndex = cursor;
+    for (const child of nodes[cursor].object.children) {
+      if (!wanted.has(child) || index.has(child)) continue;
+      index.set(child, nodes.length);
+      nodes[parentIndex].leaf = false;
+      nodes.push({
+        object: child, parent: parentIndex, entry: entryOf.get(child) ?? null,
+        visible: true, fast: false, stale: true, leaf: true,
+        still: child.userData.botPartStatic === true,
+      });
+    }
+  }
+  const data = new Float64Array(nodes.length * NODE_STRIDE);
+  for (let slot = 0; slot < nodes.length; slot++) {
+    const node = nodes[slot];
+    writeLocal(data, slot, node.object);
+    data[slot * NODE_STRIDE + LOCAL + 15] = 1;
+    data[slot * NODE_STRIDE + WORLD + 15] = 1;
+    data[slot * NODE_STRIDE + WORLD] = 1;
+    data[slot * NODE_STRIDE + WORLD + 5] = 1;
+    data[slot * NODE_STRIDE + WORLD + 10] = 1;
+  }
+  const parts: number[] = [];
+  for (const entry of source.entries) {
+    const slot = index.get(entry.object);
+    if (slot !== undefined) parts.push(slot);
+  }
+  // Radius of every part around the group origin, from the parts' own local
+  // chain, so the frustum test in the bake can skip a whole invisible body.
+  const worlds = new Float64Array(nodes.length * 16);
+  let radius = 0;
+  for (let slot = 0; slot < nodes.length; slot++) {
+    const node = nodes[slot];
+    const outBase = slot * 16;
+    if (node.parent < 0) {
+      worlds.set(IDENTITY_WORLD, outBase);
+    } else {
+      const parentBase = node.parent * 16;
+      const a = worlds, b = data;
+      multiplyMatrices(a, outBase, a, parentBase, b, slot * NODE_STRIDE + LOCAL);
+    }
+    if (!node.entry) continue;
+    const mesh = node.object as THREE.Mesh;
+    let partRadius = 0;
+    const geometry = mesh.geometry;
+    if (geometry) {
+      if (!geometry.boundingSphere) geometry.computeBoundingSphere();
+      const scale = Math.max(
+        Math.abs(node.object.scale.x), Math.abs(node.object.scale.y), Math.abs(node.object.scale.z),
+      );
+      partRadius = (geometry.boundingSphere?.radius ?? 0) * scale;
+    }
+    const distance = Math.hypot(worlds[outBase + 12], worlds[outBase + 13], worlds[outBase + 14]);
+    radius = Math.max(radius, distance + partRadius);
+  }
+  return { nodes, data, parts, radius: radius + 1, fast: false };
+}
+
+/** Stored world of the source group, rebuilt every bake. */
+const ROOT_WORLD = new Float64Array(16);
+
+/** True while the stored world linear basis (rotation and scale) matches `ROOT_WORLD`. */
+function sameRootBasis(data: Float64Array, worldBase: number): boolean {
+  return data[worldBase] === ROOT_WORLD[0] && data[worldBase + 1] === ROOT_WORLD[1]
+    && data[worldBase + 2] === ROOT_WORLD[2] && data[worldBase + 4] === ROOT_WORLD[4]
+    && data[worldBase + 5] === ROOT_WORLD[5] && data[worldBase + 6] === ROOT_WORLD[6]
+    && data[worldBase + 8] === ROOT_WORLD[8] && data[worldBase + 9] === ROOT_WORLD[9]
+    && data[worldBase + 10] === ROOT_WORLD[10];
+}
+
+/**
+ * Update one body's cached tree and write its visible parts to the batches.
+ *
+ * The body root is rebuilt every frame (one multiply), the cheaper part of the
+ * work. A body that only moved, with no joint or part moved and no turn, then
+ * shifts every stored world by the same delta instead of multiplying each node
+ * by its parent; a swinging arm, a turned body or a part that was hidden
+ * rebuilds just its own subtree, and every other node is still a shift.
+ */
+function bakeSource(
+  cache: PartSourceCache,
+  group: THREE.Group,
+  hideFine: boolean,
+  batches: Map<string, PartBatch>,
+): void {
+  const nodes = cache.nodes;
+  const data = cache.data;
+  const parent = group.parent;
+  if (parent) {
+    const elements = parent.matrixWorld.elements;
+    for (let i = 0; i < 16; i++) PARENT_WORLD[i] = elements[i];
+  } else {
+    PARENT_WORLD.set(IDENTITY_WORLD);
+  }
+  if (!localUnchanged(data, 0, group)) writeLocal(data, 0, group);
+  multiplyMatrices(ROOT_WORLD, 0, PARENT_WORLD, 0, data, LOCAL);
+  const changedBasis = !sameRootBasis(data, WORLD);
+  const dx = ROOT_WORLD[12] - data[WORLD + 12];
+  const dy = ROOT_WORLD[13] - data[WORLD + 13];
+  const dz = ROOT_WORLD[14] - data[WORLD + 14];
+  data.set(ROOT_WORLD, WORLD);
+  const root = nodes[0];
+  root.visible = true;
+  root.stale = false;
+  root.fast = cache.fast && !changedBasis;
+
+  for (let slot = 1; slot < nodes.length; slot++) {
+    const node = nodes[slot];
+    const parentSlot = node.parent;
+    const changed = !node.still && !localUnchanged(data, slot, node.object);
+    if (changed) writeLocal(data, slot, node.object);
+    if (!nodes[parentSlot].visible) {
+      node.visible = false;
+      node.stale = true;
+      node.fast = false;
+      continue;
+    }
+    if (!node.object.visible || (hideFine && node.leaf && node.entry !== null && node.entry.fine)) {
+      node.visible = false;
+      node.stale = true;
+      node.fast = false;
+      continue;
+    }
+    node.visible = true;
+    const worldBase = slot * NODE_STRIDE + WORLD;
+    if (changed || node.stale || !nodes[parentSlot].fast) {
+      multiplyMatrices(data, worldBase, data, parentSlot * NODE_STRIDE + WORLD, data, slot * NODE_STRIDE + LOCAL);
+      node.stale = false;
+      node.fast = false;
+    } else {
+      data[worldBase + 12] += dx;
+      data[worldBase + 13] += dy;
+      data[worldBase + 14] += dz;
+      node.fast = true;
+    }
+  }
+  for (const slot of cache.parts) {
+    const node = nodes[slot];
+    const entry = node.entry;
+    if (!entry || !node.visible || (hideFine && entry.fine)) continue;
+    let batch = node.batch;
+    if (!batch) {
+      batch = batches.get(entry.kind);
+      if (!batch) continue;
+      node.batch = batch;
+    }
+    if (batch.used >= batch.capacity) continue;
+    writeBatchPart(
+      batch, batch.used++, data, slot * NODE_STRIDE + WORLD,
+      entry.object.userData as Record<string, unknown>, entry.object.id,
+    );
+  }
+  cache.fast = true;
 }

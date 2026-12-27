@@ -235,7 +235,7 @@ test('the nest reaches its long band past the old 90m cap', () => {
     Math.random = random;
   }
 
-  assert.ok(emplacementSpec('mgNest').maxRange >= 130, 'the nest band was extended');
+  assert.ok(emplacementSpec('mgNest').maxRange >= 200, 'the nest keeps its long band');
   assert.ok(red.player.hp < startHp, 'an enemy inside the long band is hit');
 });
 

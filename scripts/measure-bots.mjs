@@ -1,18 +1,39 @@
 // Headless bot-only match measurement.
 //
-//   node scripts/measure-bots.mjs [minutes]
+//   node scripts/measure-bots.mjs [minutes] [--gate]
 //
 // Runs the real ServerGame with its bot roster and reports objective activity
 // (pickups, captures, returns, deaths) so AI changes are judged on numbers
 // instead of impressions. Nothing is written to disk.
+//
+// With --gate it also fails (exit code 1) when a bot freezes or when stuck
+// recoveries go over the limit. tests/botSoakGate.test.mjs runs this.
 import { createRequire } from 'node:module';
+import { createStuckProbe } from './lib/botStuckProbe.mjs';
 const require = createRequire(import.meta.url);
 
 process.env.SERVER_BOT_COUNT = process.env.SERVER_BOT_COUNT || '20';
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
+const { VOXEL_BUILT } = require('../dist/tests/sharedTypes.cjs');
 
 const minutes = Number(process.argv[2] || 10);
+const gate = process.argv.includes('--gate');
 const ticks = Math.round((minutes * 60) / (1 / 20));
+
+// Freeze rule (scripts/lib/botStuckProbe.mjs): a bot in a mobile state must
+// keep moving. DEFEND/CAMP hold posts on purpose, ENGAGE fights from cover, and
+// TRENCH/BUILD are stationary jobs by design.
+const FREEZE_SECONDS = 45;
+/** Metres a mobile bot must travel in FREEZE_SECONDS. A blocked bot covers less. */
+const FREEZE_PATH_METRES = 2;
+const stuckProbe = createStuckProbe({
+  freezeSeconds: FREEZE_SECONDS,
+  freezePathMetres: FREEZE_PATH_METRES,
+});
+// Stuck recoveries allowed per bot per 10 minutes. With the crawl fix the soak
+// measured 2.5 to 7.3 across runs; 10 catches a runaway grind without failing
+// a slow round.
+const RECOVERY_LIMIT_PER_BOT = 10;
 
 const game = new ServerGame();
 const stats = { pickups: 0, captures: 0, returns: 0, deaths: 0, byTeam: { red: 0, blue: 0 } };
@@ -34,13 +55,90 @@ game.botShellPack = (bot, emplacementId) => {
   }
   return ok;
 };
+// Battlefield reactions (BOT_ADAPT): seconds a bot spent cutting off our flag
+// carrier or pushing as a spare builder, plus the bots that did it.
+const adaptSeconds = { hold: 0, intercept: 0, push: 0 };
+const interceptBots = new Set();
+const pushBots = new Set();
+// Holders: a defending squad must move when the fight moves. Sample every
+// holder once a second for distance walked, time still, post moves and the
+// states it spent the match in.
+const holderStats = {
+  seconds: 0,
+  metres: 0,
+  stillSeconds: 0,
+  byState: {},
+  postShifts: 0,
+  movedBots: new Set(),
+  walked: new Map(),
+  defendSeconds: 0,
+  defendStillSeconds: 0,
+  screenSeconds: 0,
+  postMetresSum: 0,
+  postSamples: 0,
+};
+const holderLast = new Map();
 // Structure starts/usage + stuck recoveries, observed per bot.
 let recoveries = 0;
 let jeepDriverTicks = 0;
 let jeepDrivingDistance = 0;
 const lastJeepPositions = new Map();
 const lastRecoveryByBot = new Map();
+// Recoveries grouped by the ground the body stood on and the task it had.
+const recoveryGroups = {};
+const REACH = 1.6;
+
+function groundKind(player) {
+  const world = game.world;
+  for (const other of game.players.values()) {
+    if (other.id === player.id || other.isDead || other.isSpectating) continue;
+    if (Math.hypot(other.position.x - player.position.x, other.position.z - player.position.z) < 2.2) return 'crowd';
+  }
+  const at = (x, z) => world.getGroundHeight(x, z);
+  const x = player.position.x;
+  const z = player.position.z;
+  const here = at(x, z);
+  const sides = [at(x + REACH, z), at(x - REACH, z), at(x, z + REACH), at(x, z - REACH)];
+  if (sides.every((h) => h - here > 1.2)) return 'pit';
+  const bodyY = Math.round(player.position.y + 1);
+  const dirs = [[REACH, 0], [-REACH, 0], [0, REACH], [0, -REACH]];
+  for (const [dx, dz] of dirs) {
+    for (const y of [bodyY, bodyY - 1, bodyY + 1]) {
+      if (world.isSolid(Math.round(x + dx), y, Math.round(z + dz))) return 'wall';
+    }
+  }
+  if (sides.some((h) => Math.abs(h - here) > 1.2)) return 'slope';
+  return 'open';
+}
+
+function noteRecovery(player) {
+  const key = `${groundKind(player)} / ${player.stateName}${player.carryingFlag ? ' +flag' : ''}`;
+  recoveryGroups[key] = (recoveryGroups[key] ?? 0) + 1;
+}
 const carriers = new Set();
+// Bot freezes, from the shared probe (sampled once per second).
+let freezes = 0;
+const freezeBots = new Set();
+
+// Why the recovery fired: the crawl rule (rough) or a hard stall.
+const recoveryReasons = {};
+let patched = false;
+function patchRecoveryProbe() {
+  if (patched) return;
+  const anyBot = [...game.players.values()].find((p) => p.isBotFlag);
+  if (!anyBot) return;
+  patched = true;
+  const proto = Object.getPrototypeOf(anyBot);
+  const orig = proto.recoverFromStuck;
+  proto.recoverFromStuck = function (ctx, t, rough) {
+    const before = this.lastRecoveryAt;
+    orig.call(this, ctx, t, rough);
+    if (this.lastRecoveryAt !== before) {
+      const key = `${groundKind(this)} / ${this.stateName} / ${rough ? 'crawl' : 'stall'}`;
+      recoveryReasons[key] = (recoveryReasons[key] ?? 0) + 1;
+    }
+  };
+}
 
 let lastBlueCapture = game.captures.blue;
 let lastRedCapture = game.captures.red;
@@ -51,6 +149,7 @@ const started = Date.now();
 
 for (let tick = 1; tick <= ticks; tick++) {
   game.update(1 / 20);
+  patchRecoveryProbe();
 
   const activeJeeps = new Set();
   for (const [id, jeep] of game.jeeps) {
@@ -93,11 +192,97 @@ for (let tick = 1; tick <= ticks; tick++) {
     }
   }
 
+  if (tick % 20 === 0) {
+    const adaptNow = { hold: 0, intercept: 0, push: 0 };
+    const seated = new Set();
+    for (const jeep of game.jeeps.values()) {
+      if (jeep.driverId) seated.add(jeep.driverId);
+      if (jeep.passengerId) seated.add(jeep.passengerId);
+    }
+    for (const emplacement of game.emplacements.values()) {
+      if (emplacement.gunnerId) seated.add(emplacement.gunnerId);
+    }
+    for (const [id, player] of game.players) {
+      if (!player.isBotFlag) continue;
+      if (!player.isDead) {
+        adaptNow[player.adaptMode] = (adaptNow[player.adaptMode] ?? 0) + 1;
+        if (player.adaptMode === 'intercept') interceptBots.add(id);
+        if (player.adaptMode === 'push') pushBots.add(id);
+      }
+      if (player.jobName === 'holder') {
+        if (player.isDead) {
+          holderLast.delete(id);
+        } else {
+          holderStats.seconds++;
+          if (player.defendPostScreen) holderStats.screenSeconds++;
+          holderStats.byState[player.stateName] = (holderStats.byState[player.stateName] ?? 0) + 1;
+          const post = player.defendPost;
+          const last = holderLast.get(id);
+          if (last) {
+            const step = Math.hypot(player.position.x - last.x, player.position.z - last.z);
+            // A respawn or seat jump is not a walk: only count foot steps.
+            if (step < 20 && !seated.has(id)) {
+              holderStats.metres += step;
+              holderStats.walked.set(id, (holderStats.walked.get(id) ?? 0) + step);
+              if (step < 0.3) holderStats.stillSeconds++;
+              if (player.stateName === 'DEFEND') {
+                holderStats.defendSeconds++;
+                if (step < 0.3) holderStats.defendStillSeconds++;
+              }
+              if ((holderStats.walked.get(id) ?? 0) > 10) holderStats.movedBots.add(id);
+            }
+            if (post && last.postX !== null && post
+              && Math.hypot(post.x - last.postX, post.z - last.postZ) > 2) {
+              holderStats.postShifts++;
+            }
+          }
+          if (post) {
+            const home = player.team === 'blue' ? { x: 0, z: -175 } : { x: 0, z: 175 };
+            holderStats.postMetresSum += Math.hypot(post.x - home.x, post.z - home.z);
+            holderStats.postSamples++;
+          }
+          holderLast.set(id, {
+            x: player.position.x,
+            z: player.position.z,
+            postX: post ? post.x : null,
+            postZ: post ? post.z : null,
+          });
+        }
+      }
+      const froze = stuckProbe.sample(id, {
+        state: player.stateName,
+        position: player.position,
+        name: player.name,
+        seated: seated.has(id),
+        dead: player.isDead,
+        spectating: player.isSpectating,
+      });
+      if (froze) {
+        freezes++;
+        freezeBots.add(id);
+        if (process.env.BOT_SOAK_DEBUG) {
+          const stand = player.team === 'blue' ? { x: 0, z: 175 } : { x: 0, z: -175 };
+          console.error('[freeze]', JSON.stringify({
+            id, name: player.name, state: player.stateName, t: tick / 20,
+            pos: player.position, vel: player.velocity, waypoint: player.waypoint,
+            team: player.team, carrying: player.carryingFlag, hp: player.hp,
+            toStand: Number(Math.hypot(stand.x - player.position.x, stand.z - player.position.z).toFixed(1)),
+            recoveryAttempts: player.recoveryAttempts, stuckStrikes: player.stuckStrikes,
+            stateUntil: player.stateUntil, wanderUntil: player.wanderUntil,
+            stagingSince: player.stagingSince, aiming: player.isAiming,
+          }));
+        }
+      }
+    }
+    for (const [mode, count] of Object.entries(adaptNow)) adaptSeconds[mode] = (adaptSeconds[mode] ?? 0) + count;
+  }
+
   for (const [id, player] of game.players) {
     const recoveryAt = player.lastRecoveryAt;
     if (typeof recoveryAt === 'number' && (lastRecoveryByBot.get(id) ?? -100) !== recoveryAt) {
       lastRecoveryByBot.set(id, recoveryAt);
       recoveries++;
+      noteRecovery(player);
     }
   }
 
@@ -123,6 +308,44 @@ for (const player of game.players.values()) {
   }
 }
 
+// Connected trench walls: columns with two or more built blocks, grouped by
+// their Z row. A run is a line of columns that touch along X.
+function trenchLineStats() {
+  const perCell = new Map();
+  for (const v of game.world.getModifiedVoxels()) {
+    if (v.type !== VOXEL_BUILT) continue;
+    const key = `${v.x},${v.z}`;
+    perCell.set(key, (perCell.get(key) ?? 0) + 1);
+  }
+  const rows = new Map();
+  for (const [key, count] of perCell) {
+    if (count < 2) continue;
+    const [x, z] = key.split(',').map(Number);
+    const xs = rows.get(z) ?? [];
+    xs.push(x);
+    rows.set(z, xs);
+  }
+  const runs = [];
+  for (const xs of rows.values()) {
+    xs.sort((a, b) => a - b);
+    let start = xs[0];
+    let prev = xs[0];
+    for (let i = 1; i <= xs.length; i++) {
+      if (i < xs.length && xs[i] === prev + 1) { prev = xs[i]; continue; }
+      runs.push(prev - start + 1);
+      if (i < xs.length) { start = xs[i]; prev = xs[i]; }
+    }
+  }
+  const long = runs.filter((n) => n >= 6);
+  return {
+    builtColumns: [...perCell.values()].filter((n) => n >= 2).length,
+    runs: runs.length,
+    longRuns: long.length,
+    meanRun: runs.length > 0 ? Number((runs.reduce((a, b) => a + b, 0) / runs.length).toFixed(1)) : 0,
+    maxRun: runs.length > 0 ? Math.max(...runs) : 0,
+  };
+}
+
 const elapsed = ((Date.now() - started) / 1000).toFixed(1);
 console.log(JSON.stringify({
   minutes,
@@ -131,9 +354,23 @@ console.log(JSON.stringify({
   capturesPer10Min: Number(((stats.captures / minutes) * 10).toFixed(2)),
   pickupsPer10Min: Number(((stats.pickups / minutes) * 10).toFixed(2)),
   structureChoices,
+  trenchLines: trenchLineStats(),
   blocksPlaced,
   structuresCompleted,
   recoveries,
+  recoveriesByGroundAndTask: Object.fromEntries(
+    Object.entries(recoveryGroups).sort((a, b) => b[1] - a[1]),
+  ),
+  recoveryReasons: Object.fromEntries(
+    Object.entries(recoveryReasons).sort((a, b) => b[1] - a[1]),
+  ),
+  recoveriesPerBotPer10Min: Number(((recoveries / game.players.size / minutes) * 10).toFixed(2)),
+  freezes,
+  freezeBots: freezeBots.size,
+  freezePathMetres: FREEZE_PATH_METRES,
+  freezeWindowSeconds: FREEZE_SECONDS,
+  worstPathMetres: Number(stuckProbe.worstPathMetres.toFixed(1)),
+  worstPath: stuckProbe.worstPath,
   emplacementsBuilt,
   botGunCrew: {
     seconds: Object.fromEntries(Object.entries(gunCrewTicks).map(([kind, ticks]) => [kind, Number((ticks / 20).toFixed(1))])),
@@ -141,7 +378,77 @@ console.log(JSON.stringify({
   },
   shellPacksLoaded,
   shellPacksByKind,
+  // Bot rifle/SMG fire, for shooting tuning: how much they shoot, from what
+  // range, and what share of the rounds land. `hits` counts body, vehicle and
+  // structure damage; `wallHits` and `misses` are rounds that did not land.
+  botShooting: (() => {
+    const s = game.botShotStats;
+    const hits = s.bodyHits + s.vehicleHits + s.structureHits;
+    return {
+      shots: s.shots,
+      hits,
+      bodyHits: s.bodyHits,
+      headshots: s.headshots,
+      vehicleHits: s.vehicleHits,
+      structureHits: s.structureHits,
+      wallHits: s.wallHits,
+      misses: s.misses,
+      accuracyPct: s.shots > 0 ? Number(((hits / s.shots) * 100).toFixed(1)) : 0,
+      bodyHitPct: s.shots > 0 ? Number(((s.bodyHits / s.shots) * 100).toFixed(1)) : 0,
+      meanRangeM: s.shots > 0 ? Number((s.rangeSum / s.shots).toFixed(1)) : 0,
+      meanHitRangeM: hits > 0 ? Number((s.hitRangeSum / hits).toFixed(1)) : 0,
+      rangeBuckets: s.rangeBuckets,
+    };
+  })(),
   botJeeps: { ...game.botJeepStats, driverSeconds: Number((jeepDriverTicks / 20).toFixed(1)), distanceMeters: Number(jeepDrivingDistance.toFixed(1)) },
   botTanks: { ...game.botTankStats },
+  // Field jobs actually fielded (see BOT_ROLE_MIX.jobs): the variety the
+  // match is supposed to show, counted from the live roster.
+  botJobs: (() => {
+    const counts = { rusher: 0, patrol: 0, holder: 0, builder: 0 };
+    for (const p of game.players.values()) if (p.jobName) counts[p.jobName]++;
+    return counts;
+  })(),
+  // Jobs answering the match (BOT_ADAPT): seconds spent cutting off our flag
+  // carrier or pushing as a spare builder, the bots that did it, and how many
+  // trenches went up at the threat instead of on the old standing post.
+  botAdaptation: {
+    seconds: adaptSeconds,
+    interceptBots: interceptBots.size,
+    pushBots: pushBots.size,
+    threatTrenches: [...game.players.values()].reduce((n, p) => n + (p.trenchesAtThreat || 0), 0),
+  },
+  // Holders in a long match: walking, standing still and post moves. A squad
+  // that never moves has a high still share and few post shifts.
+  holderDefence: {
+    seconds: holderStats.seconds,
+    metres: Number(holderStats.metres.toFixed(1)),
+    metresPerMinute: holderStats.seconds > 0
+      ? Number((holderStats.metres / (holderStats.seconds / 60)).toFixed(1)) : 0,
+    stillSharePct: holderStats.seconds > 0
+      ? Number(((holderStats.stillSeconds / holderStats.seconds) * 100).toFixed(1)) : 0,
+    defendStillSharePct: holderStats.defendSeconds > 0
+      ? Number(((holderStats.defendStillSeconds / holderStats.defendSeconds) * 100).toFixed(1)) : 0,
+    meanPostMetres: holderStats.postSamples > 0
+      ? Number((holderStats.postMetresSum / holderStats.postSamples).toFixed(1)) : 0,
+    screenSharePct: holderStats.seconds > 0
+      ? Number(((holderStats.screenSeconds / holderStats.seconds) * 100).toFixed(1)) : 0,
+    states: Object.fromEntries(Object.entries(holderStats.byState)
+      .map(([k, v]) => [k, Number((v / 20).toFixed(1))])),
+    postShifts: holderStats.postShifts,
+    movedBots: holderStats.movedBots.size,
+  },
   simSeconds: Number(elapsed),
 }, null, 2));
+
+if (gate) {
+  const recoveryLimit = Math.round(RECOVERY_LIMIT_PER_BOT * game.players.size * (minutes / 10));
+  const problems = [];
+  if (freezes > 0) problems.push(`${freezes} bot freeze(s) (under ${FREEZE_PATH_METRES} m in ${FREEZE_SECONDS}s in a mobile state; worst ${stuckProbe.worstPathMetres.toFixed(1)} m ${stuckProbe.worstPath})`);
+  if (recoveries > recoveryLimit) problems.push(`${recoveries} stuck recoveries over the limit of ${recoveryLimit}`);
+  if (problems.length > 0) {
+    console.error(`[bot soak gate] FAIL: ${problems.join('; ')}`);
+    process.exit(1);
+  }
+  console.error(`[bot soak gate] PASS: 0 freezes, ${recoveries} recoveries (limit ${recoveryLimit})`);
+}

@@ -28,6 +28,8 @@
  * Picking one of those changes how an offline match plays, so it belongs with
  * the play-testing above, not with a constants move.
  */
+import { EMPLACEMENTS } from './types';
+
 /** Eye height a bot perceives and shoots from, in metres. */
 export const BOT_EYE_HEIGHT = 1.6;
 
@@ -47,10 +49,13 @@ export const BOT_DEFAULT_MAX_HP = 130;
 
 /**
  * How far a bot engages an enemy build. Well past the range it duels a body at:
- * a manned nest outguns a rifle inside 90 m, so the build has to be visible
- * from outside its kill zone, where the rifle (140 m) can answer it.
+ * a long-range gun must be sighted from outside its kill zone, so the bot can
+ * back out before entering it. The farthest build is the MG nest (200 m); the
+ * extra 12 m is the standoff ring the bot holds around a manned gun.
  */
-export const BOT_BUILD_SIGHT_RANGE = 130;
+export const BOT_BUILD_SIGHT_RANGE = Math.max(
+  ...Object.values(EMPLACEMENTS).map((spec) => spec.maxRange),
+) + 12;
 
 /**
  * How far a defender walks to a free gun nest before calling it out of reach.
