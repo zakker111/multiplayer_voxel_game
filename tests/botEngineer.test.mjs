@@ -112,6 +112,127 @@ test('an assault engineer starts a forward firebase; a non-engineer keeps runnin
   assert.strictEqual(totalStarts(runner), 0, 'non-engineers should not start firebases');
 });
 
+test('engineers and runners advance first inside the spawn area', () => {
+  const sides = [
+    { team: 'blue', enemy: types.RED_FLAG_POS, z: (types.BLUE_SPAWN_Z_MIN + types.BLUE_SPAWN_Z_MAX) / 2 },
+    { team: 'red', enemy: types.BLUE_FLAG_POS, z: (types.RED_SPAWN_Z_MIN + types.RED_SPAWN_Z_MAX) / 2 },
+  ];
+  for (const side of sides) {
+    const engineer = new ServerBot(`spawn-eng-${side.team}`, { x: 0, y: GROUND, z: side.z },
+      side.team, 'Spawn Engineer', true);
+    engineer.job = 'patrol';
+    engineer.buildBias = 10;
+    engineer.fortifyStage = 0;
+    engineer.lastTrenchAt = -100;
+    engineer.chooseObjective(mockCtx(), 100, side.enemy);
+    assert.strictEqual(engineer.botState, 'GRABFLAG', `${side.team} engineer advances before digging`);
+    assert.strictEqual(totalStarts(engineer), 0, `${side.team} engineer starts no spawn structure`);
+    assert.strictEqual(engineer.trenchPlan, null);
+
+    const runner = new ServerBot(`spawn-runner-${side.team}`, { x: 0, y: GROUND, z: side.z },
+      side.team, 'Spawn Runner', false);
+    runner.job = 'rusher';
+    runner.buildBias = 10;
+    runner.fortifyStage = 0;
+    runner.lastTrenchAt = -100;
+    runner.pinnedDownUntil = 1e6;
+    runner.botBlockBudget = 36;
+    runner.botBlocks = 36;
+    runner.chooseObjective(mockCtx(), 100, side.enemy);
+    assert.strictEqual(runner.botState, 'GRABFLAG', `${side.team} pinned runner advances instead of digging`);
+    assert.strictEqual(totalStarts(runner), 0, `${side.team} runner starts no spawn structure`);
+  }
+});
+
+test('direct structure starts and panic cover stay out of the spawn area', () => {
+  const z = (types.BLUE_SPAWN_Z_MIN + types.BLUE_SPAWN_Z_MAX) / 2;
+  const world = new ServerWorld();
+  const ctx = ctxFor(world);
+  const bot = new ServerBot('spawn-direct', { x: 0, y: GROUND, z }, 'blue', 'Spawn Builder', true);
+  bot.job = 'builder';
+  bot.lastTrenchAt = -100;
+  bot.botBlockBudget = 60;
+  bot.botBlocks = 60;
+  bot.startStructure(ctx, 'bunker');
+  assert.strictEqual(bot.trenchPlan, null, 'no structure plan starts in the spawn area');
+  assert.strictEqual(bot.stateName, 'ADVANCE', 'the builder leaves the spawn area');
+  assert.strictEqual(totalStarts(bot), 0);
+
+  let columns = 0;
+  bot.tryBuildColumnAt = () => { columns++; };
+  bot.buildPanicCover({ x: 0, y: GROUND, z: z + 10 }, ctx, 100, 0, 1);
+  assert.strictEqual(columns, 0, 'panic cover is not dropped in the spawn area');
+});
+
+test('an assault engineer digs only 40-95 m short of the enemy flag', () => {
+  const sides = [
+    { team: 'blue', enemy: types.RED_FLAG_POS, dir: -1 },
+    { team: 'red', enemy: types.BLUE_FLAG_POS, dir: 1 },
+  ];
+  for (const side of sides) {
+    for (const dist of [40, 60, 95]) {
+      const bot = new ServerBot(`band-ok-${side.team}-${dist}`, {
+        x: side.enemy.x, y: GROUND, z: side.enemy.z + side.dir * dist,
+      }, side.team, 'Band Engineer', true);
+      bot.job = 'patrol';
+      bot.buildBias = 10;
+      bot.fortifyStage = 0;
+      bot.lastTrenchAt = -100;
+      bot.chooseObjective(mockCtx(), 100, side.enemy);
+      assert.strictEqual(bot.botState, 'TRENCH',
+        `${side.team} engineer digs at ${dist} m from the enemy flag`);
+      assert.strictEqual(totalStarts(bot), 1,
+        `${side.team} engineer starts one forward firebase at ${dist} m`);
+    }
+    for (const dist of [39, 96, 180]) {
+      const bot = new ServerBot(`band-no-${side.team}-${dist}`, {
+        x: side.enemy.x, y: GROUND, z: side.enemy.z + side.dir * dist,
+      }, side.team, 'Band Engineer', true);
+      bot.job = 'patrol';
+      bot.buildBias = 10;
+      bot.fortifyStage = 0;
+      bot.lastTrenchAt = -100;
+      bot.chooseObjective(mockCtx(), 100, side.enemy);
+      assert.strictEqual(bot.botState, 'GRABFLAG',
+        `${side.team} engineer keeps running at ${dist} m from the enemy flag`);
+      assert.strictEqual(totalStarts(bot), 0,
+        `${side.team} engineer starts no forward firebase at ${dist} m`);
+      assert.strictEqual(bot.trenchPlan, null,
+        `${side.team} engineer leaves no structure plan at ${dist} m`);
+    }
+  }
+});
+
+test('the base annex sits flush against the firing-port bunker', () => {
+  const { ctx, bot } = baseGunEngineer();
+  bot.laneSeed = 1; // annex on the right side of the main position
+  ctx.placeEmplacement = () => false;
+
+  let t = 0;
+  for (let i = 0; i < 8000 && !(bot.trenchPlan && totalStarts(bot) >= 2); i++) {
+    t += 1 / 20;
+    ctx.serverTime = t;
+    bot.botUpdate(1 / 20, ctx);
+  }
+  assert.ok(bot.trenchPlan && totalStarts(bot) >= 2, 'the main position and annex both start');
+  const mainX = Math.round(bot.basePost.x);
+  const mainZ = Math.round(bot.basePost.z);
+  const wallZ = mainZ + 2;
+  const built = new Set();
+  for (const v of ctx.world.getModifiedVoxels()) {
+    if (v.type === types.VOXEL_BUILT && v.z === wallZ) built.add(v.x);
+  }
+  const mainCols = [];
+  for (let x = mainX - 4; x <= mainX + 4; x++) {
+    if (built.has(x)) mainCols.push(x);
+  }
+  assert.ok(mainCols.length >= 5, 'the firing-port bunker front stands');
+  const annexXs = bot.trenchPlan.filter((c) => c.z === wallZ).map((c) => c.x);
+  assert.ok(annexXs.length > 0, 'the annex has a front row on the same wall line');
+  assert.strictEqual(Math.min(...annexXs), Math.max(...mainCols) + 1,
+    'the annex front starts one column past the main wall, with no grass gap');
+});
+
 test('a support engineer builds a main structure and then an annex', () => {
   const world = new ServerWorld();
   const ctx = ctxFor(world);
@@ -609,4 +730,65 @@ test('a poor bench buys no crate at the base position', () => {
     bot.chooseEmplacementKind(ctx, 'base'), 'supplyCrate',
     'a nest already at its limit still allows a support gun',
   );
+});
+
+test('the base annex is a firing-port wing joined to the main bunker', () => {
+  const { ctx, bot } = baseGunEngineer();
+  bot.laneSeed = 1; // wing on the right side of the main position
+  ctx.placeEmplacement = () => false;
+  const plans = [];
+  const original = bot.startStructure.bind(bot);
+  bot.startStructure = (...args) => {
+    const before = totalStarts(bot);
+    original(...args);
+    if (totalStarts(bot) > before) {
+      plans.push({
+        kind: bot.lastStructureKind,
+        center: bot.trenchCenter ? { ...bot.trenchCenter } : null,
+        cells: (bot.trenchPlan ?? []).map((c) => ({ ...c })),
+      });
+    }
+  };
+
+  let t = 0;
+  for (let i = 0; i < 16000 && !(totalStarts(bot) >= 2 && bot.baseStage >= 2 && !bot.trenchPlan); i++) {
+    t += 1 / 20;
+    ctx.serverTime = t;
+    bot.botUpdate(1 / 20, ctx);
+  }
+
+  assert.ok(totalStarts(bot) >= 2, 'the main bunker and its wing both start');
+  assert.strictEqual(plans[0].kind, 'bunker-ports', 'the main is a firing-port bunker');
+  assert.strictEqual(plans[1].kind, 'bunker-ports', 'the annex is a firing-port wing');
+  const mainX = Math.round(bot.basePost.x);
+  const wallZ = Math.round(bot.basePost.z) + 2;
+  const frontX = (plan) => [...new Set(plan.cells.filter((c) => c.z === wallZ && !c.roof).map((c) => c.x))]
+    .sort((a, b) => a - b);
+  assert.deepStrictEqual(frontX(plans[0]), [mainX - 2, mainX - 1, mainX, mainX + 1, mainX + 2],
+    'the main front is five columns wide');
+  assert.deepStrictEqual(frontX(plans[1]), [mainX + 3, mainX + 4, mainX + 5],
+    'the wing front is three columns wide and starts one column past the main wall');
+  const roofYs = (plan) => [...new Set(plan.cells
+    .filter((c) => c.z === wallZ && c.roof).map((c) => c.y))];
+  assert.strictEqual(roofYs(plans[1]).length, 1, 'the wing roof is one flat strip');
+  assert.deepStrictEqual(roofYs(plans[1]), roofYs(plans[0]),
+    'the wing shares the main bunker roof line');
+  for (const x of frontX(plans[1])) {
+    const ys = plans[1].cells.filter((c) => c.z === wallZ && !c.roof && c.x === x).map((c) => c.y);
+    assert.ok(Math.max(...ys) - Math.min(...ys) >= 2,
+      `wing column ${x} is three courses high like the main front`);
+  }
+
+  const built = new Map();
+  for (const v of ctx.world.getModifiedVoxels()) {
+    if (v.type !== types.VOXEL_BUILT || v.z !== wallZ) continue;
+    if (!built.has(v.x)) built.set(v.x, []);
+    built.get(v.x).push(v.y);
+  }
+  const mainRoofY = Math.max(...built.get(mainX));
+  for (let x = mainX - 2; x <= mainX + 5; x++) {
+    assert.ok(built.has(x), `compound front column ${x} stands with no gap`);
+    assert.strictEqual(Math.max(...built.get(x)), mainRoofY,
+      `compound front column ${x} reaches the shared roof line`);
+  }
 });

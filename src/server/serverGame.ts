@@ -3077,6 +3077,9 @@ export class ServerGame {
     // team's cannon and mortar, guard them and run shell packs when they run
     // low, instead of walking off on the assault lane.
     const gunCrewSquad = squadSlot >= 6 && squadSlot < 9;
+    // Support bots take the home-line lanes in balanced order (0,1,2,...)
+    // so every lane is covered and the front line has no holes.
+    const supportCount = teamBots.filter((p) => p.role === 'support').length;
     const bot = new ServerBot(
       botId, spawnPos, team, name,
       engineerCount < 2,
@@ -3088,6 +3091,7 @@ export class ServerGame {
       engineerCount === 0,
       squadId,
       squadLeaderId,
+      supportCount,
     );
     this.players.set(botId, bot);
     this.inventories.set(botId, 0);

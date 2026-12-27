@@ -137,6 +137,200 @@ test('a new trench joins the nearest wall on its front row', () => {
   assert.ok(Math.max(...xs) > 5, 'the new wall continues the line');
 });
 
+test('a new structure or panic column does not stack on an existing wall', () => {
+  const world = new ServerWorld();
+  const built = [];
+  const ctx = makeCtx(world, built);
+  const postZ = types.BLUE_FLAG_POS.z + 26;
+  const wallZ = postZ + 2;
+  const groundY = world.getGroundHeight(8, wallZ);
+  for (let h = 0; h < 2; h++) {
+    world.setVoxel(8, groundY + h, wallZ, types.VOXEL_BUILT, 3);
+  }
+
+  // Every structure kind would overlap the standing column on its front row.
+  for (const kind of ['trench', 'l-trench', 'bunker', 'bunker-ports']) {
+    const bot = new ServerBot(`stack-${kind}`, { x: 8, y: GROUND_Y, z: postZ }, 'blue', 'Stacker');
+    bot.job = 'patrol';
+    bot.lastTrenchAt = -100;
+    bot.startStructure(ctx, kind, { x: 8, z: postZ });
+    assert.strictEqual(bot.trenchPlan, null, `${kind} must not build on the existing wall`);
+  }
+
+  // Panic cover aimed at the same column must stay off the existing wall too.
+  const coverBot = new ServerBot('stack-cover', { x: 8, y: GROUND_Y, z: postZ }, 'blue', 'Cover');
+  coverBot.botBlocks = 30;
+  coverBot.buildPanicCover({ x: 8, y: GROUND_Y, z: wallZ + 10 }, ctx, 100, 0, 1);
+  assert.strictEqual(built.length, 0, 'panic cover must not stack on the existing wall');
+  assert.strictEqual(world.getGroundHeight(8, wallZ), groundY + 2, 'the wall keeps its two blocks');
+});
+
+test('home-line lanes snap to the grid and build one touching full-width trench', () => {
+  const world = new ServerWorld();
+  const built = [];
+  const ctx = makeCtx(world, built);
+  const home = types.BLUE_FLAG_POS;
+  const postZ = home.z + 26;
+  const wallZ = postZ + 2;
+
+  const laneBot = (supportLane, offsetX, offsetZ) => {
+    // supportLane 2 is the centre lane (offset 0); 3 is the lane 9 m right.
+    const bot = new ServerBot(`lane-${supportLane}`, {
+      x: home.x + (supportLane - 2) * 9 + offsetX, y: GROUND_Y, z: postZ + offsetZ,
+    }, 'blue', 'Lane', false, false, false, false, -1, null, supportLane);
+    bot.job = 'holder';
+    bot.engineer = false;
+    bot.lastTrenchAt = -100;
+    return bot;
+  };
+
+  // Bodies 2 m off the post must still plan on the lane grid, not on their own
+  // rounded spot (the old drift shifted the wall row and opened gaps).
+  const centre = laneBot(2, 1.4, 1.8);
+  centre.doDefend(ctx, home, null, 999, 0);
+  assert.ok(centre.trenchPlan, 'the centre lane starts its trench');
+  assert.strictEqual(centre.trenchCenter.x, home.x, 'the plan centre keeps the lane X');
+  assert.strictEqual(centre.trenchCenter.z, postZ, 'the plan centre keeps the line Z');
+  const centreXs = centre.trenchPlan.filter((c) => c.z === wallZ).map((c) => c.x);
+  assert.strictEqual(Math.min(...centreXs), home.x - 4, 'full 9-column lane starts 4 left');
+  assert.strictEqual(Math.max(...centreXs), home.x + 4, 'full 9-column lane ends 4 right');
+
+  const right = laneBot(3, -1.3, -1.6);
+  right.doDefend(ctx, home, null, 999, 0);
+  assert.ok(right.trenchPlan, 'the right lane starts its trench');
+  const rightXs = right.trenchPlan.filter((c) => c.z === wallZ).map((c) => c.x);
+  assert.strictEqual(Math.min(...rightXs), Math.max(...centreXs) + 1,
+    'neighbouring lane walls touch with no gap column');
+  assert.strictEqual(right.trenchPlan.filter((c) => c.z !== wallZ && c.z !== postZ).length, 0,
+    'no wall cell slips onto another row');
+});
+
+test('a partly built home-line lane is patched instead of leaving a gap', () => {
+  const world = new ServerWorld();
+  const built = [];
+  const ctx = makeCtx(world, built);
+  const home = types.BLUE_FLAG_POS;
+  const postZ = home.z + 26;
+  const wallZ = postZ + 2;
+  const laneX = home.x - 9;
+  const baseY = new Map();
+  // A lane wall with a two-column hole in the middle (x=-11,-10).
+  for (let x = laneX - 4; x <= laneX + 4; x++) {
+    const y = world.getGroundHeight(x, wallZ);
+    baseY.set(x, y);
+    if (x === -11 || x === -10) continue;
+    world.setVoxel(x, y, wallZ, types.VOXEL_BUILT, 3);
+    world.setVoxel(x, y + 1, wallZ, types.VOXEL_BUILT, 3);
+  }
+  const bot = new ServerBot('lane-patch', { x: laneX, y: GROUND_Y, z: postZ },
+    'blue', 'Patcher', false, false, false, false, -1, null, 1);
+  bot.job = 'holder';
+  bot.engineer = false;
+  bot.lastTrenchAt = -100;
+  bot.doDefend(ctx, home, null, 999, 0);
+  assert.ok(bot.trenchPlan, 'the partial lane still gets a repair plan');
+  assert.deepStrictEqual([...new Set(bot.trenchPlan.map((c) => c.x))].sort((a, b) => a - b), [-11, -10],
+    'only the missing columns are planned, never the standing ones');
+
+  let t = 0;
+  for (let i = 0; i < 600 && bot.trenchPlan; i++) {
+    t += 1 / 20;
+    ctx.serverTime = t;
+    bot.botUpdate(1 / 20, ctx);
+  }
+  assert.strictEqual(bot.trenchPlan, null, 'the patch finishes');
+  for (let x = laneX - 4; x <= laneX + 4; x++) {
+    const y = baseY.get(x);
+    assert.ok(world.isSolid(x, y, wallZ) && world.isSolid(x, y + 1, wallZ),
+      `lane column ${x} is two blocks high again`);
+    assert.ok(!world.isSolid(x, y + 2, wallZ), `lane column ${x} has no stacked block on top`);
+  }
+});
+
+test('a complete home-line lane patches a battle hole in a neighbour lane', () => {
+  const world = new ServerWorld();
+  const built = [];
+  const ctx = makeCtx(world, built);
+  const home = types.BLUE_FLAG_POS;
+  const postZ = home.z + 26;
+  const wallZ = postZ + 2;
+  const missingX = home.x + 14; // left edge of the right lane
+  const holeGround = world.getGroundHeight(missingX, wallZ);
+  for (let x = home.x - 22; x <= home.x + 22; x++) {
+    if (x === missingX) continue;
+    const y = world.getGroundHeight(x, wallZ);
+    world.setVoxel(x, y, wallZ, types.VOXEL_BUILT, 3);
+    world.setVoxel(x, y + 1, wallZ, types.VOXEL_BUILT, 3);
+  }
+  const bot = new ServerBot('line-wide-patch', { x: home.x, y: GROUND_Y, z: postZ },
+    'blue', 'Patcher', false, false, false, false, -1, null, 2);
+  bot.job = 'holder';
+  bot.engineer = false;
+  bot.lastTrenchAt = -100;
+  bot.doDefend(ctx, home, null, 999, 0);
+  assert.ok(bot.trenchPlan, 'the centre-lane builder patches a hole in a neighbour lane');
+  assert.deepStrictEqual([...new Set(bot.trenchPlan.map((c) => c.x))], [missingX],
+    'only the missing column is planned');
+
+  let t = 0;
+  for (let i = 0; i < 600 && bot.trenchPlan; i++) {
+    t += 1 / 20;
+    ctx.serverTime = t;
+    bot.botUpdate(1 / 20, ctx);
+  }
+  assert.strictEqual(bot.trenchPlan, null, 'the neighbour-lane patch finishes');
+  assert.ok(world.isSolid(missingX, holeGround, wallZ)
+    && world.isSolid(missingX, holeGround + 1, wallZ),
+  'the hole is filled with two wall courses');
+  assert.ok(!world.isSolid(missingX, holeGround + 2, wallZ),
+    'the repaired column is not stacked taller');
+});
+
+test('line repair fills a column at its base and never stacks on a high leftover block', () => {
+  const world = new ServerWorld();
+  const built = [];
+  const ctx = makeCtx(world, built);
+  const home = types.BLUE_FLAG_POS;
+  const postZ = home.z + 26;
+  const wallZ = postZ + 2;
+  const laneX = home.x;
+  const targetX = laneX + 1;
+  const baseY = world.getGroundHeight(targetX, wallZ);
+  for (let x = laneX - 4; x <= laneX + 4; x++) {
+    if (x === targetX) continue;
+    const y = world.getGroundHeight(x, wallZ);
+    world.setVoxel(x, y, wallZ, types.VOXEL_BUILT, 3);
+    world.setVoxel(x, y + 1, wallZ, types.VOXEL_BUILT, 3);
+  }
+  // A lone high block left from a damaged parapet: it must not become the
+  // base of a new stack.
+  world.setVoxel(targetX, baseY + 3, wallZ, types.VOXEL_BUILT, 3);
+  const bot = new ServerBot('line-spire-patch', { x: laneX, y: GROUND_Y, z: postZ },
+    'blue', 'Patcher', false, false, false, false, -1, null, 2);
+  bot.job = 'holder';
+  bot.engineer = false;
+  bot.lastTrenchAt = -100;
+  bot.doDefend(ctx, home, null, 999, 0);
+  assert.ok(bot.trenchPlan, 'the partial lane still gets a repair plan');
+  assert.deepStrictEqual([...new Set(bot.trenchPlan.map((c) => c.x))], [targetX],
+    'only the incomplete column is planned');
+  assert.deepStrictEqual([...new Set(bot.trenchPlan.map((c) => c.y))].sort((a, b) => a - b),
+    [baseY, baseY + 1], 'the plan fills the two ground courses, not blocks above the leftover');
+
+  let t = 0;
+  for (let i = 0; i < 600 && bot.trenchPlan; i++) {
+    t += 1 / 20;
+    ctx.serverTime = t;
+    bot.botUpdate(1 / 20, ctx);
+  }
+  assert.strictEqual(bot.trenchPlan, null, 'the column repair finishes');
+  assert.ok(world.isSolid(targetX, baseY, wallZ) && world.isSolid(targetX, baseY + 1, wallZ),
+    'the wall courses are restored at ground level');
+  assert.ok(world.isSolid(targetX, baseY + 3, wallZ), 'the old high block stays in place');
+  assert.ok(!world.isSolid(targetX, baseY + 4, wallZ),
+    'no new block is stacked above the leftover block');
+});
+
 test('an assault engineer builds its own firebase instead of joining a line', () => {
   const world = new ServerWorld();
   const built = [];

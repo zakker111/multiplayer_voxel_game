@@ -45,6 +45,8 @@ import {
   WEAPONS,
   BLUE_FLAG_POS,
   RED_FLAG_POS,
+  BLUE_SPAWN_Z_MAX,
+  RED_SPAWN_Z_MIN,
   GROUND_LEVEL,
   WORLD_SIZE,
   CHUNK_SIZE,
@@ -206,6 +208,10 @@ const GUN_BUILD_COOLDOWN = BOT_GUNS.buildCooldownSeconds;
 // A base engineer walks back to the stand from further than this before it
 // starts fortifying, so the position is built where it belongs.
 const BASE_ENGINEER_HOME_RANGE = 34;
+// Bots do not build in their own rear spawn area. The zone covers the spawn
+// band and this far in front of it: runners and engineers used to dig small
+// walls and bunkers around spawn on the way to the line.
+const SPAWN_BUILD_CLEARANCE = 48;
 // The base gun's spots, relative to the position: the post itself, then
 // alternating along the wall and pulled back toward the stand. A refused gun
 // gets each next spot after a growing wait longer than the shared gun cooldown
@@ -354,6 +360,8 @@ export class ServerBot extends ServerPlayer {
   private trenchDoneAt: number | null = null; // when the plan drained (hold deadline)
   /** Starts at zero: nobody digs in during the opening seconds of a round. */
   private lastTrenchAt: number = 0;
+  /** Last look for a hole in the home-line wall (repair runs under contact). */
+  private lastLineFillAt: number = -100;
   private pinnedDownUntil: number = -100; // recently shot at -> dig/roof cover
   private retreatCooldownUntil: number = -100; // don't withdraw again immediately
   // Engineer blueprint: ordered list of remaining build cells (bastion/ramp)
@@ -370,6 +378,8 @@ export class ServerBot extends ServerPlayer {
   private readonly pinnedSupport: boolean;
   /** Perpendicular offset (-1..1) used to spread the assault wave on approach. */
   private readonly laneSeed: number;
+  /** Fixed home-line lane offset (metres) for balanced squad coverage. */
+  private readonly homeLaneOffset: number | null;
   /** Carrier escape waypoint + when to re-roll the jink. */
   private returnWaypoint: Position | null = null;
   private nextJinkAt: number = 0;
@@ -399,6 +409,8 @@ export class ServerBot extends ServerPlayer {
   /** The post was moved to answer our flag carrier: rebuild it once the threat
    *  is gone (see doDefend). */
   private defendPostThreat = false;
+  /** True while defendPost is the grid home-line post, not a screen or cut-off. */
+  private defendPostLine = false;
   /** A builder with a spare spade: when the team is behind on captures it
    *  pushes the enemy flag instead of digging (BOT_ADAPT). */
   private readonly spareBuilder: boolean;
@@ -422,6 +434,12 @@ export class ServerBot extends ServerPlayer {
   /** Base job: 0 main position, 1 second position, 2 gun, 3 done. */
   private baseStage: number = 0;
   private basePost: Position | null = null;
+  /** Front-row half-width of the main base position, for a flush annex. */
+  private baseHalf: number = 2;
+  /** Structure kind of the main base position, so its annex matches it. */
+  private baseMainKind: StructureKind | null = null;
+  /** Roof height of the main base position, so the annex shares one roofline. */
+  private baseRoofY: number | null = null;
   /** The bench could not pay for the position's gun: a mining trip is due. */
   private benchSupplyDue: boolean = false;
   /** When the bench-supply wait started, to bound it (0 = not waiting). */
@@ -441,6 +459,8 @@ export class ServerBot extends ServerPlayer {
   private lastStructureKind: StructureKind | null = null;
   /** True while this bot builds only a squad mate's half of a structure. */
   private assistingBuild = false;
+  /** True for a home-line trench; it keeps the lane grid clean without annexes. */
+  private trenchOnLine = false;
   // Stuck detection: sampled once per second, needs two strikes to act.
   private lastProgressCheckAt: number = 0;
   private progressPos: Position = { x: 0, y: 0, z: 0 };
@@ -528,6 +548,8 @@ export class ServerBot extends ServerPlayer {
     baseEngineer?: boolean,
     squadId: number = -1,
     squadLeaderId: string | null = null,
+    /** Home-line lane slot for a support bot; null keeps the hashed lane. */
+    supportLane: number | null = null,
   ) {
     super(id, position, team);
     this.squadId = squadId;
@@ -579,6 +601,12 @@ export class ServerBot extends ServerPlayer {
     // the cannon and mortar it crews instead of waiting for an engineer.
     this.gunCrew = this.pinnedSupport && squadId === 2;
     this.laneSeed = (hash % 97) / 48.5 - 1; // -1..1, stable per bot
+    // Balanced support lanes: the server hands out 0,1,2,... in roster order,
+    // so a squad with five or more defenders covers every home-line lane
+    // instead of leaving a random gap in the line.
+    this.homeLaneOffset = supportLane === null
+      ? null
+      : ((supportLane % 5) - 2) * BOT_TRENCH.lineSpacingMetres;
     // A second hash slice, independent of the job slot: when the team is
     // behind on captures this builder swaps the spade for the flag.
     this.spareBuilder = !this.pinnedSupport
@@ -1320,10 +1348,20 @@ export class ServerBot extends ServerPlayer {
     // above) and an occasional forward firebase dug 40-95m short of the stand,
     // so the last push starts from cover.
     if (!supportDefend) {
+      // Fresh from spawn, advance first: no foxhole or bunker in the rear.
+      // The spawn area is a build-free zone; once out of it an engineer may
+      // dig, or a pinned runner may cut cover.
+      const inSpawnZone = this.inSpawnBuildZone(this.position.z);
+      // Forward firebases belong 40-95 m short of the enemy stand, the last
+      // covered step before the push. Outside that band an assault engineer
+      // keeps running instead of scattering structures across the rear and
+      // midfield.
+      const inForwardBand = distToEnemyFlag >= 40 && distToEnemyFlag <= 95;
       if (
+        !inSpawnZone &&
         this.engineer &&
         this.fortifyStage === 0 &&
-        distToEnemyFlag > 40 && distToEnemyFlag < 95 &&
+        inForwardBand &&
         this.remainingBlocks >= 12 &&
         t - this.lastTrenchAt > 22 &&
         Math.random() < this.buildBias * 0.5
@@ -1336,10 +1374,11 @@ export class ServerBot extends ServerPlayer {
       // midfield (one structure per life, 8-14% of bot time): let the runners
       // push when the field is quiet, and dig only when someone shoots at them.
       if (
+        !inSpawnZone &&
         this.fortifyStage === 0 &&
+        inForwardBand &&
         (this.engineer || t < this.pinnedDownUntil) &&
         this.remainingBlocks >= 14 &&
-        distToEnemyFlag > 60 &&
         t - this.lastTrenchAt > 16 &&
         this.remainingBlocks >= this.botBlockBudget * 0.6 &&
         !this.hasNearbyEnemy(ctx, 30)
@@ -1918,6 +1957,7 @@ export class ServerBot extends ServerPlayer {
         this.defendPost = { x: cut.x + this.laneSeed * 5, y: GROUND_LEVEL, z: cut.z };
         this.defendPostThreat = true;
         this.defendPostScreen = false;
+        this.defendPostLine = false;
       }
       this.adaptMode = 'intercept';
     } else {
@@ -1925,9 +1965,11 @@ export class ServerBot extends ServerPlayer {
         this.defendPost = null;
         this.defendPostThreat = false;
         this.defendPostScreen = false;
+        this.defendPostLine = false;
       }
       if (crewGun) {
         this.defendPostScreen = false;
+        this.defendPostLine = false;
         this.defendPost = {
           x: crewGun.position.x + this.laneSeed * 4,
           y: GROUND_LEVEL,
@@ -1938,7 +1980,7 @@ export class ServerBot extends ServerPlayer {
         // snap to a trench-width grid, so a squad's 9-wide walls touch and read
         // as one long trench instead of separate sheds. A holder's screen moves
         // it out when a fight is near; a builder holds here and digs.
-        const lane = Math.round(
+        const lane = this.homeLaneOffset ?? Math.round(
           (this.laneSeed * BOT_TRENCH.laneSpreadMetres) / BOT_TRENCH.lineSpacingMetres,
         ) * BOT_TRENCH.lineSpacingMetres;
         const basePost = {
@@ -1958,12 +2000,15 @@ export class ServerBot extends ServerPlayer {
               > BOT_ADAPT.holderScreenRebuildMetres) {
             this.defendPost = screen;
             this.defendPostScreen = true;
+            this.defendPostLine = false;
           }
         } else if (this.defendPostScreen) {
           this.defendPost = basePost;
           this.defendPostScreen = false;
+          this.defendPostLine = true;
         } else if (!this.defendPost) {
           this.defendPost = basePost;
+          this.defendPostLine = true;
         }
       }
     }
@@ -2001,16 +2046,36 @@ export class ServerBot extends ServerPlayer {
       // engineer's post is part of the garrison, so it takes the defensive pick.
       this.tryGunBuild(ctx, { x: Math.round(post.x), z: Math.round(post.z) }, t,
         this.baseEngineer ? 'base' : 'front');
-      if (
+      // A home-line wall must be the full 9-column trench (24 blocks with its
+      // end parapets) or it leaves a hole at the edge of its lane. Off the
+      // line, engineers may still build the structure they can afford.
+      // Pin the plan to the post, not the body's rounded spot: a body a metre
+      // off the grid shifted its wall row and opened gaps in the front line.
+      const center = { x: Math.round(post.x), z: Math.round(post.z) };
+      const ready = t - this.lastTrenchAt > 16 && (quietPost || underFire);
+      const patchReady = t - this.lastLineFillAt > 4;
+      if (this.defendPostLine && (ready || patchReady)) {
+        // A home-line wall is the full 9-column trench (24 blocks with its end
+        // parapets). Once it stands, keep watching the lane: a shell hole or a
+        // cell refused while someone stood in it is refilled on the next look.
+        if (ready && this.fortifyStage === 0 && this.remainingBlocks >= 24) {
+          this.startStructure(ctx, 'trench', center, undefined, undefined, true);
+          if (this.trenchPlan) return;
+        }
+        // Repair runs even under contact: waiting for a quiet post left one
+        // shelled column open for minutes while the fight went on.
+        if (patchReady && this.remainingBlocks >= 2) {
+          this.lastLineFillAt = t;
+          if (this.startLineFill(ctx, center, towardEnemy)) return;
+        }
+        if (ready) this.lastTrenchAt = t;
+      } else if (
+        ready &&
         this.fortifyStage === 0 &&
         this.remainingBlocks >= 14 &&
-        t - this.lastTrenchAt > 16 &&
-        (quietPost || underFire) &&
-        // Engineers build the full catalogue; line bots dig in too, once per
-        // life, when they have the blocks to spare.
         (this.engineer || this.remainingBlocks >= 20)
       ) {
-        this.startStructure(ctx);
+        this.startStructure(ctx, undefined, center);
         return;
       }
     }
@@ -2256,6 +2321,10 @@ export class ServerBot extends ServerPlayer {
     // consume it cell by cell. If a friendly structure already exists in the
     // area, link our wall onto it instead of building an isolated shed.
     if (!this.buildPlan) {
+      if (this.inSpawnBuildZone(this.position.z)) {
+        this.transition('GRABFLAG', t, 10);
+        return;
+      }
       const towardEnemy = enemyFlag.z > this.position.z ? 1 : -1;
       const center = { x: Math.round(this.position.x), z: Math.round(this.position.z) };
       const plan = this.chooseStructure(ctx, center, towardEnemy);
@@ -2369,10 +2438,19 @@ export class ServerBot extends ServerPlayer {
     forced?: StructureKind,
     centerOverride?: { x: number; z: number },
     preferred?: StructureKind[],
+    flush?: { centerX: number; half: number; z: number; side: 1 | -1; roofY?: number },
+    onLine = false,
   ): void {
+    this.trenchOnLine = onLine;
     const enemyFlag = this.team === 'blue' ? RED_FLAG_POS : BLUE_FLAG_POS;
     const towardEnemy = enemyFlag.z > this.position.z ? 1 : -1;
     const wanted = centerOverride ?? { x: Math.round(this.position.x), z: Math.round(this.position.z) };
+    if (this.inSpawnBuildZone(wanted.z)) {
+      // No structures in the rear spawn area, whatever asked for them.
+      this.lastTrenchAt = ctx.serverTime;
+      this.transition('ADVANCE', ctx.serverTime, 3);
+      return;
+    }
     // A new wall links onto the nearest wall on its own row, so separate
     // pieces grow into one trench line. Only a defending holder or builder
     // joins a line: an assault engineer builds its own firebase, and a bunker
@@ -2382,18 +2460,18 @@ export class ServerBot extends ServerPlayer {
     const linked = centerOverride || !defender
       ? null
       : this.linkTrenchCenter(ctx, wanted, towardEnemy);
-    const center = linked ?? wanted;
     // A linked structure always continues the line as a straight trench. A
     // random bunker beside a wall would only make another short piece.
     const plan = this.chooseStructure(
-      ctx, center, towardEnemy, linked ? 'trench' : forced, preferred,
+      ctx, linked ?? wanted, towardEnemy, linked ? 'trench' : forced, preferred, flush,
     );
     this.lastTrenchAt = ctx.serverTime;
-    if (!plan) {
+    if (!plan || plan.cells.some((c) => this.inSpawnBuildZone(c.z))) {
       // Nothing affordable or valid on this ground: don't stand around "digging".
       this.transition('ADVANCE', ctx.serverTime, 3);
       return;
     }
+    const center = plan.center;
     // The whole structure keeps its width even when a squadmate takes half.
     const planHalf = plan.half;
     // Co-work: a nearby free squad follower takes the far half of the plan,
@@ -2417,6 +2495,100 @@ export class ServerBot extends ServerPlayer {
     this.transition('TRENCH', ctx.serverTime, 14);
   }
 
+  /** Finish a home-line wall by filling only its missing wall columns
+   *  (2 courses each). A finished lane also closes battle holes anywhere on
+   *  the same home line, so one builder's death cannot leave a gap standing. */
+  private startLineFill(
+    ctx: BotContext,
+    center: { x: number; z: number },
+    towardEnemy: number,
+  ): boolean {
+    if (this.remainingBlocks < 2 || this.inSpawnBuildZone(center.z)) return false;
+    const half = 4;
+    const wallZ = center.z + towardEnemy * 2;
+    const homeX = this.team === 'blue' ? BLUE_FLAG_POS.x : RED_FLAG_POS.x;
+    const lineHalf = Math.round(BOT_TRENCH.laneSpreadMetres);
+    const builtAt = new Map<number, number[]>();
+    for (const v of ctx.world.getModifiedVoxels?.() ?? []) {
+      if (v.type !== VOXEL_BUILT || v.z !== wallZ) continue;
+      if (Math.abs(v.x - homeX) > lineHalf) continue;
+      const ys = builtAt.get(v.x) ?? [];
+      ys.push(v.y);
+      builtAt.set(v.x, ys);
+    }
+    if (builtAt.size === 0) return false; // an empty lane takes the full plan
+    // Base height of the wall course at x. A high leftover block (a parapet
+    // or roof stub) must not become the new base: stacking on it raised a
+    // thin spire above the line.
+    const baseYAt = (x: number): number => {
+      const ys = builtAt.get(x);
+      if (!ys || ys.length === 0) return ctx.world.getGroundHeight(x, wallZ);
+      const low = Math.min(...ys);
+      return ctx.world.getGroundHeightBelow?.(x, low - 2, wallZ) ?? low;
+    };
+    const laneBuilt = (x: number): number => {
+      let n = 0;
+      for (let dx = -half; dx <= half; dx++) {
+        if (builtAt.has(x + dx)) n++;
+      }
+      return n;
+    };
+    const ownLaneCols = laneBuilt(center.x);
+    if (ownLaneCols === 0) return false; // an empty lane takes the full plan
+    const lineWide = ownLaneCols >= 7 && builtAt.size >= 24;
+    const columns: number[] = [];
+    if (lineWide) {
+      // Close holes in any lane that is already mostly standing, nearest
+      // first so a limited budget fixes the closest gap.
+      for (let x = homeX - lineHalf; x <= homeX + lineHalf; x++) {
+        const laneCenter = homeX
+          + Math.round((x - homeX) / BOT_TRENCH.lineSpacingMetres) * BOT_TRENCH.lineSpacingMetres;
+        if (laneBuilt(laneCenter) < 5) continue;
+        columns.push(x);
+      }
+      columns.sort((a, b) => Math.abs(a - center.x) - Math.abs(b - center.x));
+    } else {
+      for (let dx = -half; dx <= half; dx++) columns.push(center.x + dx);
+    }
+    const cells: TrenchCell[] = [];
+    const planned = new Set<string>();
+    for (const x of columns) {
+      if (cells.length >= this.remainingBlocks) break;
+      const builtYs = builtAt.get(x) ?? [];
+      const baseY = baseYAt(x);
+      // The two courses are complete when both wall blocks are there; a high
+      // leftover block does not count as a finished column.
+      if (builtYs.includes(baseY) && builtYs.includes(baseY + 1)) continue;
+      for (let h = 0; h < 2; h++) {
+        if (cells.length >= this.remainingBlocks) break;
+        const y = baseY + h;
+        if (builtYs.includes(y)) continue;
+        const key = `${x},${y},${wallZ}`;
+        const below = `${x},${y - 1},${wallZ}`;
+        const placeable = ctx.world.canBuild(x, y, wallZ)
+          || builtYs.includes(y - 1) || planned.has(below);
+        if (!placeable) continue;
+        cells.push({ x, y, z: wallZ });
+        planned.add(key);
+      }
+    }
+    if (cells.length === 0) return false;
+    this.lastTrenchAt = ctx.serverTime;
+    this.lastStructureKind = 'trench';
+    this.assistingBuild = false;
+    this.structureBlocksPlaced = 0;
+    this.trenchPlan = cells;
+    this.trenchWallHalf = half;
+    this.digPlan = null;
+    this.lastTrenchCell = 0;
+    this.trenchPaceTick = 0;
+    this.trenchDoneAt = null;
+    this.trenchOnLine = true;
+    this.trenchCenter = { x: center.x, y: GROUND_LEVEL, z: center.z };
+    this.transition('TRENCH', ctx.serverTime, 14);
+    return true;
+  }
+
   /**
    * The base engineer's build order: a firing-port bunker covering the home
    * approach, a second position beside it, then a gun behind those walls. It
@@ -2433,15 +2605,34 @@ export class ServerBot extends ServerPlayer {
       this.fortifyStage = 2;
       this.startStructure(ctx, undefined, { x: Math.round(post.x), z: Math.round(post.z) },
         ['bunker-ports', 'bunker', 'l-trench', 'trench']);
+      // Keep the main wall width and roof line so the annex can sit flush
+      // against it as one compound.
+      if (this.trenchPlan) {
+        this.baseHalf = this.trenchWallHalf;
+        this.baseMainKind = this.lastStructureKind;
+        const roofs = this.trenchPlan.filter((c) => c.roof);
+        this.baseRoofY = roofs.length > 0 ? roofs[0].y : null;
+      }
       // Rough ground can refuse every plan: do not stand at an empty site.
       this.baseStage = this.trenchPlan ? 1 : 3;
       return;
     }
     if (this.baseStage === 1) {
       if (this.remainingBlocks >= 10) {
+        const side = this.laneSeed >= 0 ? 1 : -1;
+        const mainX = Math.round(post.x);
+        const mainZ = Math.round(post.z);
+        const half = this.baseHalf;
+        const mainKind: StructureKind = this.baseMainKind ?? 'bunker-ports';
+        const preferred = ([mainKind, 'bunker-ports', 'bunker', 'l-trench'] as StructureKind[])
+          .filter((k, i, arr) => arr.indexOf(k) === i);
         this.startStructure(ctx, undefined,
-          { x: Math.round(post.x) + (this.laneSeed >= 0 ? 9 : -9), z: Math.round(post.z) },
-          ['bunker', 'l-trench', 'trench']);
+          { x: mainX + side * (half + 1 + this.flushKindHalfWidth(mainKind)), z: mainZ },
+          preferred,
+          {
+            centerX: mainX, half, z: mainZ, side,
+            roofY: this.baseRoofY ?? undefined,
+          });
         this.baseStage = 2;
         if (this.trenchPlan) return;
       } else {
@@ -2780,25 +2971,95 @@ export class ServerBot extends ServerPlayer {
     towardEnemy: number,
     forced?: StructureKind,
     preferred?: StructureKind[],
-  ): { kind: StructureKind; cells: TrenchCell[]; dig: TrenchCell[]; half: number } | null {
+    flush?: { centerX: number; half: number; z: number; side: 1 | -1; roofY?: number },
+  ): {
+    kind: StructureKind; cells: TrenchCell[]; dig: TrenchCell[]; half: number;
+    center: { x: number; z: number };
+  } | null {
     const budget = this.remainingBlocks;
     const kinds = forced ? [forced] : preferred ?? ServerBot.STRUCTURE_KINDS;
-    const options: Array<{ kind: StructureKind; cells: TrenchCell[]; dig: TrenchCell[]; half: number }> = [];
+    const builtColumns = this.builtColumns(ctx);
+    const options: Array<{
+      kind: StructureKind; cells: TrenchCell[]; dig: TrenchCell[]; half: number;
+      center: { x: number; z: number };
+    }> = [];
     for (const kind of kinds) {
-      const cells = this.planStructure(ctx, kind, center, towardEnemy);
+      // An annex sits flush against its main position: its front row starts
+      // one column past the main wall, so the two read as one compound.
+      const kindCenter = flush
+        ? {
+          x: flush.centerX
+            + flush.side * (flush.half + 1 + this.flushKindHalfWidth(kind)),
+          z: flush.z,
+        }
+        : center;
+      const cells = this.planStructure(ctx, kind, kindCenter, towardEnemy,
+        flush ? { innerSide: flush.side, roofY: flush.roofY } : undefined);
       if (cells.length === 0) continue;
       if (cells.length > budget) continue; // resource limit
       if (!this.structureIsViable(ctx, kind, cells)) continue;
       // The trench kinds are dug in behind their parapet; bunkers are built
       // above ground and get no pit.
-      const dig = kind === 'trench' || kind === 'l-trench' ? this.planFoxhole(ctx, center) : [];
-      options.push({ kind, cells, dig, half: this.frontRowHalfWidth(cells, center, towardEnemy) });
+      const dig = kind === 'trench' || kind === 'l-trench' ? this.planFoxhole(ctx, kindCenter) : [];
+      // getGroundHeight reads a built block as ground. A new plan on the same
+      // footprint would start on top of the old structure and raise a thin
+      // tower, so leave occupied spots alone.
+      if (this.footprintHitsBuilt(cells, dig, builtColumns)) continue;
+      options.push({
+        kind, cells, dig,
+        half: this.frontRowHalfWidth(cells, kindCenter, towardEnemy),
+        center: kindCenter,
+      });
     }
     if (options.length === 0) return null;
     // An ordered preference (base work) takes the strongest cover the ground
     // supports; the generic pool stays random so a squad fields variety.
     if (preferred && !forced) return options[0];
     return options[Math.floor(Math.random() * options.length)];
+  }
+
+  /** Column keys ("x,z") that already hold a player or bot built block. */
+  private builtColumns(ctx: BotContext): Set<string> {
+    const columns = new Set<string>();
+    for (const v of ctx.world.getModifiedVoxels?.() ?? []) {
+      if (v.type === VOXEL_BUILT) columns.add(`${v.x},${v.z}`);
+    }
+    return columns;
+  }
+
+  /** True when a plan's build or dig cells use a column that already holds a
+   *  built block. Starting there would stack a new structure on the old one. */
+  private footprintHitsBuilt(
+    cells: TrenchCell[],
+    dig: TrenchCell[],
+    builtColumns: Set<string>,
+  ): boolean {
+    if (builtColumns.size === 0) return false;
+    for (const c of cells) {
+      if (builtColumns.has(`${c.x},${c.z}`)) return true;
+    }
+    for (const c of dig) {
+      if (builtColumns.has(`${c.x},${c.z}`)) return true;
+    }
+    return false;
+  }
+
+  /** Front-row half-width of a flush annex kind. A firing-port annex is a
+   *  3-wide wing (half 1) that shares the main wall height and roof line. */
+  private flushKindHalfWidth(kind: StructureKind): number {
+    if (kind === 'bunker-ports') return 1;
+    return this.kindHalfWidth(kind);
+  }
+
+  /** Front-row half-width of a structure kind on level ground. */
+  private kindHalfWidth(kind: StructureKind): number {
+    switch (kind) {
+      case 'l-trench': return 2;
+      case 'bunker': return 1;
+      case 'bunker-ports': return 2;
+      case 'trench':
+      default: return this.trenchHalfWidth();
+    }
   }
 
   /** Half-width of the plan's front wall row, measured from its centre. */
@@ -2839,14 +3100,15 @@ export class ServerBot extends ServerPlayer {
     kind: StructureKind,
     center: { x: number; z: number },
     towardEnemy: number,
+    join?: { innerSide: 1 | -1; roofY?: number },
   ): TrenchCell[] {
     switch (kind) {
       case 'l-trench':
         return this.planLTrench(ctx, center, towardEnemy);
       case 'bunker':
-        return this.planBunker(ctx, center, towardEnemy, false);
+        return this.planBunker(ctx, center, towardEnemy, false, join);
       case 'bunker-ports':
-        return this.planBunker(ctx, center, towardEnemy, true);
+        return this.planBunker(ctx, center, towardEnemy, true, join);
       case 'trench':
       default:
         return this.planFireTrench(ctx, center, towardEnemy);
@@ -2962,36 +3224,50 @@ export class ServerBot extends ServerPlayer {
     center: { x: number; z: number },
     towardEnemy: number,
     ports: boolean,
+    join?: { innerSide: 1 | -1; roofY?: number },
   ): TrenchCell[] {
     const cells: TrenchCell[] = [];
     // Basic bunker is 3 wide / 2 high; the firing-port variant is 5 wide /
-    // 3 high with two head-height slits (at dx -1 and +1).
-    const offsets = ports ? [-2, -1, 0, 1, 2] : [-1, 0, 1];
+    // 3 high with two head-height slits (at dx -1 and +1). A flush firing-port
+    // annex is a 3-wide wing with one slit: it shares the main wall height and
+    // roof line and fits one engineer's block budget.
+    const wing = ports && join !== undefined;
+    const offsets = ports ? (wing ? [-1, 0, 1] : [-2, -1, 0, 1, 2]) : [-1, 0, 1];
     const height = ports ? 3 : 2;
     const wallZ = center.z + towardEnemy * 2;
     const sideZ = center.z + towardEnemy;
-
+    const roofY = join?.roofY ?? ctx.world.getGroundHeight(center.x, center.z) + height;
+    const columnTop = (groundY: number): number =>
+      join?.roofY !== undefined ? Math.max(groundY + height - 1, roofY - 1) : groundY + height - 1;
     for (const dx of offsets) {
-      const groundY = ctx.world.getGroundHeight(center.x + dx, wallZ);
-      for (let h = 0; h < height; h++) {
-        const isFiringPort = ports && h === 1 && (dx === -1 || dx === 1);
+      const x = center.x + dx;
+      const groundY = ctx.world.getGroundHeight(x, wallZ);
+      const topY = columnTop(groundY);
+      for (let y = groundY; y <= topY; y++) {
+        const h = y - groundY;
+        const isFiringPort = ports && h === 1 && (wing ? dx === 0 : dx === -1 || dx === 1);
         if (isFiringPort) continue;
-        cells.push({ x: center.x + dx, y: groundY + h, z: wallZ });
+        cells.push({ x, y, z: wallZ });
       }
     }
-    for (const side of [offsets[0], offsets[offsets.length - 1]]) {
-      for (const z of [wallZ, sideZ]) {
-        const groundY = ctx.world.getGroundHeight(center.x + side, z);
-        for (let h = 0; h < 2; h++) {
-          cells.push({ x: center.x + side, y: groundY + h, z });
-        }
+    // Side walls run back one cell from the front row. A flush annex leaves
+    // the shared seam open: the main position's side wall is already there.
+    const innerEdge = join && join.innerSide > 0 ? offsets[0] : offsets[offsets.length - 1];
+    for (const edge of [offsets[0], offsets[offsets.length - 1]]) {
+      if (join && edge === innerEdge) continue;
+      const x = center.x + edge;
+      const groundY = ctx.world.getGroundHeight(x, sideZ);
+      for (let h = 0; h < 2; h++) {
+        cells.push({ x, y: groundY + h, z: sideZ });
       }
     }
     // Roof only over the front row: those cells sit on the finished wall, which
     // is what the support check requires. Built last, so it arrives supported.
-    const roofY = ctx.world.getGroundHeight(center.x, center.z) + height;
     for (const dx of offsets) {
-      cells.push({ x: center.x + dx, y: roofY, z: wallZ, roof: true });
+      const x = center.x + dx;
+      const groundY = ctx.world.getGroundHeight(x, wallZ);
+      const topY = columnTop(groundY);
+      cells.push({ x, y: Math.max(roofY, topY + 1), z: wallZ, roof: true });
     }
     return cells;
   }
@@ -3382,6 +3658,8 @@ export class ServerBot extends ServerPlayer {
     const assisted = this.assistingBuild;
     const finishedCenter = this.trenchCenter;
     const finishedHalf = this.trenchWallHalf;
+    const onLine = this.trenchOnLine;
+    this.trenchOnLine = false;
     this.assistingBuild = false;
     this.trenchPlan = null;
     this.trenchWallHalf = 0;
@@ -3398,11 +3676,13 @@ export class ServerBot extends ServerPlayer {
     }
 
     // A support engineer's job is a position, not a single wall. When the
-    // first structure is finished and the site is quiet, add an annex 10m to
-    // the side using the remaining blocks. The annex comes first: the line
-    // extension below must not replace it.
+    // first structure is finished and the site is quiet, add an annex flush
+    // against its wall using the remaining blocks. The annex comes first: the
+    // line extension below must not replace it.
     if (
       !assisted &&
+      !onLine &&
+      finishedCenter &&
       this.engineer &&
       this.role === 'support' &&
       this.fortifyStage === 0 &&
@@ -3410,9 +3690,13 @@ export class ServerBot extends ServerPlayer {
       !this.hasNearbyEnemy(ctx, 28)
     ) {
       this.fortifyStage = 1;
+      const annexMain = { x: Math.round(finishedCenter.x), z: Math.round(finishedCenter.z) };
+      const annexSide = this.laneSeed >= 0 ? 1 : -1;
       this.startStructure(ctx, undefined, {
-        x: Math.round(this.position.x) + 10,
-        z: Math.round(this.position.z),
+        x: annexMain.x + annexSide * (finishedHalf + 1 + this.trenchHalfWidth()),
+        z: annexMain.z,
+      }, undefined, {
+        centerX: annexMain.x, half: finishedHalf, z: annexMain.z, side: annexSide,
       });
       return;
     }
@@ -3423,6 +3707,7 @@ export class ServerBot extends ServerPlayer {
     // spends the one extension of this life.
     if (
       !assisted &&
+      !onLine &&
       finishedCenter &&
       this.role === 'support' &&
       this.fortifyStage <= 1 &&
@@ -3746,6 +4031,7 @@ export class ServerBot extends ServerPlayer {
     }
     const gx = Math.round(this.position.x + (dx / len) * 2.4);
     const gz = Math.round(this.position.z + (dz / len) * 2.4);
+    if (this.inSpawnBuildZone(this.position.z) || this.inSpawnBuildZone(gz)) return;
     const gy = ctx.world.getGroundHeight(gx, gz);
     if (this.cellOverlapsBody({ x: gx, y: gy, z: gz })) return;
     this.lastCoverBuildAt = t;
@@ -3877,7 +4163,25 @@ export class ServerBot extends ServerPlayer {
    *  Thresholds that mean "most of the budget is left" must scale with it. */
   private botBlockBudget: number = 12;
 
+  /** True in the team's rear spawn area, including a buffer in front of the
+   *  spawn band. Bots advance out of it before they dig or build. */
+  private inSpawnBuildZone(z: number): boolean {
+    return this.team === 'blue'
+      ? z <= BLUE_SPAWN_Z_MAX + SPAWN_BUILD_CLEARANCE
+      : z >= RED_SPAWN_Z_MIN - SPAWN_BUILD_CLEARANCE;
+  }
+
   private tryBuildColumnAt(ctx: BotContext, gx: number, gy: number, gz: number, height: number): void {
+    // getGroundHeight reads a built wall as ground: a panic column aimed at an
+    // old trench or bunker would start on its top and raise the same single
+    // column again. Never add blocks to a column that already holds a built
+    // block, and never raise a column past two blocks.
+    height = Math.min(height, 2);
+    if (ctx.world.getVoxel?.(gx, gy - 1, gz)?.type === VOXEL_BUILT) return;
+    const builtInColumn = (ctx.world.getModifiedVoxels?.() ?? []).some(
+      (v) => v.type === VOXEL_BUILT && v.x === gx && v.z === gz,
+    );
+    if (builtInColumn) return;
     for (let i = 0; i < height; i++) {
       if (this.botBlocks <= 0) return;
       const y = gy + i;
@@ -3984,6 +4288,7 @@ export class ServerBot extends ServerPlayer {
     this.lastStructureKind = null;
     this.structureBlocksPlaced = 0;
     this.fortifyStage = 0;
+    this.trenchOnLine = false;
     this.stagingSince = null;
     this.trenchCenter = null;
     this.trenchDoneAt = null;
