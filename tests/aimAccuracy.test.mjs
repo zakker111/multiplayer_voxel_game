@@ -78,7 +78,7 @@ test('offline bots aim and pose from the same state', () => {
   assert.match(src, /const crouched = target\.emplacement[\s\S]{0,160}target\.bot\?\.isCrouching/, 'a crouched bot target is aimed lower');
   assert.match(src, /remote\.state\.isAiming/, 'online bodies show the aim pose');
   assert.match(src, /const holdingAimedShot =/, 'the offline long shot is marked');
-  assert.match(src, /!holdingAimedShot && \(targetDist/, 'a deliberate hold skips the stuck walker');
+  assert.match(src, /if \(!holdingAimedShot && !standingAtPost && \(targetDist/, 'a deliberate hold skips the stuck walker');
 });
 
 test('server bots aim, aim lower at crouched bodies, and hold for long shots', () => {

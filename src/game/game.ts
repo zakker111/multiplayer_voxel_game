@@ -31,6 +31,11 @@ import { spotContactRanges, spotPostCoverage, type SpotPostCoverage } from '../s
 import { BOT_STEP_UP, tunnelCutCell } from '../shared/tunnel';
 import { TEAM_PARAPET } from '../shared/homeLineBays';
 import {
+  HOME_LINE_HALF, homeLineLaneCentres, homeLineRows, planFireTrench, planFoxhole,
+  planHomeLineRepair, planWorkStructure, workIsViable,
+  type StructureKind, type WorkCell, type WorkWorld,
+} from '../shared/botWorks';
+import {
   bridgeCell, chooseHeading, nextFlankLeg, parapetCells, pitEscape, pitEscapeReady, pitRampCell, squadFlankSide, stepWallCell, type PitEscape,
 } from '../shared/botTactics';
 import {
@@ -473,6 +478,15 @@ const BOT_ESCAPE_PROBE_SECONDS = 0.4;
 // crowded midfield costs a wait or a wide route. The window allows for that
 // without letting a genuinely stuck errand run forever.
 const BOT_JEEP_DRIVE_SECONDS = 75;
+/** Bots do not build in their rear spawn area (the server's clearance). */
+const BOT_SPAWN_BUILD_CLEARANCE = 48;
+/** A forward firebase belongs this far short of the enemy stand. */
+const BOT_FOXHOLE_MIN_METRES = 40;
+const BOT_FOXHOLE_MAX_METRES = 95;
+/** A finished forward firebase is held this long before the runner pushes on. */
+const BOT_FIREBASE_HOLD_SECONDS = 9;
+/** An enemy inside this range pauses the tools: the fight takes the frame. */
+const BOT_WORK_PAUSE_RANGE = 26;
 /** Errand routing works on this many metres per cell, which is more than the
  *  jeep's own body, so a fortification between the pad and the flag is a run of
  *  blocked cells the route can go around. */
@@ -722,6 +736,22 @@ export interface GameState {
   audioVolume: number;
 }
 
+interface LocalBotWork {
+  kind: StructureKind;
+  /** Cells left to place, in build order (base before the course above it). */
+  build: WorkCell[];
+  /** Cells left to dig out: the trench floor behind the parapet. */
+  dig: WorkCell[];
+  /** Seconds toward the next spade swing or placed block. */
+  pace: number;
+  /** Site centre behind the wall, used to hold the position afterwards. */
+  center: { x: number; z: number };
+  /** True for a home-line position (the post is the lane bay, not the site). */
+  onLine: boolean;
+  /** Consecutive refused placements, so one blocked cell cannot stall a plan. */
+  failures: number;
+}
+
 interface Bot {
   mesh: THREE.Group;
   position: THREE.Vector3;
@@ -876,6 +906,29 @@ interface Bot {
   /** Seconds before this bot may run another shell pack out to a dry gun. */
   supplyCooldown: number;
   tacticalBlocksQueued: Array<{ x: number; y: number; z: number }>;
+  /** Field-work job for this life: home-line builder, base engineer, line
+   *  holder, forward-firebase builder, or none (rusher, flanker, gun crew,
+   *  miner, tunnel digger). */
+  job: 'none' | 'line' | 'base' | 'holder' | 'foxhole';
+  /** Home-line lane centre (x) a defender works and holds from. */
+  lineLane: number;
+  /** Side of the stand a base engineer builds on: +1 right, -1 left. */
+  jobSide: 1 | -1;
+  /** Active field-work plan, or null. */
+  work: LocalBotWork | null;
+  /** Local clock before which no new work plan is searched for. */
+  workSearchAt: number;
+  /** Forward firebases started this life: one per life. */
+  fortifyStage: number;
+  /** Local clock until which a finished forward firebase is held, and the
+   *  target it holds stays at (the site centre). */
+  postHoldUntil: number;
+  /** Building budget of this life: dug soil credits back up to it. */
+  blockBudget: number;
+  /** Base engineer's bunker site and plan, kept across respawns so a
+   *  half-finished bunker is completed instead of doubled. */
+  basePost: { x: number; z: number } | null;
+  basePlan: WorkCell[] | null;
   /** Atlas cell the batch draws for this bot. */
   nameTagTag?: NameTagHandle;
   lastDrawnState?: string;
@@ -2978,8 +3031,9 @@ export class Game {
       let best = GUN_SUPPLY_RADIUS;
       for (const bot of this.bots) {
         if (bot.team !== team || bot.isDead || bot.carryingFlag || bot.tunnelRat || bot.nestId) continue;
-        // Any free body near the gun can run the pack: a defender or a gun-crew
-        // squadmate is often closer than the attackers pushing the lane.
+        // A defender or a field engineer stays on the line: its post or its
+        // work plan owns the body. Gun crew and runners fetch the packs.
+        if (bot.role === 'defender' || bot.work || bot.job === 'foxhole') continue;
         if (bot.isBuilding || bot.isDigging) continue;
         if (bot.tacticalState === 'building' || bot.tacticalState === 'digging') continue;
         if (bot.supplyCooldown > 0) continue;
@@ -4013,6 +4067,9 @@ export class Game {
     // The digger's one job is the tunnel: it is not recruited into a seat,
     // a crate or a build site on the way.
     if (bot.tunnelRat) return false;
+    // A bot with a field-work plan keeps its tools: no seat, crate or hardware
+    // errand pulls a planned position off its plan.
+    if (bot.work) return false;
 
     // A forward engineer equips the line before taking a seat. The offline AI
     // cannot crew a cannon or mortar, but a supply crate needs no crew: it is
@@ -4164,6 +4221,9 @@ export class Game {
     // updateBotNest has already skipped dead bots and flag carriers.
     if (bot.archetype !== 'engineer' || bot.buildCooldown > 0 || !this.workshops) return false;
     if (bot.isBuilding || bot.isDigging) return false;
+    // Defenders build their line and bunkers; forward engineers place crates
+    // on the way to the fight.
+    if (bot.work || bot.role === 'defender') return false;
     const spec = emplacementSpec('supplyCrate');
     const workshop = this.workshops[bot.team];
     if (!spec || workshop.stock < spec.cost) return false;
@@ -6365,19 +6425,43 @@ export class Game {
       // is always one bot to follow into the fight by name.
       const devGuest = (this.devMode || !!this.customSettings) && team === 'blue' && i === 0;
 
-      // Aggressive CTF roles: 75% attackers pushing for the flag, 15% flankers, 10% base defender
+      // CTF roles and field jobs. The old roster was 75% flag rushers with one
+      // defender (and none on blue in Dev/Custom, where bot 0 is the guest
+      // attacker), so nobody dug in. A team now fields a base engineer, two
+      // home-line trench builders, a line holder and two assault engineers
+      // who dig forward firebases; the rest run or flank the flag, crew the
+      // guns, or mine for the workshop.
       let role: 'attacker' | 'defender' | 'flanker' | 'support';
       let archetype: Bot['archetype'];
+      let job: Bot['job'] = 'none';
 
       if (i === 0) {
         role = devGuest ? 'attacker' : 'defender';
         archetype = 'engineer'; // Base fortifier
+        job = devGuest ? 'none' : 'base';
       } else if (i === 1) {
         role = 'flanker';
         archetype = 'marksman'; // Long-distance cover fire
       } else if (i === 2) {
         role = 'attacker';
-        archetype = 'breacher'; // Barricade demolisher & trench spade
+        archetype = 'engineer'; // Forward firebase engineer
+        job = 'foxhole';
+      } else if (i === 4) {
+        role = 'defender';
+        archetype = 'engineer'; // Second base bunker (blue's in Dev/Custom)
+        job = 'base';
+      } else if (i === 5 || i === 9) {
+        role = 'defender';
+        archetype = 'engineer'; // Home-line trench builder
+        job = 'line';
+      } else if (i === 10) {
+        role = 'defender';
+        archetype = 'assault'; // Holds the home line
+        job = 'holder';
+      } else if (i === 11) {
+        role = 'attacker';
+        archetype = 'engineer'; // Forward firebase engineer
+        job = 'foxhole';
       } else if (i >= 6 && i <= 8) {
         // Gun crew squad: stays with the team's cannon and mortar, crews them
         // and runs shell packs when they run low.
@@ -6429,6 +6513,14 @@ export class Game {
         : ((i % 5) - 2) * 13 + (Math.random() - 0.5) * 6;
       const maxAmmo = weapon === 'rifle' ? 10 : 30;
       const initialTacticalState: Bot['tacticalState'] = role === 'attacker' ? 'capturing' : (role === 'defender' || role === 'support' ? 'defending' : 'shooting');
+      const homeX = team === 'blue' ? BLUE_FLAG_POS.x : RED_FLAG_POS.x;
+      const lineLane = homeX + (job === 'holder' ? -9 : (i === 9 ? 9 : 0));
+      const jobSide: 1 | -1 = i === 0 ? -1 : 1;
+      const startingBlocks = this.customSettings
+        ? (this.customSettings.betaRules ? BETA_BOT_BLOCKS : this.customSettings.botStartingBlocks)
+        : (this.devMode
+          ? DEV_MODE_BOT_BLOCKS
+          : (archetype === 'engineer' ? 26 : (archetype === 'breacher' ? 20 : 14)));
 
       const bot: Bot = {
         mesh: botMesh,
@@ -6475,11 +6567,8 @@ export class Game {
         // Equipment loadout
         hasSpade: true, // All combatants carry entrenching tools
         hasBlocks: true, // All combatants have building resources
-        inventoryBlocks: this.customSettings
-          ? (this.customSettings.betaRules ? BETA_BOT_BLOCKS : this.customSettings.botStartingBlocks)
-          : (this.devMode
-            ? DEV_MODE_BOT_BLOCKS
-            : (archetype === 'engineer' ? 26 : (archetype === 'breacher' ? 20 : 14))),
+        inventoryBlocks: startingBlocks,
+        blockBudget: startingBlocks,
         isDigging: false,
         digTimer: 0,
         digTarget: null,
@@ -6517,6 +6606,15 @@ export class Game {
         digCooldown: 2 + Math.random() * 3,
         supplyCooldown: 0,
         tacticalBlocksQueued: [],
+        job,
+        lineLane,
+        jobSide,
+        work: null,
+        workSearchAt: 0,
+        fortifyStage: 0,
+        postHoldUntil: 0,
+        basePost: null,
+        basePlan: null,
         nameTagTag,
         lastDrawnState: '',
         archetype,
@@ -12495,6 +12593,416 @@ export class Game {
     }
   }
 
+  // ---------------- Offline bot field works ----------------
+
+  /** Adapter from the client voxel world to the shared field-works planners.
+   *  Heights use the planners' first-air-cell convention (ServerWorld's
+   *  getGroundHeight), one above the local top-solid + 0.5 stand height. */
+  private botWorkWorld(): WorkWorld {
+    const world = this.world;
+    return {
+      groundAt: (x, z) => Math.floor(world.getGroundHeight(x, z)) + 1,
+      isSolid: (x, y, z) => world.isSolid(x, y, z),
+      isBuilt: (x, y, z) => world.getVoxel(x, y, z)?.type === VOXEL_BUILT,
+      canBuild: (x, y, z) => world.canBuild(x, y, z),
+      groundBelowAt: (x, y, z) => {
+        const h = world.getGroundHeightBelow(x, y, z);
+        return h > 0 ? Math.floor(h + 0.5) : undefined;
+      },
+    };
+  }
+
+  /** The server's spawn build-free zone, in offline coordinates. */
+  private localInSpawnBuildZone(team: Team, z: number): boolean {
+    return team === 'blue'
+      ? z <= BLUE_SPAWN_Z_MAX + BOT_SPAWN_BUILD_CLEARANCE
+      : z >= RED_SPAWN_Z_MIN - BOT_SPAWN_BUILD_CLEARANCE;
+  }
+
+  /** True when a cell sits inside the body's own 1.8 m column. */
+  private cellOverlapsBot(cell: { x: number; y: number; z: number }, bot: Bot): boolean {
+    const feetY = Math.floor(bot.position.y);
+    const headY = Math.floor(bot.position.y + 1.8);
+    return cell.x >= Math.floor(bot.position.x - 0.4)
+      && cell.x <= Math.floor(bot.position.x + 0.4)
+      && cell.z >= Math.floor(bot.position.z - 0.4)
+      && cell.z <= Math.floor(bot.position.z + 0.4)
+      && cell.y >= feetY && cell.y <= headY;
+  }
+
+  /** True when this column already holds a built block in the home-line band. */
+  private columnHasBuilt(x: number, z: number): boolean {
+    for (let y = GROUND_LEVEL - 4; y <= GROUND_LEVEL + 8; y++) {
+      if (this.world.getVoxel(x, y, z)?.type === VOXEL_BUILT) return true;
+    }
+    return false;
+  }
+
+  /** Where a defender holds: a firing bay on its home-line lane, or the base
+   *  engineer's bunker site. */
+  private localBotDefendPost(bot: Bot): { x: number; z: number } {
+    const home = bot.team === 'blue' ? BLUE_FLAG_POS : RED_FLAG_POS;
+    if (bot.job === 'base') {
+      if (bot.basePost) return { x: bot.basePost.x, z: bot.basePost.z };
+      const towardEnemy = bot.team === 'blue' ? 1 : -1;
+      return {
+        x: Math.round(home.x + bot.jobSide * 7),
+        z: Math.round(home.z + towardEnemy * 12),
+      };
+    }
+    const { lineZ } = homeLineRows(bot.team, home.z);
+    return { x: bot.lineLane, z: lineZ };
+  }
+
+  /** Cells already queued in a teammate's work plan, so two builders do not
+   *  race for the same block. */
+  private localClaimedCells(bot: Bot): Set<string> {
+    const claimed = new Set<string>();
+    for (const other of this.bots) {
+      if (other === bot || other.team !== bot.team || !other.work) continue;
+      for (const c of other.work.build) claimed.add(`${c.x},${c.y},${c.z}`);
+      for (const c of other.work.dig) claimed.add(`${c.x},${c.y},${c.z}`);
+    }
+    return claimed;
+  }
+
+  /** Plan the next home-line repair or trench-floor dig for a defender. Own
+   *  lane first, then the other lanes nearest-first; null when the line is
+   *  complete. */
+  private planLocalLineWork(bot: Bot): LocalBotWork | null {
+    const world = this.botWorkWorld();
+    const homeZ = bot.team === 'blue' ? BLUE_FLAG_POS.z : RED_FLAG_POS.z;
+    const homeX = bot.team === 'blue' ? BLUE_FLAG_POS.x : RED_FLAG_POS.x;
+    const { lineZ } = homeLineRows(bot.team, homeZ);
+    const order = [...homeLineLaneCentres(homeX)].sort((a, b) =>
+      Math.abs(a - bot.lineLane) - Math.abs(b - bot.lineLane));
+    const own = order.indexOf(bot.lineLane);
+    if (own > 0) {
+      order.splice(own, 1);
+      order.unshift(bot.lineLane);
+    }
+    const towardEnemy: 1 | -1 = bot.team === 'blue' ? 1 : -1;
+    const { wallZ } = homeLineRows(bot.team, homeZ);
+    const budget = Math.max(0, bot.inventoryBlocks);
+    const claimed = this.localClaimedCells(bot);
+    const free = (c: WorkCell): boolean => !claimed.has(`${c.x},${c.y},${c.z}`);
+    for (const laneX of order) {
+      const plan = planHomeLineRepair(world, {
+        team: bot.team, homeX, lineZ, laneX, budget,
+      });
+      if (plan) {
+        const build = plan.build.filter(free);
+        const dig = plan.dig.filter(free);
+        if (build.length === 0 && dig.length === 0) continue;
+        return {
+          kind: 'trench',
+          build,
+          dig,
+          pace: 0,
+          center: { x: bot.lineLane, z: lineZ },
+          onLine: true,
+          failures: 0,
+        };
+      }
+      if (plan) continue; // complete lane or complete line
+      // No lane started here yet: raise the full 9-wide home-line lane with
+      // its firing bays, the same wall the server's first engineer lays.
+      // Never stack a new wall on a column that already holds built blocks.
+      let dirty = false;
+      for (let dx = -HOME_LINE_HALF; dx <= HOME_LINE_HALF; dx++) {
+        if (this.columnHasBuilt(laneX + dx, wallZ)) { dirty = true; break; }
+      }
+      if (dirty) continue;
+      const cells = planFireTrench(world, {
+        team: bot.team, center: { x: laneX, z: lineZ }, towardEnemy, budget,
+        half: HOME_LINE_HALF,
+      }).filter(free);
+      if (cells.length === 0 || cells.length > budget) continue;
+      if (cells.some((c) => this.localInSpawnBuildZone(bot.team, c.z)
+        || this.world.isSolid(c.x, c.y, c.z))) continue;
+      if (!workIsViable(world, 'trench', cells)) continue;
+      const dig = planFoxhole(world, {
+        team: bot.team, center: { x: laneX, z: lineZ }, towardEnemy, cells,
+      }).filter(free);
+      return {
+        kind: 'trench', build: cells, dig, pace: 0,
+        center: { x: bot.lineLane, z: lineZ },
+        onLine: true,
+        failures: 0,
+      };
+    }
+    return null;
+  }
+
+  /** Plan the base engineer's firing-port bunker, or the remaining cells of
+   *  the one it already started (the plan is kept across respawns). */
+  private planLocalBaseWork(bot: Bot): LocalBotWork | null {
+    const world = this.botWorkWorld();
+    const home = bot.team === 'blue' ? BLUE_FLAG_POS : RED_FLAG_POS;
+    const towardEnemy: 1 | -1 = bot.team === 'blue' ? 1 : -1;
+    if (bot.basePlan && bot.basePost) {
+      const remaining = bot.basePlan.filter((cell) =>
+        this.world.getVoxel(cell.x, cell.y, cell.z)?.type !== VOXEL_BUILT);
+      if (remaining.length === 0) return null;
+      return {
+        kind: 'bunker-ports', build: remaining, dig: [], pace: 0,
+        center: { ...bot.basePost }, onLine: false, failures: 0,
+      };
+    }
+    const dxs = bot.jobSide >= 0
+      ? [7, 10, 13, 4, -7, -10, 0]
+      : [-7, -10, -13, -4, 7, 10, 0];
+    const kinds: StructureKind[] = ['bunker-ports', 'bunker'];
+    for (const kind of kinds) {
+      for (const dz of [12, 15, 10, 18]) {
+        for (const dx of dxs) {
+          const center = {
+            x: Math.round(home.x + dx),
+            z: Math.round(home.z + towardEnemy * dz),
+          };
+          if (isWorkshopProtectedCell(center.x, center.z)) continue;
+          if (this.localInSpawnBuildZone(bot.team, center.z)) continue;
+          let dirty = false;
+          for (let ox = -3; ox <= 3; ox++) {
+            if (this.columnHasBuilt(center.x + ox, center.z + towardEnemy * 2)) { dirty = true; break; }
+          }
+          if (dirty) continue;
+          const cells = planWorkStructure(world, kind, {
+            team: bot.team, center, towardEnemy, budget: bot.inventoryBlocks,
+          });
+          if (cells.length === 0 || cells.length > bot.inventoryBlocks) continue;
+          if (cells.some((c) => this.localInSpawnBuildZone(bot.team, c.z)
+            || this.world.isSolid(c.x, c.y, c.z))) continue;
+          if (!workIsViable(world, kind, cells)) continue;
+          bot.basePost = { ...center };
+          bot.basePlan = cells.map((c) => ({ ...c }));
+          return {
+            kind, build: cells, dig: [], pace: 0,
+            center, onLine: false, failures: 0,
+          };
+        }
+      }
+    }
+    return null;
+  }
+
+  /** Plan a forward firebase for an assault engineer: a small firing trench
+   *  with its foxhole, 40-95 m short of the enemy stand. */
+  private planLocalFoxhole(bot: Bot): LocalBotWork | null {
+    const world = this.botWorkWorld();
+    const enemy = bot.team === 'blue' ? RED_FLAG_POS : BLUE_FLAG_POS;
+    const towardEnemy: 1 | -1 = bot.team === 'blue' ? 1 : -1;
+    const distEnemy = Math.hypot(bot.position.x - enemy.x, bot.position.z - enemy.z);
+    if (distEnemy < BOT_FOXHOLE_MIN_METRES || distEnemy > BOT_FOXHOLE_MAX_METRES) return null;
+    if (this.localInSpawnBuildZone(bot.team, bot.position.z)) return null;
+    const center = { x: Math.round(bot.position.x), z: Math.round(bot.position.z) };
+    // Never start on a column that already holds a wall: a second structure
+    // would stack on the old one and raise a spire.
+    for (let dx = -3; dx <= 3; dx++) {
+      if (this.columnHasBuilt(center.x + dx, center.z + towardEnemy * 2)) return null;
+    }
+    const half = bot.inventoryBlocks >= 16 ? 3 : 2;
+    const cells = planFireTrench(world, {
+      team: bot.team, center, towardEnemy, budget: bot.inventoryBlocks, half,
+    });
+    if (cells.length === 0 || cells.length > bot.inventoryBlocks) return null;
+    if (!workIsViable(world, 'trench', cells)) return null;
+    const dig = planFoxhole(world, { team: bot.team, center, towardEnemy, cells });
+    return {
+      kind: 'trench', build: cells, dig, pace: 0,
+      center, onLine: false, failures: 0,
+    };
+  }
+
+  /** Try to hand a defender or assault engineer its next field-work plan. */
+  private startLocalBotWork(bot: Bot): boolean {
+    if (bot.work || bot.isBuilding || bot.isDigging || bot.carryingFlag) return false;
+    if (this.localTime < bot.workSearchAt) return false;
+    bot.workSearchAt = this.localTime + 1.5 + Math.random() * 0.8;
+    if (bot.inventoryBlocks < 4) return false;
+    if (bot.job === 'foxhole') {
+      if (bot.fortifyStage > 0 || bot.inventoryBlocks < 8) return false;
+      if (this.localTime < bot.postHoldUntil) return false;
+      const work = this.planLocalFoxhole(bot);
+      if (!work) return false;
+      bot.work = work;
+      bot.fortifyStage = 1;
+      bot.tacticalState = 'digging';
+      this.updateBotNameTag(bot, '⛏️ DIGGING FOXHOLE', '#ffab00');
+      return true;
+    }
+    if (bot.job === 'base') {
+      const post = this.localBotDefendPost(bot);
+      if (Math.hypot(bot.position.x - post.x, bot.position.z - post.z) > 12) return false;
+      const work = this.planLocalBaseWork(bot);
+      if (!work) return false;
+      bot.work = work;
+      bot.tacticalState = 'building';
+      this.updateBotNameTag(bot, '🧱 BUILDING BUNKER', '#00e676');
+      return true;
+    }
+    if (bot.job === 'line' || bot.job === 'holder') {
+      const post = this.localBotDefendPost(bot);
+      if (Math.hypot(bot.position.x - post.x, bot.position.z - post.z) > 18) return false;
+      const work = this.planLocalLineWork(bot);
+      if (!work) return false;
+      bot.work = work;
+      bot.tacticalState = work.dig.length > 0 && work.build.length === 0 ? 'digging' : 'building';
+      this.updateBotNameTag(bot,
+        work.dig.length > 0 && work.build.length === 0 ? '⛏️ DIGGING TRENCH' : '🧱 BUILDING TRENCH',
+        '#00e676');
+      return true;
+    }
+    return false;
+  }
+
+  /** Put the tools away when a field-work plan is done and take the post. */
+  private finishBotWork(bot: Bot, work: LocalBotWork): void {
+    bot.work = null;
+    if (bot.bodyParts) {
+      bot.bodyParts.blockGroup.visible = false;
+      bot.bodyParts.spadeGroup.visible = false;
+      bot.bodyParts.weaponGroup.visible = true;
+    }
+    bot.workSearchAt = this.localTime + (bot.role === 'attacker' ? 2 + Math.random() : 0.8);
+    bot.isCrouching = true;
+    bot.crouchTimer = 2.5;
+    if (bot.role === 'attacker') {
+      // A forward firebase is held for a few seconds of fire before the push.
+      bot.postHoldUntil = this.localTime + BOT_FIREBASE_HOLD_SECONDS;
+      bot.targetPos.set(work.center.x, 0, work.center.z);
+      bot.tacticalState = 'shooting';
+      this.updateBotNameTag(bot, '🎯 HOLDING FIREBASE', '#ff6d00');
+      return;
+    }
+    const post = this.localBotDefendPost(bot);
+    bot.targetPos.set(post.x, 0, post.z);
+    bot.tacticalState = 'defending';
+    bot.tacticalStateTimer = 3 + Math.random() * 2;
+    this.updateBotNameTag(bot,
+      work.onLine ? '🛡️ HOLDING LINE' : '🛡️ HOLDING BUNKER', '#2979ff');
+  }
+
+  /**
+   * Run an active field-work plan: dig or place one cell per build beat while
+   * moving along the site. Returns true while the plan owns the bot's
+   * decision: the caller skips the panic-cover and objective rolls.
+   */
+  private updateBotWork(
+    bot: Bot,
+    enemyTarget: BotTarget | null,
+    distToEnemy: number,
+    dt: number,
+  ): boolean {
+    const work = bot.work;
+    if (!work) return false;
+    const towardEnemy = bot.team === 'blue' ? 1 : -1;
+    const nextDig = work.dig[0];
+    const nextBuild = work.build[0];
+
+    // Combat pauses the tools: the body holds its ground and answers fire,
+    // and the plan resumes when the fight allows.
+    if (enemyTarget && distToEnemy < BOT_WORK_PAUSE_RANGE) {
+      // Hold where the body stands: running for the lane post under fire
+      // would cross the bullets instead of using the wall already up.
+      const hold = work.onLine
+        ? { x: Math.round(bot.position.x), z: Math.round(bot.position.z) }
+        : work.center;
+      bot.targetPos.set(hold.x, 0, hold.z);
+      bot.tacticalState = 'shooting';
+      if (bot.bodyParts) {
+        bot.bodyParts.weaponGroup.visible = true;
+        bot.bodyParts.spadeGroup.visible = false;
+        bot.bodyParts.blockGroup.visible = false;
+      }
+      this.updateBotNameTag(bot, '🎯 SHOOTING', '#ff3d00');
+      return true;
+    }
+
+    let tx: number;
+    let tz: number;
+    if (nextDig) {
+      tx = nextDig.x;
+      tz = nextDig.z;
+    } else if (nextBuild) {
+      // Stand on the level rear bank 3.2 m behind the cell being placed: out
+      // of the block's way, and never walking across the dug trench or a bay
+      // fire step that is two blocks above the trench floor.
+      tx = nextBuild.x;
+      tz = nextBuild.z - towardEnemy * 3.2;
+    } else {
+      this.finishBotWork(bot, work);
+      return true;
+    }
+    bot.targetPos.set(tx, 0, tz);
+    const digging = !!nextDig;
+    bot.tacticalState = digging ? 'digging' : 'building';
+    if (bot.bodyParts) {
+      bot.bodyParts.weaponGroup.visible = false;
+      bot.bodyParts.spadeGroup.visible = digging;
+      bot.bodyParts.blockGroup.visible = !digging;
+    }
+    this.updateBotNameTag(bot,
+      digging ? '⛏️ DIGGING TRENCH' : '🧱 BUILDING POSITION',
+      digging ? '#ffab00' : '#00e676');
+
+    work.pace = Math.min(BOT_BUILD_BLOCK_SECONDS, work.pace + dt);
+    if (work.pace < BOT_BUILD_BLOCK_SECONDS) return true;
+    const reach = Math.hypot(bot.position.x - tx, bot.position.z - tz);
+    if (digging) {
+      const cell = nextDig;
+      if (!this.world.isSolid(cell.x, cell.y, cell.z)) {
+        work.dig.shift();
+        work.pace = 0;
+        return true;
+      }
+      if (reach > 3.4) return true; // walk into spade reach first
+      const voxel = this.world.getVoxel(cell.x, cell.y, cell.z);
+      if (!voxel || voxel.type === VOXEL_BUILT || !this.world.canDig(cell.x, cell.y, cell.z)) {
+        work.dig.shift();
+        work.pace = 0;
+        return true;
+      }
+      this.debrisMode = 'none';
+      this.world.setVoxel(cell.x, cell.y, cell.z, 0);
+      this.sounds.spadeHit();
+      work.dig.shift();
+      work.pace = 0;
+      // The soil pays for the parapet, capped at this life's budget.
+      bot.inventoryBlocks = Math.min(bot.blockBudget, bot.inventoryBlocks + 1);
+      this.resolveBotVoxelPenetration(bot);
+      return true;
+    }
+    const cell = nextBuild!;
+    if (this.world.isSolid(cell.x, cell.y, cell.z)) {
+      work.build.shift(); // someone else already filled it
+      work.pace = 0;
+      work.failures = 0;
+      return true;
+    }
+    if (reach > 3.6) return true; // walk to the bank behind the cell first
+    if (this.cellOverlapsBot(cell, bot)) return true; // never bury the body
+    if (this.canPlaceBlock(cell.x, cell.y, cell.z, bot)) {
+      this.world.setVoxel(cell.x, cell.y, cell.z, VOXEL_BUILT);
+      this.sounds.buildPlace();
+      bot.inventoryBlocks = Math.max(0, bot.inventoryBlocks - 1);
+      this.resolveBotVoxelPenetration(bot);
+      work.build.shift();
+      work.pace = 0;
+      work.failures = 0;
+    } else {
+      // Blocked by support or another body: give it a beat, then move on; a
+      // later repair look puts the cell back.
+      work.failures += 1;
+      if (work.failures > 8) {
+        work.build.shift();
+        work.failures = 0;
+      }
+      work.pace = 0;
+    }
+    return true;
+  }
+
   private updateBots(dt: number): void {
     const friendlyFlag = (team: Team) => team === 'blue' ? this.blueFlag : this.redFlag;
     const enemyFlag = (team: Team) => team === 'blue' ? this.redFlag : this.blueFlag;
@@ -12597,6 +13105,12 @@ export class Game {
             : (this.devMode
               ? DEV_MODE_BOT_BLOCKS
               : (this.betaDev ? BETA_BOT_BLOCKS : 14 + Math.floor(Math.random() * 10)));
+          bot.blockBudget = bot.inventoryBlocks;
+          // A new life starts no work plan; the finished bunker plan is kept.
+          bot.work = null;
+          bot.workSearchAt = 0;
+          bot.fortifyStage = 0;
+          bot.postHoldUntil = 0;
           bot.tacticalState = bot.role === 'defender' ? 'defending' : 'capturing';
           bot.tacticalStateTimer = 8 + Math.random() * 4;
           bot.buildCooldown = 2.0;
@@ -12745,7 +13259,8 @@ export class Game {
       }
 
       // Combat agility: dynamic bunny-hop jumps during firefights
-      if (enemyTarget && distToEnemy < 35 && bot.grounded && bot.combatJumpCooldown <= 0 && bot.pitTimer <= 0) {
+      if (enemyTarget && distToEnemy < 35 && bot.grounded && bot.combatJumpCooldown <= 0
+        && bot.pitTimer <= 0 && !bot.work) {
         if (bot.archetype === 'assault' || Math.random() < 0.35) {
           bot.velocity.y = 6.8;
           bot.grounded = false;
@@ -12754,7 +13269,7 @@ export class Game {
       }
 
       // Human crouch-peek cycle during combat (or crouch behind cover)
-      if (enemyTarget && distToEnemy < 45) {
+      if (enemyTarget && distToEnemy < 45 && !bot.work) {
         bot.crouchTimer -= dt;
         if (bot.crouchTimer <= 0) {
           bot.isCrouching = !bot.isCrouching;
@@ -12787,6 +13302,23 @@ export class Game {
       // difference between taking the flag and circling it.
       const enemyFlagWithinReach = !bot.carryingFlag && eFlag && !eFlag.carrier && !eFlag.isCaptured
         && distToEFlag <= BOT_FLAG_GRAB_RANGE;
+      // Flag errands are role-gated like the server's: a home defender or gun
+      // crew does not cross the map for a drop or a respawning flag, and a
+      // far runner does not abandon its lane to chase a carrier it cannot catch.
+      const fFlagCarrierPos = fFlag && fFlag.carrier
+        ? (fFlag.carrier.isPlayer ? this.player.position : fFlag.carrier.bot?.position ?? null)
+        : null;
+      const fFlagCarrierDist = fFlagCarrierPos
+        ? Math.hypot(bot.position.x - fFlagCarrierPos.x, bot.position.z - fFlagCarrierPos.z)
+        : Infinity;
+      const eDropDist = eFlag && eFlag.isDropped
+        ? Math.hypot(bot.position.x - eFlag.currentPos.x, bot.position.z - eFlag.currentPos.z)
+        : Infinity;
+      const fDropDist = fFlag && fFlag.isDropped
+        ? Math.hypot(bot.position.x - fFlag.currentPos.x, bot.position.z - fFlag.currentPos.z)
+        : Infinity;
+      const isHomeRole = bot.role === 'defender' || bot.role === 'support';
+      const isRunner = bot.role === 'attacker' || bot.role === 'flanker';
       if (enemyFlagWithinReach) {
         bot.targetPos.set(eFlag.currentPos.x, 0, eFlag.currentPos.z);
         bot.tacticalState = 'capturing';
@@ -12820,7 +13352,7 @@ export class Game {
             this.updateBotNameTag(bot, '🧱 RETREAT BARRICADE', '#00e676');
           }
         }
-      } else if (fFlag && fFlag.carrier) {
+      } else if (fFlag && fFlag.carrier && (isHomeRole || fFlagCarrierDist <= 85)) {
         // PRIORITY 2: Friendly flag is stolen! Intercept enemy carrier!
         const carrierPos = fFlag.carrier.isPlayer ? this.player.position : fFlag.carrier.bot?.position;
         if (carrierPos) {
@@ -12835,19 +13367,19 @@ export class Game {
           bot.tacticalState = 'capturing';
           this.updateBotNameTag(bot, '⚡ RUSH TO INTERCEPT', '#ff9100');
         }
-      } else if (eFlag && eFlag.isDropped) {
+      } else if (eFlag && eFlag.isDropped && (isRunner || eDropDist <= 60)) {
         // PRIORITY 3: Enemy flag is dropped on the battlefield - rush to secure it!
         bot.targetPos.copy(eFlag.currentPos);
         bot.tacticalState = 'capturing';
         bot.behaviorState = 'rushFlag';
         this.updateBotNameTag(bot, '🚩 SECURE DROPPED FLAG', '#ffd700');
-      } else if (fFlag && fFlag.isDropped) {
+      } else if (fFlag && fFlag.isDropped && (bot.role === 'defender' || fDropDist <= 95)) {
         // PRIORITY 4: Friendly flag is dropped - rush to return it!
         bot.targetPos.copy(fFlag.currentPos);
         bot.tacticalState = 'returning';
         bot.behaviorState = 'returnFlag';
         this.updateBotNameTag(bot, '🛡️ RECOVER OUR FLAG', '#00e5ff');
-      } else if (eFlag && eFlag.carrier) {
+      } else if (eFlag && eFlag.carrier && isRunner) {
         // PRIORITY 5: Teammate has enemy flag! Escort and protect carrier to home base!
         bot.targetPos.set(homeBasePos.x + bot.laneOffset * 0.25 * homeApproachBlend, 0, homeBasePos.z);
         bot.behaviorState = 'escort';
@@ -12858,16 +13390,25 @@ export class Game {
           bot.tacticalState = 'capturing';
           this.updateBotNameTag(bot, '🛡️ ESCORTING FLAG', '#29b6f6');
         }
-      } else if (eFlag && eFlag.isCaptured) {
+      } else if (eFlag && eFlag.isCaptured && isRunner) {
         // PRIORITY 6: Enemy flag is in respawn cooldown! Advance to enemy base and position ready to grab it instantly!
         bot.targetPos.set(eFlag.currentPos.x + Math.sin(bot.laneOffset) * 4, eFlag.currentPos.y, eFlag.currentPos.z + Math.cos(bot.laneOffset) * 4);
         bot.tacticalState = 'capturing';
         this.updateBotNameTag(bot, '⏳ AWAITING FLAG', '#ffd700');
+      } else if (bot.work && this.updateBotWork(bot, enemyTarget, distToEnemy, dt)) {
+        // Field works own the decision: dig or build one cell per beat.
       } else {
         // STANDARD COMBAT & OBJECTIVE CYCLE
         // Check combat engagements:
         const maxEngageDist = bot.weapon === 'rifle' ? 120 : 65;
-        if (enemyTarget && distToEnemy < maxEngageDist) {
+        // A home defender only lets a fight in when the enemy is at the wire;
+        // a long-range runner does not stop the line being built. The same
+        // goes for an assault engineer inside its firebase band: it digs while
+        // the enemy is still out of spade-fight range.
+        const defendEngage = bot.role === 'defender' ? Math.min(maxEngageDist, 32) : maxEngageDist;
+        const foxholeQuiet = bot.role === 'attacker' && bot.job === 'foxhole'
+          && bot.fortifyStage === 0 && distToEnemy >= BOT_WORK_PAUSE_RANGE;
+        if (enemyTarget && distToEnemy < defendEngage && !foxholeQuiet) {
           // Combat in progress!
           // A manned enemy gun inside 40m is a concrete threat, not scenery: the
           // server leaves its run for one (botUpdate spawns ENGAGE for a visible
@@ -12886,7 +13427,8 @@ export class Game {
             ? (bot.hp < bot.maxHp * BOT_COVER_HP_FRACTION && wasRecentlyHit)
             : (wasRecentlyHit || bot.isReloading || bot.hp < bot.maxHp * BOT_COVER_HP_FRACTION);
 
-          if (needsCover && bot.inventoryBlocks > 0 && bot.buildCooldown <= 0 && !bot.isBuilding && !bot.isDigging && !bot.carryingFlag) {
+          // A defender holds its built position instead of dropping panic cover.
+          if (needsCover && bot.role !== 'defender' && bot.inventoryBlocks > 0 && bot.buildCooldown <= 0 && !bot.isBuilding && !bot.isDigging && !bot.carryingFlag) {
             // SWITCH TO BUILDING TACTICAL COVER!
             const toEnemy = enemyTarget.pos.clone().sub(bot.position).setY(0).normalize();
             const perp = new THREE.Vector3(-toEnemy.z, 0, toEnemy.x);
@@ -12924,23 +13466,6 @@ export class Game {
               }
               this.updateBotNameTag(bot, '🔨 BUILDING COVER', '#00e676');
             }
-          } else if (needsCover && bot.inventoryBlocks <= 0 && bot.digCooldown <= 0 && !bot.isBuilding && !bot.isDigging && distToEnemy > 18 && bot.role === 'defender') {
-            // Only defenders dig trenches when low on blocks
-            bot.tacticalState = 'digging';
-            bot.digCooldown = 5.0;
-            bot.isDigging = true;
-            bot.digTimer = 0.45;
-            const aimAngle = Math.atan2(enemyTarget.pos.x - bot.position.x, enemyTarget.pos.z - bot.position.z);
-            const digX = Math.floor(bot.position.x + Math.sin(aimAngle) * 1.5);
-            const digZ = Math.floor(bot.position.z + Math.cos(aimAngle) * 1.5);
-            const digY = Math.floor(this.world.getGroundHeightBelow(digX, bot.position.y, digZ));
-            bot.digTarget = { x: digX, y: digY, z: digZ };
-            if (bot.bodyParts) {
-              bot.bodyParts.spadeGroup.visible = true;
-              bot.bodyParts.weaponGroup.visible = false;
-              bot.bodyParts.blockGroup.visible = false;
-            }
-            this.updateBotNameTag(bot, '⛏️ DIGGING TRENCH', '#ffab00');
           } else if (!bot.isBuilding && !bot.isDigging) {
             // If pushing objective, keep pushing while shooting! Otherwise skirmish
             if (!isFlagPusher) {
@@ -12957,11 +13482,37 @@ export class Game {
           }
         } else {
           // Out of direct combat - Evaluate strategic objective:
-          if (bot.tacticalStateTimer <= 0) {
+          if (bot.role === 'defender') {
+            // Defenders hold the home line: builders and base engineers raise
+            // proper positions, then every defender holds a firing bay and
+            // watches the approach. There is no counter-attack roll: only a
+            // stolen or dropped flag (handled above) pulls a defender off post.
+            if (bot.inventoryBlocks > 0) this.startLocalBotWork(bot);
+            if (!bot.work && !bot.isBuilding && !bot.isDigging) {
+              const post = this.localBotDefendPost(bot);
+              bot.targetPos.set(post.x, 0, post.z);
+              bot.tacticalState = 'defending';
+              if (bot.bodyParts) {
+                bot.bodyParts.weaponGroup.visible = true;
+                bot.bodyParts.blockGroup.visible = false;
+                bot.bodyParts.spadeGroup.visible = false;
+              }
+              this.updateBotNameTag(bot, bot.job === 'base' ? '🛡️ HOLDING BUNKER' : '🛡️ HOLDING LINE', '#2979ff');
+            }
+          } else if (bot.role === 'attacker' && bot.job === 'foxhole'
+            && bot.fortifyStage === 0 && this.startLocalBotWork(bot)) {
+            // Forward engineer stopped in the band short of the stand and
+            // started its firebase; the next frame's work branch runs it.
+          } else if (bot.tacticalStateTimer <= 0) {
             // Re-roll objective phase based on role and field state
             const roll = Math.random();
             if (bot.role === 'attacker') {
-              if (roll < 0.90) {
+              if (this.localTime < bot.postHoldUntil) {
+                // Hold the forward firebase just dug before pushing on.
+                bot.tacticalState = 'shooting';
+                bot.tacticalStateTimer = 1.5;
+                this.updateBotNameTag(bot, '🎯 HOLDING FIREBASE', '#ff6d00');
+              } else if (roll < 0.90) {
                 bot.tacticalState = 'capturing';
                 bot.tacticalStateTimer = 10 + Math.random() * 5;
                 const run = this.botRunTarget(bot, eFlag.currentPos, 1);
@@ -12975,63 +13526,6 @@ export class Game {
                 // same line with a different name.
                 if (bot.flankSide === 0) bot.flankSide = bot.strafeDirection;
                 this.updateBotNameTag(bot, '🏹 FLANKING', '#b388ff');
-              }
-            } else if (bot.role === 'defender') {
-              if (roll < 0.45 && bot.inventoryBlocks > 0 && bot.buildCooldown <= 0) {
-                // A parapet across the enemy-facing side of the stand: one
-                // base course with a notch between two shoulder courses, not
-                // two blocks beside whichever spot the roll happened to pick.
-                const towardFlag = new THREE.Vector3(
-                  eFlag.currentPos.x - bot.position.x, 0, eFlag.currentPos.z - bot.position.z).normalize();
-                const style = TEAM_PARAPET[bot.team];
-                const plan = parapetCells(bot.position, towardFlag,
-                  (x, z) => this.world.getGroundHeight(x, z), style.width, 2.4, style.notchOffsets);
-                const queued = this.queueBotBuildPlan(bot, plan);
-                this.shareBotBuildPlan(bot, queued);
-
-                if (queued.length > 0) {
-                  bot.tacticalState = 'building';
-                  bot.tacticalStateTimer = 2.2;
-                  bot.buildCooldown = 5.0;
-                  bot.isBuilding = true;
-                  bot.buildTimer = BOT_BUILD_BLOCK_SECONDS;
-                  bot.tacticalBlocksQueued = queued;
-                  if (bot.bodyParts) {
-                    bot.bodyParts.blockGroup.visible = true;
-                    bot.bodyParts.weaponGroup.visible = false;
-                    bot.bodyParts.spadeGroup.visible = false;
-                  }
-                  this.updateBotNameTag(bot, '🧱 FORTIFYING BASE', '#00e676');
-                }
-              } else if (roll < 0.70 && bot.digCooldown <= 0) {
-                bot.tacticalState = 'digging';
-                bot.tacticalStateTimer = 1.8;
-                bot.digCooldown = 6.0;
-                bot.isDigging = true;
-                bot.digTimer = 0.45;
-                const digAngle = Math.random() * Math.PI * 2;
-                const digX = Math.floor(bot.position.x + Math.sin(digAngle) * 1.5);
-                const digZ = Math.floor(bot.position.z + Math.cos(digAngle) * 1.5);
-                const digY = Math.floor(this.world.getGroundHeight(digX, digZ));
-                bot.digTarget = { x: digX, y: digY, z: digZ };
-                if (bot.bodyParts) {
-                  bot.bodyParts.spadeGroup.visible = true;
-                  bot.bodyParts.weaponGroup.visible = false;
-                  bot.bodyParts.blockGroup.visible = false;
-                }
-                this.updateBotNameTag(bot, '⛏️ DIGGING TRENCH', '#ffab00');
-              } else if (roll < 0.88) {
-                bot.tacticalState = 'defending';
-                bot.tacticalStateTimer = 5 + Math.random() * 4;
-                const angle = Math.random() * Math.PI * 2;
-                const dist = 8 + Math.random() * 14;
-                bot.targetPos.set(homeBasePos.x + Math.cos(angle) * dist, 0, homeBasePos.z + Math.sin(angle) * dist);
-                this.updateBotNameTag(bot, '🛡️ DEFENDING BASE', '#2979ff');
-              } else {
-                bot.tacticalState = 'capturing';
-                bot.tacticalStateTimer = 6 + Math.random() * 3;
-                bot.targetPos.set(eFlag.currentPos.x + bot.laneOffset, 0, eFlag.currentPos.z);
-                this.updateBotNameTag(bot, '🚩 COUNTER-ATTACK', '#ffd700');
               }
             } else if (bot.role === 'support') {
               // Gun crew: hold beside the nearest friendly gun (or the home
@@ -13062,34 +13556,11 @@ export class Game {
                 bot.tacticalStateTimer = 6 + Math.random() * 4;
                 bot.targetPos.set(eFlag.currentPos.x + bot.laneOffset, 0, eFlag.currentPos.z);
                 this.updateBotNameTag(bot, '🚩 ADVANCING', '#ffd700');
-              } else if (roll < 0.75 && bot.inventoryBlocks > 0 && bot.buildCooldown <= 0) {
-                const fwd = new THREE.Vector3(0, 0, bot.team === 'blue' ? 1 : -1);
-                const bx = Math.round(bot.position.x + fwd.x * 2.0);
-                const bz = Math.round(bot.position.z + fwd.z * 2.0);
-                const by = Math.floor(this.world.getGroundHeight(bx, bz)) + 1;
-                if (this.canPlaceBlock(bx, by, bz)) {
-                  bot.tacticalState = 'building';
-                  bot.tacticalStateTimer = 2.0;
-                  bot.buildCooldown = 5.0;
-                  bot.isBuilding = true;
-                  bot.buildTimer = BOT_BUILD_BLOCK_SECONDS;
-                  bot.tacticalBlocksQueued = [{ x: bx, y: by, z: bz }];
-                  if (bot.bodyParts) {
-                    bot.bodyParts.blockGroup.visible = true;
-                    bot.bodyParts.weaponGroup.visible = false;
-                    bot.bodyParts.spadeGroup.visible = false;
-                  }
-                  this.updateBotNameTag(bot, '🧱 SUPPORT COVER', '#00e676');
-                }
               } else {
-                bot.tacticalState = 'shooting';
+                bot.tacticalState = 'flanking';
                 bot.tacticalStateTimer = 4 + Math.random() * 3;
-                if (bot.bodyParts) {
-                  bot.bodyParts.weaponGroup.visible = true;
-                  bot.bodyParts.blockGroup.visible = false;
-                  bot.bodyParts.spadeGroup.visible = false;
-                }
-                this.updateBotNameTag(bot, '🎯 PATROLLING', '#ff6d00');
+                if (bot.flankSide === 0) bot.flankSide = bot.strafeDirection;
+                this.updateBotNameTag(bot, '🏹 FLANKING', '#b388ff');
               }
             }
           }
@@ -13170,6 +13641,12 @@ export class Game {
             } else if (bot.carryingFlag) {
               bot.tacticalState = 'returning';
               this.updateBotNameTag(bot, '🏃 RETURNING FLAG', '#e040fb');
+            } else if (bot.role === 'defender') {
+              const post = this.localBotDefendPost(bot);
+              bot.targetPos.set(post.x, 0, post.z);
+              bot.tacticalState = 'defending';
+              bot.tacticalStateTimer = 2 + Math.random();
+              this.updateBotNameTag(bot, '🛡️ HOLDING LINE', '#2979ff');
             } else {
               bot.tacticalState = 'capturing';
               this.updateBotNameTag(bot, '🚩 RUSHING FLAG', '#ffd700');
@@ -13222,6 +13699,10 @@ export class Game {
               bot.bodyParts.weaponGroup.visible = false;
             }
             this.updateBotNameTag(bot, '🔨 BUILDING COVER', '#00e676');
+          } else if (bot.role === 'defender') {
+            bot.tacticalState = 'defending';
+            bot.tacticalStateTimer = 2 + Math.random();
+            this.updateBotNameTag(bot, '🛡️ HOLDING LINE', '#2979ff');
           } else {
             bot.tacticalState = 'shooting';
             this.updateBotNameTag(bot, '🎯 SHOOTING', '#ff3d00');
@@ -13245,7 +13726,15 @@ export class Game {
       // breach or leap out of its firing position.
       const holdingAimedShot = !isObjectiveDriven && !!enemyTarget && bot.weapon === 'rifle'
         && distToEnemy >= 48 && bot.hp > bot.maxHp * 0.35 && !bot.isReloading
-        && !bot.isBuilding && !bot.isDigging && !bot.isBreaching;
+        && !bot.isBuilding && !bot.isDigging && !bot.isBreaching
+        && !bot.work && targetDist <= 0.8;
+
+      // At a parapet or a freshly dug firebase: face the enemy and stand fast
+      // instead of strafing off the position. A working bot's route belongs to
+      // its worksite, not to the strafe branch.
+      const holdingPost = !bot.work && !holdingAimedShot && !!enemyTarget && distToEnemy < 48
+        && targetDist <= 2.5
+        && (bot.role === 'defender' || bot.postHoldUntil > this.localTime);
 
       if (isObjectiveDriven) {
         // AGGRESSIVE OBJECTIVE CHARGE: bots run directly towards flag / base without stopping!
@@ -13273,6 +13762,26 @@ export class Game {
         moveDir = new THREE.Vector3(0, 0, 0);
         bot.velocity.x = 0;
         bot.velocity.z = 0;
+      } else if (bot.work) {
+        // Walking to or standing at the worksite: the site holds the route.
+        // A nearby enemy still gets the muzzle, but the body keeps its task.
+        if (targetDist > 0.4) moveDir = toTarget.clone().normalize();
+        else moveDir = new THREE.Vector3(0, 0, 0);
+        if (enemyTarget && distToEnemy < 42) {
+          const toEnemy = enemyTarget.pos.clone().sub(bot.position);
+          toEnemy.y = 0;
+          facingDir = toEnemy.normalize();
+        } else facingDir = moveDir.lengthSq() > 0.001
+          ? moveDir.clone()
+          : new THREE.Vector3(0, 0, bot.team === 'blue' ? 1 : -1);
+      } else if (holdingPost) {
+        // Holding the parapet or firebase: face the enemy and stand fast.
+        const toEnemy = enemyTarget!.pos.clone().sub(bot.position);
+        toEnemy.y = 0;
+        facingDir = toEnemy.normalize();
+        moveDir = new THREE.Vector3(0, 0, 0);
+        bot.velocity.x = 0;
+        bot.velocity.z = 0;
       } else if (enemyTarget && distToEnemy < 48) {
         // Defensive / skirmish engagement: face enemy squarely and strafe
         const toEnemy = enemyTarget.pos.clone().sub(bot.position);
@@ -13290,10 +13799,15 @@ export class Game {
         } else {
           moveDir = strafeVec;
         }
-      } else {
-        // Out of combat: face towards destination
-        moveDir = targetDist > 0.5 ? toTarget.clone().normalize() : new THREE.Vector3(0, 0, bot.team === 'blue' ? 1 : -1);
+      } else if (targetDist > 0.5) {
+        // Out of combat: walk to the destination.
+        moveDir = toTarget.clone().normalize();
         facingDir = moveDir.clone();
+      } else {
+        // At the destination: stand, watching the enemy side. The old fallback
+        // walked forward off a post every frame the body had arrived.
+        moveDir = new THREE.Vector3(0, 0, 0);
+        facingDir = new THREE.Vector3(0, 0, bot.team === 'blue' ? 1 : -1);
       }
 
       // Apply yaw rotation towards facing direction
@@ -13306,7 +13820,8 @@ export class Game {
 
       // Aggressive speed tuning: rapid sprints to seize or return the flag
       let speed = bot.carryingFlag ? 7.8 : (bot.tacticalState === 'capturing' ? 7.0 : (bot.role === 'attacker' ? 6.2 : 5.0));
-      if (bot.isBuilding) speed = 2.0;
+      if (bot.work) speed = 2.8;
+      else if (bot.isBuilding) speed = 2.0;
       else if (bot.isDigging) speed = 1.4;
       else if (bot.isCrouching || bot.isInTrench) speed = 3.2;
 
@@ -13326,8 +13841,15 @@ export class Game {
         }
       }
 
-      // Move bot forward in moveDir
-      if (!holdingAimedShot && (targetDist > 0.3 || (enemyTarget && distToEnemy < 50)
+      // Move bot forward in moveDir. A body standing at its post, or at its
+      // worksite, is not stuck: it must not feed the anti-stuck breaker.
+      // A defender at its post, with or without an enemy in sight, is where it
+      // is meant to be: holding still must not feed the anti-stuck breaker
+      // (whose jump and breach stages would shake the body off the bay).
+      const standingAtPost = holdingPost
+        || (bot.role === 'defender' && !bot.work && targetDist <= 1.2)
+        || (!!bot.work && targetDist <= 0.35);
+      if (!holdingAimedShot && !standingAtPost && (targetDist > 0.3 || (enemyTarget && distToEnemy < 50)
         || this.localTime < bot.dodgeUntil || this.localTime < bot.fleeUntil)) {
         // Multi-directional obstacle avoidance probe
         const probeX = bot.position.x + moveDir.x * 0.85;
@@ -13431,7 +13953,8 @@ export class Game {
         const stepDt = Math.min(dt, 0.05);
         const moveStepX = moveDir.x * speed * stepDt;
         const moveStepZ = moveDir.z * speed * stepDt;
-        const maxClimb = (bot.isCrouching || bot.isBuilding || bot.tacticalState === 'building') ? 0.35 : 1.25;
+        const maxClimb = (bot.isCrouching || bot.isBuilding
+          || (bot.tacticalState === 'building' && !bot.work)) ? 0.35 : 1.25;
 
         // Try movement along X axis
         if (Math.abs(moveStepX) > 0.0001) {
