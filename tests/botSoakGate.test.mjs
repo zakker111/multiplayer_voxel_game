@@ -34,4 +34,19 @@ test('10-minute bot soak has no freeze and stays under the recovery limit', { ti
   assert.equal(bucketShots, shooting.shots, 'every shot lands in one range bucket');
   const bucketHits = Object.values(shooting.rangeBuckets).reduce((n, b) => n + b.hits, 0);
   assert.equal(bucketHits, shooting.hits, 'every hit lands in one range bucket');
+
+  // Both home trench lines must finish inside the early window, the same rule
+  // the --gate check enforces.
+  const lines = report.homeTrenchLines;
+  assert.ok(lines, 'the soak must report home trench line finish times');
+  for (const team of ['blue', 'red']) {
+    const line = lines[team];
+    assert.ok(line, `missing home trench line report for ${team}`);
+    assert.equal(line.columnsTotal, 45, `${team} home trench line width looks wrong: ${line.columnsTotal}`);
+    assert.notEqual(line.finishedAtSeconds, null, `${team} home trench line never finished`);
+    assert.ok(
+      line.finishedAtSeconds <= lines.earlyWindowSeconds,
+      `${team} home trench line finished at ${line.finishedAtSeconds}s, after the ${lines.earlyWindowSeconds}s window`,
+    );
+  }
 });

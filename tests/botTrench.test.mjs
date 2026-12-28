@@ -132,8 +132,9 @@ test('a new trench joins the nearest wall on its front row', () => {
   bot.startStructure(ctx, 'trench');
 
   assert.ok(bot.trenchPlan, 'a join should still produce a plan');
-  assert.ok(bot.trenchPlan.every((c) => c.z === wallZ), 'the new wall stays on the same row');
-  const xs = bot.trenchPlan.map((c) => c.x);
+  const wallCells = bot.trenchPlan.filter((c) => !c.step);
+  assert.ok(wallCells.every((c) => c.z === wallZ), 'the new wall stays on the same row');
+  const xs = wallCells.map((c) => c.x);
   assert.ok(Math.min(...xs) <= 5, 'the new wall starts at or next to the old end');
   assert.ok(Math.max(...xs) > 5, 'the new wall continues the line');
 });
@@ -231,6 +232,96 @@ test('home-line lanes snap to the grid and build one touching full-width trench'
     'no wall cell slips onto another row');
 });
 
+test('a home-line trench digs the full lane behind its wall', () => {
+  const world = new ServerWorld();
+  const built = [];
+  let dug = 0;
+  const ctx = makeCtx(world, built);
+  // Same 3.5 m spade reach as the server: a lane edge out of reach stays solid.
+  ctx.digBlock = (bot, pos) => {
+    if (Math.hypot(pos.x - bot.position.x, pos.z - bot.position.z) > 3.5) return;
+    if (!world.isSolid(pos.x, pos.y, pos.z)) return;
+    world.setVoxel(pos.x, pos.y, pos.z, 0, 0);
+    dug++;
+  };
+  const home = types.BLUE_FLAG_POS;
+  const postZ = home.z + 26;
+  const wallZ = postZ + 2;
+  const nat = (x, z) => GROUND_Y + Math.floor(Math.sin(x * 0.1) * Math.cos(z * 0.1) * 2) + 1;
+  const bot = new ServerBot('dig-lane', { x: home.x, y: GROUND_Y, z: postZ },
+    'blue', 'Digger', false, false, false, false, -1, null, 2);
+  bot.job = 'holder';
+  bot.engineer = false;
+  bot.botBlocks = 30;
+  bot.lastTrenchAt = -100;
+  bot.startStructure(ctx, 'trench');
+  assert.ok(bot.trenchPlan, 'the lane wall is planned');
+  assert.ok(bot.digPlan, 'the trench behind the wall is planned');
+  assert.deepStrictEqual([...new Set(bot.digPlan.map((c) => c.x))].sort((a, b) => a - b),
+    [-4, -3, -2, -1, 1, 2, 3, 4], 'the dig spans the lane except the centre firing bay');
+  assert.ok(bot.digPlan.every((c) => c.z === postZ), 'the trench sits behind the wall row');
+
+  let t = 0;
+  for (let i = 0; i < 1600 && (bot.trenchPlan || bot.digPlan); i++) {
+    t += 1 / 20;
+    ctx.serverTime = t;
+    bot.botUpdate(1 / 20, ctx);
+  }
+  assert.ok(!bot.trenchPlan && !bot.digPlan, 'the lane finishes digging and building');
+  assert.strictEqual(built.length >= 12, true, 'the wall still stands');
+  for (let x = home.x - 4; x <= home.x + 4; x++) {
+    let base = null;
+    for (let y = GROUND_Y - 4; y <= GROUND_Y + 8; y++) {
+      if (world.getType(x, y, wallZ) === types.VOXEL_BUILT) { base = y; break; }
+    }
+    assert.notStrictEqual(base, null, `wall base at x=${x}`);
+    if (x === home.x) {
+      // Blue centre firing bay: low base course, fire step on the trench row.
+      assert.strictEqual(world.getType(x, base + 1, wallZ), types.VOXEL_AIR,
+        'the centre firing bay stays one course low');
+      assert.strictEqual(world.getType(x, nat(x, postZ), postZ), types.VOXEL_BUILT,
+        'the fire step fills the bay floor');
+      assert.strictEqual(world.getGroundHeight(x, postZ), nat(x, postZ) + 1,
+        'the fire step raises the bay floor one block');
+    } else {
+      assert.strictEqual(world.getType(x, base + 1, wallZ), types.VOXEL_BUILT, `wall top at x=${x}`);
+      assert.strictEqual(nat(x, postZ) - world.getGroundHeight(x, postZ), 1,
+        `trench floor at x=${x} is one block down`);
+      assert.strictEqual(world.getType(x, world.getGroundHeight(x, postZ), postZ) === types.VOXEL_BUILT, false,
+        `no built block fills the trench at x=${x}`);
+    }
+  }
+  assert.ok(dug >= 8, 'the spade took every open trench column');
+});
+
+test('red home-line lanes dig a three-slit firing bay', () => {
+  const world = new ServerWorld();
+  const built = [];
+  const ctx = makeCtx(world, built);
+  const home = types.RED_FLAG_POS;
+  const postZ = home.z - 26;
+  const wallZ = postZ - 2;
+  const bot = new ServerBot('red-bay', { x: home.x, y: GROUND_Y, z: postZ },
+    'red', 'RedDigger', false, false, false, false, 1, null, 2);
+  bot.job = 'holder';
+  bot.engineer = false;
+  bot.botBlocks = 30;
+  bot.lastTrenchAt = -100;
+  bot.startStructure(ctx, 'trench');
+  assert.ok(bot.trenchPlan, 'the red lane wall is planned');
+  const walls = bot.trenchPlan.filter((c) => !c.step && c.z === wallZ);
+  const low = [];
+  for (let dx = -4; dx <= 4; dx++) {
+    const y = world.getGroundHeight(home.x + dx, wallZ);
+    if (!walls.some((c) => c.x === home.x + dx && c.y === y + 1)) low.push(dx);
+  }
+  assert.deepStrictEqual(low, [-2, 0, 2], 'red keeps three firing slits per lane');
+  const stepXs = bot.trenchPlan.filter((c) => c.step).map((c) => c.x - home.x).sort((a, b) => a - b);
+  assert.deepStrictEqual(stepXs, [-2, 0, 2], 'a fire step stands behind each slit');
+  assert.deepStrictEqual([...new Set(bot.digPlan.map((c) => c.x - home.x))].sort((a, b) => a - b),
+    [-4, -3, -1, 1, 3, 4], 'the dug trench leaves the three fire steps high');
+});
+
 test('a partly built home-line lane is patched instead of leaving a gap', () => {
   const world = new ServerWorld();
   const built = [];
@@ -271,6 +362,34 @@ test('a partly built home-line lane is patched instead of leaving a gap', () => 
       `lane column ${x} is two blocks high again`);
     assert.ok(!world.isSolid(x, y + 2, wallZ), `lane column ${x} has no stacked block on top`);
   }
+});
+
+test('a high stray block does not count as a firing bay fire step', () => {
+  const world = new ServerWorld();
+  const built = [];
+  const ctx = makeCtx(world, built);
+  const home = types.BLUE_FLAG_POS;
+  const postZ = home.z + 26;
+  const wallZ = postZ + 2;
+  const bayX = home.x;
+  for (let x = home.x - 22; x <= home.x + 22; x++) {
+    const y = world.getGroundHeight(x, wallZ);
+    world.setVoxel(x, y, wallZ, types.VOXEL_BUILT, 3);
+    if (x === bayX) continue; // the bay has only its base course
+    world.setVoxel(x, y + 1, wallZ, types.VOXEL_BUILT, 3);
+  }
+  const stepY = world.getGroundHeight(bayX, postZ);
+  world.setVoxel(bayX, stepY + 2, postZ, types.VOXEL_BUILT, 3);
+  const bot = new ServerBot('bay-step-repair', { x: bayX, y: GROUND_Y, z: postZ },
+    'blue', 'Patcher', false, false, false, false, -1, null, 2);
+  bot.job = 'holder';
+  bot.engineer = false;
+  bot.lastTrenchAt = -100;
+  bot.botBlocks = 30;
+  bot.doDefend(ctx, home, null, 999, 0);
+  assert.ok(bot.trenchPlan, 'the missing fire step gets a repair plan');
+  assert.ok(bot.trenchPlan.some((c) => c.step && c.x === bayX && c.y === stepY && c.z === postZ),
+    'the plan places the fire step at trench floor level, not on the stray block');
 });
 
 test('a complete home-line lane patches a battle hole in a neighbour lane', () => {

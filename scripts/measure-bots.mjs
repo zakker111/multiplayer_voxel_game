@@ -14,7 +14,10 @@ const require = createRequire(import.meta.url);
 
 process.env.SERVER_BOT_COUNT = process.env.SERVER_BOT_COUNT || '20';
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
-const { VOXEL_BUILT } = require('../dist/tests/sharedTypes.cjs');
+const { VOXEL_BUILT, GROUND_LEVEL } = require('../dist/tests/sharedTypes.cjs');
+const {
+  isHomeLineBay, naturalGroundHeight,
+} = require('../dist/tests/homeLineBays.cjs');
 
 const minutes = Number(process.argv[2] || 10);
 const gate = process.argv.includes('--gate');
@@ -34,6 +37,10 @@ const stuckProbe = createStuckProbe({
 // measured 2.5 to 7.3 across runs; 10 catches a runaway grind without failing
 // a slow round.
 const RECOVERY_LIMIT_PER_BOT = 10;
+// Both home trench lines must stand complete inside this early window. The
+// online round finished both lines near 70 s; the headless soak is checked
+// with the same clock.
+const HOME_LINE_EARLY_WINDOW_SECONDS = 120;
 
 const game = new ServerGame();
 
@@ -222,6 +229,74 @@ let lastRedFlagAtBase = game.redFlagAtBase;
 const states = new Map();
 const started = Date.now();
 
+// Home trench-line finish: the wall row in front of each flag must stand two
+// built courses high on every column of the line. Geometry mirrors BOT_TRENCH
+// in src/shared/tuning.ts: the row sits homeLineMetres (26) plus 2 metres in
+// front of the flag, and the line spans laneSpreadMetres (22) each side. A
+// column counts only when the ground-level courses (base and base + 1) stand,
+// the same rule the bots use to call a lane complete.
+const HOME_LINE_WALL_OFFSET_METRES = 28;
+const HOME_LINE_HALF_WIDTH_METRES = 22;
+const HOME_LINE_BAND_MIN = GROUND_LEVEL - 4;
+const HOME_LINE_BAND_MAX = GROUND_LEVEL + 8;
+// Firing bays use the shared team styles in src/shared/homeLineBays.ts. A bay
+// column is complete with the wall base plus its fire step behind it, or with
+// the old two-course cover. A high stray block in the bay column is not a step.
+function sampleHomeLine(team) {
+  const home = team === 'blue' ? game.BLUE_FLAG_POS : game.RED_FLAG_POS;
+  const towardEnemy = team === 'blue' ? 1 : -1;
+  const wallZ = Math.round(home.z + towardEnemy * HOME_LINE_WALL_OFFSET_METRES);
+  const digZ = wallZ - towardEnemy * 2;
+  const homeX = Math.round(home.x);
+  const world = game.world;
+  const typeAt = (x, y, z) => (typeof world.getType === 'function'
+    ? world.getType(x, y, z)
+    : (world.getVoxel?.(x, y, z)?.type ?? 0));
+  const hasFireStep = (x) => {
+    for (let y = HOME_LINE_BAND_MIN; y <= naturalGroundHeight(x, digZ); y++) {
+      if (typeAt(x, y, digZ) === VOXEL_BUILT) return true;
+    }
+    return false;
+  };
+  let built = 0;
+  let total = 0;
+  for (let x = homeX - HOME_LINE_HALF_WIDTH_METRES; x <= homeX + HOME_LINE_HALF_WIDTH_METRES; x++) {
+    total++;
+    const ys = [];
+    for (let y = HOME_LINE_BAND_MIN; y <= HOME_LINE_BAND_MAX; y++) {
+      if (typeAt(x, y, wallZ) === VOXEL_BUILT) ys.push(y);
+    }
+    if (ys.length === 0) continue;
+    const low = ys[0];
+    const baseY = world.getGroundHeightBelow?.(x, low - 2, wallZ) ?? low;
+    if (!ys.includes(baseY)) continue;
+    if (isHomeLineBay(team, x, homeX)) {
+      if (ys.includes(baseY + 1) || hasFireStep(x)) built++;
+    } else if (ys.includes(baseY + 1)) {
+      built++;
+    }
+  }
+  return { complete: built === total, columnsBuilt: built, columnsTotal: total, wallZ };
+}
+const homeTrenchLines = {
+  earlyWindowSeconds: HOME_LINE_EARLY_WINDOW_SECONDS,
+  blue: { finishedAtSeconds: null, completeNow: false, columnsBuilt: 0, columnsTotal: 0, wallZ: null },
+  red: { finishedAtSeconds: null, completeNow: false, columnsBuilt: 0, columnsTotal: 0, wallZ: null },
+};
+function sampleHomeLines(seconds) {
+  for (const team of ['blue', 'red']) {
+    const state = sampleHomeLine(team);
+    const entry = homeTrenchLines[team];
+    entry.completeNow = state.complete;
+    entry.columnsBuilt = state.columnsBuilt;
+    entry.columnsTotal = state.columnsTotal;
+    entry.wallZ = state.wallZ;
+    if (state.complete && entry.finishedAtSeconds === null) {
+      entry.finishedAtSeconds = Number(seconds.toFixed(1));
+    }
+  }
+}
+
 for (let tick = 1; tick <= ticks; tick++) {
   game.update(1 / 20);
   patchRecoveryProbe();
@@ -269,6 +344,7 @@ for (let tick = 1; tick <= ticks; tick++) {
 
   if (tick % 20 === 0) {
     sampleCarries();
+    sampleHomeLines(tick / 20);
     const adaptNow = { hold: 0, intercept: 0, push: 0 };
     const seated = new Set();
     for (const jeep of game.jeeps.values()) {
@@ -432,6 +508,7 @@ console.log(JSON.stringify({
   pickupsPer10Min: Number(((stats.pickups / minutes) * 10).toFixed(2)),
   structureChoices,
   trenchLines: trenchLineStats(),
+  homeTrenchLines,
   blocksPlaced,
   structuresCompleted,
   recoveries,
@@ -584,9 +661,21 @@ if (gate) {
   const problems = [];
   if (freezes > 0) problems.push(`${freezes} bot freeze(s) (under ${FREEZE_PATH_METRES} m in ${FREEZE_SECONDS}s in a mobile state; worst ${stuckProbe.worstPathMetres.toFixed(1)} m ${stuckProbe.worstPath})`);
   if (recoveries > recoveryLimit) problems.push(`${recoveries} stuck recoveries over the limit of ${recoveryLimit}`);
+  const lateLines = ['blue', 'red'].filter((team) => {
+    const line = homeTrenchLines[team];
+    return line.finishedAtSeconds === null || line.finishedAtSeconds > HOME_LINE_EARLY_WINDOW_SECONDS;
+  });
+  if (lateLines.length > 0) {
+    const detail = lateLines.map((team) => {
+      const line = homeTrenchLines[team];
+      const when = line.finishedAtSeconds === null ? 'never finished' : `finished at ${line.finishedAtSeconds}s`;
+      return `${team} ${line.columnsBuilt}/${line.columnsTotal} columns, ${when}`;
+    }).join('; ');
+    problems.push(`home trench line incomplete after ${HOME_LINE_EARLY_WINDOW_SECONDS}s (${detail})`);
+  }
   if (problems.length > 0) {
     console.error(`[bot soak gate] FAIL: ${problems.join('; ')}`);
     process.exit(1);
   }
-  console.error(`[bot soak gate] PASS: 0 freezes, ${recoveries} recoveries (limit ${recoveryLimit})`);
+  console.error(`[bot soak gate] PASS: 0 freezes, ${recoveries} recoveries (limit ${recoveryLimit}), home lines complete at blue ${homeTrenchLines.blue.finishedAtSeconds}s / red ${homeTrenchLines.red.finishedAtSeconds}s (window ${HOME_LINE_EARLY_WINDOW_SECONDS}s)`);
 }

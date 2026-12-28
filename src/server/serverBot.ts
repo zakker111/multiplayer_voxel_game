@@ -36,6 +36,9 @@ import {
 import { BOT_STEP_UP } from '../shared/tunnel';
 import { ledShellPoint, measuredVelocity } from '../shared/ballistics';
 import { BOT_ACCURACY, BOT_ADAPT, BOT_GUNS, BOT_ROLE_MIX, BOT_SORTIE, BOT_TRENCH } from '../shared/tuning';
+import {
+  isFiringBayOffset, isHomeLineBay, naturalGroundHeight,
+} from '../shared/homeLineBays';
 import { botHitChance, stanceAccuracyFactor, stanceDistanceWeight } from '../shared/accuracy';
 
 import {
@@ -207,6 +210,9 @@ const TRENCH_BUILD_INTERVAL = BOT_BUILD_BLOCK_SECONDS;
 // undulates around GROUND_LEVEL and parapets add a few cells above it.
 const HOME_LINE_BAND_MIN = GROUND_LEVEL - 4;
 const HOME_LINE_BAND_MAX = GROUND_LEVEL + 8;
+// Most holes one home-line repair look digs (one lane's width).
+const HOME_LINE_DIG_PLAN_LIMIT = 9;
+
 // How often an engineer will try to emplace a gun at its firebase. A refusal
 // (no stock, rough ground) is retried on the next window, not every tick.
 const GUN_BUILD_COOLDOWN = BOT_GUNS.buildCooldownSeconds;
@@ -311,7 +317,7 @@ function spawnBlocks(): number {
   return process.env.SERVER_BETA === '1' || process.env.SERVER_BETA === 'true' ? BOT_BLOCKS_BETA : BOT_BLOCKS;
 }
 
-type TrenchCell = { x: number; y: number; z: number; roof?: boolean };
+type TrenchCell = { x: number; y: number; z: number; roof?: boolean; step?: boolean };
 
 /** Defensive structures a builder may choose from. */
 export type StructureKind = 'trench' | 'l-trench' | 'bunker' | 'bunker-ports';
@@ -697,6 +703,15 @@ export class ServerBot extends ServerPlayer {
     return typeof ctx.world.getType === 'function'
       ? ctx.world.getType(x, y, z)
       : (ctx.world.getVoxel?.(x, y, z)?.type ?? VOXEL_AIR);
+  }
+
+  /** True when a fire step stands near the trench floor in this bay column.
+   *  A high stray block in the same column does not count as the step. */
+  private hasFireStep(ctx: BotContext, x: number, z: number): boolean {
+    for (let y = HOME_LINE_BAND_MIN; y <= naturalGroundHeight(x, z); y++) {
+      if (this.typeAt(ctx, x, y, z) === VOXEL_BUILT) return true;
+    }
+    return false;
   }
 
   /** Whether the bot is mid-dig or mid-blueprint and must not be pulled off. */
@@ -2531,7 +2546,7 @@ export class ServerBot extends ServerPlayer {
     center: { x: number; z: number },
     towardEnemy: number,
   ): boolean {
-    if (this.remainingBlocks < 2 || this.inSpawnBuildZone(center.z)) return false;
+    if (this.inSpawnBuildZone(center.z)) return false;
     const half = 4;
     const wallZ = center.z + towardEnemy * 2;
     const homeX = this.team === 'blue' ? BLUE_FLAG_POS.x : RED_FLAG_POS.x;
@@ -2556,6 +2571,7 @@ export class ServerBot extends ServerPlayer {
       const low = Math.min(...ys);
       return ctx.world.getGroundHeightBelow?.(x, low - 2, wallZ) ?? low;
     };
+    const isBay = (x: number): boolean => isHomeLineBay(this.team, x, homeX);
     let ownLaneStarted = false;
     for (let x = center.x - half; x <= center.x + half; x++) {
       if (builtAt.has(x)) {
@@ -2563,18 +2579,26 @@ export class ServerBot extends ServerPlayer {
         break;
       }
     }
-    // Once one full two-course lane stands the home line is established, and
-    // any defender may close a hole anywhere on it: a shell can flatten a whole
-    // lane, and the lane's assigned bot may be dead or busy. A lane with no
-    // wall yet waits for its own full plan until then. A column only counts
-    // when both ground-level courses stand: two leftover high blocks are not a
-    // lane.
+    // Once one full home-line lane stands (cover columns two courses, firing
+    // bays base plus fire step) the home line is established, and any defender
+    // may close a hole anywhere on it: a shell can flatten a whole lane, and
+    // the lane's assigned bot may be dead or busy. A lane with no wall yet
+    // waits for its own full plan until then. A column only counts when its
+    // ground-level wall base and its cover top or fire step stand: high
+    // leftover blocks are not a lane.
     const laneComplete = (laneX: number): boolean => {
       for (let x = laneX - half; x <= laneX + half; x++) {
         const ys = builtAt.get(x);
-        if (!ys || ys.length < 2) return false;
+        if (!ys || ys.length === 0) return false;
         const baseY = baseYAt(x);
-        if (!ys.includes(baseY) || !ys.includes(baseY + 1)) return false;
+        if (!ys.includes(baseY)) return false;
+        // A firing bay stands complete with the base course plus its fire
+        // step, or with the old two-course cover; a cover column needs both.
+        if (isBay(x)) {
+          if (!ys.includes(baseY + 1) && !this.hasFireStep(ctx, x, center.z)) return false;
+        } else if (!ys.includes(baseY + 1)) {
+          return false;
+        }
       }
       return true;
     };
@@ -2607,10 +2631,15 @@ export class ServerBot extends ServerPlayer {
       if (cells.length >= this.remainingBlocks) break;
       const builtYs = builtAt.get(x) ?? [];
       const baseY = baseYAt(x);
-      // The two courses are complete when both wall blocks are there; a high
+      const bay = isBay(x);
+      const stepThere = bay && this.hasFireStep(ctx, x, center.z);
+      // A cover column needs both wall courses; a firing bay needs the base
+      // course and its fire step (or the old two-course cover). A high
       // leftover block does not count as a finished column.
       if (builtYs.includes(baseY) && builtYs.includes(baseY + 1)) continue;
-      for (let h = 0; h < 2; h++) {
+      if (bay && builtYs.includes(baseY) && stepThere) continue;
+      const wallCourses = bay && !builtYs.includes(baseY + 1) ? 1 : 2;
+      for (let h = 0; h < wallCourses; h++) {
         if (cells.length >= this.remainingBlocks) break;
         const y = baseY + h;
         if (builtYs.includes(y)) continue;
@@ -2622,22 +2651,56 @@ export class ServerBot extends ServerPlayer {
         cells.push({ x, y, z: wallZ });
         planned.add(key);
       }
+      if (bay && !builtYs.includes(baseY + 1) && !stepThere
+        && cells.length < this.remainingBlocks) {
+        // A stray block above the floor raises getGroundHeight; keep the step
+        // at the natural trench floor (or lower on a crater floor).
+        const stepY = Math.min(ctx.world.getGroundHeight(x, center.z), naturalGroundHeight(x, center.z));
+        if (this.typeAt(ctx, x, stepY, center.z) !== VOXEL_BUILT
+          && ctx.world.canBuild(x, stepY, center.z)) {
+          cells.push({ x, y: stepY, z: center.z, step: true });
+        }
+      }
     }
-    if (cells.length === 0) return false;
+    // The wall stands on these columns: dig the trench floor behind it where
+    // the ground is still at natural height. Keep the wall task first so a
+    // hole is closed before any digging starts.
+    const digCells: TrenchCell[] = [];
+    if (cells.length === 0 && ctx.digBlock) {
+      const digZ = center.z;
+      for (const x of columns) {
+        if (digCells.length >= HOME_LINE_DIG_PLAN_LIMIT) break;
+        if (isBay(x)) continue;
+        const builtYs = builtAt.get(x);
+        if (!builtYs || builtYs.length < 2) continue;
+        const baseY = baseYAt(x);
+        if (!builtYs.includes(baseY) || !builtYs.includes(baseY + 1)) continue;
+        const targetGround = naturalGroundHeight(x, digZ) - 1;
+        const ground = ctx.world.getGroundHeight(x, digZ);
+        if (ground <= targetGround) continue;
+        const y = ground - 1;
+        if (!ctx.world.isSolid(x, y, digZ)) continue;
+        if (this.typeAt(ctx, x, y, digZ) === VOXEL_BUILT) continue;
+        digCells.push({ x, y, z: digZ });
+      }
+      if (digCells.length === 0) return false;
+    } else if (cells.length === 0) {
+      return false;
+    }
     this.lastTrenchAt = ctx.serverTime;
     this.lastStructureKind = 'trench';
     this.assistingBuild = false;
     this.structureBlocksPlaced = 0;
     this.trenchPlan = cells;
     this.trenchWallHalf = half;
-    this.digPlan = null;
+    this.digPlan = digCells.length > 0 ? digCells : null;
     this.lastTrenchCell = 0;
     this.trenchPaceTick = 0;
     this.trenchDoneAt = null;
     this.trenchOnLine = true;
     // Walk to the gap being repaired, not to the bot's own lane centre: a
     // neighbour lane can be 18 m away.
-    const planXs = [...new Set(cells.map((c) => c.x))];
+    const planXs = [...new Set((digCells.length > 0 ? digCells : cells).map((c) => c.x))];
     const workX = planXs.reduce((sum, x) => sum + x, 0) / planXs.length;
     this.trenchCenter = { x: workX, y: GROUND_LEVEL, z: center.z };
     this.transition('TRENCH', ctx.serverTime, 14);
@@ -3074,7 +3137,7 @@ export class ServerBot extends ServerPlayer {
       if (!this.structureIsViable(ctx, kind, cells)) continue;
       // The trench kinds are dug in behind their parapet; bunkers are built
       // above ground and get no pit.
-      const dig = kind === 'trench' || kind === 'l-trench' ? this.planFoxhole(ctx, kindCenter) : [];
+      const dig = kind === 'trench' || kind === 'l-trench' ? this.planFoxhole(ctx, kindCenter, cells, towardEnemy) : [];
       // getGroundHeight reads a built block as ground. A new plan on the same
       // footprint would start on top of the old structure and raise a thin
       // tower, so leave occupied spots alone.
@@ -3157,21 +3220,37 @@ export class ServerBot extends ServerPlayer {
   }
 
   /**
-   * The foxhole behind the parapet: one surface block out of each column of the
-   * bot's own row, so the position is a pit rather than a wall in the open.
-   * Ground that is already low, or an existing hole, is skipped.
+   * The trench behind the parapet: one surface block out of each wall column on
+   * the bot's row, so the position is a dug trench with a wall in front rather
+   * than a wall alone. A return arm (L-trench) keeps its own columns, and low
+   * ground or an existing hole is skipped. The natural surface is the target,
+   * so a second look never digs deeper.
    */
-  private planFoxhole(ctx: BotContext, center: { x: number; z: number }): TrenchCell[] {
-    const cells: TrenchCell[] = [];
-    for (let dx = -1; dx <= 1; dx++) {
-      const x = center.x + dx;
+  private planFoxhole(
+    ctx: BotContext,
+    center: { x: number; z: number },
+    cells: TrenchCell[],
+    towardEnemy: number,
+  ): TrenchCell[] {
+    const wallZ = center.z + towardEnemy * 2;
+    const wallXs = [...new Set(
+      cells.filter((c) => !c.roof && c.z === wallZ).map((c) => c.x),
+    )].sort((a, b) => Math.abs(a - center.x) - Math.abs(b - center.x) || a - b);
+    const reserved = new Set(cells.filter((c) => c.z === center.z).map((c) => c.x));
+    const dig: TrenchCell[] = [];
+    for (const x of wallXs) {
+      if (reserved.has(x)) continue;
+      if (isFiringBayOffset(this.team, x - center.x)) continue;
       const z = center.z;
-      const top = ctx.world.getGroundHeight(x, z) - 1;
-      if (top < GROUND_LEVEL - 2) continue; // already a hole or a cliff
-      if (!ctx.world.isSolid(x, top, z)) continue;
-      cells.push({ x, y: top, z });
+      const targetGround = naturalGroundHeight(x, z) - 1;
+      const ground = ctx.world.getGroundHeight(x, z);
+      if (ground <= targetGround) continue; // already a hole or a cliff
+      const y = ground - 1;
+      if (!ctx.world.isSolid(x, y, z)) continue;
+      if (this.typeAt(ctx, x, y, z) === VOXEL_BUILT) continue;
+      dig.push({ x, y, z });
     }
-    return cells;
+    return dig;
   }
 
   private planStructure(
@@ -3232,9 +3311,12 @@ export class ServerBot extends ServerPlayer {
   }
 
   /**
-   * Straight fighting wall: adaptive width, 2 high, parapets at the ends and a
-   * roof strip when dug under fire. Cells rest at `getGroundHeight()` (the first
-   * air cell), which is what `canBuild()` accepts as supported.
+   * Straight fighting wall: adaptive width, a base course across the lane, a
+   * second course on the cover columns, end shoulders when the budget allows,
+   * and a roof strip when dug under fire. Firing bay columns keep only the
+   * base course and get a raised fire step behind it, so a defender can stand
+   * in the trench and shoot over the notch. Cells rest at `getGroundHeight()`
+   * (the first air cell), which is what `canBuild()` accepts as supported.
    */
   private planFireTrench(
     ctx: BotContext,
@@ -3248,17 +3330,29 @@ export class ServerBot extends ServerPlayer {
     // The wall goes BETWEEN the bot and the enemy; the bot crouches behind it.
     const wallZ = center.z + towardEnemy * 2;
     for (let dx = -half; dx <= half; dx++) {
-      const groundY = ctx.world.getGroundHeight(center.x + dx, wallZ);
-      for (let h = 0; h < 2; h++) {
-        cells.push({ x: center.x + dx, y: groundY + h, z: wallZ });
-      }
-      if (Math.abs(dx) === half && budget >= 16) {
-        cells.push({ x: center.x + dx, y: groundY + 2, z: wallZ });
+      const x = center.x + dx;
+      const groundY = ctx.world.getGroundHeight(x, wallZ);
+      const bay = isFiringBayOffset(this.team, dx, half);
+      cells.push({ x, y: groundY, z: wallZ });
+      if (bay) {
+        // Fire step in the trench: one block on the natural floor, level with
+        // the gap row behind the wall. It lifts the defender's eye over the
+        // low base course that forms the firing notch.
+        const stepY = ctx.world.getGroundHeight(x, center.z);
+        if (!ctx.world.isSolid(x, stepY, center.z)) {
+          cells.push({ x, y: stepY, z: center.z, step: true });
+        }
+      } else {
+        cells.push({ x, y: groundY + 1, z: wallZ });
+        if (Math.abs(dx) === half && budget >= 16) {
+          cells.push({ x, y: groundY + 2, z: wallZ });
+        }
       }
     }
     if (underFire && budget >= 20) {
       const roofY = ctx.world.getGroundHeight(center.x, center.z) + 3;
       for (let dx = -1; dx <= 1; dx++) {
+        if (isFiringBayOffset(this.team, dx, half)) continue;
         cells.push({ x: center.x + dx, y: roofY, z: wallZ, roof: true });
       }
     }
@@ -3274,15 +3368,23 @@ export class ServerBot extends ServerPlayer {
     const cells: TrenchCell[] = [];
     const half = 2;
     const wallZ = center.z + towardEnemy * 2;
-    for (let dx = -half; dx <= half; dx++) {
-      const groundY = ctx.world.getGroundHeight(center.x + dx, wallZ);
-      for (let h = 0; h < 2; h++) {
-        cells.push({ x: center.x + dx, y: groundY + h, z: wallZ });
-      }
-    }
     // Return arm on the bot's preferred side, running back toward friendly ground.
     const side = this.laneSeed >= 0 ? 1 : -1;
     const armX = center.x + side * half;
+    for (let dx = -half; dx <= half; dx++) {
+      const x = center.x + dx;
+      const groundY = ctx.world.getGroundHeight(x, wallZ);
+      const bay = isFiringBayOffset(this.team, dx, half) && x !== armX;
+      cells.push({ x, y: groundY, z: wallZ });
+      if (bay) {
+        const stepY = ctx.world.getGroundHeight(x, center.z);
+        if (!ctx.world.isSolid(x, stepY, center.z)) {
+          cells.push({ x, y: stepY, z: center.z, step: true });
+        }
+      } else {
+        cells.push({ x, y: groundY + 1, z: wallZ });
+      }
+    }
     for (let i = 1; i <= 3; i++) {
       const z = wallZ - towardEnemy * i;
       const groundY = ctx.world.getGroundHeight(armX, z);
@@ -3644,7 +3746,8 @@ export class ServerBot extends ServerPlayer {
 
   private doTrench(ctx: BotContext, t: number): void {
     const step = dtOf(ctx);
-    if (!this.trenchPlan || this.remainingBlocks <= 0) {
+    const digging = !!(this.digPlan && this.digPlan.length > 0);
+    if (!this.trenchPlan || (this.remainingBlocks <= 0 && !digging)) {
       this.finishTrench(ctx, t);
       return;
     }
@@ -3652,6 +3755,15 @@ export class ServerBot extends ServerPlayer {
     // parapet (the server credits a dug block back to the bot's budget).
     if (this.digPlan && this.digPlan.length > 0 && ctx.digBlock) {
       this.trenchPaceTick += step;
+      const next = this.digPlan[0];
+      // The server spade reach is 3.5 m. A lane edge behind a 9-wide wall is
+      // farther than that from the lane centre, so step to the next hole when
+      // it is out of reach, then dig it.
+      if (Math.hypot(next.x - this.position.x, next.z - this.position.z) > 3) {
+        this.moveTo({ x: next.x, y: GROUND_LEVEL, z: next.z }, step, ctx, false);
+        this.isCrouching = true;
+        return;
+      }
       if (this.trenchPaceTick >= TRENCH_BUILD_INTERVAL) {
         this.trenchPaceTick -= TRENCH_BUILD_INTERVAL;
         const cell = this.digPlan.shift()!;
@@ -3667,6 +3779,24 @@ export class ServerBot extends ServerPlayer {
         this.velocity.z = 0;
         this.snapToGround(ctx);
       }
+      this.isCrouching = true;
+      return;
+    }
+    // A fire step goes under the firing bay where the builder stands. Step
+    // aside for it, then build it, so the block is not placed inside the body.
+    const pending = this.trenchPlan[this.lastTrenchCell];
+    if (pending?.step && this.cellOverlapsBody(pending)
+      && ctx.world.canBuild(pending.x, pending.y, pending.z)) {
+      // Step straight back out of the trench row: the rear is level ground,
+      // while the side neighbours are dug one block down (and an L-trench arm
+      // can block one side). Then climb the one-block step back to the post.
+      const towardEnemy = this.team === 'blue' ? 1 : -1;
+      // 2.4 m leaves room for the 0.4 m arrival stop: cellOverlapsBody counts
+      // the cell up to 1.4 m from the body, so a 1.6 m target stopped short.
+      this.moveTo(
+        { x: pending.x, y: GROUND_LEVEL, z: pending.z - towardEnemy * 2.4 },
+        step, ctx, false,
+      );
       this.isCrouching = true;
       return;
     }

@@ -29,6 +29,7 @@ import { SoundManager } from './sounds';
 import { NetworkClient } from './networkClient';
 import { spotContactRanges, spotPostCoverage, type SpotPostCoverage } from '../shared/spotting';
 import { BOT_STEP_UP, tunnelCutCell } from '../shared/tunnel';
+import { TEAM_PARAPET } from '../shared/homeLineBays';
 import {
   bridgeCell, chooseHeading, nextFlankLeg, parapetCells, pitEscape, pitEscapeReady, pitRampCell, squadFlankSide, stepWallCell, type PitEscape,
 } from '../shared/botTactics';
@@ -12902,8 +12903,10 @@ export class Game {
             // shoulder course keeps the body behind cover while the centre
             // stays low enough to shoot over. A body short of blocks keeps
             // the old two-block cover.
+            const style = TEAM_PARAPET[bot.team];
             const plan = bot.inventoryBlocks >= 10
-              ? parapetCells(bot.position, toEnemy, (x, z) => this.world.getGroundHeightBelow(x, bot.position.y, z))
+              ? parapetCells(bot.position, toEnemy, (x, z) => this.world.getGroundHeightBelow(x, bot.position.y, z),
+                style.width, 1.8, style.notchOffsets)
               : [{ x: frontX, y: frontY, z: frontZ }, { x: wingX, y: wingY, z: wingZ }];
             const queued = this.queueBotBuildPlan(bot, plan);
             this.shareBotBuildPlan(bot, queued);
@@ -12980,8 +12983,9 @@ export class Game {
                 // two blocks beside whichever spot the roll happened to pick.
                 const towardFlag = new THREE.Vector3(
                   eFlag.currentPos.x - bot.position.x, 0, eFlag.currentPos.z - bot.position.z).normalize();
+                const style = TEAM_PARAPET[bot.team];
                 const plan = parapetCells(bot.position, towardFlag,
-                  (x, z) => this.world.getGroundHeight(x, z), 3, 2.4);
+                  (x, z) => this.world.getGroundHeight(x, z), style.width, 2.4, style.notchOffsets);
                 const queued = this.queueBotBuildPlan(bot, plan);
                 this.shareBotBuildPlan(bot, queued);
 

@@ -380,8 +380,19 @@ reports `botAdaptation`: seconds in each mode, the bots that did it, and the
 trenches raised at the threat.
 
 Trench walls join into lines (`BOT_TRENCH`). Defenders on the home line space
-their posts 9 m apart, so full-width walls touch. A new wall links to the
-nearest two-high wall on its front row and continues as a straight trench.
+their posts 9 m apart, so full-width walls touch. Straight trenches and L-trenches
+dig the row behind their wall across the wall width (one block down to the
+natural surface), and a home-line repair digs missing trench cells behind a
+standing wall; the wall stays in front as cover. Firing bays make the position
+shootable from the trench: a bay column keeps only the wall base course and gets
+a raised fire step on the trench row, while the cover columns stay two courses
+high. The lanes give the two teams different styles: blue cuts one centre slit
+per lane, red cuts a three-slit bay (offsets -2, 0, +2); an L-trench leaves its
+arm column as cover. Local bot parapets use the same team styles through
+`src/shared/homeLineBays.ts`. `tests/botStructures.test.mjs`,
+`tests/botTrench.test.mjs` and `tests/botTactics.test.mjs` pin the bay shapes
+and team styles. A new wall links to the nearest two-high wall on its front row
+and continues as a straight trench.
 Only defending holders and builders link: an assault engineer builds its own
 firebase, so its bunkers stay bunkers. A wall on the enemy half is never
 joined. `tests/botTrench.test.mjs` pins both limits. Once one full two-course
@@ -395,7 +406,13 @@ After any finished structure, a defender with blocks left adds one straight
 segment at its end, once per life. A support engineer keeps its annex: it
 builds the main structure, then the side annex, and only then the one
 extension. `tests/botEngineer.test.mjs` pins that order. `npm run measure:bots` reports `trenchLines`: built columns, separate
-runs, long runs (6+ columns), mean run and the longest run. `npm run measure:bots` also reports
+runs, long runs (6+ columns), mean run and the longest run. It also reports
+`homeTrenchLines`: the second each home line first stood complete and its
+current column count. A home-line column counts complete when every cover column
+has both ground-level wall courses and every firing bay column has the base
+course plus its fire step behind it (or the old two-course cover); a high stray
+block is not a fire step. `--gate` fails if either 45-column line is not
+complete within the 120 s early window. `npm run measure:bots` also reports
 `holderDefence`: holder walking distance, the share of defend time still,
 the mean post distance from the stand, and post moves, so a defence that
 stops moving shows up in the soak.

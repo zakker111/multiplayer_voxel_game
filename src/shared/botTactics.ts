@@ -266,8 +266,8 @@ export function nextFlankLeg(
 
 /**
  * The cells of a firing parapet: a base course across `width` cells with the
- * two shoulder cells built one higher, leaving a notch in the middle to shoot
- * through. One block a cell, and every cell sits on its own ground, so a
+ * cover cells built one higher, leaving the `notchOffsets` cells low as firing
+ * slits. One block a cell, and every cell sits on its own ground, so a
  * parapet on a slope still stands.
  */
 export function parapetCells(
@@ -276,6 +276,7 @@ export function parapetCells(
   groundAt: GroundProbe,
   width = 3,
   distance = 1.8,
+  notchOffsets: readonly number[] = [0],
 ): TacticalPoint[] {
   const length = Math.hypot(toward.x, toward.z) || 1;
   const fx = toward.x / length;
@@ -290,9 +291,9 @@ export function parapetCells(
     const z = Math.round(from.z + fz * distance + rz * i);
     const base = Math.floor(groundAt(x, z)) + 1;
     cells.push({ x, y: base, z });
-    // The shoulders take the second course; the centre stays low so the
+    // The shoulders take the second course; the notch cells stay low so the
     // notch is a firing slit rather than a wall the shooter cannot see over.
-    if (width > 1 && i !== 0) cells.push({ x, y: base + 1, z });
+    if (width > 1 && !notchOffsets.includes(i)) cells.push({ x, y: base + 1, z });
   }
   return cells;
 }

@@ -280,6 +280,26 @@ test('the parapet is a base course with a firing notch between the shoulders', (
   assert.equal(wide.length, 9, 'a five-wide line is nine blocks');
 });
 
+test('local bots give each team its own parapet firing style', () => {
+  const { TEAM_PARAPET, isHomeLineBay } = require('../dist/tests/homeLineBays.cjs');
+  const notchXs = (team) => {
+    const style = TEAM_PARAPET[team];
+    const cells = parapetCells(at(0, 0), { x: 0, z: 1 }, () => FLAT,
+      style.width, 1.8, style.notchOffsets);
+    const top = new Set(cells.filter((cell) => cell.y === Math.floor(FLAT) + 2).map((cell) => cell.x));
+    const low = [];
+    for (let x = -Math.floor(style.width / 2); x <= Math.floor(style.width / 2); x++) {
+      if (!top.has(x)) low.push(x);
+    }
+    return low;
+  };
+  assert.deepEqual(notchXs('blue'), [0], 'blue cuts one centre slit');
+  assert.deepEqual(notchXs('red'), [-2, 0, 2], 'red cuts three slits');
+  assert.equal(isHomeLineBay('blue', 9, 0), true, 'blue lane centre is a bay');
+  assert.equal(isHomeLineBay('blue', 2, 0), false, 'blue cover is not a bay');
+  assert.equal(isHomeLineBay('red', 7, 0), true, 'red bay repeats at lane offset -2');
+});
+
 test('the heading planner takes the way round a wall instead of into it', () => {
   const goal = { x: 0, z: -30 };
   const walled = (x, z) => (z <= -1 && z >= -4 && Math.abs(x) <= 1 ? RIM : FLAT);

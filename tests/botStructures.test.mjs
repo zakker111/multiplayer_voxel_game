@@ -49,19 +49,48 @@ test('the pool offers exactly the four documented structures', () => {
   }
 });
 
-test('straight trench is a single 2-high wall between bot and enemy', () => {
+test('straight trench is a wall with firing bays between bot and enemy', () => {
   const bot = botAt();
   const ctx = mockCtx();
   const cells = bot.planStructure(ctx, 'trench', { x: 0, z: 0 }, 1);
 
-  const wall = cells.filter((c) => !c.roof);
+  const wall = cells.filter((c) => !c.roof && c.z === 2);
   const zs = new Set(wall.map((c) => c.z));
   assert.strictEqual(zs.size, 1, 'wall occupies one Z row');
   assert.strictEqual([...zs][0], 2, 'wall sits toward the enemy (+Z for blue)');
-  // 2-high wall with optional end parapets (budget permitting).
+  // Base course across the lane, 2-high cover elsewhere, end shoulders.
   assert.ok(wall.every((c) => c.y >= GROUND && c.y <= GROUND + 2), 'wall stays within 2-3 courses');
-  assert.ok(wall.some((c) => c.y === GROUND + 1), 'wall is at least 2 high');
+  assert.ok(wall.some((c) => c.y === GROUND + 1), 'cover columns are at least 2 high');
   assert.ok(wall.length >= 9, 'adaptive width builds a usable firing line');
+  // Blue keeps one centre firing bay: base course low, fire step behind it.
+  assert.ok(!wall.some((c) => c.x === 0 && c.y === GROUND + 1), 'centre bay stays one course low');
+  const steps = cells.filter((c) => c.step);
+  assert.strictEqual(steps.length, 1, 'one fire step per blue lane');
+  assert.strictEqual(steps[0].x, 0, 'the step sits behind the centre bay');
+  assert.strictEqual(steps[0].z, 0, 'the step sits on the trench row');
+  assert.strictEqual(steps[0].y, GROUND, 'the step sits on the ground cell at the trench floor');
+});
+
+test('firing bays give each team a different trench style', () => {
+  const ctx = mockCtx();
+  const blue = new ServerBot('bay-blue', { x: 0, y: GROUND, z: 0 }, 'blue', 'Blue');
+  const red = new ServerBot('bay-red', { x: 0, y: GROUND, z: 0 }, 'red', 'Red');
+  const notch = (bot) => {
+    const cells = bot.planStructure(ctx, 'trench', { x: 0, z: 0 }, 1);
+    const wall = cells.filter((c) => !c.roof && c.z === 2);
+    const low = [];
+    for (let x = -4; x <= 4; x++) {
+      if (!wall.some((c) => c.x === x && c.y === GROUND + 1)) low.push(x);
+    }
+    return { low, steps: cells.filter((c) => c.step).map((c) => c.x).sort((a, b) => a - b) };
+  };
+  const b = notch(blue);
+  const r = notch(red);
+  assert.deepStrictEqual(b.low, [0], 'blue cuts one centre firing slit per lane');
+  assert.deepStrictEqual(b.steps, [0], 'blue places one fire step');
+  assert.deepStrictEqual(r.low, [-2, 0, 2], 'red cuts a three-slit firing bay');
+  assert.deepStrictEqual(r.steps, [-2, 0, 2], 'red places a step behind each slit');
+  assert.notDeepStrictEqual(b.low, r.low, 'the two teams do not build the same parapet');
 });
 
 test('L-trench adds a perpendicular return arm', () => {
