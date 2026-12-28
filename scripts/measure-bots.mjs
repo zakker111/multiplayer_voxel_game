@@ -9,7 +9,7 @@
 // With --gate it also fails (exit code 1) when a bot freezes or when stuck
 // recoveries go over the limit. tests/botSoakGate.test.mjs runs this.
 import { createRequire } from 'node:module';
-import { createStuckProbe } from './lib/botStuckProbe.mjs';
+import { createStuckProbe, MOBILE_STATES } from './lib/botStuckProbe.mjs';
 const require = createRequire(import.meta.url);
 
 process.env.SERVER_BOT_COUNT = process.env.SERVER_BOT_COUNT || '20';
@@ -36,6 +36,81 @@ const stuckProbe = createStuckProbe({
 const RECOVERY_LIMIT_PER_BOT = 10;
 
 const game = new ServerGame();
+
+// Baseline metrics: flag-carrier survival, shots per kill and time stuck.
+// Carries come from the game's own round telemetry (one record per pickup).
+const carriesByKey = new Map();
+function sampleCarries() {
+  for (const carry of game.getRoundTelemetry().carries) {
+    const key = `${carry.team}:${carry.startedAt}:${carry.playerId}`;
+    carriesByKey.set(key, { ...carry });
+  }
+}
+// Kills by bots, split by what fired the killing hit. Bot rifle/SMG rounds
+// come through applyDamage with no weapon name, so seated gun and vehicle
+// crew are classified from where the attacker sits, never from equipment.
+const botKills = { total: 0, firearm: 0, byKind: {} };
+const gameProto = Object.getPrototypeOf(game);
+const origApplyDamage = gameProto.applyDamage;
+gameProto.applyDamage = function (targetId, damage, attackerId, isHeadshot = false, weapon) {
+  const target = this.players.get(targetId);
+  const attacker = this.players.get(attackerId);
+  const wasDead = target ? target.isDead : true;
+  const result = origApplyDamage.call(this, targetId, damage, attackerId, isHeadshot, weapon);
+  if (attacker && attacker.isBotFlag && target && !wasDead && target.isDead) {
+    let kind = weapon ?? attacker.equipment;
+    for (const emplacement of this.emplacements.values()) {
+      if (emplacement.gunnerId === attackerId) { kind = emplacement.kind; break; }
+    }
+    const seated = this.jeepOf(attackerId);
+    if (seated) kind = seated.jeep.kind;
+    botKills.total++;
+    botKills.byKind[kind] = (botKills.byKind[kind] ?? 0) + 1;
+    if (kind === 'rifle' || kind === 'smg') botKills.firearm++;
+  }
+  return result;
+};
+// Time stuck: once per second, a bot in a mobile state that moved under
+// 0.3 m in that second counts as stalled. Two stalled seconds in a row make
+// one stuck episode. Holding posts, digging and fighting are not mobile.
+const STALL_STEP_METRES = 0.3;
+const stuckTime = {
+  mobileSeconds: 0,
+  stalledSeconds: 0,
+  episodes: 0,
+  episodeSeconds: [],
+  lastPos: new Map(),
+  stalledRun: new Map(),
+};
+function sampleStuck(id, player, seated) {
+  const last = stuckTime.lastPos.get(id);
+  const pos = player.position;
+  stuckTime.lastPos.set(id, { x: pos.x, z: pos.z, y: pos.y });
+  if (player.isDead || player.isSpectating || seated) {
+    stuckTime.stalledRun.delete(id);
+    stuckTime.lastPos.delete(id);
+    return;
+  }
+  if (!MOBILE_STATES.has(player.stateName)) {
+    stuckTime.stalledRun.delete(id);
+    return;
+  }
+  stuckTime.mobileSeconds++;
+  if (!last) return;
+  const jump = Math.hypot(pos.x - last.x, pos.z - last.z);
+  if (jump > 20) return; // respawn or teleport, not a walk
+  if (jump >= STALL_STEP_METRES) {
+    const run = stuckTime.stalledRun.get(id);
+    if (run && run.seconds >= 2) stuckTime.episodeSeconds.push(run.seconds);
+    stuckTime.stalledRun.delete(id);
+    return;
+  }
+  stuckTime.stalledSeconds++;
+  const run = stuckTime.stalledRun.get(id) ?? { seconds: 0, started: false };
+  run.seconds++;
+  if (run.seconds === 2) stuckTime.episodes++;
+  stuckTime.stalledRun.set(id, run);
+}
 const stats = { pickups: 0, captures: 0, returns: 0, deaths: 0, byTeam: { red: 0, blue: 0 } };
 // Gun crews and shell resupply: how long bots actually sat in each gun kind,
 // and how many packs the server loaded for them out of team stock.
@@ -193,6 +268,7 @@ for (let tick = 1; tick <= ticks; tick++) {
   }
 
   if (tick % 20 === 0) {
+    sampleCarries();
     const adaptNow = { hold: 0, intercept: 0, push: 0 };
     const seated = new Set();
     for (const jeep of game.jeeps.values()) {
@@ -204,6 +280,7 @@ for (let tick = 1; tick <= ticks; tick++) {
     }
     for (const [id, player] of game.players) {
       if (!player.isBotFlag) continue;
+      sampleStuck(id, player, seated.has(id));
       if (!player.isDead) {
         adaptNow[player.adaptMode] = (adaptNow[player.adaptMode] ?? 0) + 1;
         if (player.adaptMode === 'intercept') interceptBots.add(id);
@@ -437,6 +514,67 @@ console.log(JSON.stringify({
       .map(([k, v]) => [k, Number((v / 20).toFixed(1))])),
     postShifts: holderStats.postShifts,
     movedBots: holderStats.movedBots.size,
+  },
+  // Flag-carrier survival: every pickup ends in a capture, a death, a drop or
+  // the end of the round. Times and progress are medians (progress 0 = enemy
+  // flag, 1 = home stand). Active carries at the cut are listed separately.
+  flagCarrierSurvival: (() => {
+    const carries = [...carriesByKey.values()];
+    const byOutcome = { captured: 0, died: 0, dropped: 0, carried: 0, other: 0 };
+    const closed = [];
+    for (const c of carries) {
+      if (c.outcome === 'captured' || c.outcome === 'died' || c.outcome === 'dropped') {
+        byOutcome[c.outcome]++;
+        closed.push(c);
+      } else if (c.endedAt === null || c.carrySeconds === null) {
+        byOutcome.carried++;
+      } else {
+        byOutcome.other++;
+        closed.push(c);
+      }
+    }
+    const median = (values) => {
+      if (values.length === 0) return null;
+      const sorted = [...values].sort((a, b) => a - b);
+      const mid = Math.floor((sorted.length - 1) / 2);
+      return Number(((sorted[mid] + sorted[Math.min(mid + 1, sorted.length - 1)]) / 2).toFixed(1));
+    };
+    const died = closed.filter((c) => c.outcome === 'died');
+    const captured = closed.filter((c) => c.outcome === 'captured');
+    return {
+      totalPickups: carries.length,
+      byOutcome,
+      captureRatePct: closed.length > 0 ? Number(((captured.length / closed.length) * 100).toFixed(1)) : 0,
+      carrierDeathRatePct: closed.length > 0 ? Number(((died.length / closed.length) * 100).toFixed(1)) : 0,
+      medianSurvivalSeconds: median(closed.map((c) => c.carrySeconds ?? 0)),
+      medianDeathSeconds: median(died.map((c) => c.carrySeconds ?? 0)),
+      medianCaptureSeconds: median(captured.map((c) => c.carrySeconds ?? 0)),
+      medianDeathProgressPct: died.length > 0
+        ? Number(((died.reduce((n, c) => n + c.bestProgress, 0) / died.length) * 100).toFixed(1)) : 0,
+      medianBestProgressPct: closed.length > 0
+        ? Number(((closed.reduce((n, c) => n + c.bestProgress, 0) / closed.length) * 100).toFixed(1)) : 0,
+    };
+  })(),
+  // Bot rifle/SMG rounds fired per kill by a bot on foot with a firearm.
+  shotsPerKill: {
+    shots: game.botShotStats.shots,
+    firearmKills: botKills.firearm,
+    killsByKind: botKills.byKind,
+    shotsPerFirearmKill: botKills.firearm > 0
+      ? Number((game.botShotStats.shots / botKills.firearm).toFixed(1)) : null,
+  },
+  // Time stuck in mobile states (stalled = under 0.3 m in one second).
+  stuckTime: {
+    mobileSeconds: stuckTime.mobileSeconds,
+    stalledSeconds: stuckTime.stalledSeconds,
+    stalledSharePct: stuckTime.mobileSeconds > 0
+      ? Number(((stuckTime.stalledSeconds / stuckTime.mobileSeconds) * 100).toFixed(1)) : 0,
+    stalledSecondsPerBotPer10Min: Number(((stuckTime.stalledSeconds / game.players.size / minutes) * 10).toFixed(1)),
+    stuckEpisodes: stuckTime.episodes,
+    meanEpisodeSeconds: stuckTime.episodeSeconds.length > 0
+      ? Number((stuckTime.episodeSeconds.reduce((a, b) => a + b, 0) / stuckTime.episodeSeconds.length).toFixed(1)) : 0,
+    maxEpisodeSeconds: stuckTime.episodeSeconds.length > 0 ? Math.max(...stuckTime.episodeSeconds) : 0,
+    unfinishedStalledRuns: stuckTime.stalledRun.size,
   },
   simSeconds: Number(elapsed),
 }, null, 2));

@@ -13,7 +13,7 @@ const { ServerGame } = require('../dist/tests/serverGame.cjs');
 const sharedLayout = require('../dist/tests/sharedTypes.cjs');
 // Match the layout ServerGame applies for the default arena.
 sharedLayout.applyWorldSize(sharedLayout.DEFAULT_WORLD_SIZE);
-const { emplacementSpec, EMPLACEMENT_MOUNT_REACH } = sharedLayout;
+const { emplacementSpec, EMPLACEMENT_MOUNT_REACH, VOXEL_BUILT } = sharedLayout;
 process.env.SERVER_BOT_COUNT = '0';
 
 const SAMPLES = [[0, 0], [-1, -1], [-1, 1], [1, -1], [1, 1], [-2, 0], [2, 0], [0, -2], [0, 2]];
@@ -68,6 +68,18 @@ const placeNest = (game, bot, spot) => {
   return [...game.emplacements.values()][0];
 };
 
+/** A support bot takes a gun only after its own home-line lane has a built
+ *  block. Seed one on the lane's wall row so these tests exercise the gun
+ *  seat, not the opening trench rule. */
+const seedHomeLane = (game, bot) => {
+  const home = bot.team === 'blue' ? sharedLayout.BLUE_FLAG_POS : sharedLayout.RED_FLAG_POS;
+  const towardEnemy = bot.team === 'blue' ? 1 : -1;
+  const wallZ = home.z + towardEnemy * 28; // homeLineMetres 26 + wall row 2
+  const laneX = Math.round(home.x + bot.lineLaneOffset);
+  const y = game.world.getGroundHeight(laneX, wallZ);
+  game.world.setVoxel(laneX, y, wallZ, VOXEL_BUILT, 3);
+};
+
 /** Pick a spot around the nest with a clear line of fire and the yaw to it. */
 const findShot = (game, gun) => {
   const origin = { x: gun.position.x, y: gun.position.y + 1.5, z: gun.position.z };
@@ -117,6 +129,7 @@ test('a defender walks to a free nest and mans it', () => {
   const bot = supportBot(game);
   const [spot] = findSpots(game, 1);
   const gun = placeNest(game, bot, spot);
+  seedHomeLane(game, bot);
 
   // Too far to mount from here, close enough to recruit.
   bot.position = { x: gun.position.x + 8, y: gun.position.y, z: gun.position.z };
@@ -137,6 +150,7 @@ test('a bot gunner fires the nest at an enemy inside its arc', () => {
   const bot = supportBot(game);
   const [spot] = findSpots(game, 1);
   const gun = placeNest(game, bot, spot);
+  seedHomeLane(game, bot);
 
   const shot = findShot(game, gun);
   assert.ok(shot, 'there is a clear line of fire near the nest');
@@ -167,6 +181,7 @@ test('a dry nest sends its gunner back to the post', () => {
   const bot = supportBot(game);
   const [spot] = findSpots(game, 1);
   const gun = placeNest(game, bot, spot);
+  seedHomeLane(game, bot);
   bot.position = { x: gun.position.x + 1, y: gun.position.y, z: gun.position.z };
 
   for (let i = 0; i < 60 && gun.gunnerId !== bot.id; i++) game.update(1 / 20);
@@ -205,6 +220,7 @@ test('a bot gunner is ejected when its nest is destroyed', () => {
   const bot = supportBot(game);
   const [spot] = findSpots(game, 1);
   const gun = placeNest(game, bot, spot);
+  seedHomeLane(game, bot);
 
   // Man the nest.
   bot.position = { x: gun.position.x + 1, y: gun.position.y, z: gun.position.z };
@@ -242,6 +258,7 @@ test('a crewed bot stays at the gun and does not walk away while firing', () => 
   const bot = supportBot(game);
   const [spot] = findSpots(game, 1);
   const gun = placeNest(game, bot, spot);
+  seedHomeLane(game, bot);
 
   const shot = findShot(game, gun);
   assert.ok(shot, 'there is a clear line of fire near the nest');
@@ -287,6 +304,7 @@ test('a bot gunner is dismounted when it dies while manning the nest', () => {
   const bot = supportBot(game);
   const [spot] = findSpots(game, 1);
   const gun = placeNest(game, bot, spot);
+  seedHomeLane(game, bot);
 
   bot.position = { x: gun.position.x + 1, y: gun.position.y, z: gun.position.z };
   for (let i = 0; i < 60 && gun.gunnerId !== bot.id; i++) game.update(1 / 20);
@@ -310,6 +328,7 @@ test('a bot gun crew takes and holds a cannon and a mortar seat', () => {
     assert.equal(game.botPlaceEmplacement(bot, kind, spot, 0), true, `${kind} was placed`);
     const gun = [...game.emplacements.values()].find((e) => e.kind === kind);
     assert.ok(gun, `${kind} exists`);
+    seedHomeLane(game, bot);
 
     bot.position = { x: gun.position.x + 1, y: gun.position.y, z: gun.position.z };
     for (let i = 0; i < 120 && gun.gunnerId !== bot.id; i++) game.update(1 / 20);

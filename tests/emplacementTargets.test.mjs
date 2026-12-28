@@ -306,6 +306,13 @@ test('a flag carrier never walls off its own run home', () => {
   let columns = 0;
   bot.tryBuildColumnAt = () => { columns++; };
 
+  // A cover wall beside each target column lets the adjacency rule pass, so
+  // the direction guard is the only thing that can refuse the homeward column.
+  for (const z of [102, 98]) {
+    const gy = world.getGroundHeight(0, z);
+    world.setVoxel(1, gy, z, 4, 3);
+    world.setVoxel(1, gy + 1, z, 4, 3);
+  }
   // The chaser is between the carrier and its own stand (red base is z=160):
   // a column here would land across the run home, so nothing may be built.
   ctx.serverTime = 100;
@@ -315,7 +322,7 @@ test('a flag carrier never walls off its own run home', () => {
   // A chaser behind the carrier is what screening is for.
   ctx.serverTime = 102;
   bot.buildPanicCover({ x: 0, y: GROUND_LEVEL, z: 40 }, ctx, 102, 1.6, 2);
-  assert.equal(columns, 1, 'cover behind the carrier still goes up');
+  assert.equal(columns, 1, 'cover behind the carrier still goes up beside a wall');
 });
 
 test('a pacing bot keeps its detour side instead of mirroring into a deadlock', () => {

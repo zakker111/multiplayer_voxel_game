@@ -154,6 +154,13 @@ test('a carrier drops cover between itself and a chaser', () => {
   const bot = new ServerBot('carrier-test', { x: 0, y: GROUND_Y, z: 100 }, 'blue', 'Runner');
   bot.carryingFlag = true;
   const chaser = { id: 'e2', position: { x: 0, y: GROUND_Y, z: 110 }, team: 'red', isDead: false, carryingFlag: false };
+  // Panic cover only widens existing cover: stand a wall one row behind the
+  // target column so the carrier's screen has a real face to join.
+  for (let x = -6; x <= 6; x++) {
+    const y = world.getGroundHeight(x, 103);
+    world.setVoxel(x, y, 103, types.VOXEL_BUILT, 3);
+    world.setVoxel(x, y + 1, 103, types.VOXEL_BUILT, 3);
+  }
   const ctx = ctxFor(world, [chaser], built);
 
   run(bot, ctx, 12);

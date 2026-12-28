@@ -350,7 +350,15 @@ plus one server pin for garrison bodies. The mix lives in
 - **`builder` (12%)** — support. Holds the same 26m home post and digs. When the
   team is behind it can hand the spade over and push (see `BOT_ADAPT`). It has
   no separate forward post: a 70m post measured the same structure count and
-  the same cover spread as 26m, so the extra rule was removed.
+  the same cover spread as 26m, so the extra rule was removed. Support bots
+  sprint to their home-line posts at the start of a round. A builder digs its
+  own lane before it can sortie: a quiet sortie waits until its lane has a
+  built wall block, so the line starts as soon as its builders arrive and a
+  wiped lane pulls the defender back to dig. The base engineer takes no line
+  lane; every lane is owned by a defender that is free to dig it from the
+  opening seconds. A support bot also needs a built block in its lane before
+  it mans a gun. Once one full lane stands, line repair refills a fully empty
+  lane, including an outer lane.
 
 `rusher + patrol` is the attack side (70%) and `holder + builder` the defence
 (30%). The job is the stored field; `role` and `roleName` are read from the job
@@ -376,7 +384,13 @@ their posts 9 m apart, so full-width walls touch. A new wall links to the
 nearest two-high wall on its front row and continues as a straight trench.
 Only defending holders and builders link: an assault engineer builds its own
 firebase, so its bunkers stay bunkers. A wall on the enemy half is never
-joined. `tests/botTrench.test.mjs` pins both limits.
+joined. `tests/botTrench.test.mjs` pins both limits. Once one full two-course
+lane stands, any home-line defender can repair any hole anywhere on the
+45-column line, including a fully empty lane (even an outer lane), even while
+walking to its post: the lane's assigned bot may be dead or busy. With no
+complete lane left, repair stays inside the defender's own lane. It never
+extends the line into a lane nothing has reached. Repair walks to the planned
+gap instead of the bot's own lane centre.
 After any finished structure, a defender with blocks left adds one straight
 segment at its end, once per life. A support engineer keeps its annex: it
 builds the main structure, then the side annex, and only then the one
@@ -491,19 +505,19 @@ enemy its own seat can bear on, not the nearest enemy overall, so a target
 behind the hull does not hide the targets ahead.
 
 ### States
-- **`ENGAGE`** — strafe & shoot visible enemies (LOS raycast checks, aim error, combat reaction throttle). Kites while reloading (`breakContact()`) and drops panic cover below 60% HP under fire.
+- **`ENGAGE`** — strafe & shoot visible enemies (LOS raycast checks, aim error, combat reaction throttle). Kites while reloading (`breakContact()`) and adds a panic column below 60% HP under fire only when it joins nearby cover.
 - **`FLANK`** — swing wide around the enemy line before pushing in.
 - **`CAMP`** — hold a spot, crouch, pre-aim common lanes, snipe on sight.
 - **`ADVANCE`** — push toward the enemy half along lane offsets; a base engineer
   with `baseStage < 3` walks its own stand instead of the enemy flag.
 - **`GRABFLAG`** — navigate to the enemy flag and take it (both hosts validate pickup inside the shared `FLAG_PICKUP_RADIUS`, 7 m).
 - **`RETURN`** — carry the flag home: jinks every `CARRIER_JINK_SECONDS` toward a
-  waypoint scored by terrain cover from the nearest threat, and walls off
-  pursuers up to 80m away.
+  waypoint scored by terrain cover from the nearest threat, and adds to
+  nearby cover between itself and pursuers.
 - **`ESCORT`** — any teammate within 120m of our carrier screens it: stands
   between carrier and chase (5m out on the enemy side), fires out to 75m and
-  walls pursuers off at 60m. The old trail point sat *behind* the carrier, which
-  is the one place a chaser never is. Carriers jink and screen on a ~1.7s beat,
+  adds to nearby cover toward pursuers within 60m. The old trail point sat *behind* the carrier, which
+  is the one place a chaser never is. Carriers jink and add to nearby cover on a ~1.7s beat,
   fire back to 45m on the move, and never drop cover in their own lane.
 - **`DEFEND`** — support holds its post, faces the approach, and chases a carrier
   heading for our flag; an engineer builds the post's main structure and annex,
@@ -554,7 +568,10 @@ rate-limited to one action per 2.5s and capped at four attempts:
   drought. The carrier-priority target score also eased from 0.5 to 0.65 so a
   bot does not ignore the rifleman 10m away to chase a carrier 70m out.
 - **Kiting**: weapon-aware spacing (rifle holds ~34m, SMG closes to ~9m), break
-  contact while reloading, and panic cover when caught in the open.
+  contact while reloading, and panic cover when caught in the open. Panic cover
+  (`buildPanicCover`) only adds a column when a cardinal neighbour holds a full
+  two-block solid face (a wall, bunker or cliff): a lone two-block column in
+  the open gave little cover and left thin spires across midfield.
 - **Humanisation**: switching to a new target costs a randomised 0.25–0.55s
   reaction beat before the first shot; aim must settle inside an ~8° cone; hit
   chance falls off with distance (rifle 92% / SMG 80% at close range); strafe

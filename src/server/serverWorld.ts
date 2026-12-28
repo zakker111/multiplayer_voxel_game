@@ -43,6 +43,10 @@ export class ServerWorld {
    *  because these are the same objects `getVoxel` hands out, a caller holding
    *  a block still sees later chip damage on it. */
   private readonly voxelObjects = new Map<number, VoxelData>();
+  /** Shared read-only records for untouched terrain, one per type, so a
+   *  getVoxel read on plain ground allocates nothing. Writes always replace or
+   *  update a voxelObjects entry, never these. */
+  private readonly pristineVoxels = new Map<number, VoxelData>();
   /** Highest solid y per map column, or below WORLD_MIN_Y when the column is
    *  empty. Terrain is a filled column plus a few edits, so this answers the
    *  ground and vehicle queries without a vertical scan. Kept current by
@@ -142,9 +146,25 @@ export class ServerWorld {
     if (index < 0) return null;
     const type = this.types[index];
     if (type === VOXEL_AIR) return null;
-    // A written cell returns its live record; untouched terrain is a snapshot at
-    // full durability (nothing can chip it without first creating a record).
-    return this.voxelObjects.get(index) ?? { type, durability: VOXEL_MAX_DURABILITY };
+    // A written cell returns its live record; untouched terrain is a shared
+    // full-durability snapshot (nothing can chip it without first creating a
+    // record). Callers only read the record; writes go through setVoxel or
+    // damageVoxel.
+    const live = this.voxelObjects.get(index);
+    if (live) return live;
+    let pristine = this.pristineVoxels.get(type);
+    if (!pristine) {
+      pristine = Object.freeze({ type, durability: VOXEL_MAX_DURABILITY });
+      this.pristineVoxels.set(type, pristine);
+    }
+    return pristine;
+  }
+
+  /** Block type at a cell, or VOXEL_AIR when empty or out of bounds. The
+   *  allocation-free read for callers that only need the type. */
+  getType(x: number, y: number, z: number): number {
+    const index = this.indexOf(x, y, z);
+    return index < 0 ? VOXEL_AIR : this.types[index];
   }
 
   setVoxel(x: number, y: number, z: number, type: number, durability: number = VOXEL_MAX_DURABILITY): void {
@@ -185,6 +205,22 @@ export class ServerWorld {
     // (ground snapshots, raycasts, bot line-of-sight) and must not allocate.
     const index = this.indexOf(x, y, z);
     return index >= 0 && this.types[index] !== VOXEL_AIR;
+  }
+
+  /** True when any cell in the column holds a player-built block. Allocation-
+   *  free and bounded by the column height, unlike scanning modifiedVoxels. */
+  hasBuiltInColumn(x: number, z: number): boolean {
+    if ((x | 0) !== x || (z | 0) !== z) return false;
+    const cx = x + WORLD_HALF, cz = z + WORLD_HALF;
+    if (cx < 0 || cx >= WORLD_SIZE || cz < 0 || cz >= WORLD_SIZE) return false;
+    const col = cz * WORLD_SIZE + cx;
+    const top = this.columnTop[col];
+    if (top < WORLD_MIN_Y) return false;
+    const stride = WORLD_SIZE * WORLD_SIZE;
+    for (let y = Math.min(top, WORLD_MAX_Y); y >= WORLD_MIN_Y; y--) {
+      if (this.types[(y - WORLD_MIN_Y) * stride + col] === VOXEL_BUILT) return true;
+    }
+    return false;
   }
 
   getGroundHeight(x: number, z: number): number {

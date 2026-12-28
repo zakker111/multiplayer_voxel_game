@@ -3078,8 +3078,13 @@ export class ServerGame {
     // low, instead of walking off on the assault lane.
     const gunCrewSquad = squadSlot >= 6 && squadSlot < 9;
     // Support bots take the home-line lanes in balanced order (0,1,2,...)
-    // so every lane is covered and the front line has no holes.
-    const supportCount = teamBots.filter((p) => p.role === 'support').length;
+    // so every lane is covered and the front line has no holes. The base
+    // engineer does not take a lane: it is busy at the stand, and holding a
+    // single lane slot left that lane open through the opening minutes.
+    const baseEngineer = engineerCount === 0;
+    const supportLane = baseEngineer ? null : teamBots.filter(
+      (p) => p.role === 'support' && !p.isBaseEngineer,
+    ).length;
     const bot = new ServerBot(
       botId, spawnPos, team, name,
       engineerCount < 2,
@@ -3088,10 +3093,10 @@ export class ServerGame {
       // The first engineer is the base engineer: it digs the home position
       // before it moves out. The second keeps the forward/defend job, so every
       // team has both a garrison and a wave.
-      engineerCount === 0,
+      baseEngineer,
       squadId,
       squadLeaderId,
-      supportCount,
+      supportLane,
     );
     this.players.set(botId, bot);
     this.inventories.set(botId, 0);
@@ -4792,8 +4797,8 @@ export class ServerGame {
           if (distance2 >= bestDistance2) continue;
           if (this.botSkimmedColumns.has(`${x},${z}`)) continue;
           const y = this.world.getGroundHeight(x, z) - 1;
-          const voxel = this.world.getVoxel(x, y, z);
-          if (!voxel || voxel.type === VOXEL_AIR || voxel.type === VOXEL_BUILT) continue;
+          const type = this.world.getType(x, y, z);
+          if (type === VOXEL_AIR || type === VOXEL_BUILT) continue;
           best = { x, y, z };
           bestDistance2 = distance2;
         }
@@ -4803,8 +4808,8 @@ export class ServerGame {
     }
     const target = task.target;
     if (task.phase === 'gather') {
-      const voxel = this.world.getVoxel(target.x, target.y, target.z);
-      if (!voxel || voxel.type === VOXEL_BUILT || isWorkshopProtectedCell(target.x, target.z)) {
+      const type = this.world.getType(target.x, target.y, target.z);
+      if (type === VOXEL_AIR || type === VOXEL_BUILT || isWorkshopProtectedCell(target.x, target.z)) {
         task.target = null;
         return true;
       }
@@ -4834,8 +4839,8 @@ export class ServerGame {
     task.anchorX = bot.position.x;
     task.anchorZ = bot.position.z;
     if (this.world.serverTime >= task.nextMineAt) {
-      const voxel = this.world.getVoxel(target.x, target.y, target.z);
-      if (voxel && voxel.type !== VOXEL_BUILT && !isWorkshopProtectedCell(target.x, target.z)) {
+      const type = this.world.getType(target.x, target.y, target.z);
+      if (type !== VOXEL_AIR && type !== VOXEL_BUILT && !isWorkshopProtectedCell(target.x, target.z)) {
         const destroyed = this.world.damageVoxel(target.x, target.y, target.z, TOOLS.pickaxe.damage);
         task.nextMineAt = this.world.serverTime + TOOLS.pickaxe.cooldown;
         if (destroyed) {

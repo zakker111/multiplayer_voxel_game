@@ -59,6 +59,7 @@ import {
   emplacementSpec,
   EMPLACEMENTS,
   isWorkshopProtectedCell,
+  VOXEL_AIR,
   VOXEL_BUILT,
 } from '../shared/types';
 
@@ -202,6 +203,10 @@ const VISIBLE_RANGE = 75;
 // How many seconds a single placed block "costs" in trench pace. Shared with
 // the offline host so both raise a wall at the same human beat.
 const TRENCH_BUILD_INTERVAL = BOT_BUILD_BLOCK_SECONDS;
+// Vertical band scanned on the home-line row for built wall blocks: ground
+// undulates around GROUND_LEVEL and parapets add a few cells above it.
+const HOME_LINE_BAND_MIN = GROUND_LEVEL - 4;
+const HOME_LINE_BAND_MAX = GROUND_LEVEL + 8;
 // How often an engineer will try to emplace a gun at its firebase. A refusal
 // (no stock, rough ground) is retried on the next window, not every tick.
 const GUN_BUILD_COOLDOWN = BOT_GUNS.buildCooldownSeconds;
@@ -680,6 +685,20 @@ export class ServerBot extends ServerPlayer {
     return this.baseEngineer;
   }
 
+  /** Home-line lane centre offset in metres, snapped to the trench grid. */
+  private get lineLaneOffset(): number {
+    return this.homeLaneOffset ?? Math.round(
+      (this.laneSeed * BOT_TRENCH.laneSpreadMetres) / BOT_TRENCH.lineSpacingMetres,
+    ) * BOT_TRENCH.lineSpacingMetres;
+  }
+
+  /** Voxel type at a cell without allocating a record for plain terrain. */
+  private typeAt(ctx: BotContext, x: number, y: number, z: number): number {
+    return typeof ctx.world.getType === 'function'
+      ? ctx.world.getType(x, y, z)
+      : (ctx.world.getVoxel?.(x, y, z)?.type ?? VOXEL_AIR);
+  }
+
   /** Whether the bot is mid-dig or mid-blueprint and must not be pulled off. */
   get hasPendingWork(): boolean {
     return this.trenchPlan !== null || this.buildPlan !== null;
@@ -898,7 +917,6 @@ export class ServerBot extends ServerPlayer {
     // nest beats its rifle. Knife-range contacts and low HP still come first.
     if (
       ctx.guns &&
-      (this.role === 'support' || this.engineer) &&
       this.hp > this.maxHp * 0.5 &&
       !this.carryingFlag &&
       this.botState !== 'MAN_GUN' &&
@@ -907,7 +925,8 @@ export class ServerBot extends ServerPlayer {
       this.botState !== 'RETURN' &&
       this.botState !== 'ESCORT' &&
       t >= this.gunCooldownUntil &&
-      nearestDist > 10
+      nearestDist > 10 &&
+      (this.role === 'support' ? this.hasHomeLineLane(ctx, homeBase) : this.engineer)
     ) {
       const gun = ctx.guns.freeNear(this, GUN_RECRUIT_RANGE);
       if (gun) this.transition('MAN_GUN', t, 20);
@@ -1313,12 +1332,16 @@ export class ServerBot extends ServerPlayer {
         Math.hypot(p.position.x - home.x, p.position.z - home.z) < BOT_SORTIE.homeThreatRadius,
       );
       // A holder is a rifle on a post: it never sorties, it waits for the wave.
+      // A builder digs its own home-line lane first: at the start of a round
+      // (and after a lane is wiped) it stays to raise the trench instead of
+      // walking into midfield.
       if (
         this.job !== 'holder' &&
         !homeThreatened &&
         this.hp > this.maxHp * BOT_SORTIE.minHpFraction &&
         !this.carryingFlag &&
-        t - this.lastSortieAt > BOT_SORTIE.cooldownSeconds
+        t - this.lastSortieAt > BOT_SORTIE.cooldownSeconds &&
+        this.hasHomeLineLane(ctx, home)
       ) {
         this.lastSortieAt = t;
         // A sortie that can see someone flanking them rather than walking
@@ -1931,6 +1954,11 @@ export class ServerBot extends ServerPlayer {
     t: number,
   ): void {
     const towardEnemy = this.team === 'blue' ? 1 : -1;
+    const linePost = {
+      x: homeBase.x + this.lineLaneOffset,
+      y: GROUND_LEVEL,
+      z: homeBase.z + towardEnemy * BOT_TRENCH.homeLineMetres,
+    };
     // Our flag is out: an enemy carries it, or it lies on our side of the
     // field. A holder or builder answers that first: it walks to a cut-off
     // point ahead of the carrier and digs its post there, so the trench line
@@ -1980,14 +2008,6 @@ export class ServerBot extends ServerPlayer {
         // snap to a trench-width grid, so a squad's 9-wide walls touch and read
         // as one long trench instead of separate sheds. A holder's screen moves
         // it out when a fight is near; a builder holds here and digs.
-        const lane = this.homeLaneOffset ?? Math.round(
-          (this.laneSeed * BOT_TRENCH.laneSpreadMetres) / BOT_TRENCH.lineSpacingMetres,
-        ) * BOT_TRENCH.lineSpacingMetres;
-        const basePost = {
-          x: homeBase.x + lane,
-          y: GROUND_LEVEL,
-          z: homeBase.z + towardEnemy * BOT_TRENCH.homeLineMetres,
-        };
         // A holder follows the fight without chasing it: when an enemy is in
         // the forward band around our stand, the post steps out toward that
         // enemy, leashed to holderScreenMetres. The squad digs where the fight
@@ -2003,16 +2023,24 @@ export class ServerBot extends ServerPlayer {
             this.defendPostLine = false;
           }
         } else if (this.defendPostScreen) {
-          this.defendPost = basePost;
+          this.defendPost = linePost;
           this.defendPostScreen = false;
           this.defendPostLine = true;
         } else if (!this.defendPost) {
-          this.defendPost = basePost;
+          this.defendPost = linePost;
           this.defendPostLine = true;
         }
       }
     }
     const post = this.defendPost;
+    const lineCenter = { x: Math.round(linePost.x), z: Math.round(linePost.z) };
+    // A home-line defender repairs the line while it walks to its post or from
+    // a screen post. A cut-off or gun-crew errand owns the bot instead.
+    const repairHomeLine = (): boolean => {
+      if (cutsOff || crewGun || t - this.lastLineFillAt <= 4) return false;
+      this.lastLineFillAt = t;
+      return this.startLineFill(ctx, lineCenter, towardEnemy);
+    };
 
     // A carrier heading for our flag outranks the post: cut it off at the
     // point between it and our stand. It need not be the nearest visible
@@ -2031,7 +2059,10 @@ export class ServerBot extends ServerPlayer {
 
     const dPost = Math.hypot(post.x - this.position.x, post.z - this.position.z);
     if (dPost > 2.5) {
-      this.moveTo(post, dtOf(ctx), ctx, false);
+      // Walking back to the post is no reason to leave the line open: check
+      // for a home-line hole on the way, so a dead or busy lane bot is covered.
+      if (repairHomeLine()) return;
+      this.moveTo(post, dtOf(ctx), ctx, true);
     } else {
       this.velocity.x = 0;
       this.velocity.z = 0;
@@ -2053,21 +2084,18 @@ export class ServerBot extends ServerPlayer {
       // off the grid shifted its wall row and opened gaps in the front line.
       const center = { x: Math.round(post.x), z: Math.round(post.z) };
       const ready = t - this.lastTrenchAt > 16 && (quietPost || underFire);
-      const patchReady = t - this.lastLineFillAt > 4;
-      if (this.defendPostLine && (ready || patchReady)) {
-        // A home-line wall is the full 9-column trench (24 blocks with its end
-        // parapets). Once it stands, keep watching the lane: a shell hole or a
-        // cell refused while someone stood in it is refilled on the next look.
-        if (ready && this.fortifyStage === 0 && this.remainingBlocks >= 24) {
-          this.startStructure(ctx, 'trench', center, undefined, undefined, true);
-          if (this.trenchPlan) return;
-        }
-        // Repair runs even under contact: waiting for a quiet post left one
-        // shelled column open for minutes while the fight went on.
-        if (patchReady && this.remainingBlocks >= 2) {
-          this.lastLineFillAt = t;
-          if (this.startLineFill(ctx, center, towardEnemy)) return;
-        }
+      // Once a lane stands, keep watching the line: a shell hole or a cell
+      // refused while someone stood in it is refilled on the next look.
+      if (this.defendPostLine && ready && this.fortifyStage === 0 && this.remainingBlocks >= 24) {
+        this.startStructure(ctx, 'trench', center, undefined, undefined, true);
+        if (this.trenchPlan) return;
+      }
+      // Repair runs even under contact: waiting for a quiet post left one
+      // shelled column open for minutes while the fight went on. Any defender
+      // on home-line duty closes any hole, not only its own lane: the lane's
+      // bot may be dead, fighting or manning a gun.
+      if (repairHomeLine()) return;
+      if (this.defendPostLine) {
         if (ready) this.lastTrenchAt = t;
       } else if (
         ready &&
@@ -2495,9 +2523,9 @@ export class ServerBot extends ServerPlayer {
     this.transition('TRENCH', ctx.serverTime, 14);
   }
 
-  /** Finish a home-line wall by filling only its missing wall columns
-   *  (2 courses each). A finished lane also closes battle holes anywhere on
-   *  the same home line, so one builder's death cannot leave a gap standing. */
+  /** Finish a home-line wall by filling its missing wall columns (2 courses
+   *  each). Once any lane is complete, defenders can close holes anywhere on
+   *  the line, including a fully empty lane. */
   private startLineFill(
     ctx: BotContext,
     center: { x: number; z: number },
@@ -2508,15 +2536,17 @@ export class ServerBot extends ServerPlayer {
     const wallZ = center.z + towardEnemy * 2;
     const homeX = this.team === 'blue' ? BLUE_FLAG_POS.x : RED_FLAG_POS.x;
     const lineHalf = Math.round(BOT_TRENCH.laneSpreadMetres);
+    // Read the wall row column by column straight from the type array. The
+    // old scan copied every modified voxel in the map (thousands late in a
+    // round, plus an array allocation) on every repair check.
     const builtAt = new Map<number, number[]>();
-    for (const v of ctx.world.getModifiedVoxels?.() ?? []) {
-      if (v.type !== VOXEL_BUILT || v.z !== wallZ) continue;
-      if (Math.abs(v.x - homeX) > lineHalf) continue;
-      const ys = builtAt.get(v.x) ?? [];
-      ys.push(v.y);
-      builtAt.set(v.x, ys);
+    for (let x = homeX - lineHalf; x <= homeX + lineHalf; x++) {
+      const ys: number[] = [];
+      for (let y = HOME_LINE_BAND_MIN; y <= HOME_LINE_BAND_MAX; y++) {
+        if (this.typeAt(ctx, x, y, wallZ) === VOXEL_BUILT) ys.push(y);
+      }
+      if (ys.length > 0) builtAt.set(x, ys);
     }
-    if (builtAt.size === 0) return false; // an empty lane takes the full plan
     // Base height of the wall course at x. A high leftover block (a parapet
     // or roof stub) must not become the new base: stacking on it raised a
     // thin spire above the line.
@@ -2526,26 +2556,47 @@ export class ServerBot extends ServerPlayer {
       const low = Math.min(...ys);
       return ctx.world.getGroundHeightBelow?.(x, low - 2, wallZ) ?? low;
     };
-    const laneBuilt = (x: number): number => {
-      let n = 0;
-      for (let dx = -half; dx <= half; dx++) {
-        if (builtAt.has(x + dx)) n++;
+    let ownLaneStarted = false;
+    for (let x = center.x - half; x <= center.x + half; x++) {
+      if (builtAt.has(x)) {
+        ownLaneStarted = true;
+        break;
       }
-      return n;
+    }
+    // Once one full two-course lane stands the home line is established, and
+    // any defender may close a hole anywhere on it: a shell can flatten a whole
+    // lane, and the lane's assigned bot may be dead or busy. A lane with no
+    // wall yet waits for its own full plan until then. A column only counts
+    // when both ground-level courses stand: two leftover high blocks are not a
+    // lane.
+    const laneComplete = (laneX: number): boolean => {
+      for (let x = laneX - half; x <= laneX + half; x++) {
+        const ys = builtAt.get(x);
+        if (!ys || ys.length < 2) return false;
+        const baseY = baseYAt(x);
+        if (!ys.includes(baseY) || !ys.includes(baseY + 1)) return false;
+      }
+      return true;
     };
-    const ownLaneCols = laneBuilt(center.x);
-    if (ownLaneCols === 0) return false; // an empty lane takes the full plan
-    const lineWide = ownLaneCols >= 7 && builtAt.size >= 24;
-    const columns: number[] = [];
-    if (lineWide) {
-      // Close holes in any lane that is already mostly standing, nearest
-      // first so a limited budget fixes the closest gap.
-      for (let x = homeX - lineHalf; x <= homeX + lineHalf; x++) {
-        const laneCenter = homeX
-          + Math.round((x - homeX) / BOT_TRENCH.lineSpacingMetres) * BOT_TRENCH.lineSpacingMetres;
-        if (laneBuilt(laneCenter) < 5) continue;
-        columns.push(x);
+    let lineEstablished = false;
+    for (
+      let laneX = homeX - lineHalf + half;
+      laneX <= homeX + lineHalf - half;
+      laneX += BOT_TRENCH.lineSpacingMetres
+    ) {
+      if (laneComplete(laneX)) {
+        lineEstablished = true;
+        break;
       }
+    }
+    if (!lineEstablished && !ownLaneStarted) return false;
+    const columns: number[] = [];
+    if (lineEstablished) {
+      // Close gaps anywhere on the line, including a fully empty lane (a shell
+      // flattening, or a lane whose defender left before digging). Once one
+      // full lane stands the whole 45-column line is the objective: nearest
+      // first, so a limited budget fixes the closest gaps.
+      for (let x = homeX - lineHalf; x <= homeX + lineHalf; x++) columns.push(x);
       columns.sort((a, b) => Math.abs(a - center.x) - Math.abs(b - center.x));
     } else {
       for (let dx = -half; dx <= half; dx++) columns.push(center.x + dx);
@@ -2584,9 +2635,28 @@ export class ServerBot extends ServerPlayer {
     this.trenchPaceTick = 0;
     this.trenchDoneAt = null;
     this.trenchOnLine = true;
-    this.trenchCenter = { x: center.x, y: GROUND_LEVEL, z: center.z };
+    // Walk to the gap being repaired, not to the bot's own lane centre: a
+    // neighbour lane can be 18 m away.
+    const planXs = [...new Set(cells.map((c) => c.x))];
+    const workX = planXs.reduce((sum, x) => sum + x, 0) / planXs.length;
+    this.trenchCenter = { x: workX, y: GROUND_LEVEL, z: center.z };
     this.transition('TRENCH', ctx.serverTime, 14);
     return true;
+  }
+
+  /** True when a built wall column stands in this bot's own home-line lane. */
+  private hasHomeLineLane(ctx: BotContext, home: { x: number; z: number }): boolean {
+    const towardEnemy = this.team === 'blue' ? 1 : -1;
+    const wallZ = home.z + towardEnemy * (BOT_TRENCH.homeLineMetres + 2);
+    const laneX = Math.round(home.x + this.lineLaneOffset);
+    // Type-only read: getVoxel allocates for untouched terrain, and this gate
+    // runs for every support bot each tick while it looks for a gun or a sortie.
+    for (let dx = -4; dx <= 4; dx++) {
+      for (let y = HOME_LINE_BAND_MIN; y <= HOME_LINE_BAND_MAX; y++) {
+        if (this.typeAt(ctx, laneX + dx, y, wallZ) === VOXEL_BUILT) return true;
+      }
+    }
+    return false;
   }
 
   /**
@@ -2939,13 +3009,17 @@ export class ServerBot extends ServerPlayer {
     // link across the middle would build onto their trench.
     const homeZ = this.team === 'blue' ? BLUE_FLAG_POS.z : RED_FLAG_POS.z;
     if (wallZ * homeZ < 0) return null;
-    // Count the built blocks of each nearby column on that row in one pass.
+    // Count the built blocks of each nearby column on that row in one pass,
+    // straight from the type array (no modified-voxel array copy).
     const heights = new Map<number, number>();
-    for (const v of ctx.world.getModifiedVoxels?.() ?? []) {
-      if (v.type !== VOXEL_BUILT || v.z !== wallZ) continue;
-      const d = Math.abs(v.x - center.x);
+    for (let x = Math.round(center.x) - 20; x <= Math.round(center.x) + 20; x++) {
+      const d = Math.abs(x - center.x);
       if (d < 4 || d > 20) continue;
-      heights.set(v.x, (heights.get(v.x) ?? 0) + 1);
+      let height = 0;
+      for (let y = HOME_LINE_BAND_MIN; y <= HOME_LINE_BAND_MAX; y++) {
+        if (this.typeAt(ctx, x, y, wallZ) === VOXEL_BUILT) height++;
+      }
+      if (height > 0) heights.set(x, height);
     }
     // Join the closest two-high column: one block is not a wall.
     let bestX: number | null = null;
@@ -3004,7 +3078,7 @@ export class ServerBot extends ServerPlayer {
       // getGroundHeight reads a built block as ground. A new plan on the same
       // footprint would start on top of the old structure and raise a thin
       // tower, so leave occupied spots alone.
-      if (this.footprintHitsBuilt(cells, dig, builtColumns)) continue;
+      if (this.footprintHitsBuilt(ctx, cells, dig, builtColumns)) continue;
       options.push({
         kind, cells, dig,
         half: this.frontRowHalfWidth(cells, kindCenter, towardEnemy),
@@ -3030,16 +3104,21 @@ export class ServerBot extends ServerPlayer {
   /** True when a plan's build or dig cells use a column that already holds a
    *  built block. Starting there would stack a new structure on the old one. */
   private footprintHitsBuilt(
+    ctx: BotContext,
     cells: TrenchCell[],
     dig: TrenchCell[],
     builtColumns: Set<string>,
   ): boolean {
-    if (builtColumns.size === 0) return false;
+    const direct = typeof ctx.world.hasBuiltInColumn === 'function';
+    const hasBuilt = (x: number, z: number): boolean => (
+      direct ? ctx.world.hasBuiltInColumn(x, z) : builtColumns.has(`${x},${z}`)
+    );
+    if (!direct && builtColumns.size === 0) return false;
     for (const c of cells) {
-      if (builtColumns.has(`${c.x},${c.z}`)) return true;
+      if (hasBuilt(c.x, c.z)) return true;
     }
     for (const c of dig) {
-      if (builtColumns.has(`${c.x},${c.z}`)) return true;
+      if (hasBuilt(c.x, c.z)) return true;
     }
     return false;
   }
@@ -4034,8 +4113,23 @@ export class ServerBot extends ServerPlayer {
     if (this.inSpawnBuildZone(this.position.z) || this.inSpawnBuildZone(gz)) return;
     const gy = ctx.world.getGroundHeight(gx, gz);
     if (this.cellOverlapsBody({ x: gx, y: gy, z: gz })) return;
+    // A lone two-block column in the open blocks a one-metre slice, and the
+    // strafing bot leaves it behind: the field filled with thin spires that
+    // gave no real cover. Add a panic column only where it touches existing
+    // cover (a wall, a bunker or a terrain step) and so widens it into a
+    // useful screen.
+    if (!this.touchesCover(ctx, gx, gy, gz)) return;
     this.lastCoverBuildAt = t;
     this.tryBuildColumnAt(ctx, gx, gy, gz, 2);
+  }
+
+  /** True when a full two-block solid face sits on a cardinal side of the
+   *  cell, so a new column joins a wall or a cliff instead of standing beside
+   *  a one-block step as an isolated spire. */
+  private touchesCover(ctx: BotContext, gx: number, gy: number, gz: number): boolean {
+    const face = (x: number, z: number) =>
+      ctx.world.isSolid(x, gy, z) && ctx.world.isSolid(x, gy + 1, z);
+    return face(gx + 1, gz) || face(gx - 1, gz) || face(gx, gz + 1) || face(gx, gz - 1);
   }
 
   private aimAndShoot(enemy: BotTargetInfo, ctx: BotContext, t: number, allowTurnPenalty = false): void {
@@ -4178,9 +4272,11 @@ export class ServerBot extends ServerPlayer {
     // block, and never raise a column past two blocks.
     height = Math.min(height, 2);
     if (ctx.world.getVoxel?.(gx, gy - 1, gz)?.type === VOXEL_BUILT) return;
-    const builtInColumn = (ctx.world.getModifiedVoxels?.() ?? []).some(
-      (v) => v.type === VOXEL_BUILT && v.x === gx && v.z === gz,
-    );
+    const builtInColumn = typeof ctx.world.hasBuiltInColumn === 'function'
+      ? ctx.world.hasBuiltInColumn(gx, gz)
+      : (ctx.world.getModifiedVoxels?.() ?? []).some(
+        (v) => v.type === VOXEL_BUILT && v.x === gx && v.z === gz,
+      );
     if (builtInColumn) return;
     for (let i = 0; i < height; i++) {
       if (this.botBlocks <= 0) return;
