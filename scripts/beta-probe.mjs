@@ -434,7 +434,12 @@ try {
   await sleep(250);
   A.messages.length = 0;
   await A.send({ type: 'requestRespawn' });
-  const resp = await A.waitAny(['playerRespawned', 'joined', 'playerUpdated'], 2000);
+  // Leaving spectator early keeps the death clock that entering the camera
+  // started (onlineBots.test covers that rule), so the body comes back on the
+  // scheduled respawn, not on the request. Wait out one clock.
+  const respawnWaitMs = ((typeof init.respawnSeconds === 'number' ? init.respawnSeconds : 4) + 2) * 1000;
+  const resp = await A.waitFor('playerRespawned', respawnWaitMs, (m) => m.playerId === A.playerId)
+    ?? await A.waitAny(['joined', 'playerUpdated'], 500);
   check('respawn handled', !!resp, resp ? resp.type : 'no response');
 
   // ---------- two players see each other ----------
@@ -574,6 +579,9 @@ try {
       }
     }
     if (pad) {
+      // The server only accepts a placement within reach of the body.
+      await A.place({ x: pad.x + 3, y: pad.y, z: pad.z }, 'rifle');
+      await sleep(150);
       A.messages.length = 0;
       await A.send({ type: 'placeEmplacement', kind: 'cannon', position: pad, yaw: 0, slot: 0 });
       const upd = await A.waitFor('emplacementsUpdated', 1500,
@@ -582,7 +590,7 @@ try {
     }
     check('a crafted cannon can be placed', !!gun,
       gun ? `at ${gun.position.x},${gun.position.z} hp=${gun.hp}`
-        : `no accepted spot after ${scans} previews (${refusal || 'silent'})`);
+        : `no accepted spot after ${scans} previews (${refusal || A.last('emplacementMessage')?.message || 'silent'})`);
 
     if (gun) {
       // Climb in from beside the gun; manning needs to be within reach.
@@ -737,15 +745,21 @@ try {
       return A.waitFor('blueprintsUpdated', 2000, (m) => m.blueprints?.[0] === kind);
     };
     const placeKind = async (kind, pad) => {
+      // Stand beside the pad: placement is refused beyond the server's reach,
+      // and the body must stay clear of the footprint.
+      await A.place({ x: pad.x + 3, y: pad.y, z: pad.z }, 'rifle');
+      await sleep(150);
       A.messages.length = 0;
       await A.send({ type: 'placeEmplacement', kind, position: pad, yaw: 0, slot: 0 });
       return A.waitFor('emplacementsUpdated', 2000,
         (m) => (m.emplacements ?? []).some((e) => e.kind === kind && Math.hypot(e.position.x - pad.x, e.position.z - pad.z) < 0.6));
     };
 
-    // A ghost over the enemy base is refused.
+    // A ghost over the enemy base is refused. The stand scales with the map.
+    const mapScale = (typeof init.mapSize === 'number' && init.mapSize > 0 ? init.mapSize : 640) / 640;
+    const enemyStandZ = Math.round(flagStandZ('RED_FLAG_POS') * mapScale);
     A.messages.length = 0;
-    await A.send({ type: 'previewEmplacement', kind: 'mgNest', position: { x: 0, y: shop.y, z: 160 }, yaw: 0, slot: 0 });
+    await A.send({ type: 'previewEmplacement', kind: 'mgNest', position: { x: 0, y: shop.y, z: enemyStandZ }, yaw: 0, slot: 0 });
     await sleep(150);
     const ghost = A.last('emplacementPreview');
     check('the ghost refuses the enemy base',
@@ -917,6 +931,8 @@ try {
         await sleep(105);
         const good = A.last('emplacementPreview');
         if (good?.ok && good.position) {
+          await A.place({ x: good.position.x + 3, y: good.position.y, z: good.position.z }, 'rifle');
+          await sleep(150);
           A.messages.length = 0;
           await A.send({ type: 'placeEmplacement', kind: 'supplyCrate', position: good.position, yaw: 0, slot: 0 });
           const upd = await A.waitFor('emplacementsUpdated', 1500,
@@ -1111,8 +1127,11 @@ try {
   }
 
   // ---------- CTF: pick the red flag up at its base, capture at ours ----------
-  const redStandZ = flagStandZ('RED_FLAG_POS');
-  const blueStandZ = flagStandZ('BLUE_FLAG_POS');
+  // The literals are authored for the 640 m arena; applyWorldSize() scales the
+  // live stands to the server's map size, which init carries.
+  const mapScale = (typeof init.mapSize === 'number' && init.mapSize > 0 ? init.mapSize : 640) / 640;
+  const redStandZ = Math.round(flagStandZ('RED_FLAG_POS') * mapScale);
+  const blueStandZ = Math.round(flagStandZ('BLUE_FLAG_POS') * mapScale);
   let picked = null;
   let captured = null;
   for (let attempt = 0; attempt < 3 && !captured; attempt++) {
