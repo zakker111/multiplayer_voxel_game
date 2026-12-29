@@ -41,6 +41,14 @@ const RECOVERY_LIMIT_PER_BOT = 10;
 // online round finished both lines near 70 s; the headless soak is checked
 // with the same clock.
 const HOME_LINE_EARLY_WINDOW_SECONDS = 120;
+// Flag touches a soak must show. A match where bots fight and die but never
+// reach a flag is broken even with clean ticks and a standing home line, and
+// that is the failure the earlier soaks kept missing. One pickup per 200
+// bot-minutes is the floor every measured run of 60 bot-minutes or more has
+// cleared (12 bots 5 min: 0-8, 16 bots 5 min: 1-7, 20 bots 10 min: 3-14,
+// 40 bots 10 min: 2-11), so it catches "no flag touches at all" without
+// failing a slow round.
+const PICKUPS_PER_BOT_MINUTE = 1 / 200;
 
 const game = new ServerGame();
 
@@ -658,6 +666,7 @@ console.log(JSON.stringify({
 
 if (gate) {
   const recoveryLimit = Math.round(RECOVERY_LIMIT_PER_BOT * game.players.size * (minutes / 10));
+  const minimumPickups = Math.max(1, Math.floor(game.players.size * minutes * PICKUPS_PER_BOT_MINUTE));
   const problems = [];
   if (freezes > 0) problems.push(`${freezes} bot freeze(s) (under ${FREEZE_PATH_METRES} m in ${FREEZE_SECONDS}s in a mobile state; worst ${stuckProbe.worstPathMetres.toFixed(1)} m ${stuckProbe.worstPath})`);
   if (recoveries > recoveryLimit) problems.push(`${recoveries} stuck recoveries over the limit of ${recoveryLimit}`);
@@ -673,9 +682,12 @@ if (gate) {
     }).join('; ');
     problems.push(`home trench line incomplete after ${HOME_LINE_EARLY_WINDOW_SECONDS}s (${detail})`);
   }
+  if (stats.pickups < minimumPickups) {
+    problems.push(`${stats.pickups} flag pickup(s) in ${minutes} min, under the minimum of ${minimumPickups}: the bots fought but never reached a flag`);
+  }
   if (problems.length > 0) {
     console.error(`[bot soak gate] FAIL: ${problems.join('; ')}`);
     process.exit(1);
   }
-  console.error(`[bot soak gate] PASS: 0 freezes, ${recoveries} recoveries (limit ${recoveryLimit}), home lines complete at blue ${homeTrenchLines.blue.finishedAtSeconds}s / red ${homeTrenchLines.red.finishedAtSeconds}s (window ${HOME_LINE_EARLY_WINDOW_SECONDS}s)`);
+  console.error(`[bot soak gate] PASS: 0 freezes, ${recoveries} recoveries (limit ${recoveryLimit}), home lines complete at blue ${homeTrenchLines.blue.finishedAtSeconds}s / red ${homeTrenchLines.red.finishedAtSeconds}s (window ${HOME_LINE_EARLY_WINDOW_SECONDS}s), ${stats.pickups} flag pickup(s) (minimum ${minimumPickups})`);
 }
