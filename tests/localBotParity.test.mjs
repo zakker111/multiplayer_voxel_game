@@ -56,13 +56,20 @@ test('an offline bot on the stand walks onto the flag instead of around it', () 
   );
   assert.match(
     game,
-    /if \(enemyFlagWithinReach\) \{\s*bot\.targetPos\.set\(eFlag\.currentPos\.x, 0, eFlag\.currentPos\.z\);/,
+    /if \(localFlagGoal === 'GRAB_STAND'\) \{\s*bot\.targetPos\.set\(eFlag\.currentPos\.x, 0, eFlag\.currentPos\.z\);/,
     'and the target becomes the flag itself',
+  );
+  // The priority list itself is shared with the server (src/shared/botGoals.ts):
+  // the stand grab sits above the run home, so a duel or escort cannot take it.
+  assert.match(
+    game,
+    /const localFlagGoal = chooseFlagGoal\(\{[\s\S]{0,900}?\}, LOCAL_FLAG_GOAL_RULES\);[\s\S]{0,400}?if \(localFlagGoal === 'GRAB_STAND'\) \{[\s\S]{0,500}?\} else if \(localFlagGoal === 'RETURN'\)/,
+    'the shared order puts the stand grab above the run home',
   );
   assert.match(
     game,
-    /if \(enemyFlagWithinReach\) \{[\s\S]{0,400}?\} else if \(bot\.carryingFlag\)/,
-    'the grab sits above every other priority: a duel or escort cannot take it',
+    /from '\.\.\/shared\/botGoals'/,
+    'the offline goal order comes from the shared module',
   );
 });
 

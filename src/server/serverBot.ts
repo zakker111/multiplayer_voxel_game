@@ -36,6 +36,7 @@ import {
 import { BOT_STEP_UP } from '../shared/tunnel';
 import { ledShellPoint, measuredVelocity } from '../shared/ballistics';
 import { BOT_ACCURACY, BOT_ADAPT, BOT_GUNS, BOT_ROLE_MIX, BOT_SORTIE, BOT_GRAB, BOT_TRENCH } from '../shared/tuning';
+import { chooseFlagGoal, flagLaneOffsetMetres, type FlagGoalRules } from '../shared/botGoals';
 import {
   isFiringBayOffset, isHomeLineBay, naturalGroundHeight,
 } from '../shared/homeLineBays';
@@ -260,6 +261,18 @@ const OBJECTIVE_PUSH_RANGE = 45;
 // its lane and its anti-defender swing right up to the flag, so a runner 12m out
 // with a defender nearby curved 14-34m off the stand and never touched it.
 const FLAG_GRAB_RANGE = 14;
+
+/** The flag-goal rules this host hands the shared priority order
+ *  (src/shared/botGoals.ts). The order itself is shared with the offline
+ *  Dev Mode bots; only these ranges are the server's own. Chasing our stolen
+ *  flag and rescuing our own dropped flag stay in chooseObjective, so they
+ *  are switched off here (-1 = never). */
+const SERVER_FLAG_GOAL_RULES: Omit<FlagGoalRules, 'escortRange'> = {
+  grabRange: FLAG_GRAB_RANGE,
+  dropRescueRange: 45,
+  ownDropRange: -1,
+  carrierChaseRange: -1,
+};
 // Ground a walking bot must cover in one progress second, or it is a crawler.
 // A real walk on rough ground is about 3-4 m/s; a body pressed against a wall
 // or sliding along a ridge stays under 1.5.
@@ -978,6 +991,24 @@ export class ServerBot extends ServerPlayer {
       enemyFlag.z - this.position.z,
     );
     const onObjectiveRun = this.botState === 'GRABFLAG' || this.botState === 'RETURN';
+    const dropPos = ctx.enemyFlagDropPos;
+    const escortPos = this.escortCarrierPos;
+    const flagGoal = chooseFlagGoal({
+      carryingFlag: this.carryingFlag,
+      enemyFlagOnStand: !this.carryingFlag && !this.enemyFlagAway(ctx),
+      enemyStandDistance: distToEnemyFlag,
+      enemyDropDistance: dropPos
+        ? Math.hypot(dropPos.x - this.position.x, dropPos.z - this.position.z) : Infinity,
+      ownDropDistance: Infinity,
+      enemyCarrierDistance: Infinity,
+      mateCarriesEnemyFlag: !!escortPos,
+      mateCarrierDistance: escortPos
+        ? Math.hypot(escortPos.x - this.position.x, escortPos.z - this.position.z) : Infinity,
+      enemyFlagRespawning: false,
+      homeRole: this.role === 'support',
+      defender: this.job === 'holder' || this.job === 'builder',
+      runner: this.role === 'assault',
+    }, { ...SERVER_FLAG_GOAL_RULES, escortRange: this.grabOrder ? 220 : 120 });
     if (this.needsRetreat(nearestDist, onObjectiveRun, t)) {
       // Only START a withdrawal; re-transitioning every tick kept resetting
       // the retreat deadline, so the bot never finished falling back.
@@ -999,18 +1030,16 @@ export class ServerBot extends ServerPlayer {
       // away with a carrier, or it is dead.
       if (this.botState !== 'GRABFLAG') this.transition('GRABFLAG', t, 15);
     } else if (
+      flagGoal === 'GRAB_DROP' &&
       this.botState !== 'RETREAT' &&
-      this.botState !== 'ESCORT' &&
-      this.nearbyEnemyDrop(ctx, 45)
+      this.botState !== 'ESCORT'
     ) {
       // The enemy flag is on the ground next to us: pick it up before it goes
       // home. Anything else (a duel, a wander) just delays the objective.
       if (this.botState !== 'GRABFLAG') this.transition('GRABFLAG', t, 20);
     } else if (
-      !this.carryingFlag &&
-      distToEnemyFlag <= FLAG_GRAB_RANGE &&
-      this.botState !== 'RETREAT' &&
-      !this.enemyFlagAway(ctx)
+      flagGoal === 'GRAB_STAND' &&
+      this.botState !== 'RETREAT'
     ) {
       // The stand is inside touching distance: take it. A duel or an escort
       // from here is how a runner ends up circling the flag it came for. Only
@@ -1018,11 +1047,9 @@ export class ServerBot extends ServerPlayer {
       // the stand is empty, and camping it wastes the runner.
       if (this.botState !== 'GRABFLAG') this.transition('GRABFLAG', t, 10);
     } else if (
-      this.escortCarrierPos &&
+      flagGoal === 'ESCORT' &&
       this.botState !== 'RETREAT' &&
-      this.botState !== 'ESCORT' &&
-      Math.hypot(this.escortCarrierPos.x - this.position.x, this.escortCarrierPos.z - this.position.z)
-        < (this.grabOrder ? 220 : 120)
+      this.botState !== 'ESCORT'
     ) {
       this.transition('ESCORT', t, 8);
     } else if (
@@ -1776,15 +1803,20 @@ export class ServerBot extends ServerPlayer {
     // straight into the wall and the open ground in front of it (measured:
     // attackers stopped 43-55 m out and died there).
     const grabLane = this.grabOrder && this.role === 'assault'
-      ? this.grabSide * BOT_GRAB.laneMetres
-        * Math.min(1, Math.max(0, (startDist - 16) / BOT_GRAB.laneCloseMetres))
+      ? flagLaneOffsetMetres(
+        startDist, this.grabSide, BOT_GRAB.laneMetres,
+        16 + BOT_GRAB.laneCloseMetres, 16,
+      )
       : null;
     const lane = grabLane !== null
       ? grabLane
       : this.role === 'assault'
-        ? (squadSide !== 0 ? squadSide : Math.sign(this.laneSeed) || 1)
-          * (18 + Math.abs(this.laneSeed) * 62)
-          * Math.min(1, Math.max(0, (startDist - 25) / 120))
+        ? flagLaneOffsetMetres(
+          startDist,
+          squadSide !== 0 ? squadSide : Math.sign(this.laneSeed) || 1,
+          18 + Math.abs(this.laneSeed) * 62,
+          145, 25,
+        )
         : 0;
     // Flank the defender watching the approach: swing to the side it is NOT
     // covering instead of running down its sight line. A defender 20m off the

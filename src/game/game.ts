@@ -39,6 +39,10 @@ import {
   bridgeCell, chooseHeading, nextFlankLeg, parapetCells, pitEscape, pitEscapeReady, pitRampCell, squadFlankSide, stepWallCell, type PitEscape,
 } from '../shared/botTactics';
 import {
+  chooseFlagGoal, flagLaneOffsetMetres,
+  type FlagGoalRules,
+} from '../shared/botGoals';
+import {
   GUN_SUPPLY_COOLDOWN_SECONDS, GUN_SUPPLY_ERRAND_SECONDS, GUN_SUPPLY_FIGHT_RANGE,
   GUN_SUPPLY_RADIUS, autoShellPack, gunWantsShellPack,
 } from '../shared/gunSupply';
@@ -47,6 +51,8 @@ import { shotSpread } from '../shared/accuracy';
 import { PlayerState, Position, PlayerStats, Workshops, JeepSnapshot, WorkshopSnapshot, isLegacyInterestCull } from '../shared/types';
 import { footstepProfile, footstepStance, LOCAL_FOOTSTEP_VOLUME } from '../shared/footsteps';
 import { LatencyTracker } from '../shared/latency';
+
+
 import { SpatialGrid } from '../shared/spatialIndex';
 import { explainRound, roundOutcome, roundResultNote } from '../shared/roundResult';
 // Dev Mode and dev-server inventory numbers (shared with the server).
@@ -443,6 +449,24 @@ const BOT_JEEP_ARRIVE_RADIUS = 45;
  *  wing both keep their offsets down here, so a runner that reached the stand
  *  could keep circling it while a fight was on. */
 const BOT_FLAG_GRAB_RANGE = 14;
+
+/** The flag-goal rules the offline match uses. The priority order itself lives
+ * in src/shared/botGoals.ts, shared with the server bots, so the two hosts
+ * cannot grow two different orders again. The numbers are this match's own:
+ * a runner always goes for a dropped enemy flag, a home defender always
+ * rescues its own, and only runners escort. */
+const LOCAL_FLAG_GOAL_RULES: FlagGoalRules = {
+  grabRange: BOT_FLAG_GRAB_RANGE,
+  dropRescueRange: 60,
+  ownDropRange: 95,
+  carrierChaseRange: 85,
+  escortRange: Infinity,
+  homeRolesAlwaysChase: true,
+  homeDefendersAlwaysRescue: true,
+  escortForRunnersOnly: true,
+  dropForRunnersAlways: true,
+  waitAtRespawningStand: true,
+};
 /** A bot is "wounded" below this share of its health: the name tag and the
  *  radio call say so. A share, not a hit-point count, so a 130 HP bot calls it
  *  at the same point of its life as the server's bot does. */
@@ -5527,7 +5551,16 @@ export class Game {
       // Taking the flag ends the approach: the next one is cut from wherever
       // the body comes back to, not resumed from the leg it was carrying on.
       bot.flankPoint = null;
-      return { x: flag.x + bot.laneOffset * laneScale * blend, z: flag.z };
+      // Same lane closing the server bots use (src/shared/botGoals.ts): full
+      // lane 30 m out, none 5 m from the stand. The caller's blend keeps the
+      // stated behaviour and is folded in here.
+      const lane = flagLaneOffsetMetres(
+        Math.hypot(flag.x - bot.position.x, flag.z - bot.position.z),
+        Math.sign(bot.laneOffset) || 1,
+        Math.abs(bot.laneOffset) * laneScale,
+        30, 5,
+      );
+      return { x: flag.x + lane * blend, z: flag.z };
     }
     // Cut one leg from where the body stands and hold it until it is reached,
     // so the target does not turn with the runner (see nextFlankLeg).
@@ -13319,14 +13352,29 @@ export class Game {
         : Infinity;
       const isHomeRole = bot.role === 'defender' || bot.role === 'support';
       const isRunner = bot.role === 'attacker' || bot.role === 'flanker';
-      if (enemyFlagWithinReach) {
+      // One shared priority order for both hosts (src/shared/botGoals.ts).
+      const localFlagGoal = chooseFlagGoal({
+        carryingFlag: bot.carryingFlag,
+        enemyFlagOnStand: !bot.carryingFlag && !!eFlag && !eFlag.carrier && !eFlag.isCaptured,
+        enemyStandDistance: distToEFlag,
+        enemyDropDistance: eDropDist,
+        ownDropDistance: fDropDist,
+        enemyCarrierDistance: fFlagCarrierDist,
+        mateCarriesEnemyFlag: !!eFlag?.carrier,
+        mateCarrierDistance: Infinity,
+        enemyFlagRespawning: !!eFlag?.isCaptured,
+        homeRole: isHomeRole,
+        defender: bot.role === 'defender',
+        runner: isRunner,
+      }, LOCAL_FLAG_GOAL_RULES);
+      if (localFlagGoal === 'GRAB_STAND') {
         bot.targetPos.set(eFlag.currentPos.x, 0, eFlag.currentPos.z);
         bot.tacticalState = 'capturing';
         bot.behaviorState = 'rushFlag';
         bot.tacticalStateTimer = Math.max(bot.tacticalStateTimer, 2);
         bot.isCrouching = false;
         this.updateBotNameTag(bot, '🚩 TAKING THE FLAG', '#ffd700');
-      } else if (bot.carryingFlag) {
+      } else if (localFlagGoal === 'RETURN') {
         bot.targetPos.set(homeBasePos.x + bot.laneOffset * 0.25 * homeApproachBlend, 0, homeBasePos.z);
         bot.tacticalState = 'returning';
         bot.behaviorState = 'returnFlag';
@@ -13352,9 +13400,10 @@ export class Game {
             this.updateBotNameTag(bot, '🧱 RETREAT BARRICADE', '#00e676');
           }
         }
-      } else if (fFlag && fFlag.carrier && (isHomeRole || fFlagCarrierDist <= 85)) {
+      } else if (localFlagGoal === 'INTERCEPT') {
         // PRIORITY 2: Friendly flag is stolen! Intercept enemy carrier!
-        const carrierPos = fFlag.carrier.isPlayer ? this.player.position : fFlag.carrier.bot?.position;
+        const fCarrier = fFlag?.carrier;
+        const carrierPos = fCarrier ? (fCarrier.isPlayer ? this.player.position : fCarrier.bot?.position) : null;
         if (carrierPos) {
           bot.targetPos.copy(carrierPos);
         } else {
@@ -13367,19 +13416,19 @@ export class Game {
           bot.tacticalState = 'capturing';
           this.updateBotNameTag(bot, '⚡ RUSH TO INTERCEPT', '#ff9100');
         }
-      } else if (eFlag && eFlag.isDropped && (isRunner || eDropDist <= 60)) {
+      } else if (localFlagGoal === 'GRAB_DROP') {
         // PRIORITY 3: Enemy flag is dropped on the battlefield - rush to secure it!
         bot.targetPos.copy(eFlag.currentPos);
         bot.tacticalState = 'capturing';
         bot.behaviorState = 'rushFlag';
         this.updateBotNameTag(bot, '🚩 SECURE DROPPED FLAG', '#ffd700');
-      } else if (fFlag && fFlag.isDropped && (bot.role === 'defender' || fDropDist <= 95)) {
+      } else if (localFlagGoal === 'RESCUE_OWN') {
         // PRIORITY 4: Friendly flag is dropped - rush to return it!
         bot.targetPos.copy(fFlag.currentPos);
         bot.tacticalState = 'returning';
         bot.behaviorState = 'returnFlag';
         this.updateBotNameTag(bot, '🛡️ RECOVER OUR FLAG', '#00e5ff');
-      } else if (eFlag && eFlag.carrier && isRunner) {
+      } else if (localFlagGoal === 'ESCORT') {
         // PRIORITY 5: Teammate has enemy flag! Escort and protect carrier to home base!
         bot.targetPos.set(homeBasePos.x + bot.laneOffset * 0.25 * homeApproachBlend, 0, homeBasePos.z);
         bot.behaviorState = 'escort';
@@ -13390,7 +13439,7 @@ export class Game {
           bot.tacticalState = 'capturing';
           this.updateBotNameTag(bot, '🛡️ ESCORTING FLAG', '#29b6f6');
         }
-      } else if (eFlag && eFlag.isCaptured && isRunner) {
+      } else if (localFlagGoal === 'WAIT_STAND') {
         // PRIORITY 6: Enemy flag is in respawn cooldown! Advance to enemy base and position ready to grab it instantly!
         bot.targetPos.set(eFlag.currentPos.x + Math.sin(bot.laneOffset) * 4, eFlag.currentPos.y, eFlag.currentPos.z + Math.cos(bot.laneOffset) * 4);
         bot.tacticalState = 'capturing';
