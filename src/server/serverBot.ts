@@ -1751,7 +1751,8 @@ export class ServerBot extends ServerPlayer {
       }
     }
     const threatNear = enemy !== null && dist < 25;
-    if (!this.grabOrder && !mateNear && !threatNear && startDist > 110 && startDist < 200) {
+    // The grab squad skips the pause: its order is to keep moving to the stand.
+    if (!mateNear && !threatNear && !this.grabOrder && startDist > 110 && startDist < 200) {
       if (this.stagingSince === null) this.stagingSince = t;
       if (t - this.stagingSince < ASSAULT_STAGING_SECONDS) {
         this.velocity.x = 0;
