@@ -6,7 +6,7 @@ import { ServerBot, BotContext, BotTargetInfo, BotGunContext, BotGunSeat } from 
 import { createLogger } from './logger';
 import { footstepProfile } from '../shared/footsteps';
 import { SQUAD_BUILD_SHARE_RADIUS } from '../shared/botBrain';
-import { BOT_ACCURACY } from '../shared/tuning';
+import { BOT_ACCURACY, BOT_GRAB } from '../shared/tuning';
 import { shotSpread } from '../shared/accuracy';
 const log = createLogger('game');
 /** Host-facing record: who joined from where, round changes, admin actions.
@@ -205,6 +205,10 @@ const BOT_JEEP_LANE_WIDTH = 85;
 const BOT_JEEP_STAGE_DISTANCE = 115;
 const BOT_JEEP_STAGE_REACH = 24;
 const BOT_JEEP_FINAL_LANE = 20;
+// How close to the enemy stand the assault jeep stops. The home line's wall
+// spans about 26 m each side of the stand, so the jeep rolls in on a lane
+// outside its end and drops the runner a few steps from the flag.
+const BOT_JEEP_DISMOUNT_METRES = 55;
 /** A bot tank detail. The offline Dev Mode match runs the same errand with the
  *  same numbers, so the dev server and the offline battle field one tank a side
  *  the same way. */
@@ -3098,6 +3102,19 @@ export class ServerGame {
       squadLeaderId,
       supportLane,
     );
+    // One grab squad per team: the first assault bots get a standing order to
+    // take the enemy stand. They cross on one flank, together, instead of
+    // feeding into the home line one body at a time.
+    const grabCount = [...this.players.values()].filter(
+      (p): p is ServerBot => p instanceof ServerBot && p.team === team && p.hasGrabOrder,
+    ).length;
+    if (bot.roleName === 'assault' && !bot.isEngineer && grabCount < BOT_GRAB.squadSize) {
+      // Two squads per team, one on each wing. Blue crosses on its right and
+      // red on its left first; the next squad takes the other wing, so one
+      // squad can slip in while the defence turns to meet the other.
+      const wing: 1 | -1 = grabCount < BOT_GRAB.squadSize / 2 ? 1 : -1;
+      bot.markGrabSquad(team === 'blue' ? wing : (wing === 1 ? -1 : 1));
+    }
     this.players.set(botId, bot);
     this.inventories.set(botId, 0);
     this.depositableBlocks.set(botId, 0);
@@ -4305,8 +4322,13 @@ export class ServerGame {
     }
     const enemyFlag = bot.team === 'blue' ? RED_FLAG_POS : BLUE_FLAG_POS;
     const distance = Math.hypot(jeep.position.x - enemyFlag.x, jeep.position.z - enemyFlag.z);
-    if (distance < 75 || jeep.hp <= vehicleSpec(jeep.kind).maxHp * 0.3 || this.roundPhase !== 'live') {
-      this.finishBotJeepTask(bot, distance < 75 ? 'arrived' : 'damaged'); return this.botJeepTasks.has(bot.id);
+    // Stop nearer the stand than the old 75 m. A runner dropped at 75 m had to
+    // cross the last stretch alone on foot with the enemy home line ahead, and
+    // almost none of them lived (measured: 5-10 jeep arrivals per match, 0-3
+    // flag pickups). Driving inside 30 m wrecked every jeep on the line, so
+    // this stops a little short of the wall.
+    if (distance < BOT_JEEP_DISMOUNT_METRES || jeep.hp <= vehicleSpec(jeep.kind).maxHp * 0.3 || this.roundPhase !== 'live') {
+      this.finishBotJeepTask(bot, distance < BOT_JEEP_DISMOUNT_METRES ? 'arrived' : 'damaged'); return this.botJeepTasks.has(bot.id);
     }
     if (nearHuman && Math.hypot(jeep.position.x - workshop.x, jeep.position.z - workshop.z) < BOT_JEEP_HUMAN_PRIORITY_RADIUS && Math.abs(jeep.speed) < 1) {
       this.finishBotJeepTask(bot, 'human'); return this.botJeepTasks.has(bot.id);

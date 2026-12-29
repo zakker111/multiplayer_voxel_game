@@ -35,7 +35,7 @@ import {
 } from '../shared/botTactics';
 import { BOT_STEP_UP } from '../shared/tunnel';
 import { ledShellPoint, measuredVelocity } from '../shared/ballistics';
-import { BOT_ACCURACY, BOT_ADAPT, BOT_GUNS, BOT_ROLE_MIX, BOT_SORTIE, BOT_TRENCH } from '../shared/tuning';
+import { BOT_ACCURACY, BOT_ADAPT, BOT_GUNS, BOT_ROLE_MIX, BOT_SORTIE, BOT_GRAB, BOT_TRENCH } from '../shared/tuning';
 import {
   isFiringBayOffset, isHomeLineBay, naturalGroundHeight,
 } from '../shared/homeLineBays';
@@ -385,6 +385,12 @@ export class ServerBot extends ServerPlayer {
   /** The server pinned this body to the defence (garrison engineer, gun crew),
    *  even when its hashed job is an attacking one. */
   private readonly pinnedSupport: boolean;
+  /** Standing grab order: this bot belongs to the squad sent onto the enemy
+   *  stand. The game marks the squad once, at spawn (see markGrabSquad). */
+  private grabOrder = false;
+  /** Side of the field the grab squad crosses on. Both members use the same
+   *  side so the squad arrives together round one end of the home line. */
+  private grabSide: 1 | -1 = 1;
   /** Perpendicular offset (-1..1) used to spread the assault wave on approach. */
   private readonly laneSeed: number;
   /** Fixed home-line lane offset (metres) for balanced squad coverage. */
@@ -672,6 +678,17 @@ export class ServerBot extends ServerPlayer {
   /** Kind of the last defensive structure this bot started. */
   get lastStructure(): StructureKind | null {
     return this.lastStructureKind;
+  }
+
+  /** Give this bot the standing grab order (the game calls this at spawn). */
+  markGrabSquad(side: 1 | -1): void {
+    this.grabOrder = true;
+    this.grabSide = side;
+  }
+
+  /** True while this bot runs the standing order onto the enemy stand. */
+  get hasGrabOrder(): boolean {
+    return this.grabOrder;
   }
 
   /** Whether this bot is one of the team's dedicated firebase engineers. */
@@ -972,6 +989,16 @@ export class ServerBot extends ServerPlayer {
       // and flipped the carrier back into GRABFLAG waypoint churn.
       if (this.botState !== 'RETURN') this.transition('RETURN', t, 60);
     } else if (
+      this.grabOrder &&
+      !this.carryingFlag &&
+      this.botState !== 'RETREAT' &&
+      !this.enemyFlagAway(ctx)
+    ) {
+      // The standing order outranks a duel: this squad's job is the enemy
+      // stand, and it keeps at it until the flag is ours, the enemy flag is
+      // away with a carrier, or it is dead.
+      if (this.botState !== 'GRABFLAG') this.transition('GRABFLAG', t, 15);
+    } else if (
       this.botState !== 'RETREAT' &&
       this.botState !== 'ESCORT' &&
       this.nearbyEnemyDrop(ctx, 45)
@@ -994,7 +1021,8 @@ export class ServerBot extends ServerPlayer {
       this.escortCarrierPos &&
       this.botState !== 'RETREAT' &&
       this.botState !== 'ESCORT' &&
-      Math.hypot(this.escortCarrierPos.x - this.position.x, this.escortCarrierPos.z - this.position.z) < 120
+      Math.hypot(this.escortCarrierPos.x - this.position.x, this.escortCarrierPos.z - this.position.z)
+        < (this.grabOrder ? 220 : 120)
     ) {
       this.transition('ESCORT', t, 8);
     } else if (
@@ -1204,6 +1232,12 @@ export class ServerBot extends ServerPlayer {
   }
 
   private needsRetreat(nearestDist: number, objectiveRun: boolean = false, now: number = 0): boolean {
+    // The grab squad keeps running: a beating on the way in is the price of
+    // the order, and turning back at 25% HP sent every runner home at midfield
+    // (measured: 137 of 161 deaths in RETREAT, almost none at a flag stand).
+    if (this.grabOrder && objectiveRun && !this.carryingFlag) {
+      return this.hp <= BOT_GRAB.retreatHp * this.maxHp;
+    }
     const lowHp = this.hp <= (objectiveRun ? OBJECTIVE_RETREAT_HP : 0.25) * this.maxHp;
     // An empty magazine is NOT a reason to retreat: it used to send a runner
     // 300m home every time a mag ran dry (measured: 5-7 of 20 bots permanently
@@ -1717,7 +1751,7 @@ export class ServerBot extends ServerPlayer {
       }
     }
     const threatNear = enemy !== null && dist < 25;
-    if (!mateNear && !threatNear && startDist > 110 && startDist < 200) {
+    if (!this.grabOrder && !mateNear && !threatNear && startDist > 110 && startDist < 200) {
       if (this.stagingSince === null) this.stagingSince = t;
       if (t - this.stagingSince < ASSAULT_STAGING_SECONDS) {
         this.velocity.x = 0;
@@ -1735,11 +1769,22 @@ export class ServerBot extends ServerPlayer {
     // The lanes close on the stand, so a spread squad still arrives from its
     // flank instead of a single file.
     const squadSide = this.squadId >= 0 ? squadFlankSide(this.squadId) : 0;
-    const lane = this.role === 'assault'
-      ? (squadSide !== 0 ? squadSide : Math.sign(this.laneSeed) || 1)
-        * (18 + Math.abs(this.laneSeed) * 62)
-        * Math.min(1, Math.max(0, (startDist - 25) / 120))
-      : 0;
+    // The grab squad keeps one wide lane that clears the end of the enemy home
+    // line, then turns in over the last stretch. The generic assault lane
+    // collapses toward the centre as the stand nears, which walked runners
+    // straight into the wall and the open ground in front of it (measured:
+    // attackers stopped 43-55 m out and died there).
+    const grabLane = this.grabOrder && this.role === 'assault'
+      ? this.grabSide * BOT_GRAB.laneMetres
+        * Math.min(1, Math.max(0, (startDist - 16) / BOT_GRAB.laneCloseMetres))
+      : null;
+    const lane = grabLane !== null
+      ? grabLane
+      : this.role === 'assault'
+        ? (squadSide !== 0 ? squadSide : Math.sign(this.laneSeed) || 1)
+          * (18 + Math.abs(this.laneSeed) * 62)
+          * Math.min(1, Math.max(0, (startDist - 25) / 120))
+        : 0;
     // Flank the defender watching the approach: swing to the side it is NOT
     // covering instead of running down its sight line. A defender 20m off the
     // lane used to get a free burst on every runner that walked past it.
@@ -1751,6 +1796,9 @@ export class ServerBot extends ServerPlayer {
       const fz = enemyFlag.z - this.position.z;
       const cross = ex * fz - ez * fx; // >0: the threat is to our left
       flankShift = (cross > 0 ? -1 : 1) * Math.min(34, 14 + dist * 0.35);
+    // A grab runner dodges the defender but does not abandon the lane: the
+    // squad's wide lane is what carries it past the home line.
+    if (this.grabOrder) flankShift *= 0.5;
     }
     const approachLen = startDist || 1;
     const perpX = -(enemyFlag.z - this.position.z) / approachLen;
@@ -1772,8 +1820,39 @@ export class ServerBot extends ServerPlayer {
     }
   }
 
+  /**
+   * A waypoint round the enemy home line on the way out with the flag. Their
+   * wall stands about 28 m on the field side of their stand and spans roughly
+   * 26 m each side, so a carrier that grabs the flag and runs straight home
+   * walks into the back of that wall and is shot there (measured: carriers
+   * died a median 3.4 s and 4% of the way into the run home). Returning null
+   * means the way out is already clear.
+   */
+  private enemyLineGate(): Position | null {
+    const enemyStand = this.team === 'blue' ? RED_FLAG_POS : BLUE_FLAG_POS;
+    const dir: 1 | -1 = this.team === 'blue' ? 1 : -1; // toward their base
+    const wallZ = enemyStand.z - dir * (BOT_TRENCH.homeLineMetres + 2);
+    const past = dir > 0 ? this.position.z > wallZ : this.position.z < wallZ;
+    if (!past) return null; // already outside their line
+    if (Math.abs(this.position.z - wallZ) > 55) return null;
+    const lateral = this.position.x - enemyStand.x;
+    if (Math.abs(lateral) > 34) return null; // already outside their line's end
+    const side = lateral === 0 ? -this.grabSide : Math.sign(lateral);
+    return { x: enemyStand.x + side * 40, y: GROUND_LEVEL, z: wallZ - dir * 6 };
+  }
+
   private doReturn(ctx: BotContext, homeBase: { x: number; z: number }, enemy: BotTargetInfo | null, dist: number, t: number): void {
     const step = dtOf(ctx);
+    // Their home line sits between us and home: leave round its end first.
+    const theirGate = this.enemyLineGate();
+    if (theirGate) {
+      this.moveTo(theirGate, step, ctx, true);
+      if (enemy && dist < 45) {
+        this.faceToward(enemy.position.x, enemy.position.z);
+        this.aimAndShoot(enemy, ctx, t);
+      }
+      return;
+    }
 
     // Jink: re-roll a lateral escape point so a chaser cannot hold a straight
     // line on us. Speed alone does not save a carrier (same sprint speed as the
@@ -1784,7 +1863,11 @@ export class ServerBot extends ServerPlayer {
       // only help once the shooter is close, so terrain cover is the real kite.
       // A wider ladder of lanes: a chaser holds the line it last saw, so a
       // 40m sidestep through terrain cover beats a 12m shuffle.
-      const candidates = [0, -12, 12, -26, 26, -40, 40];
+      // Wide lanes as well as the straight run home: a carrier that comes back
+      // up the middle meets the whole enemy wave head on (measured: carriers
+      // died a median 6-15% of the way home). The wide options let the cover
+      // score take the runner round the fight.
+      const candidates = [0, -12, 12, -26, 26, -40, 40, -60, 60, -85, 85];
       // With nothing in sight, route as though the enemy base is watching:
       // defenders hold the line in front of their own stand.
       const stand = this.team === 'blue' ? RED_FLAG_POS : BLUE_FLAG_POS;

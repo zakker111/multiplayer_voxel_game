@@ -133,6 +133,22 @@ export const BOT_TRENCH = {
   laneSpreadMetres: 22,
 } as const;
 
+/** A grab squad: a small band per team with a standing order to take the
+ *  enemy stand. It crosses wide of the home line instead of walking into the
+ *  wall and the open ground in front of it. */
+export const BOT_GRAB = {
+  /** Bots per team given the standing grab order, in two squads. */
+  squadSize: 3,
+  /** Lateral lane the squad keeps while crossing, out from the stand. The home
+   *  line spans about 26 m each side, so 36 m clears its end. */
+  laneMetres: 36,
+  /** The lane turns in toward the stand inside this distance. */
+  laneCloseMetres: 30,
+  /** HP share at which a runner on the grab order breaks off. The squad does
+   *  not give up the run for a beating, only for real danger. */
+  retreatHp: 0.1,
+} as const;
+
 /** Defensive sorties: how often a support bot leaves a quiet base. */
 export const BOT_SORTIE = {
   cooldownSeconds: 14,

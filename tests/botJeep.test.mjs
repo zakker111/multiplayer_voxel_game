@@ -45,7 +45,9 @@ test('bots build, board and drive; engineers and support stay on foot', () => {
   run(game, 2);
   assert.ok(Math.hypot(jeep.position.x - start.x, jeep.position.z - start.z) > 1, 'bot drives the real vehicle');
   assert.deepEqual(bot.position, jeep.position, 'infantry AI does not overwrite driving position');
-  jeep.position = { x: types.RED_FLAG_POS.x + 60, y: jeep.position.y, z: types.RED_FLAG_POS.z };
+  // Inside the assault jeep's dismount radius (55 m): the errand ends and the
+  // runner finishes the approach on foot.
+  jeep.position = { x: types.RED_FLAG_POS.x + 50, y: jeep.position.y, z: types.RED_FLAG_POS.z };
   game.update(0.05);
   assert.equal(jeep.driverId, null, 'bot exits near objective');
   assert.equal(game.botJeepStats.arrived, 1);
