@@ -204,12 +204,17 @@ export function planBunker(
   return cells;
 }
 
+/** How many surface courses a field trench digs out. Two courses leave the
+ *  body below the surface with the parapet at chest height, the way a Great
+ *  War fire trench worked. One course only scraped the turf. */
+export const TRENCH_DEPTH = 2;
+
 /**
- * The trench behind the parapet: one surface block out of each wall column on
- * the bot's row, so the position is a dug trench with a wall in front rather
- * than a wall alone. A return arm (L-trench) keeps its own columns, and low
- * ground or an existing hole is skipped. The natural surface is the target,
- * so a second look never digs deeper.
+ * The trench behind the parapet: the surface courses out of each wall column
+ * on the bot's row, so the position is a dug trench with a wall in front
+ * rather than a wall alone. A return arm (L-trench) keeps its own columns, and
+ * low ground or an existing hole is skipped. The natural surface is the
+ * target, so a second look never digs deeper.
  */
 export function planFoxhole(
   world: WorkWorld,
@@ -226,13 +231,16 @@ export function planFoxhole(
     if (reserved.has(x)) continue;
     if (isFiringBayOffset(team, x - center.x)) continue;
     const z = center.z;
-    const targetGround = naturalGroundHeight(x, z) - 1;
+    const targetGround = naturalGroundHeight(x, z) - TRENCH_DEPTH;
     const ground = world.groundAt(x, z);
     if (ground <= targetGround) continue; // already a hole or a cliff
-    const y = ground - 1;
-    if (!world.isSolid(x, y, z)) continue;
-    if (world.isBuilt(x, y, z)) continue;
-    dig.push({ x, y, z });
+    // Cut down to the trench floor, stopping at the first cell that is air
+    // (a hole below) or a built block (never cut a wall out from under itself).
+    for (let y = ground - 1; y >= targetGround; y--) {
+      if (!world.isSolid(x, y, z)) break;
+      if (world.isBuilt(x, y, z)) break;
+      dig.push({ x, y, z });
+    }
   }
   return dig;
 }

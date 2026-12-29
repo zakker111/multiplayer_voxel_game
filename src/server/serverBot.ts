@@ -1415,12 +1415,21 @@ export class ServerBot extends ServerPlayer {
         p.team !== this.team &&
         Math.hypot(p.position.x - home.x, p.position.z - home.z) < BOT_SORTIE.homeThreatRadius,
       );
-      // A holder is a rifle on a post: it never sorties, it waits for the wave.
       // A builder digs its own home-line lane first: at the start of a round
       // (and after a lane is wiped) it stays to raise the trench instead of
-      // walking into midfield.
+      // walking into midfield. Once the lane stands, the bot is ready: it joins
+      // the attack on the enemy stand instead of holding a finished post for
+      // the rest of the round. A holder joins only when another body is still
+      // home, so the stand is never left bare.
+      const someoneHome = ctx.targets.some((p) =>
+        p.id !== this.id &&
+        !p.isDead &&
+        p.team === this.team &&
+        Math.hypot(p.position.x - home.x, p.position.z - home.z) < BOT_SORTIE.homeThreatRadius,
+      );
+      const mayLeavePost = this.job !== 'holder' || someoneHome;
       if (
-        this.job !== 'holder' &&
+        mayLeavePost &&
         !homeThreatened &&
         this.hp > this.maxHp * BOT_SORTIE.minHpFraction &&
         !this.carryingFlag &&
@@ -1443,7 +1452,10 @@ export class ServerBot extends ServerPlayer {
           this.transition('FLANK', t, 6);
           return;
         }
-        this.transition('ADVANCE', t, BOT_SORTIE.windowSeconds);
+        // Ready and unthreatened: go at the stand itself. A 12 s walk into the
+        // midfield came back home without touching a flag, which is why idle
+        // defenders never scored.
+        this.transition('GRABFLAG', t, BOT_SORTIE.attackSeconds);
         return;
       }
       this.transition('DEFEND', t, 10);

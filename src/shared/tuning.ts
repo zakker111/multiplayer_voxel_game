@@ -153,6 +153,8 @@ export const BOT_GRAB = {
 export const BOT_SORTIE = {
   cooldownSeconds: 14,
   windowSeconds: 12,
+  /** How long a ready defender keeps its run at the enemy stand. */
+  attackSeconds: 30,
   homeThreatRadius: 110,
   preyRadius: 70,
   /** Only sortie above this share of max HP. */

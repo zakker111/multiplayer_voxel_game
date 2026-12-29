@@ -86,8 +86,19 @@ test('a fresh blue home-line lane is a 9-wide trench with one centre firing bay'
   assert.ok(cells.every((c) => c.z === wallZ || c.z === lineZ), 'wall row and trench row only');
 
   const dig = works.planFoxhole(world, { team: 'blue', center: { x: 0, z: lineZ }, towardEnemy, cells });
-  assert.equal(dig.length, 8, 'eight trench-floor blocks behind the cover columns');
-  assert.ok(dig.every((c) => c.y === 8 && c.z === lineZ && c.x !== 0), 'the bay column keeps its floor for the step');
+  // Eight trench columns, each cut down to a common floor two courses under
+  // the natural surface. The bay column keeps its floor as the fire step.
+  const perColumn = new Map();
+  for (const c of dig) {
+    assert.equal(c.z, lineZ, 'the trench runs on the bot row');
+    perColumn.set(c.x, [...(perColumn.get(c.x) ?? []), c.y]);
+  }
+  assert.equal(perColumn.size, 8, 'eight trench columns behind the cover');
+  for (const [x, ys] of perColumn) {
+    assert.ok(ys.length >= 2, 'every column is cut at least two courses deep');
+    assert.ok(Math.min(...ys) <= 9 - works.TRENCH_DEPTH, 'cut down to the trench floor');
+  }
+  assert.ok(!perColumn.has(0), 'the bay column keeps its floor for the step');
 });
 
 test('a fresh red home-line lane has three firing bays', () => {
@@ -100,7 +111,15 @@ test('a fresh red home-line lane has three firing bays', () => {
   const steps = cells.filter((c) => c.step).map((c) => c.x).sort((a, b) => a - b);
   assert.deepEqual(steps, [-2, 0, 2], 'red cuts three slits per lane');
   const dig = works.planFoxhole(world, { team: 'red', center: { x: 0, z: lineZ }, towardEnemy, cells });
-  assert.equal(dig.length, 6, 'the three bay columns keep their floor');
+  // Six wall columns get cut, and each reaches the trench floor two courses
+  // down; the three bay columns keep their floor as fire steps.
+  const deepest = new Map();
+  for (const c of dig) deepest.set(c.x, Math.min(deepest.get(c.x) ?? Infinity, c.y));
+  assert.equal(deepest.size, 6, 'six trench columns behind the cover');
+  for (const low of deepest.values()) {
+    assert.ok(low <= 9 - works.TRENCH_DEPTH, 'each column is cut at least two courses deep');
+  }
+  assert.ok(![-2, 0, 2].some((bx) => deepest.has(bx)), 'the three bay columns keep their floor');
 });
 
 test('after a lane stands the shared planner repairs a missing block', () => {

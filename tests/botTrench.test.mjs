@@ -285,8 +285,8 @@ test('a home-line trench digs the full lane behind its wall', () => {
         'the fire step raises the bay floor one block');
     } else {
       assert.strictEqual(world.getType(x, base + 1, wallZ), types.VOXEL_BUILT, `wall top at x=${x}`);
-      assert.strictEqual(nat(x, postZ) - world.getGroundHeight(x, postZ), 1,
-        `trench floor at x=${x} is one block down`);
+      assert.strictEqual(nat(x, postZ) - world.getGroundHeight(x, postZ), 2,
+        `trench floor at x=${x} is two blocks down, a standing fire trench`);
       assert.strictEqual(world.getType(x, world.getGroundHeight(x, postZ), postZ) === types.VOXEL_BUILT, false,
         `no built block fills the trench at x=${x}`);
     }
@@ -702,8 +702,8 @@ test('a support builder digs its home lane before any sortie', () => {
   const gy = world.getGroundHeight(home.x, wallZ);
   world.setVoxel(home.x, gy, wallZ, types.VOXEL_BUILT, 3);
   bot.chooseObjective(ctx, 101, types.RED_FLAG_POS);
-  assert.strictEqual(bot.stateName, 'ADVANCE',
-    'with its lane started, the quiet defender sorties');
+  assert.strictEqual(bot.stateName, 'GRABFLAG',
+    'with its lane started, the quiet defender goes at the enemy stand');
 });
 
 test('an assault engineer builds its own firebase instead of joining a line', () => {
