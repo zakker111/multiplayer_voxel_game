@@ -1413,7 +1413,7 @@ export class ServerBot extends ServerPlayer {
       const homeThreatened = this.findFlagThreat(ctx, home) !== null || ctx.targets.some((p) =>
         !p.isDead &&
         p.team !== this.team &&
-        Math.hypot(p.position.x - home.x, p.position.z - home.z) < BOT_SORTIE.homeThreatRadius,
+        Math.hypot(p.position.x - home.x, p.position.z - home.z) < BOT_SORTIE.homeGuardRadius,
       );
       // A builder digs its own home-line lane first: at the start of a round
       // (and after a lane is wiped) it stays to raise the trench instead of

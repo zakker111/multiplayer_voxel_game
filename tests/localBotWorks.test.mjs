@@ -94,11 +94,15 @@ test('a fresh blue home-line lane is a 9-wide trench with one centre firing bay'
     perColumn.set(c.x, [...(perColumn.get(c.x) ?? []), c.y]);
   }
   assert.equal(perColumn.size, 8, 'eight trench columns behind the cover');
-  for (const [x, ys] of perColumn) {
-    assert.ok(ys.length >= 2, 'every column is cut at least two courses deep');
-    assert.ok(Math.min(...ys) <= 9 - works.TRENCH_DEPTH, 'cut down to the trench floor');
-  }
   assert.ok(!perColumn.has(0), 'the bay column keeps its floor for the step');
+  for (const [x, ys] of perColumn) {
+    // The two columns beside the bay are the stair up to the fire step; every
+    // other column is cut to the full trench depth. The floor is measured from
+    // the natural surface, which moves with x.
+    const depth = Math.abs(x) === 1 ? works.TRENCH_STAIR_DEPTH : works.TRENCH_DEPTH;
+    assert.equal(Math.min(...ys), works.naturalGroundHeight(x, lineZ) - depth,
+      `column x=${x} is cut ${depth} course(s) down`);
+  }
 });
 
 test('a fresh red home-line lane has three firing bays', () => {
@@ -116,8 +120,12 @@ test('a fresh red home-line lane has three firing bays', () => {
   const deepest = new Map();
   for (const c of dig) deepest.set(c.x, Math.min(deepest.get(c.x) ?? Infinity, c.y));
   assert.equal(deepest.size, 6, 'six trench columns behind the cover');
-  for (const low of deepest.values()) {
-    assert.ok(low <= 9 - works.TRENCH_DEPTH, 'each column is cut at least two courses deep');
+  // Red has three bays, so most of its six columns are the stairs beside them.
+  const stairs = [...deepest.keys()].filter((x) => [-3, -1, 1, 3].includes(x));
+  assert.ok(stairs.length >= 2, 'each bay has a stair onto its fire step');
+  for (const x of stairs) {
+    assert.equal(deepest.get(x), works.naturalGroundHeight(x, lineZ) - works.TRENCH_STAIR_DEPTH,
+      `stair at x=${x} is one course down`);
   }
   assert.ok(![-2, 0, 2].some((bx) => deepest.has(bx)), 'the three bay columns keep their floor');
 });

@@ -285,8 +285,10 @@ test('a home-line trench digs the full lane behind its wall', () => {
         'the fire step raises the bay floor one block');
     } else {
       assert.strictEqual(world.getType(x, base + 1, wallZ), types.VOXEL_BUILT, `wall top at x=${x}`);
-      assert.strictEqual(nat(x, postZ) - world.getGroundHeight(x, postZ), 2,
-        `trench floor at x=${x} is two blocks down, a standing fire trench`);
+      // Full depth behind the cover, except the stair column beside the bay.
+      const want = Math.abs(x - home.x) === 1 ? 1 : 2;
+      assert.strictEqual(nat(x, postZ) - world.getGroundHeight(x, postZ), want,
+        `trench floor at x=${x} is ${want} block(s) down`);
       assert.strictEqual(world.getType(x, world.getGroundHeight(x, postZ), postZ) === types.VOXEL_BUILT, false,
         `no built block fills the trench at x=${x}`);
     }

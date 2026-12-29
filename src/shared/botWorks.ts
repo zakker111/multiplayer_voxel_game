@@ -209,6 +209,16 @@ export function planBunker(
  *  War fire trench worked. One course only scraped the turf. */
 export const TRENCH_DEPTH = 2;
 
+/** Courses cut beside a firing bay. The bay column keeps its natural floor as
+ *  the step up to the parapet, and this column is the stair onto it. Without
+ *  the stair a two-course trench is a pit: the step is two blocks up and the
+ *  step limit is one. */
+export const TRENCH_STAIR_DEPTH = 1;
+
+/** The natural surface line the trench is cut from, re-exported so callers and
+ *  tests can check a dug floor against the same ground the planner used. */
+export { naturalGroundHeight } from './homeLineBays';
+
 /**
  * The trench behind the parapet: the surface courses out of each wall column
  * on the bot's row, so the position is a dug trench with a wall in front
@@ -226,12 +236,21 @@ export function planFoxhole(
     cells.filter((c) => !c.roof && c.z === wallZ).map((c) => c.x),
   )].sort((a, b) => Math.abs(a - center.x) - Math.abs(b - center.x) || a - b);
   const reserved = new Set(cells.filter((c) => c.z === center.z).map((c) => c.x));
+  const bayXs = new Set(wallXs.filter((x) => isFiringBayOffset(team, x - center.x)));
+  /** Courses to cut: none on a bay (its floor is the fire step), one either
+   *  side of a bay (the stair up to it), full depth elsewhere. */
+  const depthFor = (x: number): number => {
+    if (bayXs.has(x)) return 0;
+    if (bayXs.has(x - 1) || bayXs.has(x + 1)) return TRENCH_STAIR_DEPTH;
+    return TRENCH_DEPTH;
+  };
   const dig: WorkCell[] = [];
   for (const x of wallXs) {
     if (reserved.has(x)) continue;
-    if (isFiringBayOffset(team, x - center.x)) continue;
+    const depth = depthFor(x);
+    if (depth <= 0) continue;
     const z = center.z;
-    const targetGround = naturalGroundHeight(x, z) - TRENCH_DEPTH;
+    const targetGround = naturalGroundHeight(x, z) - depth;
     const ground = world.groundAt(x, z);
     if (ground <= targetGround) continue; // already a hole or a cliff
     // Cut down to the trench floor, stopping at the first cell that is air

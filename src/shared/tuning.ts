@@ -152,10 +152,13 @@ export const BOT_GRAB = {
 /** Defensive sorties: how often a support bot leaves a quiet base. */
 export const BOT_SORTIE = {
   cooldownSeconds: 14,
-  windowSeconds: 12,
   /** How long a ready defender keeps its run at the enemy stand. */
   attackSeconds: 30,
   homeThreatRadius: 110,
+  /** Radius around the home stand a body must hold before a post holder may
+   *  leave it. Much tighter than the threat ring: a teammate 100 m up the
+   *  field is not guarding the stand. */
+  homeGuardRadius: 25,
   preyRadius: 70,
   /** Only sortie above this share of max HP. */
   minHpFraction: 0.55,

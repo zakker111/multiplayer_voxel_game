@@ -43,12 +43,11 @@ const RECOVERY_LIMIT_PER_BOT = 10;
 const HOME_LINE_EARLY_WINDOW_SECONDS = 120;
 // Flag touches a soak must show. A match where bots fight and die but never
 // reach a flag is broken even with clean ticks and a standing home line, and
-// that is the failure the earlier soaks kept missing. One pickup per 200
-// bot-minutes is the floor every measured run of 60 bot-minutes or more has
-// cleared (12 bots 5 min: 0-8, 16 bots 5 min: 1-7, 20 bots 10 min: 3-14,
-// 40 bots 10 min: 2-11), so it catches "no flag touches at all" without
-// failing a slow round.
-const PICKUPS_PER_BOT_MINUTE = 1 / 200;
+// that is the failure the earlier soaks kept missing. One pickup per 100
+// bot-minutes is the floor every measured run clears (16 bots 5 min: 4-11,
+// 20 bots 10 min: 12-17, 40 bots 10 min: 10-20), so it catches a round with
+// no flag traffic without failing a slow one.
+const PICKUPS_PER_BOT_MINUTE = 1 / 100;
 
 const game = new ServerGame();
 
