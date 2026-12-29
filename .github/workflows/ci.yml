@@ -36,6 +36,39 @@ jobs:
       - name: Run voxel gameplay tests
         run: npm test
 
+  bot-soak:
+    name: Bot soak gate (12 bots, 3 minutes)
+    runs-on: ubuntu-latest
+    # A fast gate for bot work: a real headless match with the same probe the
+    # team uses locally (scripts/measure-bots.mjs). A bot that freezes, a home
+    # line that never stands, or a stuck-recovery runaway fails the pull
+    # request here in minutes. The 10-minute 20v20 soak still runs inside
+    # `npm test`; this job catches the same class of bug sooner.
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 26
+        uses: actions/setup-node@v4
+        with:
+          node-version: 26
+
+      - name: Install dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+
+      # The soak loads the compiled game from dist/tests, the same bundles the
+      # gameplay tests use.
+      - name: Build the test bundles
+        run: npm run pretest
+
+      - name: Run the short soak gate
+        run: SERVER_BOT_COUNT=12 node scripts/measure-bots.mjs 3 --gate
+
   docker-image:
     name: Docker image serve check
     runs-on: ubuntu-latest
