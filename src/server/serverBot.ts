@@ -23,6 +23,7 @@ import { ServerPlayer } from './serverPlayer';
 import type { ServerWorld } from './serverWorld';
 import {
   BOT_BUILD_BLOCK_SECONDS, BOT_BUILD_SIGHT_RANGE, BOT_DEFAULT_MAX_HP, BOT_EYE_HEIGHT,
+  BOT_IDLE_WATCHDOG_SECONDS,
   GUN_RECRUIT_RANGE, SQUAD_FOLLOW_GAP, SQUAD_FOLLOW_RADIUS,
   botShouldAbandonIdleGun, botShouldLeaveGun,
 } from '../shared/botBrain';
@@ -92,6 +93,9 @@ export type BotState =
  *  gun-crew defender holding the gun. A retreat is not the time to go
  *  shopping. */
 const GUN_SUPPLY_STATES: ReadonlySet<BotState> = new Set<BotState>(['ADVANCE', 'FLANK', 'GRABFLAG', 'ESCORT', 'DEFEND']);
+/** States that hold ground on purpose: a post, a dug position, a blueprint
+ *  row, or a manned gun. Standing still is the job, not a stall. */
+const POST_STATES: ReadonlySet<BotState> = new Set<BotState>(['DEFEND', 'CAMP', 'TRENCH', 'BUILD', 'MAN_GUN']);
 
 export interface BotTargetInfo {
   id: string;
@@ -543,6 +547,8 @@ export class ServerBot extends ServerPlayer {
   private dodgeZ: number = 0;
   /** Last second in which a movement sample showed no progress (pacing, not travel). */
   private lastStuckAt: number = -100;
+  /** When this bot last moved, shot, or worked a plan; null before the first tick. */
+  private lastUsefulAt: number | null = null;
   /** Previous server-time position sample for the measured footstep speed. */
   private footstepSampleX: number | null = null;
   private footstepSampleZ: number = 0;
@@ -949,6 +955,9 @@ export class ServerBot extends ServerPlayer {
       this.isGrounded = true;
       return;
     }
+
+    // A body that has done nothing for a while gets an errand that walks.
+    this.wakeIdleBot(t);
 
     // A round about to land here owns the step for the length of the break.
     // It sits above every movement state on purpose: a duel, a dig errand or a
@@ -3270,6 +3279,40 @@ export class ServerBot extends ServerPlayer {
 
   // ---------------- Stuck detection & recovery ----------------
 
+  /**
+   * A bot that has not moved, shot or worked a plan for
+   * BOT_IDLE_WATCHDOG_SECONDS is a wasted slot: a finished build still held in
+   * BUILD, a post whose trench went to another body, a waypoint behind a wall.
+   * The watchdog drops whatever holds the body and gives it an errand that
+   * walks, so the bot always does something. Firing or taking the errand
+   * restarts the clock, so a body that still cannot move is retried after
+   * another full window instead of every tick.
+   */
+  private wakeIdleBot(t: number): void {
+    // A fresh bot has no history: start its clock now, so the first tick of a
+    // match or life is not read as a full window of idling.
+    if (this.lastUsefulAt === null) {
+      this.lastUsefulAt = t;
+      return;
+    }
+    // checkProgress records movement and live plans; a shot counts here too.
+    if (this.lastShotAt > this.lastUsefulAt) this.lastUsefulAt = this.lastShotAt;
+    if (t - this.lastUsefulAt < BOT_IDLE_WATCHDOG_SECONDS) return;
+    this.lastUsefulAt = t;
+    if (this.carryingFlag) {
+      // The run home is the one errand a carrier never drops.
+      this.transition('RETURN', t, 12);
+      return;
+    }
+    // A fight or a retreat is already an answer. A post is a job, and its own
+    // exits plus checkProgress's recovery break a body that a crater or a roof
+    // has pinned.
+    if (this.botState === 'ENGAGE' || this.botState === 'RETREAT' || POST_STATES.has(this.botState)) return;
+    // Drop the errand that is not moving the body, then take one that walks.
+    this.abandonStalledTask(t);
+    this.transition(this.role === 'assault' ? 'GRABFLAG' : 'ADVANCE', t, 12);
+  }
+
   /** Sample movement once per second; two dead samples in a row mean stuck. */
   private checkProgress(ctx: BotContext): void {
     const t = ctx.serverTime;
@@ -3279,6 +3322,8 @@ export class ServerBot extends ServerPlayer {
       this.position.x - this.progressPos.x,
       this.position.z - this.progressPos.z,
     );
+    // A live plan is work in progress, even while the body stands over it.
+    if (this.trenchPlan || this.buildPlan || this.digPlan) this.lastUsefulAt = t;
     this.progressPos = { x: this.position.x, y: this.position.y, z: this.position.z };
 
     // These states are supposed to stand still (digging, holding a post, or
@@ -3301,11 +3346,7 @@ export class ServerBot extends ServerPlayer {
       // it would on a post. Without this, the 1.2 s recovery would break it
       // out of the firing position it just chose.
       (this.botState === 'ENGAGE' && this.isAiming) ||
-      this.botState === 'CAMP' ||
-      this.botState === 'TRENCH' ||
-      this.botState === 'BUILD' ||
-      this.botState === 'DEFEND' ||
-      this.botState === 'MAN_GUN' ||
+      POST_STATES.has(this.botState) ||
       waitingAtStand ||
       stagingPause;
     // A body that wants to walk but covers almost no ground is not
@@ -3326,6 +3367,7 @@ export class ServerBot extends ServerPlayer {
     // of the fight. One that truly stops still recovers below.
     const crawling = this.botState !== 'ENGAGE' && wanted > 1 && moved < CRAWL_STEP_METRES;
     if (moved > 0.6 && !crawling) {
+      this.lastUsefulAt = t;
       this.stuckStrikes = 0;
       this.recoveryAttempts = 0;
       return;
@@ -3832,7 +3874,7 @@ export class ServerBot extends ServerPlayer {
       // walking into.
       if (now >= this.detourUntil) {
         this.detourDir = Math.random() < 0.5 ? -1 : 1;
-        this.detourUntil = now + 0.8;
+        this.detourUntil = now + 1.2;
       }
       // Check the slide at the distance this tick will actually cover, not the
       // 1.4m anticipation probe: a bot a step away from a jeep or wall is not
@@ -3873,7 +3915,7 @@ export class ServerBot extends ServerPlayer {
     }
     if (chosenSide !== 0 && pacing) {
       this.detourDir = chosenSide;
-      this.detourUntil = now + 0.8;
+      this.detourUntil = now + 1.2;
     }
 
     this.velocity.x = chosenX * speed;
@@ -4349,6 +4391,7 @@ export class ServerBot extends ServerPlayer {
     this.recoveryAttempts = 0;
     this.lastRecoveryAt = -100;
     this.lastProgressCheckAt = 0;
+    this.lastUsefulAt = null;
     this.progressPos = { x: this.position.x, y: this.position.y, z: this.position.z };
     this.detourUntil = -1;
     this.gunSupplyCooldownUntil = -100;

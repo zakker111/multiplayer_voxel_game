@@ -1,22 +1,62 @@
 // Headless bot-only match measurement.
 //
-//   node scripts/measure-bots.mjs [minutes] [--gate]
+//   node scripts/measure-bots.mjs [minutes] [--gate] [--seed=N]
+//
+// The run is seeded: Math.random and Date.now are replaced by a seeded
+// generator and a virtual clock (scripts/lib/soakRng.mjs), so the same code
+// and the same seed give the same match. Set the seed with --seed=N or with
+// SOAK_SEED in the environment; the report prints the seed it used.
 //
 // Runs the real ServerGame with its bot roster and reports objective activity
 // (pickups, captures, returns, deaths) so AI changes are judged on numbers
-// instead of impressions. Nothing is written to disk.
+// instead of impressions. Nothing is written to disk unless a caller asks for a
+// report file with SOAK_REPORT_PATH.
 //
 // With --gate it also fails (exit code 1) when a bot freezes or when stuck
 // recoveries go over the limit. tests/botSoakGate.test.mjs runs this.
 import { createRequire } from 'node:module';
 import { createStuckProbe, MOBILE_STATES } from './lib/botStuckProbe.mjs';
 import {
-  evaluateSoakGate, isPickupOnlyFailure, retryClearsPickupMinimum,
+  evaluateSoakGate,
   FREEZE_SECONDS, FREEZE_PATH_METRES, HOME_LINE_EARLY_WINDOW_SECONDS,
 } from './lib/soakGate.mjs';
+import { DEFAULT_SOAK_SEED, seedSoak } from './lib/soakRng.mjs';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 const require = createRequire(import.meta.url);
+
+const minutes = Number(process.argv[2] || 10);
+const gate = process.argv.includes('--gate');
+// The seed makes the match repeatable. --seed=N wins, then SOAK_SEED, then the
+// default. A retry run uses the next seed, so it gets a different match.
+const seedArg = process.argv.find((arg) => arg.startsWith('--seed='));
+const seedText = seedArg ? seedArg.slice('--seed='.length) : process.env.SOAK_SEED;
+const seed = Number.isFinite(Number(seedText)) && seedText !== undefined && seedText !== ''
+  ? Number(seedText)
+  : DEFAULT_SOAK_SEED;
+const realDateNow = Date.now;
+// Seed before anything is built: the module load, the roster, the spawns and
+// every later roll come from the seeded generator.
+const soak = seedSoak(seed);
+// Player ids come from crypto.randomBytes, and two runs must not disagree about
+// a tie between two equally close targets. Take those bytes from the seed too.
+const seededBytes = (size) => {
+  const bytes = Buffer.alloc(size);
+  for (let i = 0; i < size; i++) bytes[i] = Math.floor(soak.random() * 256);
+  return bytes;
+};
+crypto.randomBytes = ((size, callback) => {
+  const bytes = seededBytes(size);
+  if (typeof callback === 'function') {
+    callback(null, bytes);
+    return undefined;
+  }
+  return bytes;
+});
 
 process.env.SERVER_BOT_COUNT = process.env.SERVER_BOT_COUNT || '20';
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
@@ -24,10 +64,33 @@ const { VOXEL_BUILT, GROUND_LEVEL } = require('../dist/tests/sharedTypes.cjs');
 const {
   isHomeLineBay, naturalGroundHeight,
 } = require('../dist/tests/homeLineBays.cjs');
-
-const minutes = Number(process.argv[2] || 10);
-const gate = process.argv.includes('--gate');
 const ticks = Math.round((minutes * 60) / (1 / 20));
+
+/**
+ * Run the same soak on the next seed, and read its report from a file. The
+ * child writes the report to SOAK_REPORT_PATH, so the parent never has to pick
+ * JSON out of console output.
+ */
+function runSoakOnNextSeed() {
+  const reportPath = join(tmpdir(), `soak-retry-${process.pid}-${seed + 1}.json`);
+  const run = spawnSync(process.execPath, [fileURLToPath(import.meta.url), String(minutes)], {
+    encoding: 'utf8',
+    timeout: 280_000,
+    env: { ...process.env, SOAK_SEED: String(seed + 1), SOAK_REPORT_PATH: reportPath },
+  });
+  if (run.status !== 0) return null;
+  try {
+    return JSON.parse(fs.readFileSync(reportPath, 'utf8'));
+  } catch {
+    return null;
+  } finally {
+    try {
+      fs.unlinkSync(reportPath);
+    } catch {
+      // the child never wrote one: nothing to clean up
+    }
+  }
+}
 
 // Freeze rule (scripts/lib/botStuckProbe.mjs): a bot in a mobile state must
 // keep moving. DEFEND/CAMP hold posts on purpose, ENGAGE fights from cover, and
@@ -222,7 +285,7 @@ let lastRedCapture = game.captures.red;
 let lastBlueFlagAtBase = game.blueFlagAtBase;
 let lastRedFlagAtBase = game.redFlagAtBase;
 const states = new Map();
-const started = Date.now();
+const started = realDateNow();
 
 // Home trench-line finish: the wall row in front of each flag must stand two
 // built courses high on every column of the line. Geometry mirrors BOT_TRENCH
@@ -293,6 +356,7 @@ function sampleHomeLines(seconds) {
 }
 
 for (let tick = 1; tick <= ticks; tick++) {
+  soak.step();
   game.update(1 / 20);
   patchRecoveryProbe();
 
@@ -494,9 +558,10 @@ function trenchLineStats() {
   };
 }
 
-const elapsed = ((Date.now() - started) / 1000).toFixed(1);
-console.log(JSON.stringify({
+const elapsed = ((realDateNow() - started) / 1000).toFixed(1);
+const reportJson = JSON.stringify({
   minutes,
+  seed,
   bots: game.players.size,
   ...stats,
   capturesPer10Min: Number(((stats.captures / minutes) * 10).toFixed(2)),
@@ -648,8 +713,14 @@ console.log(JSON.stringify({
     maxEpisodeSeconds: stuckTime.episodeSeconds.length > 0 ? Math.max(...stuckTime.episodeSeconds) : 0,
     unfinishedStalledRuns: stuckTime.stalledRun.size,
   },
-  simSeconds: Number(elapsed),
-}, null, 2));
+  // Simulated seconds are fixed by the tick count, so two seeded runs agree;
+  // the wall-clock cost of the run is reported apart from the match.
+  simSeconds: Number((ticks / 20).toFixed(1)),
+  wallSeconds: Number(elapsed),
+}, null, 2);
+// A retry reads the second run's report from this file, not from its output.
+if (process.env.SOAK_REPORT_PATH) fs.writeFileSync(process.env.SOAK_REPORT_PATH, reportJson);
+console.log(reportJson);
 
 if (gate) {
   // The rules themselves live in scripts/lib/soakGate.mjs, so a test can feed
@@ -665,32 +736,20 @@ if (gate) {
     homeTrenchLines,
   });
   if (!verdict.ok) {
-    // A short match can miss the pickup floor on one unlucky round. When that
-    // is the only objection, run the soak once more and keep the better run;
-    // a real defect fails both. Any other failure stops here.
-    if (isPickupOnlyFailure(verdict.problems)) {
-      console.error(`[bot soak gate] RETRY: ${verdict.problems.join('; ')}`);
-      const rerun = spawnSync(process.execPath, [fileURLToPath(import.meta.url), String(minutes)], {
-        encoding: 'utf8',
-        timeout: 280_000,
-        env: process.env,
-      });
-      const out = `${rerun.stdout ?? ''}${rerun.stderr ?? ''}`;
-      const jsonStart = out.lastIndexOf('\n{\n');
-      let secondPickups = null;
-      try {
-        const report = JSON.parse(jsonStart >= 0 ? out.slice(jsonStart) : out);
-        secondPickups = Number(report?.stats?.pickups);
-      } catch { /* unreadable second run: treated as a miss below */ }
-      const cleared = retryClearsPickupMinimum(
-        stats.pickups, Number.isFinite(secondPickups) ? secondPickups : 0,
-        game.players.size, minutes,
-      );
-      if (rerun.status === 0 && cleared.passed) {
-        console.error(`[bot soak gate] PASS: retried once after ${cleared.firstPickups} flag pickup(s) (minimum ${cleared.minimum}); the second run made ${cleared.secondPickups}`);
+    // A short match can miss the pickup floor on one unlucky round. When the
+    // pickup check is the only failure, run the soak once on the next seed and
+    // keep whichever run clears the floor. Any other failure stops here.
+    const failed = verdict.checks.filter((check) => !check.ok);
+    if (failed.length === 1 && failed[0].id === 'pickup') {
+      console.error(`[bot soak gate] RETRY: ${failed[0].message}`);
+      const second = runSoakOnNextSeed();
+      const secondPickups = Number(second?.pickups);
+      if (Number.isFinite(secondPickups) && secondPickups >= verdict.minimumPickups) {
+        console.error(`[bot soak gate] PASS: retried once after ${stats.pickups} flag pickup(s) (minimum ${verdict.minimumPickups}); the second run made ${secondPickups}`);
         process.exit(0);
       }
-      console.error(`[bot soak gate] FAIL: ${verdict.problems.join('; ')}; retried once: ${cleared.firstPickups} then ${cleared.secondPickups} flag pickup(s) (minimum ${cleared.minimum})`);
+      const got = Number.isFinite(secondPickups) ? secondPickups : 'no readable report';
+      console.error(`[bot soak gate] FAIL: ${verdict.problems.join('; ')}; retried once: ${stats.pickups} then ${got} (minimum ${verdict.minimumPickups})`);
       process.exit(1);
     }
     console.error(`[bot soak gate] FAIL: ${verdict.problems.join('; ')}`);

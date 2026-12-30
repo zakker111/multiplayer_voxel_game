@@ -11,13 +11,14 @@ import assert from 'node:assert';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const {
-  BOT_BUILD_SIGHT_RANGE, BOT_EYE_HEIGHT, BOT_LOS_TOLERANCE,
+  BOT_BUILD_SIGHT_RANGE, BOT_EYE_HEIGHT, BOT_IDLE_WATCHDOG_SECONDS, BOT_LOS_TOLERANCE,
   GUN_IDLE_SECONDS, GUN_LEAVE_HP, GUN_RECRUIT_RANGE,
   botCanSee, botShouldAbandonIdleGun, botShouldLeaveGun,
 } = require('../dist/tests/botBrain.cjs');
 
 test('the shared numbers are the ones both hosts used to copy', () => {
   assert.strictEqual(BOT_EYE_HEIGHT, 1.6);
+  assert.strictEqual(BOT_IDLE_WATCHDOG_SECONDS, 10);
   assert.strictEqual(BOT_LOS_TOLERANCE, 0.1);
   assert.strictEqual(BOT_BUILD_SIGHT_RANGE, 212, 'past the nest 200 m reach plus the 12 m standoff');
   assert.strictEqual(GUN_RECRUIT_RANGE, 16);

@@ -130,6 +130,7 @@ import { SHELL_STEP, stepOfflineShells } from './localShells';
 import { botGrenadeThrow, botMayThrowGrenade, grenadeThrowClears, stepOfflineGrenades, type OfflineGrenade } from './localGrenades';
 import {
   BOT_BUILD_BLOCK_SECONDS, BOT_BUILD_SIGHT_RANGE, BOT_DEFAULT_MAX_HP, BOT_EYE_HEIGHT,
+  BOT_IDLE_WATCHDOG_SECONDS,
   GUN_RECRUIT_RANGE, SQUAD_BUILD_SHARE_RADIUS, SQUAD_FOLLOW_GAP, SQUAD_FOLLOW_RADIUS,
   botCanSee, botShouldAbandonIdleGun, botShouldLeaveGun,
 } from '../shared/botBrain';
@@ -825,6 +826,9 @@ interface Bot {
   skill: number;
   aggression: number;
   lastDamageTime: number;
+  /** Local time when this bot last moved, shot, or worked a plan. The idle
+   *  watchdog gives a body that stays stale too long a walking errand. */
+  lastUsefulAt: number;
   /** Wall-clock ms until which this fresh spawn cannot be hurt: the offline
    *  twin of the server's `spawnProtectedUntil` map. The body's own shot ends
    *  it early, so it can never be used as an attack shield. */
@@ -2046,6 +2050,9 @@ export class Game {
         while (this.localTime < until && guard++ < 18000) {
           this.updateLocalVehicles(step);
           this.updateBots(step);
+          // Flag pickup, drop, return and capture live here, outside updateBots,
+          // so a fast-forward without it could never measure a flag touch.
+          this.updateFlags(step);
         }
         return this.localTime;
       },
@@ -6580,6 +6587,7 @@ export class Game {
         skill: devGuest ? 0.95 : (archetype === 'marksman' ? 0.9 : (0.65 + Math.random() * 0.3)),
         aggression: devGuest ? 0.95 : (archetype === 'assault' ? 0.95 : (0.6 + Math.random() * 0.4)),
         lastDamageTime: 0, lastAttackerName: null, lastAttackedAt: 0,
+        lastUsefulAt: this.localTime,
         spawnProtectedUntil: Date.now() + SPAWN_PROTECTION_SECONDS * 1000,
         dodgeTimer: 1.5 + Math.random(), coverTimer: 0,
         fleeUntil: 0, fleeX: 0, fleeZ: 0,
@@ -12889,6 +12897,67 @@ export class Game {
     return false;
   }
 
+  /**
+   * A bot that has not moved, shot or worked a plan for
+   * BOT_IDLE_WATCHDOG_SECONDS is a wasted slot: a finished cover build still
+   * held in 'building', a stale waypoint, an errand with no way to walk it.
+   * The watchdog drops whatever holds the body and gives it an errand that
+   * walks, the same rule the server bot runs. Taking the errand restarts the
+   * clock, so a body that still cannot move is retried after another full
+   * window instead of every frame.
+   */
+  private wakeIdleBot(bot: Bot): void {
+    const t = this.localTime;
+    // A live plan, a cover build, a dig or a timed firebase hold is work in
+    // progress, even while the body stands over it.
+    if (bot.work || bot.isBuilding || bot.isDigging || bot.postHoldUntil > t) {
+      bot.lastUsefulAt = t;
+      return;
+    }
+    if (t - bot.lastUsefulAt < BOT_IDLE_WATCHDOG_SECONDS) return;
+    bot.lastUsefulAt = t;
+    if (bot.carryingFlag) {
+      // The run home is the one errand a carrier never drops.
+      const home = bot.team === 'blue' ? BLUE_FLAG_POS : RED_FLAG_POS;
+      bot.targetPos.set(home.x + bot.laneOffset * 0.25, 0, home.z);
+      bot.tacticalState = 'returning';
+      return;
+    }
+    // A post is a job: a defender holding the line, a gun crew or a seated
+    // gunner stands still on purpose. The anti-stuck walker and the pit escape
+    // still get a pinned body out.
+    if (bot.nestId || bot.tacticalState === 'defending') return;
+    // Drop the errand that is not moving the body.
+    bot.work = null;
+    bot.isBuilding = false;
+    bot.buildTimer = 0;
+    bot.tacticalBlocksQueued = [];
+    bot.isDigging = false;
+    bot.digTarget = null;
+    if (bot.bodyParts) {
+      bot.bodyParts.weaponGroup.visible = true;
+      bot.bodyParts.spadeGroup.visible = false;
+      bot.bodyParts.blockGroup.visible = false;
+    }
+    // Then take one that walks: runners go at the enemy stand, everyone else
+    // walks back to the home post.
+    if (bot.role === 'attacker' || bot.role === 'flanker') {
+      const enemyFlag = bot.team === 'blue' ? this.redFlag : this.blueFlag;
+      const run = this.botRunTarget(bot, enemyFlag.currentPos, 1);
+      bot.targetPos.set(run.x, 0, run.z);
+      bot.tacticalState = 'capturing';
+      bot.tacticalStateTimer = 8 + Math.random() * 4;
+      bot.behaviorState = 'rushFlag';
+      this.updateBotNameTag(bot, '🚩 RUSHING FLAG', '#ffd700');
+    } else {
+      const post = this.localBotDefendPost(bot);
+      bot.targetPos.set(post.x, 0, post.z);
+      bot.tacticalState = 'defending';
+      bot.tacticalStateTimer = 6 + Math.random() * 4;
+      this.updateBotNameTag(bot, '🛡️ RETURNING TO POST', '#2979ff');
+    }
+  }
+
   /** Put the tools away when a field-work plan is done and take the post. */
   private finishBotWork(bot: Bot, work: LocalBotWork): void {
     bot.work = null;
@@ -13053,6 +13122,8 @@ export class Game {
       const measured = measuredVelocity({ x: bot.trackX, z: bot.trackZ }, bot.position, dt);
       bot.velocity.x = measured.x;
       bot.velocity.z = measured.z;
+      // Walking is work: a body that covers ground is not idle.
+      if (Math.hypot(measured.x, measured.z) > 0.6) bot.lastUsefulAt = this.localTime;
       bot.trackX = bot.position.x;
       bot.trackZ = bot.position.z;
       // The frag cooldown runs for every live bot, including one riding, digging
@@ -13093,6 +13164,7 @@ export class Game {
           bot.position.copy(spawnPos);
           bot.lastPos.copy(spawnPos);
           bot.stuckTimer = 0;
+          bot.lastUsefulAt = this.localTime;
           bot.progressMoved = 0;
           bot.progressSeconds = 0;
           bot.slowStuck = false;
@@ -13260,6 +13332,9 @@ export class Game {
       const distToEnemy = enemyTarget ? bot.position.distanceTo(enemyTarget.pos) : Infinity;
       const wasRecentlyHit = Date.now() - bot.lastDamageTime < 3200;
       this.updateBotUnderFire(bot, dt, enemyTarget);
+
+      // A body that has done nothing for a while gets an errand that walks.
+      this.wakeIdleBot(bot);
 
       // Dev Mode bots carry frags too. A lob is for a body that is behind cover
       // or packed with a squadmate: an exposed lone target is rifle work. The
@@ -13444,6 +13519,27 @@ export class Game {
         bot.targetPos.set(eFlag.currentPos.x + Math.sin(bot.laneOffset) * 4, eFlag.currentPos.y, eFlag.currentPos.z + Math.cos(bot.laneOffset) * 4);
         bot.tacticalState = 'capturing';
         this.updateBotNameTag(bot, '⏳ AWAITING FLAG', '#ffd700');
+      } else if (isRunner && !bot.carryingFlag && !bot.work && !bot.isBuilding && !bot.isDigging
+        && distToEFlag > BOT_FLAG_GRAB_RANGE && bot.hp > bot.maxHp * 0.35
+        && bot.tacticalState !== 'capturing' && bot.tacticalState !== 'flanking'
+        && this.localTime >= bot.postHoldUntil) {
+        // A runner's default errand is the enemy stand, the way the server's
+        // GRABFLAG is. The objective re-rolls below only run when no enemy is
+        // inside weapon range, so one sighting at 100 m used to freeze a runner
+        // in 'shooting' for the rest of the match: it planted its feet, traded
+        // fire and never came near the 14 m grab range. The run is re-asserted
+        // here, so a rifle duel in the middle distance cannot own the body.
+        const run = this.botRunTarget(bot, eFlag.currentPos, 1);
+        bot.targetPos.set(run.x, 0, run.z);
+        bot.tacticalState = 'capturing';
+        bot.tacticalStateTimer = 8 + Math.random() * 4;
+        bot.behaviorState = 'rushFlag';
+        if (bot.bodyParts) {
+          bot.bodyParts.weaponGroup.visible = true;
+          bot.bodyParts.blockGroup.visible = false;
+          bot.bodyParts.spadeGroup.visible = false;
+        }
+        this.updateBotNameTag(bot, '🚩 RUSHING FLAG', '#ffd700');
       } else if (bot.work && this.updateBotWork(bot, enemyTarget, distToEnemy, dt)) {
         // Field works own the decision: dig or build one cell per beat.
       } else {
@@ -14305,6 +14401,7 @@ export class Game {
   private executeBotShot(bot: Bot, target: BotTarget): void {
     // Firing gives up the shield, exactly as the server's botShoot() does.
     bot.spawnProtectedUntil = 0;
+    bot.lastUsefulAt = this.localTime;
     // Update bot mesh world matrix to ensure pinpoint gun barrel & receiver locators
     bot.mesh.updateMatrixWorld(true);
     let muzzlePos = new THREE.Vector3();

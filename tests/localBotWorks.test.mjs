@@ -249,3 +249,77 @@ test('a builder never places a block inside its own body', () => {
   assert.equal(bot.work.build.length, 1, 'and the cell stays queued');
   assert.equal(bot.inventoryBlocks, 10);
 });
+
+test('both hosts run the same idle watchdog rule', () => {
+  const game = read('src/game/game.ts');
+  const server = read('src/server/serverBot.ts');
+  const brain = read('src/shared/botBrain.ts');
+  assert.match(brain, /export const BOT_IDLE_WATCHDOG_SECONDS = 10;/);
+  assert.match(server, /this\.wakeIdleBot\(t\);/, 'the server loop runs the idle watchdog');
+  assert.match(game, /this\.wakeIdleBot\(bot\);/, 'the offline loop runs the idle watchdog');
+  // Neither host keeps a private copy of the window.
+  assert.doesNotMatch(game, /const BOT_IDLE_WATCHDOG_SECONDS/, 'the offline host imports the shared window');
+  assert.doesNotMatch(server, /const BOT_IDLE_WATCHDOG_SECONDS/, 'the server imports the shared window');
+  assert.match(game, /^\s*BOT_IDLE_WATCHDOG_SECONDS,$/m, 'the offline host imports the shared window');
+  assert.match(server, /^\s*BOT_IDLE_WATCHDOG_SECONDS,$/m, 'the server imports the shared window');
+});
+
+test('an idle offline bot drops a stale build errand and walks again', () => {
+  const game = Object.create(Game.prototype);
+  let tags = 0;
+  Object.assign(game, {
+    localTime: 0,
+    redFlag: { currentPos: new THREE.Vector3(0, 9, 200) },
+    blueFlag: { currentPos: new THREE.Vector3(0, 9, -200) },
+    updateBotNameTag() { tags++; },
+    botRunTarget(_bot, pos) { return { x: pos.x + 4, z: pos.z }; },
+    localBotDefendPost() { return { x: 3, z: -184 }; },
+  });
+  const makeBot = (over = {}) => ({
+    team: 'blue', role: 'attacker', job: 'none', laneOffset: 0,
+    targetPos: new THREE.Vector3(0, 0, 0),
+    tacticalState: 'building', tacticalStateTimer: 0, behaviorState: 'rushFlag',
+    carryingFlag: false, nestId: null,
+    work: null, isBuilding: true, buildTimer: 0.4, tacticalBlocksQueued: [{ x: 0, y: 9, z: 0 }],
+    isDigging: false, digTarget: null, postHoldUntil: 0,
+    lastUsefulAt: 0, bodyParts: null,
+    ...over,
+  });
+
+  // A live cover build is work: the watchdog leaves it alone past the window.
+  const building = makeBot();
+  game.localTime = 30;
+  game.wakeIdleBot(building);
+  assert.equal(building.isBuilding, true, 'a live build is not idle');
+  assert.equal(building.lastUsefulAt, 30, 'and it refreshes the clock');
+
+  // A finished build with no plan is idle after the window: tools away, walk.
+  const stale = makeBot({ isBuilding: false, tacticalBlocksQueued: [] });
+  game.localTime = 30;
+  game.wakeIdleBot(stale);
+  assert.equal(stale.tacticalState, 'capturing', 'a runner goes back at the enemy stand');
+  assert.deepEqual([stale.targetPos.x, stale.targetPos.z], [4, 200], 'with a fresh walking target');
+  assert.equal(stale.lastUsefulAt, 30, 'the errand restarts the clock');
+  assert.ok(tags > 0, 'and the label says so');
+
+  // Inside the window nothing changes.
+  const early = makeBot({ lastUsefulAt: 25 });
+  game.localTime = 30;
+  game.wakeIdleBot(early);
+  assert.equal(early.tacticalState, 'building');
+
+  // A defender holding its post is not idle.
+  const holding = makeBot({ role: 'defender', tacticalState: 'defending', isBuilding: false });
+  game.localTime = 50;
+  holding.lastUsefulAt = 0;
+  game.wakeIdleBot(holding);
+  assert.equal(holding.tacticalState, 'defending');
+
+  // A stale defender outside its post state walks back to the post.
+  const lost = makeBot({ role: 'defender', tacticalState: 'shooting', isBuilding: false });
+  game.localTime = 50;
+  lost.lastUsefulAt = 0;
+  game.wakeIdleBot(lost);
+  assert.equal(lost.tacticalState, 'defending');
+  assert.deepEqual([lost.targetPos.x, lost.targetPos.z], [3, -184]);
+});

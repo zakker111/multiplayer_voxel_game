@@ -15,7 +15,6 @@ import { createRequire } from 'node:module';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const {
   evaluateSoakGate, pickupMinimum, PICKUPS_PER_BOT_MINUTE,
-  isPickupOnlyFailure, retryClearsPickupMinimum,
 } = createRequire(import.meta.url)(path.join(root, 'scripts/lib/soakGate.mjs'));
 
 /** A soak report that passes every rule, before the caller changes one field. */
@@ -45,12 +44,12 @@ test('a soak with no flag pickup fails the gate', () => {
   assert.equal(verdict.problems.length, 1);
 });
 
-test('the pickup minimum is one per 100 bot-minutes, never below one', () => {
-  assert.equal(pickupMinimum(20, 10), 2);
-  assert.equal(pickupMinimum(40, 10), 4);
-  assert.equal(pickupMinimum(16, 5), 1);
+test('the pickup minimum is one per 40 bot-minutes, never below one', () => {
+  assert.equal(pickupMinimum(20, 10), 5);
+  assert.equal(pickupMinimum(40, 10), 10);
+  assert.equal(pickupMinimum(16, 5), 2);
   assert.equal(pickupMinimum(2, 1), 1, 'a tiny roster still needs one touch');
-  assert.ok(Math.abs(PICKUPS_PER_BOT_MINUTE - 1 / 100) < 1e-12);
+  assert.ok(Math.abs(PICKUPS_PER_BOT_MINUTE - 1 / 40) < 1e-12);
 });
 
 test('a soak exactly at the minimum passes, one under fails', () => {
@@ -70,27 +69,23 @@ test('the real soak script asks this module for its verdict', () => {
     'the script must print the gate problems');
 });
 
-test('only a pickup-only failure earns a retry', () => {
+test('every failing rule comes back with its own id', () => {
   const pickup = evaluateSoakGate(cleanReport({ pickups: 0 }));
-  assert.equal(isPickupOnlyFailure(pickup.problems), true, 'a lone pickup miss is worth one more run');
+  assert.deepEqual(pickup.checks.filter((c) => !c.ok).map((c) => c.id), ['pickup'],
+    'the caller must be able to name the pickup check without reading message text');
+  assert.equal(pickup.minimumPickups, 5);
   const mixed = evaluateSoakGate(cleanReport({ pickups: 0, freezes: 1 }));
-  assert.equal(isPickupOnlyFailure(mixed.problems), false, 'a freeze stops the soak at once');
-  const frozen = evaluateSoakGate(cleanReport({ freezes: 1 }));
-  assert.equal(isPickupOnlyFailure(frozen.problems), false);
-  assert.equal(isPickupOnlyFailure([]), false);
+  assert.deepEqual(mixed.checks.filter((c) => !c.ok).map((c) => c.id).sort(), ['freeze', 'pickup'],
+    'a mixed failure is not a retry case');
+  assert.deepEqual(mixed.problems, mixed.checks.filter((c) => !c.ok).map((c) => c.message));
 });
 
-test('either run clearing the minimum passes the retry', () => {
-  assert.deepEqual(retryClearsPickupMinimum(1, 1, 16, 5), { minimum: 1, firstPickups: 1, secondPickups: 1, passed: true });
-  // 20 bots for 10 minutes needs 2: a lone 1 is unlucky, 3 clears it.
-  assert.equal(retryClearsPickupMinimum(1, 3, 20, 10).passed, true);
-  assert.equal(retryClearsPickupMinimum(0, 0, 20, 10).passed, false, 'two empty runs are a real defect');
-  assert.equal(retryClearsPickupMinimum(1, 1, 20, 10).passed, false, 'two short runs are a real defect');
-});
-
-test('the soak script retries a pickup-only failure once', () => {
+test('the soak script retries a pickup-only failure once, from a report file', () => {
   const script = fs.readFileSync(path.join(root, 'scripts/measure-bots.mjs'), 'utf8');
-  assert.match(script, /isPickupOnlyFailure\(verdict\.problems\)/, 'the retry must be limited to the pickup rule');
-  assert.match(script, /retryClearsPickupMinimum\(/, 'the retry must use the either-run rule');
-  assert.match(script, /spawnSync\(process\.execPath, \[fileURLToPath\(import\.meta\.url\)/, 'the retry must run the soak again');
+  assert.match(script, /failed\.length === 1 && failed\[0\]\.id === 'pickup'/,
+    'only the pickup check may trigger a retry');
+  assert.match(script, /runSoakOnNextSeed\(\)/, 'the retry must run the soak again');
+  assert.match(script, /SOAK_SEED: String\(seed \+ 1\)/, 'the retry must use a fresh seed');
+  assert.match(script, /SOAK_REPORT_PATH/, 'the retry must read the second report from a file');
 });
+

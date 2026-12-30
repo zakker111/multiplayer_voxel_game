@@ -33,6 +33,11 @@ import { EMPLACEMENTS } from './types';
 /** Eye height a bot perceives and shoots from, in metres. */
 export const BOT_EYE_HEIGHT = 1.6;
 
+/** Seconds a bot may go without moving, shooting or working a plan before the
+ *  idle watchdog drops what holds it and gives it an errand that walks. Both
+ *  hosts run the same rule: a body that stands still does nothing for its team. */
+export const BOT_IDLE_WATCHDOG_SECONDS = 10;
+
 /**
  * How far a terrain hit may fall short of the target before the bot counts the
  * line as blocked. Voxel faces sit on integer planes and a body's centre is a
