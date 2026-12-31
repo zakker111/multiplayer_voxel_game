@@ -478,10 +478,10 @@ const LOCAL_FLAG_GOAL_RULES: FlagGoalRules = {
   dropRescueRange: 60,
   ownDropRange: 95,
   carrierChaseRange: 85,
-  escortRange: Infinity,
+  escortRange: 120,
   homeRolesAlwaysChase: true,
   homeDefendersAlwaysRescue: true,
-  escortForRunnersOnly: true,
+  escortForRunnersOnly: false,
   dropForRunnersAlways: true,
   waitAtRespawningStand: true,
 };
@@ -939,6 +939,12 @@ interface Bot {
   pitProbeAt: number;
   squadId: number;
   isLeading: boolean;
+  /** Squad role: scout pushes fast, flanker takes wide route, defender holds base, escort screens carrier. */
+  squadRole: 'scout' | 'flanker' | 'defender' | 'escort' | 'assault';
+  /** Name of friendly carrier this bot is escorting, or null. */
+  escortTargetName: string | null;
+  /** Cached next waypoint from the grid pathfinder, or null. */
+  pathWaypoint: { x: number; z: number } | null;
   // Building behavior properties
   hasBlocks: boolean;
   inventoryBlocks: number;
@@ -2709,6 +2715,8 @@ export class Game {
     const half = weapon.arc / 2;
     let target: Bot | null = null;
     let best = range;
+    let playerTarget = false;
+    // Candidate: bots.
     for (const other of this.bots) {
       if (other.team === bot.team || other.isDead) continue;
       const dx = other.position.x - tank.position.x;
@@ -2721,13 +2729,30 @@ export class Game {
       best = distance;
       target = other;
     }
-    if (!target) return;
-    const dx = target.position.x - tank.position.x;
-    const dz = target.position.z - tank.position.z;
+    // Candidate: human player on the enemy team.
+    if (bot.team !== this.playerTeam && !this.player.isDead) {
+      const dx = this.player.position.x - tank.position.x;
+      const dz = this.player.position.z - tank.position.z;
+      const distance = Math.hypot(dx, dz);
+      if (distance <= best) {
+        const heading = Math.atan2(-dx, -dz);
+        const offset = Math.atan2(Math.sin(heading - tank.yaw), Math.cos(heading - tank.yaw));
+        if (Math.abs(offset) <= half) {
+          best = distance;
+          target = null;
+          playerTarget = true;
+        }
+      }
+    }
+    if (!target && !playerTarget) return;
+    const aimPos = target ? target.position : this.player.position;
+    const aimY = target ? target.position.y + 0.8 : this.player.position.y + 0.8;
+    const dx = aimPos.x - tank.position.x;
+    const dz = aimPos.z - tank.position.z;
     const yaw = Math.atan2(-dx, -dz);
     const flat = Math.hypot(dx, dz);
     const pitch = Math.max(weapon.minPitch, Math.min(weapon.maxPitch,
-      Math.atan2(target.position.y + 0.8 - (tank.position.y + 1.9), flat)));
+      Math.atan2(aimY - (tank.position.y + 1.9), flat)));
     if (role === 'driver') { tank.turretYaw = yaw; tank.turretPitch = pitch; }
     else { tank.mgYaw = yaw; tank.mgPitch = pitch; }
     this.fireTankRound(tank, role, yaw, pitch, bot.name);
@@ -5624,6 +5649,8 @@ export class Game {
     // Only route by the wing when the wall is between the body and the goal.
     const goalPastWall = sideSign > 0 ? goal.z > wallZ : goal.z < wallZ;
     if (!goalPastWall) return null;
+    // fieldSide and goalPastWall put the body and the goal on opposite sides of
+    // wallZ, so dz is never zero here.
     const dz = goal.z - bot.position.z;
     const crossX = bot.position.x + (goal.x - bot.position.x) * ((wallZ - bot.position.z) / dz);
     if (Math.abs(crossX) >= HOME_LINE_CLEAR_X) return null;
@@ -5672,6 +5699,82 @@ export class Game {
     };
   }
 
+  /** Coarse grid pathfinder: returns the next waypoint toward `goal` when the
+   *  straight line is blocked, or null when the goal is unreachable or the
+   *  line is clear. Cell size 4 m; height differences above BOT_STEP_UP block
+   *  a cell edge. Cached on bot.pathWaypoint and recomputed only when stale. */
+  private gridPathNextWaypoint(bot: Bot, goal: { x: number; z: number }): { x: number; z: number } | null {
+    const cell = 4;
+    const half = Math.floor(WORLD_SIZE / 2 / cell) - 1;
+    const toCell = (v: number) => Math.max(-half, Math.min(half, Math.round(v / cell)));
+    const sx = toCell(bot.position.x), sz = toCell(bot.position.z);
+    const gx = toCell(goal.x), gz = toCell(goal.z);
+    if (sx === gx && sz === gz) return null;
+    // If the ground along the straight line never rises more than one step, do
+    // not detour. Height, not a voxel probe at the feet, is the wall test: the
+    // feet layer is the ground itself and would mark every step blocked.
+    let blocked = false;
+    const steps = Math.max(1, Math.ceil(Math.hypot(goal.x - bot.position.x, goal.z - bot.position.z)));
+    for (let i = 1; i <= steps; i += 4) {
+      const t = i / steps;
+      const cx = bot.position.x + (goal.x - bot.position.x) * t;
+      const cz = bot.position.z + (goal.z - bot.position.z) * t;
+      if (this.world.getGroundHeight(cx, cz) - bot.position.y > BOT_STEP_UP) {
+        blocked = true; break;
+      }
+    }
+    if (!blocked) { bot.pathWaypoint = null; return null; }
+
+    const key = (x: number, z: number) => x + ',' + z;
+    const groundAt = (x: number, z: number) => this.world.getGroundHeight(x * cell, z * cell);
+    const gScore = new Map<string, number>();
+    const cameFrom = new Map<string, string>();
+    const open: Array<{ x: number; z: number; f: number }> = [];
+    gScore.set(key(sx, sz), 0);
+    open.push({ x: sx, z: sz, f: Math.hypot(gx - sx, gz - sz) });
+    let found = false;
+    let iters = 0;
+    while (open.length > 0 && iters < 2000) {
+      iters++;
+      open.sort((a, b) => a.f - b.f);
+      const cur = open.shift()!;
+      if (cur.x === gx && cur.z === gz) { found = true; break; }
+      const curH = groundAt(cur.x, cur.z);
+      const curG = gScore.get(key(cur.x, cur.z))!;
+      const neighbors = [
+        { x: cur.x + 1, z: cur.z }, { x: cur.x - 1, z: cur.z },
+        { x: cur.x, z: cur.z + 1 }, { x: cur.x, z: cur.z - 1 },
+      ];
+      for (const nb of neighbors) {
+        if (nb.x < -half || nb.x > half || nb.z < -half || nb.z > half) continue;
+        const nh = groundAt(nb.x, nb.z);
+        if (Math.abs(nh - curH) > BOT_STEP_UP) continue;
+        const ng = curG + 1;
+        const k = key(nb.x, nb.z);
+        if (ng < (gScore.get(k) ?? Infinity)) {
+          gScore.set(k, ng);
+          cameFrom.set(k, key(cur.x, cur.z));
+          const h = Math.hypot(gx - nb.x, gz - nb.z);
+          open.push({ x: nb.x, z: nb.z, f: ng + h });
+        }
+      }
+    }
+    if (!found) { bot.pathWaypoint = null; return null; }
+    // Reconstruct path, take first step after start.
+    const path: Array<{ x: number; z: number }> = [];
+    let cur = key(gx, gz);
+    while (cur !== key(sx, sz)) {
+      const [cx, cz] = cur.split(',').map(Number);
+      path.unshift({ x: cx * cell, z: cz * cell });
+      const prev = cameFrom.get(cur);
+      if (!prev) break;
+      cur = prev;
+    }
+    const next = path.length > 0 ? path[0] : null;
+    bot.pathWaypoint = next;
+    return next;
+  }
+
   /** March a bot toward a point, stepping over one voxel and sliding around a
    *  wall. Returns false when both the direct and the slide line are blocked. */
   private walkBotToward(bot: Bot, tx: number, tz: number, speed: number, dt: number): boolean {
@@ -5686,6 +5789,16 @@ export class Game {
       const nz = bot.position.z + dirZ * step;
       const ground = groundAt(nx, nz);
       if (ground - bot.position.y > BOT_STEP_UP) {
+        return false;
+      }
+      // Refuse a step that lands inside a solid body cell (voxels, vehicles or
+      // emplacements), so the walker goes around instead of through. The test
+      // runs at the destination ground height, not the old feet layer (which
+      // is the ground voxel itself and would block every step). Tests with a
+      // bare height-map mock have no isSolid and skip it.
+      if (typeof this.world.isSolid === 'function'
+        && this.jeeps && this.localJeeps && this.localEmplacements
+        && this.checkBotVoxelCollision(nx, ground, nz, bot.name)) {
         return false;
       }
       bot.position.set(nx, ground, nz);
@@ -5773,6 +5886,7 @@ export class Game {
         this.localTime - mission.boardWaitAt < BOT_TANK_WAIT_FOR_GUNNER_SECONDS) {
       this.stepLocalJeep(jeep, dt, 0, 0, true);
       bot.position.set(jeep.position.x, jeep.position.y, jeep.position.z);
+      bot.mesh.position.copy(bot.position);
       return;
     }
     // A straight line at the flag runs into whatever the bots have built, so
@@ -6735,6 +6849,9 @@ export class Game {
         pitProbeAt: 0,
         squadId: Math.floor(i / 3),
         isLeading: i % 3 === 0,
+        squadRole: (i % 3 === 0 ? 'scout' : (i % 3 === 1 ? 'flanker' : 'assault')),
+        escortTargetName: null,
+        pathWaypoint: null,
         tacticalState: initialTacticalState,
         tacticalStateTimer: 3 + Math.random() * 3,
         buildCooldown: 1.5 + Math.random() * 2,
@@ -12610,12 +12727,19 @@ export class Game {
       awayX /= awayLen;
       awayZ /= awayLen;
     }
-    const options = [
+    // Cover-seeking: prefer a direction that puts a solid voxel between the
+    // body and the threat. Try the eight compass directions and pick the first
+    // free one that both moves away and has a solid block nearby to hide behind.
+    const dirs = [
       { x: awayX, z: awayZ },
       { x: -awayZ, z: awayX },
       { x: awayZ, z: -awayX },
+      { x: (awayX - awayZ) * 0.7071, z: (awayZ + awayX) * 0.7071 },
+      { x: (awayX + awayZ) * 0.7071, z: (awayZ - awayX) * 0.7071 },
+      { x: 0, z: awayZ > 0 ? 1 : -1 },
+      { x: awayX > 0 ? 1 : -1, z: 0 },
     ];
-    const free = options.find((option) => !this.checkBotVoxelCollision(
+    const free = dirs.find((option) => !this.checkBotVoxelCollision(
       bot.position.x + option.x * 1.5, bot.position.y, bot.position.z + option.z * 1.5, bot.name));
     if (!free) return;
     bot.fleeX = free.x;
@@ -13065,7 +13189,18 @@ export class Game {
     const run = this.botRunTarget(bot, enemyFlag.currentPos, 1);
     bot.targetPos.set(run.x, 0, run.z);
     if (bot.role === 'defender') bot.role = 'attacker';
-    bot.tacticalState = Math.random() < 0.35 ? 'flanking' : 'capturing';
+    // Squad role steers the errand: scouts rush the stand, flankers take the
+    // wide leg, defenders hold their post instead of running.
+    if (bot.squadRole === 'defender' && bot.role !== 'attacker') {
+      const post = this.localBotDefendPost(bot);
+      bot.targetPos.set(post.x, 0, post.z);
+      bot.tacticalState = 'defending';
+      bot.tacticalStateTimer = 6 + Math.random() * 4;
+      this.updateBotNameTag(bot, '🛡️ HOLDING POST', '#2979ff');
+      return;
+    }
+    const flankChance = bot.squadRole === 'flanker' ? 0.7 : (bot.squadRole === 'scout' ? 0.1 : 0.35);
+    bot.tacticalState = Math.random() < flankChance ? 'flanking' : 'capturing';
     if (bot.tacticalState === 'flanking' && bot.flankSide === 0) {
       bot.flankSide = bot.strafeDirection || (Math.random() < 0.5 ? -1 : 1);
     }
@@ -13333,6 +13468,7 @@ export class Game {
           bot.flankProgress = 0;
           // A respawn starts a new run, so the leg it died on is dropped too.
           bot.flankPoint = null;
+          bot.pathWaypoint = null;
           bot.pitTimer = 0;
           bot.escapeRim = undefined;
           bot.escapeSwingAt = 0;
@@ -13552,6 +13688,13 @@ export class Game {
       const fFlagCarrierDist = fFlagCarrierPos
         ? Math.hypot(bot.position.x - fFlagCarrierPos.x, bot.position.z - fFlagCarrierPos.z)
         : Infinity;
+      // A teammate carrying the enemy flag (this is the carrier an escort follows).
+      const eFlagCarrierPos = eFlag && eFlag.carrier
+        ? (eFlag.carrier.isPlayer ? this.player.position : eFlag.carrier.bot?.position ?? null)
+        : null;
+      const mateCarrierDist = eFlagCarrierPos
+        ? Math.hypot(bot.position.x - eFlagCarrierPos.x, bot.position.z - eFlagCarrierPos.z)
+        : Infinity;
       const eDropDist = eFlag && eFlag.isDropped
         ? Math.hypot(bot.position.x - eFlag.currentPos.x, bot.position.z - eFlag.currentPos.z)
         : Infinity;
@@ -13588,7 +13731,7 @@ export class Game {
         ownDropDistance: fDropDist,
         enemyCarrierDistance: fFlagCarrierDist,
         mateCarriesEnemyFlag: !!eFlag?.carrier,
-        mateCarrierDistance: Infinity,
+        mateCarrierDistance: mateCarrierDist,
         enemyFlagRespawning: !!eFlag?.isCaptured,
         homeRole: isHomeRole,
         defender: bot.role === 'defender',
@@ -13658,8 +13801,23 @@ export class Game {
         bot.behaviorState = 'returnFlag';
         this.updateBotNameTag(bot, '🛡️ RECOVER OUR FLAG', '#00e5ff');
       } else if (localFlagGoal === 'ESCORT') {
-        // PRIORITY 5: Teammate has enemy flag! Escort and protect carrier to home base!
-        bot.targetPos.set(homeBasePos.x + bot.laneOffset * 0.25 * homeApproachBlend, 0, homeBasePos.z);
+        // PRIORITY 5: Teammate has enemy flag! Screen the carrier and walk it home.
+        // Stay close to the carrier: side-step to a wing when an enemy is near,
+        // otherwise follow the carrier's flank so the carrier is not alone.
+        const carrierPos = eFlagCarrierPos;
+        if (carrierPos) {
+          if (enemyTarget && distToEnemy < 45) {
+            // Step between the carrier and the threat.
+            const mx = (carrierPos.x + enemyTarget.pos.x) * 0.5;
+            const mz = (carrierPos.z + enemyTarget.pos.z) * 0.5;
+            bot.targetPos.set(mx, 0, mz);
+          } else {
+            // Trail the carrier on its wing.
+            bot.targetPos.set(carrierPos.x + bot.laneOffset * 0.4, 0, carrierPos.z + bot.laneOffset * 0.4);
+          }
+        } else {
+          bot.targetPos.set(homeBasePos.x + bot.laneOffset * 0.25 * homeApproachBlend, 0, homeBasePos.z);
+        }
         bot.behaviorState = 'escort';
         if (enemyTarget && distToEnemy < 40) {
           bot.tacticalState = 'shooting';
@@ -14319,16 +14477,20 @@ export class Game {
           bot.progressMoved = 0;
           bot.progressSeconds = 0;
         }
-        if (distMoved < 0.035) {
+        const deadStop = distMoved < 0.035;
+        const noProgress = deadStop || bot.slowStuck;
+        if (noProgress) {
           bot.stuckTimer += dt;
-          // Stage 1: Jump over foot obstacles with forward impulse
-          if (bot.stuckTimer > 0.22 && bot.grounded && bot.jumpCooldown <= 0 && bot.pitTimer <= 0) {
+          // Stage 1: Jump over foot obstacles (dead stop only).
+          if (deadStop && bot.stuckTimer > 0.22 && bot.grounded && bot.jumpCooldown <= 0 && bot.pitTimer <= 0) {
             bot.velocity.y = 7.5;
             bot.grounded = false;
             bot.jumpCooldown = 0.75;
           }
           // Stage 2: Dynamic lane shift & immediate target refresh
-          if (bot.stuckTimer > 0.40) {
+          const laneShiftAfter = bot.slowStuck && !deadStop ? 0.20 : 0.40;
+          const shiftProb = bot.slowStuck ? 1.0 : 0.3;
+          if (bot.stuckTimer > laneShiftAfter && Math.random() < shiftProb) {
             bot.strafeDirection = -bot.strafeDirection;
             // A flanker keeps its wide lane: shifting it to the centre is what
             // the midfield brawl wants, not the flag run.
@@ -14338,8 +14500,13 @@ export class Game {
             if (bot.carryingFlag) {
               bot.targetPos.set(homeBasePos.x + bot.laneOffset * 0.25, 0, homeBasePos.z);
             } else if (bot.tacticalState === 'capturing') {
-              const run = this.botRunTarget(bot, eFlag.currentPos, 1);
-              bot.targetPos.set(run.x, 0, run.z);
+              const wp = this.gridPathNextWaypoint(bot, eFlag.currentPos);
+              if (wp) {
+                bot.targetPos.set(wp.x, 0, wp.z);
+              } else {
+                const run = this.botRunTarget(bot, eFlag.currentPos, 1);
+                bot.targetPos.set(run.x, 0, run.z);
+              }
             }
           }
           // Stage 3: Destructive breach! Clear obstacles directly in front.
