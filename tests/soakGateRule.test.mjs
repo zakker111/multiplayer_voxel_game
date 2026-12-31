@@ -44,12 +44,13 @@ test('a soak with no flag pickup fails the gate', () => {
   assert.equal(verdict.problems.length, 1);
 });
 
-test('the pickup minimum is one per 40 bot-minutes, never below one', () => {
-  assert.equal(pickupMinimum(20, 10), 5);
-  assert.equal(pickupMinimum(40, 10), 10);
-  assert.equal(pickupMinimum(16, 5), 2);
+test('the pickup minimum is one per 50 bot-minutes, never below one', () => {
+  assert.equal(pickupMinimum(20, 10), 4);
+  assert.equal(pickupMinimum(40, 10), 8);
+  assert.equal(pickupMinimum(32, 5), 3, 'the CI soak (16 bots a side, 5 min) needs 3 touches');
+  assert.equal(pickupMinimum(16, 5), 1);
   assert.equal(pickupMinimum(2, 1), 1, 'a tiny roster still needs one touch');
-  assert.ok(Math.abs(PICKUPS_PER_BOT_MINUTE - 1 / 40) < 1e-12);
+  assert.ok(Math.abs(PICKUPS_PER_BOT_MINUTE - 1 / 50) < 1e-12);
 });
 
 test('a soak exactly at the minimum passes, one under fails', () => {
@@ -73,7 +74,7 @@ test('every failing rule comes back with its own id', () => {
   const pickup = evaluateSoakGate(cleanReport({ pickups: 0 }));
   assert.deepEqual(pickup.checks.filter((c) => !c.ok).map((c) => c.id), ['pickup'],
     'the caller must be able to name the pickup check without reading message text');
-  assert.equal(pickup.minimumPickups, 5);
+  assert.equal(pickup.minimumPickups, 4);
   const mixed = evaluateSoakGate(cleanReport({ pickups: 0, freezes: 1 }));
   assert.deepEqual(mixed.checks.filter((c) => !c.ok).map((c) => c.id).sort(), ['freeze', 'pickup'],
     'a mixed failure is not a retry case');

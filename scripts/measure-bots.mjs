@@ -35,28 +35,19 @@ const gate = process.argv.includes('--gate');
 // default. A retry run uses the next seed, so it gets a different match.
 const seedArg = process.argv.find((arg) => arg.startsWith('--seed='));
 const seedText = seedArg ? seedArg.slice('--seed='.length) : process.env.SOAK_SEED;
-const seed = Number.isFinite(Number(seedText)) && seedText !== undefined && seedText !== ''
-  ? Number(seedText)
-  : DEFAULT_SOAK_SEED;
+const seed = seedText && Number.isFinite(Number(seedText)) ? Number(seedText) : DEFAULT_SOAK_SEED;
 const realDateNow = Date.now;
 // Seed before anything is built: the module load, the roster, the spawns and
 // every later roll come from the seeded generator.
 const soak = seedSoak(seed);
-// Player ids come from crypto.randomBytes, and two runs must not disagree about
-// a tie between two equally close targets. Take those bytes from the seed too.
-const seededBytes = (size) => {
+// Player ids come from crypto.randomBytes. Two seeded runs must get the same
+// ids, so the bytes come from the same seeded generator. The server calls it
+// synchronously only.
+crypto.randomBytes = (size) => {
   const bytes = Buffer.alloc(size);
   for (let i = 0; i < size; i++) bytes[i] = Math.floor(soak.random() * 256);
   return bytes;
 };
-crypto.randomBytes = ((size, callback) => {
-  const bytes = seededBytes(size);
-  if (typeof callback === 'function') {
-    callback(null, bytes);
-    return undefined;
-  }
-  return bytes;
-});
 
 process.env.SERVER_BOT_COUNT = process.env.SERVER_BOT_COUNT || '20';
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
@@ -713,9 +704,8 @@ const reportJson = JSON.stringify({
     maxEpisodeSeconds: stuckTime.episodeSeconds.length > 0 ? Math.max(...stuckTime.episodeSeconds) : 0,
     unfinishedStalledRuns: stuckTime.stalledRun.size,
   },
-  // Simulated seconds are fixed by the tick count, so two seeded runs agree;
-  // the wall-clock cost of the run is reported apart from the match.
-  simSeconds: Number((ticks / 20).toFixed(1)),
+  // Real compute time of the run. The match itself lasts `minutes`, which the
+  // tick count fixes, so two seeded runs agree on it.
   wallSeconds: Number(elapsed),
 }, null, 2);
 // A retry reads the second run's report from this file, not from its output.

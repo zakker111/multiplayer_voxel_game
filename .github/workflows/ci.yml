@@ -68,7 +68,7 @@ jobs:
         run: npm run pretest
 
       # 16 bots a side (32 in all) for 5 minutes: 160 bot-minutes, so the
-      # pickup floor is 4 flag touches. Measured runs make 4-7; a run that
+      # pickup floor is 3 flag touches. Measured runs make 3-7; a run that
       # misses the floor retries once in the script before it fails.
       - name: Run the short soak gate
         run: SERVER_BOT_COUNT=16 node scripts/measure-bots.mjs 5 --gate

@@ -47,8 +47,12 @@ function flatWorld() {
 
 test('the offline Custom Match AI runs field works before the combat cycle', () => {
   const src = read('src/game/game.ts');
-  assert.match(src, /if \(bot\.work && this\.updateBotWork\(bot, enemyTarget, distToEnemy, dt\)\) \{/,
-    'an active work plan owns the bot decision');
+  assert.match(src, /if \(bot\.work && !runOwnsBody && this\.updateBotWork\(bot, enemyTarget, distToEnemy, dt\)\) \{/,
+    'an active work plan owns the bot decision, except on the flag run inside the stand range');
+  assert.match(src, /const BOT_FLAG_RUN_OWNS_BODY_METRES = 120;/,
+    'a runner inside 120 m of the stand keeps the flag run');
+  assert.match(src, /if \(bot\.work \|\| bot\.isBuilding \|\| bot\.isDigging \|\| bot\.carryingFlag\) return false;\n    if \(this\.botFlagRunOwnsBody\(bot\)\) return false;/,
+    'a runner inside the stand range does not start field work');
   assert.match(src, /bot\.role === 'defender' \? Math\.min\(maxEngageDist, 32\) : maxEngageDist/,
     'a home defender only breaks off to fight at the wire');
   assert.match(src, /const foxholeQuiet = bot\.role === 'attacker' && bot\.job === 'foxhole'[\s\S]{0,160}distToEnemy >= BOT_WORK_PAUSE_RANGE;/,

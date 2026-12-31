@@ -127,6 +127,7 @@ import {
   shellThreat, type IncomingThreatSource,
 } from '../shared/incoming';
 import { SHELL_STEP, stepOfflineShells } from './localShells';
+import { BOT_TRENCH } from '../shared/tuning';
 import { botGrenadeThrow, botMayThrowGrenade, grenadeThrowClears, stepOfflineGrenades, type OfflineGrenade } from './localGrenades';
 import {
   BOT_BUILD_BLOCK_SECONDS, BOT_BUILD_SIGHT_RANGE, BOT_DEFAULT_MAX_HP, BOT_EYE_HEIGHT,
@@ -450,6 +451,18 @@ const BOT_JEEP_ARRIVE_RADIUS = 45;
  *  wing both keep their offsets down here, so a runner that reached the stand
  *  could keep circling it while a fight was on. */
 const BOT_FLAG_GRAB_RANGE = 14;
+/** The defenders' home line is a 2-block-high wall 26 m in front of the stand
+ *  (2 m further out on the field side). A runner walks round its end instead
+ *  of into it: the wall is taller than BOT_STEP_UP and stopped runners 28-45 m
+ *  from the stand. */
+const HOME_LINE_WALL_FROM_FLAG = BOT_TRENCH.homeLineMetres + 2;
+const HOME_LINE_END_X = Math.floor(BOT_TRENCH.laneSpreadMetres / BOT_TRENCH.lineSpacingMetres)
+  * BOT_TRENCH.lineSpacingMetres + HOME_LINE_HALF;
+const HOME_LINE_WING_X = HOME_LINE_END_X + 5;
+/** A line that crosses the wall row this far out clears its end with the body radius. */
+const HOME_LINE_CLEAR_X = HOME_LINE_END_X + 2;
+/** Within this many metres of the goal, a blocked straight line goes by the wing. */
+const HOME_LINE_ROUTE_RANGE = 80;
 
 /** The flag-goal rules the offline match uses. The priority order itself lives
  * in src/shared/botGoals.ts, shared with the server bots, so the two hosts
@@ -505,6 +518,10 @@ const BOT_ESCAPE_PROBE_SECONDS = 0.4;
 const BOT_JEEP_DRIVE_SECONDS = 75;
 /** Bots do not build in their rear spawn area (the server's clearance). */
 const BOT_SPAWN_BUILD_CLEARANCE = 48;
+/** Inside this range of the enemy stand, an attacker or flanker without the
+ *  flag is on the flag run: the run owns the body, as the server's GRABFLAG
+ *  does. No firebase dig, no field work and no panic cover on the way in. */
+const BOT_FLAG_RUN_OWNS_BODY_METRES = 120;
 /** A forward firebase belongs this far short of the enemy stand. */
 const BOT_FOXHOLE_MIN_METRES = 40;
 const BOT_FOXHOLE_MAX_METRES = 95;
@@ -3067,6 +3084,7 @@ export class Game {
         if (bot.role === 'defender' || bot.work || bot.job === 'foxhole') continue;
         if (bot.isBuilding || bot.isDigging) continue;
         if (bot.tacticalState === 'building' || bot.tacticalState === 'digging') continue;
+        if (this.botFlagRunOwnsBody(bot)) continue;
         if (bot.supplyCooldown > 0) continue;
         if (this.botJeepMissions.has(bot.name) || this.botLogistics.has(bot.name)
           || this.botGunSupply.has(bot.name)) continue;
@@ -4027,6 +4045,8 @@ export class Game {
     bot.nestCooldown = Math.max(0, bot.nestCooldown - dt);
     const nest = this.botNest(bot);
     if (nest) {
+      // A seat does not keep a flag runner: leave it and go to the stand.
+      if (bot.behaviorState === 'rushFlag') { this.releaseBotNest(bot, true); return false; }
       const spec = emplacementSpec(nest.kind);
       // A shell gun down to its last pack is worth one more pack before it is
       // worth abandoning: the seat stays manned while the team stock can pay.
@@ -4095,6 +4115,9 @@ export class Game {
     }
 
     if (bot.isDead || bot.carryingFlag || bot.nestCooldown > 0) return false;
+    // A flag runner keeps running: a seat 30-45 m from the enemy stand pins
+    // the body for as long as any target is in the arc, so the capture stalls.
+    if (bot.behaviorState === 'rushFlag') return false;
     // The digger's one job is the tunnel: it is not recruited into a seat,
     // a crate or a build site on the way.
     if (bot.tunnelRat) return false;
@@ -4251,6 +4274,7 @@ export class Game {
   private botBuildsSupplyCrate(bot: Bot): boolean {
     // updateBotNest has already skipped dead bots and flag carriers.
     if (bot.archetype !== 'engineer' || bot.buildCooldown > 0 || !this.workshops) return false;
+    if (this.botFlagRunOwnsBody(bot)) return false;
     if (bot.isBuilding || bot.isDigging) return false;
     // Defenders build their line and bunkers; forward engineers place crates
     // on the way to the fight.
@@ -5548,12 +5572,44 @@ export class Game {
    * on the stand from the side this body was given. A carrier heading home
    * keeps to the lane — the flank is for approaches, not for the run back.
    */
+  /**
+   * The wing point at the end of the home-line wall when the straight line to
+   * `goal` would cut through the wall, or null when the line is clear. The
+   * wing is on the bot's own side, so the detour never crosses the wall front.
+   */
+  private homeLineWing(bot: Bot, goal: { x: number; z: number }): { x: number; z: number } | null {
+    if (Math.hypot(goal.x - bot.position.x, goal.z - bot.position.z) > HOME_LINE_ROUTE_RANGE) return null;
+    // The wall stands at the enemy stand, not at a dropped or carried flag:
+    // take its row from the stand so a flag away from home cannot move it.
+    const stand = bot.team === 'blue' ? RED_FLAG_POS : BLUE_FLAG_POS;
+    const sideSign = Math.sign(stand.z) || 1;
+    const wallZ = stand.z - sideSign * HOME_LINE_WALL_FROM_FLAG;
+    const fieldSide = sideSign > 0 ? bot.position.z < wallZ : bot.position.z > wallZ;
+    if (!fieldSide) return null;
+    // Only route by the wing when the wall is between the body and the goal.
+    const goalPastWall = sideSign > 0 ? goal.z > wallZ : goal.z < wallZ;
+    if (!goalPastWall) return null;
+    const dz = goal.z - bot.position.z;
+    const crossX = bot.position.x + (goal.x - bot.position.x) * ((wallZ - bot.position.z) / dz);
+    if (Math.abs(crossX) >= HOME_LINE_CLEAR_X) return null;
+    const side = bot.position.x >= 0 ? 1 : -1;
+    // The wing sits 3 m in front of the wall, out past its end. The wing is
+    // dropped as soon as the line from the body clears the wall end, so the
+    // target never toggles between the wing and the goal.
+    return { x: side * HOME_LINE_WING_X, z: wallZ - sideSign * 3 };
+  }
+
   private botRunTarget(
     bot: Bot,
     flag: { x: number; z: number },
     blend: number,
     laneScale = 0.25,
   ): { x: number; z: number } {
+    const wing = this.homeLineWing(bot, flag);
+    if (wing) {
+      bot.flankPoint = wing;
+      return wing;
+    }
     if (bot.flankSide === 0 || bot.carryingFlag) {
       // Taking the flag ends the approach: the next one is cut from wherever
       // the body comes back to, not resumed from the leg it was carrying on.
@@ -12855,9 +12911,23 @@ export class Game {
     };
   }
 
+  /**
+   * True when a runner (attacker or flanker) without the flag is close enough
+   * to the enemy stand that the flag run owns the body. The server's GRABFLAG
+   * state does the same: it takes no field work, no build errand and no gun
+   * seat on the way in.
+   */
+  private botFlagRunOwnsBody(bot: Bot): boolean {
+    if (bot.carryingFlag) return false;
+    if (bot.role !== 'attacker' && bot.role !== 'flanker') return false;
+    const stand = bot.team === 'blue' ? RED_FLAG_POS : BLUE_FLAG_POS;
+    return Math.hypot(bot.position.x - stand.x, bot.position.z - stand.z) <= BOT_FLAG_RUN_OWNS_BODY_METRES;
+  }
+
   /** Try to hand a defender or assault engineer its next field-work plan. */
   private startLocalBotWork(bot: Bot): boolean {
     if (bot.work || bot.isBuilding || bot.isDigging || bot.carryingFlag) return false;
+    if (this.botFlagRunOwnsBody(bot)) return false;
     if (this.localTime < bot.workSearchAt) return false;
     bot.workSearchAt = this.localTime + 1.5 + Math.random() * 0.8;
     if (bot.inventoryBlocks < 4) return false;
@@ -13427,6 +13497,25 @@ export class Game {
         : Infinity;
       const isHomeRole = bot.role === 'defender' || bot.role === 'support';
       const isRunner = bot.role === 'attacker' || bot.role === 'flanker';
+      const runOwnsBody = isRunner && !bot.carryingFlag && this.botFlagRunOwnsBody(bot);
+      if (runOwnsBody && (bot.work || bot.isBuilding || (bot.isDigging && !bot.tunnelRat))) {
+        // The run owns the body: stop field work, cover and firebase hold and
+        // put the tools away. The pit escape keeps its spade.
+        bot.work = null;
+        bot.isBuilding = false;
+        bot.buildTimer = 0;
+        bot.tacticalBlocksQueued = [];
+        if (bot.isDigging) {
+          bot.isDigging = false;
+          bot.digTarget = null;
+        }
+        bot.postHoldUntil = 0;
+        if (bot.bodyParts) {
+          bot.bodyParts.weaponGroup.visible = true;
+          bot.bodyParts.spadeGroup.visible = false;
+          bot.bodyParts.blockGroup.visible = false;
+        }
+      }
       // One shared priority order for both hosts (src/shared/botGoals.ts).
       const localFlagGoal = chooseFlagGoal({
         carryingFlag: bot.carryingFlag,
@@ -13522,7 +13611,7 @@ export class Game {
       } else if (isRunner && !bot.carryingFlag && !bot.work && !bot.isBuilding && !bot.isDigging
         && distToEFlag > BOT_FLAG_GRAB_RANGE && bot.hp > bot.maxHp * 0.35
         && bot.tacticalState !== 'capturing' && bot.tacticalState !== 'flanking'
-        && this.localTime >= bot.postHoldUntil) {
+        && (runOwnsBody || this.localTime >= bot.postHoldUntil)) {
         // A runner's default errand is the enemy stand, the way the server's
         // GRABFLAG is. The objective re-rolls below only run when no enemy is
         // inside weapon range, so one sighting at 100 m used to freeze a runner
@@ -13540,7 +13629,7 @@ export class Game {
           bot.bodyParts.spadeGroup.visible = false;
         }
         this.updateBotNameTag(bot, '🚩 RUSHING FLAG', '#ffd700');
-      } else if (bot.work && this.updateBotWork(bot, enemyTarget, distToEnemy, dt)) {
+      } else if (bot.work && !runOwnsBody && this.updateBotWork(bot, enemyTarget, distToEnemy, dt)) {
         // Field works own the decision: dig or build one cell per beat.
       } else {
         // STANDARD COMBAT & OBJECTIVE CYCLE
@@ -13573,7 +13662,7 @@ export class Game {
             : (wasRecentlyHit || bot.isReloading || bot.hp < bot.maxHp * BOT_COVER_HP_FRACTION);
 
           // A defender holds its built position instead of dropping panic cover.
-          if (needsCover && bot.role !== 'defender' && bot.inventoryBlocks > 0 && bot.buildCooldown <= 0 && !bot.isBuilding && !bot.isDigging && !bot.carryingFlag) {
+          if (needsCover && bot.role !== 'defender' && !runOwnsBody && bot.inventoryBlocks > 0 && bot.buildCooldown <= 0 && !bot.isBuilding && !bot.isDigging && !bot.carryingFlag) {
             // SWITCH TO BUILDING TACTICAL COVER!
             const toEnemy = enemyTarget.pos.clone().sub(bot.position).setY(0).normalize();
             const perp = new THREE.Vector3(-toEnemy.z, 0, toEnemy.x);
@@ -13652,7 +13741,7 @@ export class Game {
             // Re-roll objective phase based on role and field state
             const roll = Math.random();
             if (bot.role === 'attacker') {
-              if (this.localTime < bot.postHoldUntil) {
+              if (this.localTime < bot.postHoldUntil && !runOwnsBody) {
                 // Hold the forward firebase just dug before pushing on.
                 bot.tacticalState = 'shooting';
                 bot.tacticalStateTimer = 1.5;
@@ -13715,11 +13804,13 @@ export class Game {
       // Squad cohesion: a follower that has dropped behind its leader closes
       // back onto the leader's flank, so a squad advances as a group instead
       // of stringing out along the lane. Flag runs and urgent intercepts keep
-      // their own target.
+      // their own target. A flank runner keeps its held wing leg: swapping the
+      // target for a point beside the leader made it turn round each time the
+      // gap crossed the follow distance, so it circled 30-55 m from the stand.
       if (bot.tacticalState === 'capturing' && !bot.carryingFlag && !bot.isBuilding && !bot.isDigging
         && !enemyFlagWithinReach && !(fFlag && (fFlag.carrier || fFlag.isDropped))) {
         const leader = this.botSquadLeader(bot);
-        if (leader) {
+        if (leader && bot.flankSide === 0) {
           const dx = leader.position.x - bot.position.x;
           const dz = leader.position.z - bot.position.z;
           const gap = Math.hypot(dx, dz);

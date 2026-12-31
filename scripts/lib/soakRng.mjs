@@ -10,8 +10,8 @@ export const DEFAULT_SOAK_SEED = 0x5eed;
 /** The fixed wall-clock epoch every soak starts from. */
 export const SOAK_CLOCK_EPOCH_MS = Date.UTC(2026, 0, 1);
 
-/** One millisecond step per soak tick: the server loop runs at 20 Hz. */
-export const SOAK_STEP_MS = 50;
+/** Milliseconds per soak tick: the server loop runs at 20 Hz. */
+export const SOAK_TICK_MS = 50;
 
 /**
  * A small seeded generator (mulberry32). Same seed, same sequence, in every
@@ -33,27 +33,21 @@ export function mulberry32(seed) {
  * a virtual clock that moves only when the caller steps it. A wall clock would
  * make two runs of the same code differ, because bot timers read it.
  *
- * Returns the seed, a `step()` to advance the clock one tick, and a `restore()`
- * for a caller that wants the real clock back.
+ * Returns the seeded `random` generator, a `step()` to move the clock one
+ * tick, and a `restore()` for tests that need the real clock and random back.
  */
-export function seedSoak(seed = DEFAULT_SOAK_SEED, stepMs = SOAK_STEP_MS) {
-  const random = mulberry32(seed);
+export function seedSoak(seed) {
   const realDateNow = Date.now;
   const realRandom = Math.random;
+  const random = mulberry32(seed);
   let clockMs = SOAK_CLOCK_EPOCH_MS;
   Math.random = random;
   Date.now = () => clockMs;
   return {
-    seed,
-    stepMs,
     random,
-    /** Move the virtual clock on by one tick. */
     step() {
-      clockMs += stepMs;
+      clockMs += SOAK_TICK_MS;
     },
-    /** The virtual clock, in milliseconds. */
-    now: () => clockMs,
-    /** Put the real clock and the real Math.random back. */
     restore() {
       Date.now = realDateNow;
       Math.random = realRandom;
