@@ -457,7 +457,7 @@ test('remote footsteps pan by direction and fade with distance', () => {
   game.playRemoteFootstep({ volume: 0.8, pitch: 1, position: { x: 5, y: 9, z: 0 } });
   assert.equal(calls.length, 1);
   assert.ok(calls[0].pan > 0.99, `a step to the right pans right, got ${calls[0].pan}`);
-  assert.ok(Math.abs(calls[0].volume - 0.8 * (1 - 5 / 40)) < 1e-9, 'volume fades with distance');
+  assert.ok(Math.abs(calls[0].volume - 0.8 * (1 - 5 / 40) ** 2) < 1e-9, 'volume fades with distance');
 
   game.playRemoteFootstep({ volume: 0.8, pitch: 1, position: { x: -5, y: 9, z: 0 } });
   assert.ok(calls[1].pan < -0.99, `a step to the left pans left, got ${calls[1].pan}`);
@@ -572,8 +572,8 @@ test('offline bots make panned, fading footsteps near the player and stay silent
   const near = calls.find((c) => c.pan > 0);
   const crouched = calls.find((c) => c.pan < 0);
   assert.ok(near && Math.abs(near.pan - 1) < 1e-9, 'a bot to the right pans right');
-  assert.ok(Math.abs(near.volume - 0.3 * (1 - 4 / 40)) < 1e-9, 'a bot step fades with distance');
-  assert.ok(crouched && Math.abs(crouched.volume - 0.15 * (1 - 4 / 40)) < 1e-9, 'a crouched bot steps quieter');
+  assert.ok(Math.abs(near.volume - 0.3 * (1 - 4 / 40) ** 2) < 1e-9, 'a bot step fades with distance');
+  assert.ok(crouched && Math.abs(crouched.volume - 0.15 * (1 - 4 / 40) ** 2) < 1e-9, 'a crouched bot steps quieter');
   assert.equal(game.bots[0].footstepTimer, 0.5);
   assert.equal(game.bots[1].footstepTimer, 0.75);
 

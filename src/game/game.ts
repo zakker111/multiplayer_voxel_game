@@ -25,7 +25,7 @@ import { EFFECT_FAMILIES, EFFECT_FORWARD, EFFECT_NO_ROTATION, EFFECT_ONE, EFFECT
 import { MuzzleFlashPool, type MuzzleFlash } from './muzzleFlashPool';
 import { Player } from './player';
 import { rayVehicleDistance, vehicleBlocksStep, vehicleClear, vehicleExitSpot, vehicleGround, type ClearanceBodies } from '../shared/vehiclePhysics';
-import { SoundManager } from './sounds';
+import { SoundManager, distanceGain } from './sounds';
 import { NetworkClient } from './networkClient';
 import { spotContactRanges, spotPostCoverage, type SpotPostCoverage } from '../shared/spotting';
 import { BOT_STEP_UP, tunnelCutCell } from '../shared/tunnel';
@@ -2345,19 +2345,22 @@ export class Game {
   private soundsAt(position: Position): { distance: number; pan: number } {
     const dx = position.x - this.player.position.x;
     const dz = position.z - this.player.position.z;
-    return { distance: Math.hypot(dx, dz), pan: Math.sin(Math.atan2(dx, dz) - this.player.yaw) };
+    const distance = Math.hypot(dx, dz);
+    if (distance < 1e-6) return { distance: 0, pan: 0 };
+    // Signed offset along the listener's right vector, so a sound to the right
+    // is panned right and one to the left is panned left.
+    const pan = (dx * Math.cos(this.player.yaw) - dz * Math.sin(this.player.yaw)) / distance;
+    return { distance, pan };
   }
 
   /** Play a sound for a world event from the player's point of view: its
    *  loudness and side follow where the event is relative to the listener, so
    *  a far blast is quiet and a near one is loud. */
   private soundAt(position: Position, play: (distance: number, pan: number) => void): void {
-    if (!this.player || !this.player.position) {
-      play(0, 0);
-      return;
-    }
-    const at = this.soundsAt(position);
-    play(at.distance, at.pan);
+    // Without a listener there is no place to put the sound, so stay silent.
+    if (!this.player || !this.player.position) return;
+    const { distance, pan } = this.soundsAt(position);
+    play(distance, pan);
   }
 
   /** The audible half of the idle rule: through its last seconds an abandoned
@@ -4441,9 +4444,7 @@ export class Game {
     if (gunnerIsPlayer) {
       this.sounds.rifleShot();
     } else {
-      const dist = Math.hypot(emplacement.position.x - this.player.position.x, emplacement.position.z - this.player.position.z);
-      const pan = Math.sin(Math.atan2(emplacement.position.x - this.player.position.x, emplacement.position.z - this.player.position.z) - this.player.yaw);
-      this.sounds.playDistantShot('rifle', dist, pan);
+      this.soundAt(emplacement.position, (distance, pan) => this.sounds.playDistantShot('rifle', distance, pan));
     }
 
     // A belt-fed nest hoses an area: every round walks off the aim line, so a
@@ -7694,7 +7695,6 @@ export class Game {
 
       // Audio feedback falls off with the player's distance to the cell.
       this.soundAt({ x, y, z }, (distance, pan) => {
-        if (distance >= 30) return;
         if (type === 0 && prevVoxel && prevVoxel.type !== 0) {
           this.sounds.spadeHit(distance, pan);
         } else if (type === 4 && (!prevVoxel || prevVoxel.type === 0)) {
@@ -7764,10 +7764,9 @@ export class Game {
       this.createMuzzleFlash(origin, direction);
       if (msg.weapon === 'mg') {
         this.createBulletTracer(origin, direction, 110, 300);
-        const { distance, pan } = this.soundsAt(origin);
-        this.sounds.playDistantShot('rifle', distance, pan);
+        this.soundAt(origin, (distance, pan) => this.sounds.playDistantShot('rifle', distance, pan));
       } else {
-        this.sounds.collapseAt(this.soundsAt(origin).distance, this.soundsAt(origin).pan);
+        this.soundAt(origin, (distance, pan) => this.sounds.collapseAt(distance, pan));
       }
     });
     this.networkClient.onMessage('emplacementPreview', (msg: any) => {
@@ -11232,12 +11231,10 @@ export class Game {
     let gain = 1;
     const pos = msg?.position;
     if (pos && Number.isFinite(pos.x) && Number.isFinite(pos.z)) {
-      const dx = pos.x - this.player.position.x;
-      const dz = pos.z - this.player.position.z;
-      const distance = Math.hypot(dx, dz);
-      gain = Math.max(0, 1 - distance / FOOTSTEP_AUDIBLE_RANGE);
+      const at = this.soundsAt(pos);
+      gain = distanceGain(at.distance, FOOTSTEP_AUDIBLE_RANGE);
       if (gain <= 0.02) return;
-      pan = Math.sin(Math.atan2(dx, dz) - this.player.yaw);
+      pan = at.pan;
     }
     const volume = Math.max(0, Math.min(1, Number(msg?.volume ?? 0.3))) * gain;
     const pitch = Number.isFinite(msg?.pitch) ? msg.pitch : 1;
@@ -11908,7 +11905,7 @@ export class Game {
           const dist = TRACER_CLOSEST.distanceTo(TRACER_HEAD);
           if (dist > 0.45 && dist < 3.2) {
             tracer.hasWhizzed = true;
-            const pan = Math.sin(Math.atan2(TRACER_CLOSEST.x - this.player.position.x, TRACER_CLOSEST.z - this.player.position.z) - this.player.yaw);
+            const pan = this.soundsAt(TRACER_CLOSEST).pan;
             this.sounds.bulletWhiz(pan);
           }
         }
@@ -14568,10 +14565,8 @@ export class Game {
       .addScaledVector(trueUp, devY)
       .normalize();
 
-    // 3D gunshot audio
-    const distToPlayer = bot.position.distanceTo(this.player.position);
-    const pan = Math.sin(Math.atan2(bot.position.x - this.player.position.x, bot.position.z - this.player.position.z) - this.player.yaw);
-    this.sounds.playDistantShot(bot.weapon, distToPlayer, pan);
+    // Gunshot audio from where the bot stands.
+    this.soundAt(bot.position, (distance, pan) => this.sounds.playDistantShot(bot.weapon, distance, pan));
 
     // Terrain line-of-sight raycast along the actual fired trajectory
     const terrainHit = this.world.raycast(muzzlePos, actualDir, 300);

@@ -7,7 +7,7 @@ export interface AudioSettings {
 const AUDIO_SETTINGS_KEY = 'voxel-fps.audio-settings';
 
 /** A wreck coming down carries much further than a rifle shot, but not across
- *  the whole map: the boom is linear-faded to nothing at this range. */
+ *  the whole map: the boom fades to nothing at this range. */
 const COLLAPSE_AUDIBLE_DISTANCE = 150;
 
 /** The abandoned jeep's fuse only has to reach someone close enough to walk
@@ -346,18 +346,6 @@ export class SoundManager {
     this.playTone(500, 0.1, 0.2 * gain, 'sine', pan);
   }
 
-  voxelBreak(distance: number = 0, pan: number = 0) {
-    const gain = distanceGain(distance, BUILD_PLACE_AUDIBLE_DISTANCE);
-    if (gain < 0.05) return;
-    this.playNoise(0.2, 0.25 * gain, pan);
-    this.playTone(200, 0.15, 0.2 * gain, 'sawtooth', pan);
-  }
-
-  collapse() {
-    this.playNoise(0.5, 0.4);
-    this.playTone(100, 0.3, 0.3, 'sawtooth');
-  }
-
   /** A frag leaving a hand: a short, soft whoosh, panned to the thrower's side
    *  so a bot's lob off to your left arrives from the left. */
   grenadeThrow(distance: number, pan: number = 0) {
@@ -471,72 +459,33 @@ export class SoundManager {
     }, 800);
   }
 
-  playSoundAtVolume(soundType: 'rifle' | 'smg', volume: number) {
-    if (soundType === 'rifle') {
-      this.playNoise(0.1, 0.4 * volume);
-      this.playTone(150, 0.05, 0.3 * volume, 'square');
-    } else if (soundType === 'smg') {
-      this.playNoise(0.08, 0.3 * volume);
-      this.playTone(200, 0.03, 0.2 * volume, 'square');
-    }
-  }
-
   // Spatial audio for distant gunshots with panning
   playDistantShot(weaponType: 'rifle' | 'smg', distance: number, direction: number) {
     if (!this.enabled || !this.audioContext) return;
-    
+
     // Volume falls off with range: a far rifle is a soft thud, a near one is
     // loud. Used for every shooter other than the local player.
     const maxDistance = weaponType === 'rifle' ? RIFLE_SHOT_AUDIBLE_DISTANCE : SMG_SHOT_AUDIBLE_DISTANCE;
     const volume = distanceGain(distance, maxDistance) * 0.6;
-    
     if (volume < 0.05) return; // Too far away
-    
-    // Create panner for spatial audio
-    const panner = this.audioContext.createStereoPanner();
-    panner.pan.value = Math.max(-1, Math.min(1, direction)); // -1 = left, 1 = right
-    
-    if (weaponType === 'rifle') {
-      // Rifle: deeper, more echoey sound
-      const osc = this.audioContext.createOscillator();
-      const gain = this.audioContext.createGain();
-      
-      osc.connect(gain);
-      gain.connect(panner);
-      panner.connect(this.masterGain!);
-      
-      osc.frequency.value = 120;
-      osc.type = 'sawtooth';
-      
-      gain.gain.setValueAtTime(volume * 0.3, this.audioContext.currentTime);
-      gain.gain.exponentialRampToValueAtTime(0.01, this.audioContext.currentTime + 0.15);
-      
-      osc.start();
-      osc.stop(this.audioContext.currentTime + 0.15);
-      
-      // Add noise layer
-      this.playSpatialNoise(0.12, volume * 0.4, direction);
-    } else {
-      // SMG: higher pitched, quicker
-      const osc = this.audioContext.createOscillator();
-      const gain = this.audioContext.createGain();
-      
-      osc.connect(gain);
-      gain.connect(panner);
-      panner.connect(this.masterGain!);
-      
-      osc.frequency.value = 180;
-      osc.type = 'square';
-      
-      gain.gain.setValueAtTime(volume * 0.25, this.audioContext.currentTime);
-      gain.gain.exponentialRampToValueAtTime(0.01, this.audioContext.currentTime + 0.08);
-      
-      osc.start();
-      osc.stop(this.audioContext.currentTime + 0.08);
-      
-      // Add noise layer
-      this.playSpatialNoise(0.08, volume * 0.3, direction);
-    }
+
+    // Rifle: deeper, more echoey sound. SMG: higher pitched, quicker.
+    const rifle = weaponType === 'rifle';
+    const duration = rifle ? 0.15 : 0.08;
+    const now = this.audioContext.currentTime;
+
+    const osc = this.audioContext.createOscillator();
+    const gain = this.audioContext.createGain();
+    osc.frequency.value = rifle ? 120 : 180;
+    osc.type = rifle ? 'sawtooth' : 'square';
+    osc.connect(gain);
+    this.connectOutput(gain, direction);
+    gain.gain.setValueAtTime(volume * (rifle ? 0.3 : 0.25), now);
+    gain.gain.exponentialRampToValueAtTime(0.01, now + duration);
+    osc.start();
+    osc.stop(now + duration);
+
+    this.playSpatialNoise(rifle ? 0.12 : 0.08, volume * (rifle ? 0.4 : 0.3), direction);
   }
 
   // Spatial noise with panning
@@ -547,97 +496,15 @@ export class SoundManager {
 
     const source = this.audioContext.createBufferSource();
     const gain = this.audioContext.createGain();
-    const panner = this.audioContext.createStereoPanner();
-    
     source.buffer = buffer;
     source.connect(gain);
-    gain.connect(panner);
-    panner.connect(this.masterGain!);
-    
-    panner.pan.value = Math.max(-1, Math.min(1, pan));
-    
+    this.connectOutput(gain, pan);
+
     // The old buffer was generated at half amplitude; keep the same level.
     gain.gain.setValueAtTime(volume * 0.5, this.audioContext.currentTime);
     gain.gain.exponentialRampToValueAtTime(0.01, this.audioContext.currentTime + duration);
-    
+
     source.start(this.audioContext.currentTime, 0, duration);
-  }
-
-  // Bullet whizzing sound when bullet passes near player
-  bulletWhizz(distance: number, direction: number) {
-    if (!this.enabled || !this.audioContext) return;
-    
-    // Only play if bullet passed close (within 3 units)
-    if (distance > 3) return;
-    
-    // Volume based on how close the bullet passed
-    const volume = Math.max(0, 1 - distance / 3) * 0.5;
-    
-    if (volume < 0.05) return;
-    
-    // Create panner for spatial audio
-    const panner = this.audioContext.createStereoPanner();
-    panner.pan.value = Math.max(-1, Math.min(1, direction));
-    
-    // High-pitched whizzing sound
-    const osc = this.audioContext.createOscillator();
-    const gain = this.audioContext.createGain();
-    
-    osc.connect(gain);
-    gain.connect(panner);
-    panner.connect(this.masterGain!);
-    
-    // Frequency sweep for whizzing effect
-    osc.frequency.setValueAtTime(2000, this.audioContext.currentTime);
-    osc.frequency.exponentialRampToValueAtTime(800, this.audioContext.currentTime + 0.15);
-    osc.type = 'sine';
-    
-    gain.gain.setValueAtTime(volume, this.audioContext.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.01, this.audioContext.currentTime + 0.15);
-    
-    osc.start();
-    osc.stop(this.audioContext.currentTime + 0.15);
-    
-    // Add noise layer for realism
-    this.playSpatialNoise(0.1, volume * 0.3, direction);
-  }
-
-  // Bullet impact sound when bullet hits nearby surface
-  bulletImpact(distance: number, direction: number) {
-    if (!this.enabled || !this.audioContext) return;
-    
-    // Only play if impact is within 20 units
-    if (distance > 20) return;
-    
-    const volume = Math.max(0, 1 - distance / 20) * 0.4;
-    
-    if (volume < 0.05) return;
-    
-    // Create panner for spatial audio
-    const panner = this.audioContext.createStereoPanner();
-    panner.pan.value = Math.max(-1, Math.min(1, direction));
-    
-    // Impact sound: short noise burst
-    const bufferSize = this.audioContext.sampleRate * 0.08;
-    const buffer = this.audioContext.createBuffer(1, bufferSize, this.audioContext.sampleRate);
-    const data = buffer.getChannelData(0);
-    
-    for (let i = 0; i < bufferSize; i++) {
-      data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (bufferSize * 0.3));
-    }
-    
-    const source = this.audioContext.createBufferSource();
-    const gain = this.audioContext.createGain();
-    
-    source.buffer = buffer;
-    source.connect(gain);
-    gain.connect(panner);
-    panner.connect(this.masterGain!);
-    
-    gain.gain.setValueAtTime(volume, this.audioContext.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.01, this.audioContext.currentTime + 0.08);
-    
-    source.start();
   }
 
   hurt() {
@@ -694,17 +561,12 @@ export class SoundManager {
   // Footstep sound for remote players in multiplayer
   playFootstepRemote(volume: number, pitch: number, pan: number) {
     if (!this.enabled || !this.audioContext) return;
-    
-    const panner = this.audioContext.createStereoPanner();
-    panner.pan.value = Math.max(-1, Math.min(1, pan));
-    
+
     // Create footstep sound with noise and tone
     const osc = this.audioContext.createOscillator();
     const gain = this.audioContext.createGain();
-    
     osc.connect(gain);
-    gain.connect(panner);
-    panner.connect(this.masterGain!);
+    this.connectOutput(gain, pan);
     
     osc.frequency.value = 100 + pitch * 50;
     osc.type = 'triangle';
