@@ -8,10 +8,8 @@ export interface AudioSettings {
 
 const AUDIO_SETTINGS_KEY = 'voxel-fps.audio-settings';
 
-/** A wreck or a cannon shell: a short, loud near band plus a long, quiet tail
- *  that carries across the map. */
-const COLLAPSE_NEAR_DISTANCE = 150;
-const COLLAPSE_FAR_LEVEL = 0.36;
+/** A wreck or a cannon shell fades to nothing at this range. */
+const COLLAPSE_AUDIBLE_DISTANCE = 150;
 
 /** The abandoned jeep's fuse only has to reach someone close enough to walk
  *  back and save it. */
@@ -395,7 +393,7 @@ export class SoundManager {
    *  listener's range, so a scuttle across the map is a distant thud instead of
    *  a full-volume blast in your ear. */
   collapseAt(distance: number, pan: number = 0) {
-    const gain = gunshotGain(distance, COLLAPSE_NEAR_DISTANCE, COLLAPSE_FAR_LEVEL);
+    const gain = distanceGain(distance, COLLAPSE_AUDIBLE_DISTANCE);
     if (gain < 0.05) return;
     this.playNoise(0.5, 0.4 * gain, pan);
     this.playTone(100, 0.3, 0.3 * gain, 'sawtooth', pan);

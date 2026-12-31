@@ -3744,11 +3744,14 @@ export class ServerGame {
     return until > this.world.serverTime;
   }
 
-  /** Start the escape window on a fresh pickup. Nothing to do when the rule is
-   *  switched off (measurement runs). */
+  /** Start the escape window on a fresh pickup. Bots get a long window so they
+   *  can run the flag home (same as the client). Human players use the configured
+   *  value; 0 turns it off (measurement runs). */
   private grantCarrierEscape(playerId: string): void {
-    if (this.carrierEscapeSeconds <= 0) return;
-    this.carrierEscapeUntil.set(playerId, this.world.serverTime + this.carrierEscapeSeconds);
+    const isBot = this.players.get(playerId) instanceof ServerBot;
+    const seconds = isBot ? 60 : this.carrierEscapeSeconds;
+    if (seconds <= 0) return;
+    this.carrierEscapeUntil.set(playerId, this.world.serverTime + seconds);
   }
 
   /** True while the carrier's escape window is still open. Expired entries are

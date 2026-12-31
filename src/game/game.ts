@@ -5280,7 +5280,7 @@ export class Game {
     const byPlayer = credit.killer === 'you';
     if (bot.isDead) return;
     // A shielded fresh spawn or a fresh carrier takes nothing, like the server's.
-    if (this.localBotShielded(bot)) return;
+    if (bot.spawnProtectedUntil > Date.now() || (bot.carryingFlag && bot.carrierEscapeUntil > this.localTime)) return;
     bot.hp -= damage;
     bot.lastDamageTime = Date.now();
     // Remember the shooter: findNearestEnemy turns on them before it looks for
@@ -6524,7 +6524,7 @@ export class Game {
                 flag.isDropped = false;
                 flag.mesh.visible = false;
                 bot.carryingFlag = true;
-                bot.carrierEscapeUntil = this.localTime + CAPTURE_ESCAPE_SECONDS;
+                bot.carrierEscapeUntil = this.localTime + 60;
                 this.localFlagTouches[bot.team]++;
                 if (bot.flagMesh) bot.flagMesh.visible = true;
                 bot.tacticalState = 'returning';
@@ -10584,9 +10584,8 @@ export class Game {
       // A fresh spawn is shielded, as on the server and on the grenade path:
       // the round still stops and the hit marker shows, but the body takes
       // nothing and no wound effect plays.
-      const damage = this.localBotShielded(hitBot)
-        ? 0
-        : this.absorbJeepDamage(hitBot, weaponDamage(weapon, hitBotHeadshot, closestTargetDist));
+      const shielded = hitBot.spawnProtectedUntil > Date.now() || (hitBot.carryingFlag && hitBot.carrierEscapeUntil > this.localTime);
+      const damage = shielded ? 0 : this.absorbJeepDamage(hitBot, weaponDamage(weapon, hitBotHeadshot, closestTargetDist));
       hitBot.hp -= damage;
       hitBot.lastDamageTime = Date.now();
       hitBot.flinchTimer = 0.22;
@@ -12690,14 +12689,6 @@ export class Game {
     return this.gameMode !== 'online' && this.localSpawnShieldUntil > Date.now();
   }
 
-  /** True while a bot takes no damage: its fresh-spawn shield or the short
-   *  escape window a flag pickup opens, as on the server. Dropping the flag
-   *  closes the escape window early. */
-  private localBotShielded(bot: Bot): boolean {
-    return bot.spawnProtectedUntil > Date.now()
-      || (bot.carryingFlag && bot.carrierEscapeUntil > this.localTime);
-  }
-
   /** Close the local shield when its window ends, so the HUD badge and the
    *  damage guard read one timestamp. */
   private updateLocalSpawnShield(): void {
@@ -13054,17 +13045,8 @@ export class Game {
     // Then take one that walks: push to the enemy flag and flank sometimes.
     const enemyFlag = bot.team === 'blue' ? this.redFlag : this.blueFlag;
     if (enemyFlag) {
-      const run = this.botRunTarget(bot, enemyFlag.currentPos, 1);
-      bot.targetPos.set(run.x, 0, run.z);
       bot.role = 'attacker';
-      bot.tacticalState = Math.random() < 0.35 ? 'flanking' : 'capturing';
-      if (bot.tacticalState === 'flanking' && bot.flankSide === 0) bot.flankSide = bot.strafeDirection || (Math.random() < 0.5 ? -1 : 1);
-      bot.tacticalStateTimer = 8 + Math.random() * 4;
-      bot.behaviorState = 'rushFlag';
-      bot.postHoldUntil = 0;
-      this.updateBotNameTag(bot,
-        bot.tacticalState === 'flanking' ? '🏹 FLANKING TO FLAG' : '🚩 RUSHING FLAG',
-        bot.tacticalState === 'flanking' ? '#b388ff' : '#ffd700');
+      this.pushBotToEnemyFlag(bot, true);
       return;
     }
     const post = this.localBotDefendPost(bot);
@@ -13072,6 +13054,33 @@ export class Game {
     bot.tacticalState = 'defending';
     bot.tacticalStateTimer = 6 + Math.random() * 4;
     this.updateBotNameTag(bot, '🛡️ RETURNING TO POST', '#2979ff');
+  }
+
+  /** Send a finished/idle bot to the enemy flag: pick a lane or flank, set
+   *  state, and point it at the stand. Shared by finishBotWork, wakeIdleBot and
+   *  the defender branch so the push behaviour lives in one place. */
+  private pushBotToEnemyFlag(bot: Bot, rushing = false): void {
+    const enemyFlag = bot.team === 'blue' ? this.redFlag : this.blueFlag;
+    if (!enemyFlag) return;
+    const run = this.botRunTarget(bot, enemyFlag.currentPos, 1);
+    bot.targetPos.set(run.x, 0, run.z);
+    if (bot.role === 'defender') bot.role = 'attacker';
+    bot.tacticalState = Math.random() < 0.35 ? 'flanking' : 'capturing';
+    if (bot.tacticalState === 'flanking' && bot.flankSide === 0) {
+      bot.flankSide = bot.strafeDirection || (Math.random() < 0.5 ? -1 : 1);
+    }
+    bot.tacticalStateTimer = 8 + Math.random() * 4;
+    bot.behaviorState = 'rushFlag';
+    bot.postHoldUntil = 0;
+    if (bot.bodyParts) {
+      bot.bodyParts.weaponGroup.visible = true;
+      bot.bodyParts.blockGroup.visible = false;
+      bot.bodyParts.spadeGroup.visible = false;
+    }
+    const label = bot.tacticalState === 'flanking'
+      ? '🏹 FLANKING TO FLAG'
+      : (rushing ? '🚩 RUSHING FLAG' : '🚩 PUSHING TO FLAG');
+    this.updateBotNameTag(bot, label, bot.tacticalState === 'flanking' ? '#b388ff' : '#ffd700');
   }
 
   /** Put the tools away when a field-work plan is done and take the post. */
@@ -13105,17 +13114,7 @@ export class Game {
       this.updateBotNameTag(bot, work.onLine ? '🛡️ HOLDING LINE' : '🛡️ HOLDING BUNKER', '#2979ff');
       return;
     }
-    const run = this.botRunTarget(bot, enemyFlag.currentPos, 1);
-    bot.targetPos.set(run.x, 0, run.z);
-    bot.role = bot.role === 'defender' ? 'attacker' : bot.role;
-    bot.tacticalState = Math.random() < 0.35 ? 'flanking' : 'capturing';
-    if (bot.tacticalState === 'flanking' && bot.flankSide === 0) bot.flankSide = bot.strafeDirection || (Math.random() < 0.5 ? -1 : 1);
-    bot.tacticalStateTimer = 8 + Math.random() * 4;
-    bot.behaviorState = 'rushFlag';
-    bot.postHoldUntil = 0;
-    this.updateBotNameTag(bot,
-      bot.tacticalState === 'flanking' ? '🏹 FLANKING TO FLAG' : '🚩 PUSHING TO FLAG',
-      bot.tacticalState === 'flanking' ? '#b388ff' : '#ffd700');
+    this.pushBotToEnemyFlag(bot);
   }
 
   /**
@@ -13801,20 +13800,7 @@ export class Game {
                 }
                 this.updateBotNameTag(bot, bot.job === 'base' ? '🛡️ HOLDING BUNKER' : '🛡️ HOLDING LINE', '#2979ff');
               } else {
-                const enemyFlagPos = (bot.team === 'blue' ? this.redFlag : this.blueFlag).currentPos;
-                const run = this.botRunTarget(bot, enemyFlagPos, 1);
-                bot.targetPos.set(run.x, 0, run.z);
-                bot.tacticalState = Math.random() < 0.35 ? 'flanking' : 'capturing';
-                if (bot.tacticalState === 'flanking' && bot.flankSide === 0) bot.flankSide = bot.strafeDirection || (Math.random() < 0.5 ? -1 : 1);
-                bot.tacticalStateTimer = 8 + Math.random() * 4;
-                bot.behaviorState = 'rushFlag';
-                bot.role = 'attacker';
-                if (bot.bodyParts) {
-                  bot.bodyParts.weaponGroup.visible = true;
-                  bot.bodyParts.blockGroup.visible = false;
-                  bot.bodyParts.spadeGroup.visible = false;
-                }
-                this.updateBotNameTag(bot, bot.tacticalState === 'flanking' ? '🏹 FLANKING TO FLAG' : '🚩 PUSHING TO FLAG', bot.tacticalState === 'flanking' ? '#b388ff' : '#ffd700');
+                this.pushBotToEnemyFlag(bot);
               }
             }
           } else if (bot.role === 'attacker' && bot.job === 'foxhole'
@@ -14139,7 +14125,7 @@ export class Game {
       bot.mesh.rotation.y += yawDiff * (1 - Math.exp(-14 * dt));
 
       // Aggressive speed tuning: rapid sprints to seize or return the flag
-      let speed = bot.carryingFlag ? 7.8 : (bot.tacticalState === 'capturing' ? 7.0 : (bot.role === 'attacker' ? 6.2 : 5.0));
+      let speed = bot.carryingFlag ? 9.5 : (bot.tacticalState === 'capturing' ? 7.0 : (bot.role === 'attacker' ? 6.2 : 5.0));
       if (!bot.carryingFlag) {
         if (bot.work) speed = 2.8;
         else if (bot.isBuilding) speed = 2.0;
@@ -14356,8 +14342,11 @@ export class Game {
               bot.targetPos.set(run.x, 0, run.z);
             }
           }
-          // Stage 3: Destructive breach! Clear obstacles directly in front
-          if (bot.stuckTimer > 0.75 && !bot.isDigging) {
+          // Stage 3: Destructive breach! Clear obstacles directly in front.
+          // Slow progress (slow-stuck) uses a lower timer, because tiny steps
+          // keep resetting a dead-stop timer on a hill.
+          const breachAfter = bot.slowStuck ? 0.2 : 0.4;
+          if (!bot.isDigging && bot.stuckTimer > breachAfter) {
             const fwdX = Math.round(bot.position.x + moveDir.x * 0.9);
             const fwdZ = Math.round(bot.position.z + moveDir.z * 0.9);
             const footY = Math.round(bot.position.y + 0.45);
@@ -14771,9 +14760,8 @@ export class Game {
       } else if (target.bot) {
         // absorbJeepDamage keeps its half-rate bodywork rule for bot errands, but
         // the number it soaks is now the shared weapon damage above.
-        const dmg = this.localBotShielded(target.bot)
-          ? 0
-          : this.absorbJeepDamage(target.bot, shotDamage);
+        const shielded = target.bot.spawnProtectedUntil > Date.now() || (target.bot.carryingFlag && target.bot.carrierEscapeUntil > this.localTime);
+        const dmg = shielded ? 0 : this.absorbJeepDamage(target.bot, shotDamage);
         target.bot.hp -= dmg;
         target.bot.lastDamageTime = Date.now();
 
