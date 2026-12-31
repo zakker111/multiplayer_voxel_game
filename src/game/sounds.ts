@@ -1,3 +1,5 @@
+import { WORLD_SIZE } from '../shared/types';
+
 export interface AudioSettings {
   muted: boolean;
   /** Master volume, 0..1. */
@@ -6,9 +8,10 @@ export interface AudioSettings {
 
 const AUDIO_SETTINGS_KEY = 'voxel-fps.audio-settings';
 
-/** A wreck coming down carries much further than a rifle shot, but not across
- *  the whole map: the boom fades to nothing at this range. */
-const COLLAPSE_AUDIBLE_DISTANCE = 150;
+/** A wreck or a cannon shell: a short, loud near band plus a long, quiet tail
+ *  that carries across the map. */
+const COLLAPSE_NEAR_DISTANCE = 150;
+const COLLAPSE_FAR_LEVEL = 0.36;
 
 /** The abandoned jeep's fuse only has to reach someone close enough to walk
  *  back and save it. */
@@ -23,12 +26,16 @@ const GRENADE_THROW_AUDIBLE_DISTANCE = 40;
 const GRENADE_BOUNCE_AUDIBLE_DISTANCE = 35;
 
 /** The burst carries much further than the clank; it is the warning. */
-const GRENADE_BLAST_AUDIBLE_DISTANCE = 170;
+const GRENADE_BLAST_NEAR_DISTANCE = 170;
+const GRENADE_BLAST_FAR_LEVEL = 0.4;
 
-/** A rifle shot carries across a trench line, but not across the whole map. */
-const RIFLE_SHOT_AUDIBLE_DISTANCE = 160;
+/** A rifle shot is loud in the next trench and still heard at the far side of
+ *  the map. */
+const RIFLE_SHOT_NEAR_DISTANCE = 160;
+const RIFLE_SHOT_FAR_LEVEL = 0.32;
 /** An SMG is shorter-ranged than a rifle, so its shot fades sooner. */
-const SMG_SHOT_AUDIBLE_DISTANCE = 120;
+const SMG_SHOT_NEAR_DISTANCE = 120;
+const SMG_SHOT_FAR_LEVEL = 0.27;
 
 /** Digging and building are close noises: the next trench can hear a spade,
  *  a position two lines away cannot. */
@@ -42,6 +49,17 @@ export function distanceGain(distance: number, maxDistance: number): number {
   if (!Number.isFinite(distance) || !(maxDistance > 0)) return 0;
   const linear = Math.max(0, 1 - Math.max(0, distance) / maxDistance);
   return linear * linear;
+}
+
+/** Falloff for gunshots and blasts. A fight across the field must not sound
+ *  like one in the next trench, yet a distant fight must stay audible across
+ *  the map. Two bands mix: a short squared near band keeps nearby combat loud,
+ *  and a long, linear far band scaled to the live map size stays audible to
+ *  the edge. */
+export function gunshotGain(distance: number, nearDistance: number, farLevel: number): number {
+  if (!Number.isFinite(distance) || !(nearDistance > 0)) return 0;
+  const far = farLevel * Math.max(0, 1 - Math.max(0, distance) / (WORLD_SIZE * 2));
+  return Math.min(1, distanceGain(distance, nearDistance) + far);
 }
 
 function clampVolume(value: number): number {
@@ -366,7 +384,7 @@ export class SoundManager {
   /** The burst: a sharp crack over a low boom, harsher than a wreck's collapse
    *  so a frag is never mistaken for falling masonry. */
   grenadeBlast(distance: number, pan: number = 0) {
-    const gain = distanceGain(distance, GRENADE_BLAST_AUDIBLE_DISTANCE);
+    const gain = gunshotGain(distance, GRENADE_BLAST_NEAR_DISTANCE, GRENADE_BLAST_FAR_LEVEL);
     if (gain < 0.05) return;
     this.playNoise(0.32, 0.55 * gain, pan);
     this.playTone(105, 0.26, 0.4 * gain, 'sawtooth', pan);
@@ -377,7 +395,7 @@ export class SoundManager {
    *  listener's range, so a scuttle across the map is a distant thud instead of
    *  a full-volume blast in your ear. */
   collapseAt(distance: number, pan: number = 0) {
-    const gain = distanceGain(distance, COLLAPSE_AUDIBLE_DISTANCE);
+    const gain = gunshotGain(distance, COLLAPSE_NEAR_DISTANCE, COLLAPSE_FAR_LEVEL);
     if (gain < 0.05) return;
     this.playNoise(0.5, 0.4 * gain, pan);
     this.playTone(100, 0.3, 0.3 * gain, 'sawtooth', pan);
@@ -465,8 +483,10 @@ export class SoundManager {
 
     // Volume falls off with range: a far rifle is a soft thud, a near one is
     // loud. Used for every shooter other than the local player.
-    const maxDistance = weaponType === 'rifle' ? RIFLE_SHOT_AUDIBLE_DISTANCE : SMG_SHOT_AUDIBLE_DISTANCE;
-    const volume = distanceGain(distance, maxDistance) * 0.6;
+    const shotGain = weaponType === 'rifle'
+      ? gunshotGain(distance, RIFLE_SHOT_NEAR_DISTANCE, RIFLE_SHOT_FAR_LEVEL)
+      : gunshotGain(distance, SMG_SHOT_NEAR_DISTANCE, SMG_SHOT_FAR_LEVEL);
+    const volume = shotGain * 0.6;
     if (volume < 0.05) return; // Too far away
 
     // Rifle: deeper, more echoey sound. SMG: higher pitched, quicker.

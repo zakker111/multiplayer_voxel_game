@@ -301,7 +301,7 @@ test('an idle offline bot drops a stale build errand and walks again', () => {
   const stale = makeBot({ isBuilding: false, tacticalBlocksQueued: [] });
   game.localTime = 30;
   game.wakeIdleBot(stale);
-  assert.equal(stale.tacticalState, 'capturing', 'a runner goes back at the enemy stand');
+  assert.ok(stale.tacticalState === 'capturing' || stale.tacticalState === 'flanking', 'a runner goes back at the enemy stand');
   assert.deepEqual([stale.targetPos.x, stale.targetPos.z], [4, 200], 'with a fresh walking target');
   assert.equal(stale.lastUsefulAt, 30, 'the errand restarts the clock');
   assert.ok(tags > 0, 'and the label says so');
@@ -319,11 +319,11 @@ test('an idle offline bot drops a stale build errand and walks again', () => {
   game.wakeIdleBot(holding);
   assert.equal(holding.tacticalState, 'defending');
 
-  // A stale defender outside its post state walks back to the post.
+  // A stale defender outside its post state pushes to the flag.
   const lost = makeBot({ role: 'defender', tacticalState: 'shooting', isBuilding: false });
   game.localTime = 50;
   lost.lastUsefulAt = 0;
   game.wakeIdleBot(lost);
-  assert.equal(lost.tacticalState, 'defending');
-  assert.deepEqual([lost.targetPos.x, lost.targetPos.z], [3, -184]);
+  assert.ok(lost.tacticalState === 'capturing' || lost.tacticalState === 'flanking');
+  assert.deepEqual([lost.targetPos.x, lost.targetPos.z], [4, 200]);
 });

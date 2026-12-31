@@ -451,6 +451,10 @@ const BOT_JEEP_ARRIVE_RADIUS = 45;
  *  wing both keep their offsets down here, so a runner that reached the stand
  *  could keep circling it while a fight was on. */
 const BOT_FLAG_GRAB_RANGE = 14;
+/** The flank legs close on the stand only down to a 25 m ring. Inside this
+ *  distance the runner takes the closing lane instead, so it reaches the
+ *  grab range and takes the flag instead of circling the stand. */
+const BOT_FLAG_FLANK_CLOSE_METRES = 40;
 /** The defenders' home line is a 2-block-high wall 26 m in front of the stand
  *  (2 m further out on the field side). A runner walks round its end instead
  *  of into it: the wall is taller than BOT_STEP_UP and stopped runners 28-45 m
@@ -850,6 +854,10 @@ interface Bot {
    *  twin of the server's `spawnProtectedUntil` map. The body's own shot ends
    *  it early, so it can never be used as an attack shield. */
   spawnProtectedUntil: number;
+  /** Local time (seconds) until which this carrier cannot be hurt after a
+   *  pickup: the offline twin of the server's escape window. The window ends
+   *  if the flag drops. */
+  carrierEscapeUntil: number;
   /** Who last hurt this bot and when: a bot that is being shot at turns on the
    *  shooter instead of trading with whichever body happens to be nearest. */
   lastAttackerName: string | null;
@@ -5271,8 +5279,8 @@ export class Game {
     // kill is the player's to be told about: no separate flag can disagree.
     const byPlayer = credit.killer === 'you';
     if (bot.isDead) return;
-    // A shielded fresh spawn takes nothing for 2.5 s, like the server's.
-    if (bot.spawnProtectedUntil > Date.now()) return;
+    // A shielded fresh spawn or a fresh carrier takes nothing, like the server's.
+    if (this.localBotShielded(bot)) return;
     bot.hp -= damage;
     bot.lastDamageTime = Date.now();
     // Remember the shooter: findNearestEnemy turns on them before it looks for
@@ -5590,6 +5598,20 @@ export class Game {
    * `goal` would cut through the wall, or null when the line is clear. The
    * wing is on the bot's own side, so the detour never crosses the wall front.
    */
+  private carrierLineGate(bot: Bot): { x: number; z: number } | null {
+    if (!bot.carryingFlag) return null;
+    const stand = bot.team === 'blue' ? RED_FLAG_POS : BLUE_FLAG_POS;
+    const sideSign = Math.sign(stand.z) || 1;
+    const wallZ = stand.z - sideSign * HOME_LINE_WALL_FROM_FLAG;
+    const behindWall = sideSign > 0 ? bot.position.z > wallZ : bot.position.z < wallZ;
+    if (!behindWall) return null;
+    if (Math.abs(bot.position.z - wallZ) > 55) return null;
+    const lateral = bot.position.x - stand.x;
+    if (Math.abs(lateral) > HOME_LINE_CLEAR_X) return null;
+    const side = lateral === 0 ? (bot.strafeDirection || 1) : Math.sign(lateral);
+    return { x: stand.x + side * HOME_LINE_WING_X, z: wallZ - sideSign * 3 };
+  }
+
   private homeLineWing(bot: Bot, goal: { x: number; z: number }): { x: number; z: number } | null {
     if (Math.hypot(goal.x - bot.position.x, goal.z - bot.position.z) > HOME_LINE_ROUTE_RANGE) return null;
     // The wall stands at the enemy stand, not at a dropped or carried flag:
@@ -5623,7 +5645,8 @@ export class Game {
       bot.flankPoint = wing;
       return wing;
     }
-    if (bot.flankSide === 0 || bot.carryingFlag) {
+    const distanceToFlag = Math.hypot(flag.x - bot.position.x, flag.z - bot.position.z);
+    if (bot.flankSide === 0 || bot.carryingFlag || distanceToFlag <= BOT_FLAG_FLANK_CLOSE_METRES) {
       // Taking the flag ends the approach: the next one is cut from wherever
       // the body comes back to, not resumed from the leg it was carrying on.
       bot.flankPoint = null;
@@ -5631,7 +5654,7 @@ export class Game {
       // lane 30 m out, none 5 m from the stand. The caller's blend keeps the
       // stated behaviour and is folded in here.
       const lane = flagLaneOffsetMetres(
-        Math.hypot(flag.x - bot.position.x, flag.z - bot.position.z),
+        distanceToFlag,
         Math.sign(bot.laneOffset) || 1,
         Math.abs(bot.laneOffset) * laneScale,
         30, 5,
@@ -6501,6 +6524,7 @@ export class Game {
                 flag.isDropped = false;
                 flag.mesh.visible = false;
                 bot.carryingFlag = true;
+                bot.carrierEscapeUntil = this.localTime + CAPTURE_ESCAPE_SECONDS;
                 this.localFlagTouches[bot.team]++;
                 if (bot.flagMesh) bot.flagMesh.visible = true;
                 bot.tacticalState = 'returning';
@@ -6658,6 +6682,7 @@ export class Game {
         lastDamageTime: 0, lastAttackerName: null, lastAttackedAt: 0,
         lastUsefulAt: this.localTime,
         spawnProtectedUntil: Date.now() + SPAWN_PROTECTION_SECONDS * 1000,
+        carrierEscapeUntil: 0,
         dodgeTimer: 1.5 + Math.random(), coverTimer: 0,
         fleeUntil: 0, fleeX: 0, fleeZ: 0,
         weapon,
@@ -10559,7 +10584,7 @@ export class Game {
       // A fresh spawn is shielded, as on the server and on the grenade path:
       // the round still stops and the hit marker shows, but the body takes
       // nothing and no wound effect plays.
-      const damage = hitBot.spawnProtectedUntil > Date.now()
+      const damage = this.localBotShielded(hitBot)
         ? 0
         : this.absorbJeepDamage(hitBot, weaponDamage(weapon, hitBotHeadshot, closestTargetDist));
       hitBot.hp -= damage;
@@ -12665,6 +12690,14 @@ export class Game {
     return this.gameMode !== 'online' && this.localSpawnShieldUntil > Date.now();
   }
 
+  /** True while a bot takes no damage: its fresh-spawn shield or the short
+   *  escape window a flag pickup opens, as on the server. Dropping the flag
+   *  closes the escape window early. */
+  private localBotShielded(bot: Bot): boolean {
+    return bot.spawnProtectedUntil > Date.now()
+      || (bot.carryingFlag && bot.carrierEscapeUntil > this.localTime);
+  }
+
   /** Close the local shield when its window ends, so the HUD badge and the
    *  damage guard read one timestamp. */
   private updateLocalSpawnShield(): void {
@@ -13000,10 +13033,12 @@ export class Game {
       bot.tacticalState = 'returning';
       return;
     }
-    // A post is a job: a defender holding the line, a gun crew or a seated
-    // gunner stands still on purpose. The anti-stuck walker and the pit escape
-    // still get a pinned body out.
-    if (bot.nestId || bot.tacticalState === 'defending') return;
+    // A seated gunner or a crew member at a gun stands still on purpose.
+    if (bot.nestId) return;
+    // A defender holding its post is not idle.
+    if (bot.tacticalState === 'defending') return;
+    // Gun crew and seated gunners stand still on purpose.
+    if (bot.role === 'support') return;
     // Drop the errand that is not moving the body.
     bot.work = null;
     bot.isBuilding = false;
@@ -13016,23 +13051,27 @@ export class Game {
       bot.bodyParts.spadeGroup.visible = false;
       bot.bodyParts.blockGroup.visible = false;
     }
-    // Then take one that walks: runners go at the enemy stand, everyone else
-    // walks back to the home post.
-    if (bot.role === 'attacker' || bot.role === 'flanker') {
-      const enemyFlag = bot.team === 'blue' ? this.redFlag : this.blueFlag;
+    // Then take one that walks: push to the enemy flag and flank sometimes.
+    const enemyFlag = bot.team === 'blue' ? this.redFlag : this.blueFlag;
+    if (enemyFlag) {
       const run = this.botRunTarget(bot, enemyFlag.currentPos, 1);
       bot.targetPos.set(run.x, 0, run.z);
-      bot.tacticalState = 'capturing';
+      bot.role = 'attacker';
+      bot.tacticalState = Math.random() < 0.35 ? 'flanking' : 'capturing';
+      if (bot.tacticalState === 'flanking' && bot.flankSide === 0) bot.flankSide = bot.strafeDirection || (Math.random() < 0.5 ? -1 : 1);
       bot.tacticalStateTimer = 8 + Math.random() * 4;
       bot.behaviorState = 'rushFlag';
-      this.updateBotNameTag(bot, '🚩 RUSHING FLAG', '#ffd700');
-    } else {
-      const post = this.localBotDefendPost(bot);
-      bot.targetPos.set(post.x, 0, post.z);
-      bot.tacticalState = 'defending';
-      bot.tacticalStateTimer = 6 + Math.random() * 4;
-      this.updateBotNameTag(bot, '🛡️ RETURNING TO POST', '#2979ff');
+      bot.postHoldUntil = 0;
+      this.updateBotNameTag(bot,
+        bot.tacticalState === 'flanking' ? '🏹 FLANKING TO FLAG' : '🚩 RUSHING FLAG',
+        bot.tacticalState === 'flanking' ? '#b388ff' : '#ffd700');
+      return;
     }
+    const post = this.localBotDefendPost(bot);
+    bot.targetPos.set(post.x, 0, post.z);
+    bot.tacticalState = 'defending';
+    bot.tacticalStateTimer = 6 + Math.random() * 4;
+    this.updateBotNameTag(bot, '🛡️ RETURNING TO POST', '#2979ff');
   }
 
   /** Put the tools away when a field-work plan is done and take the post. */
@@ -13044,8 +13083,8 @@ export class Game {
       bot.bodyParts.weaponGroup.visible = true;
     }
     bot.workSearchAt = this.localTime + (bot.role === 'attacker' ? 2 + Math.random() : 0.8);
-    bot.isCrouching = true;
-    bot.crouchTimer = 2.5;
+    bot.isCrouching = false;
+    bot.crouchTimer = 0;
     if (bot.role === 'attacker') {
       // A forward firebase is held for a few seconds of fire before the push.
       bot.postHoldUntil = this.localTime + BOT_FIREBASE_HOLD_SECONDS;
@@ -13054,12 +13093,29 @@ export class Game {
       this.updateBotNameTag(bot, '🎯 HOLDING FIREBASE', '#ff6d00');
       return;
     }
-    const post = this.localBotDefendPost(bot);
-    bot.targetPos.set(post.x, 0, post.z);
-    bot.tacticalState = 'defending';
-    bot.tacticalStateTimer = 3 + Math.random() * 2;
+    // A defender or builder that finished its work pushes to the enemy flag
+    // when there is no next work plan. Finished builders must not stay still.
+    if (this.startLocalBotWork(bot)) return;
+    const enemyFlag = bot.team === 'blue' ? this.redFlag : this.blueFlag;
+    if (!enemyFlag) {
+      const post = this.localBotDefendPost(bot);
+      bot.targetPos.set(post.x, 0, post.z);
+      bot.tacticalState = 'defending';
+      bot.tacticalStateTimer = 3 + Math.random() * 2;
+      this.updateBotNameTag(bot, work.onLine ? '🛡️ HOLDING LINE' : '🛡️ HOLDING BUNKER', '#2979ff');
+      return;
+    }
+    const run = this.botRunTarget(bot, enemyFlag.currentPos, 1);
+    bot.targetPos.set(run.x, 0, run.z);
+    bot.role = bot.role === 'defender' ? 'attacker' : bot.role;
+    bot.tacticalState = Math.random() < 0.35 ? 'flanking' : 'capturing';
+    if (bot.tacticalState === 'flanking' && bot.flankSide === 0) bot.flankSide = bot.strafeDirection || (Math.random() < 0.5 ? -1 : 1);
+    bot.tacticalStateTimer = 8 + Math.random() * 4;
+    bot.behaviorState = 'rushFlag';
+    bot.postHoldUntil = 0;
     this.updateBotNameTag(bot,
-      work.onLine ? '🛡️ HOLDING LINE' : '🛡️ HOLDING BUNKER', '#2979ff');
+      bot.tacticalState === 'flanking' ? '🏹 FLANKING TO FLAG' : '🚩 PUSHING TO FLAG',
+      bot.tacticalState === 'flanking' ? '#b388ff' : '#ffd700');
   }
 
   /**
@@ -13453,8 +13509,9 @@ export class Game {
         }
       }
 
-      // Human crouch-peek cycle during combat (or crouch behind cover)
-      if (enemyTarget && distToEnemy < 45 && !bot.work) {
+      // Human crouch-peek cycle during combat (or crouch behind cover). A
+      // carrier keeps its feet: crouching drops it to a walk that cannot step up.
+      if (enemyTarget && distToEnemy < 45 && !bot.work && !bot.carryingFlag) {
         bot.crouchTimer -= dt;
         if (bot.crouchTimer <= 0) {
           bot.isCrouching = !bot.isCrouching;
@@ -13546,7 +13603,9 @@ export class Game {
         bot.isCrouching = false;
         this.updateBotNameTag(bot, '🚩 TAKING THE FLAG', '#ffd700');
       } else if (localFlagGoal === 'RETURN') {
-        bot.targetPos.set(homeBasePos.x + bot.laneOffset * 0.25 * homeApproachBlend, 0, homeBasePos.z);
+        const gate = this.carrierLineGate(bot);
+        if (gate) bot.targetPos.set(gate.x, 0, gate.z);
+        else bot.targetPos.set(homeBasePos.x + bot.laneOffset * 0.25 * homeApproachBlend, 0, homeBasePos.z);
         bot.tacticalState = 'returning';
         bot.behaviorState = 'returnFlag';
         this.updateBotNameTag(bot, distToHome < 12 ? '🏃 SCORING CAPTURE!' : '🏃 RETURNING FLAG', '#e040fb');
@@ -13724,21 +13783,39 @@ export class Game {
         } else {
           // Out of direct combat - Evaluate strategic objective:
           if (bot.role === 'defender') {
-            // Defenders hold the home line: builders and base engineers raise
-            // proper positions, then every defender holds a firing bay and
-            // watches the approach. There is no counter-attack roll: only a
-            // stolen or dropped flag (handled above) pulls a defender off post.
+            // Defenders/builders do line work first. When work is done or no
+            // work is available, they push and flank to the enemy flag.
             if (bot.inventoryBlocks > 0) this.startLocalBotWork(bot);
             if (!bot.work && !bot.isBuilding && !bot.isDigging) {
-              const post = this.localBotDefendPost(bot);
-              bot.targetPos.set(post.x, 0, post.z);
-              bot.tacticalState = 'defending';
-              if (bot.bodyParts) {
-                bot.bodyParts.weaponGroup.visible = true;
-                bot.bodyParts.blockGroup.visible = false;
-                bot.bodyParts.spadeGroup.visible = false;
+              // A defender with material left still tries to hold/build the
+              // line. One that is out of material has finished its part and
+              // pushes and flanks to the enemy flag.
+              if (bot.inventoryBlocks >= 4) {
+                const post = this.localBotDefendPost(bot);
+                bot.targetPos.set(post.x, 0, post.z);
+                bot.tacticalState = 'defending';
+                if (bot.bodyParts) {
+                  bot.bodyParts.weaponGroup.visible = true;
+                  bot.bodyParts.blockGroup.visible = false;
+                  bot.bodyParts.spadeGroup.visible = false;
+                }
+                this.updateBotNameTag(bot, bot.job === 'base' ? '🛡️ HOLDING BUNKER' : '🛡️ HOLDING LINE', '#2979ff');
+              } else {
+                const enemyFlagPos = (bot.team === 'blue' ? this.redFlag : this.blueFlag).currentPos;
+                const run = this.botRunTarget(bot, enemyFlagPos, 1);
+                bot.targetPos.set(run.x, 0, run.z);
+                bot.tacticalState = Math.random() < 0.35 ? 'flanking' : 'capturing';
+                if (bot.tacticalState === 'flanking' && bot.flankSide === 0) bot.flankSide = bot.strafeDirection || (Math.random() < 0.5 ? -1 : 1);
+                bot.tacticalStateTimer = 8 + Math.random() * 4;
+                bot.behaviorState = 'rushFlag';
+                bot.role = 'attacker';
+                if (bot.bodyParts) {
+                  bot.bodyParts.weaponGroup.visible = true;
+                  bot.bodyParts.blockGroup.visible = false;
+                  bot.bodyParts.spadeGroup.visible = false;
+                }
+                this.updateBotNameTag(bot, bot.tacticalState === 'flanking' ? '🏹 FLANKING TO FLAG' : '🚩 PUSHING TO FLAG', bot.tacticalState === 'flanking' ? '#b388ff' : '#ffd700');
               }
-              this.updateBotNameTag(bot, bot.job === 'base' ? '🛡️ HOLDING BUNKER' : '🛡️ HOLDING LINE', '#2979ff');
             }
           } else if (bot.role === 'attacker' && bot.job === 'foxhole'
             && bot.fortifyStage === 0 && this.startLocalBotWork(bot)) {
@@ -14063,10 +14140,12 @@ export class Game {
 
       // Aggressive speed tuning: rapid sprints to seize or return the flag
       let speed = bot.carryingFlag ? 7.8 : (bot.tacticalState === 'capturing' ? 7.0 : (bot.role === 'attacker' ? 6.2 : 5.0));
-      if (bot.work) speed = 2.8;
-      else if (bot.isBuilding) speed = 2.0;
-      else if (bot.isDigging) speed = 1.4;
-      else if (bot.isCrouching || bot.isInTrench) speed = 3.2;
+      if (!bot.carryingFlag) {
+        if (bot.work) speed = 2.8;
+        else if (bot.isBuilding) speed = 2.0;
+        else if (bot.isDigging) speed = 1.4;
+        else if (bot.isCrouching || bot.isInTrench) speed = 3.2;
+      }
 
       // Breaking out of a landing ring overrides the planned heading for a
       // moment: the body runs sideways instead of finishing its walk.
@@ -14196,8 +14275,8 @@ export class Game {
         const stepDt = Math.min(dt, 0.05);
         const moveStepX = moveDir.x * speed * stepDt;
         const moveStepZ = moveDir.z * speed * stepDt;
-        const maxClimb = (bot.isCrouching || bot.isBuilding
-          || (bot.tacticalState === 'building' && !bot.work)) ? 0.35 : 1.25;
+        const maxClimb = (!bot.carryingFlag && (bot.isCrouching || bot.isBuilding
+          || (bot.tacticalState === 'building' && !bot.work))) ? 0.35 : 1.25;
 
         // Try movement along X axis
         if (Math.abs(moveStepX) > 0.0001) {
@@ -14394,12 +14473,17 @@ export class Game {
 
       // Human-like aiming posture. A settled rifleman at range is truly
       // aiming: the raised pose, the tighter cone and the hit roll all read
-      // this one state. Walking or a close fight stays at the hip.
+      // this one state. Close fights stay at the hip. Some bots stop to aim
+      // (most accurate), others keep moving and fire aimed or from the hip.
       const combatDistThreshold = bot.weapon === 'rifle' ? 120 : LOCAL_SMG_FIRE_RANGE;
       const botSpeed = Math.hypot(bot.velocity.x, bot.velocity.z);
-      const aimedRange = bot.weapon === 'rifle' ? 22 : 34;
+      const aimedRange = bot.weapon === 'rifle' ? 22 : 30;
+      const carefulAimer = bot.weapon === 'rifle' && (bot.role === 'defender' || bot.role === 'support' || bot.skill >= 0.62);
+      const canAimStill = botSpeed < 1.2;
+      const canAimMoving = botSpeed < 3.8 && (carefulAimer ? distToEnemy > 30 : distToEnemy > 42);
       bot.isAiming = !!enemyTarget && distToEnemy < combatDistThreshold
-        && distToEnemy > aimedRange && botSpeed < 1.2
+        && distToEnemy > aimedRange
+        && (canAimStill || canAimMoving)
         && !bot.isDigging && !bot.isBuilding;
       bot.aimTransition = Math.max(0, Math.min(1,
         bot.aimTransition + (bot.isAiming ? 1 : -1) * dt * 8));
@@ -14687,7 +14771,7 @@ export class Game {
       } else if (target.bot) {
         // absorbJeepDamage keeps its half-rate bodywork rule for bot errands, but
         // the number it soaks is now the shared weapon damage above.
-        const dmg = target.bot.spawnProtectedUntil > Date.now()
+        const dmg = this.localBotShielded(target.bot)
           ? 0
           : this.absorbJeepDamage(target.bot, shotDamage);
         target.bot.hp -= dmg;
