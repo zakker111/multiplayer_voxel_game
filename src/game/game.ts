@@ -939,12 +939,8 @@ interface Bot {
   pitProbeAt: number;
   squadId: number;
   isLeading: boolean;
-  /** Squad role: scout pushes fast, flanker takes wide route, defender holds base, escort screens carrier. */
-  squadRole: 'scout' | 'flanker' | 'defender' | 'escort' | 'assault';
-  /** Name of friendly carrier this bot is escorting, or null. */
-  escortTargetName: string | null;
-  /** Cached next waypoint from the grid pathfinder, or null. */
-  pathWaypoint: { x: number; z: number } | null;
+  /** Squad role: scout pushes fast, flanker takes the wide route, assault runs straight at the stand. */
+  squadRole: 'scout' | 'flanker' | 'assault';
   // Building behavior properties
   hasBlocks: boolean;
   inventoryBlocks: number;
@@ -2713,10 +2709,10 @@ export class Game {
     // every target ahead: the driver never fired even with the road full of
     // them, while the wider MG kept shooting over the top.
     const half = weapon.arc / 2;
-    let target: Bot | null = null;
+    const aimPoint = (pos: { x: number; y: number; z: number }) =>
+      ({ x: pos.x, y: pos.y + 0.8, z: pos.z });
+    let aim: { x: number; y: number; z: number } | null = null;
     let best = range;
-    let playerTarget = false;
-    // Candidate: bots.
     for (const other of this.bots) {
       if (other.team === bot.team || other.isDead) continue;
       const dx = other.position.x - tank.position.x;
@@ -2727,9 +2723,9 @@ export class Game {
       const offset = Math.atan2(Math.sin(heading - tank.yaw), Math.cos(heading - tank.yaw));
       if (Math.abs(offset) > half) continue;
       best = distance;
-      target = other;
+      aim = aimPoint(other.position);
     }
-    // Candidate: human player on the enemy team.
+    // The human player on the enemy team is a candidate too.
     if (bot.team !== this.playerTeam && !this.player.isDead) {
       const dx = this.player.position.x - tank.position.x;
       const dz = this.player.position.z - tank.position.z;
@@ -2737,22 +2733,16 @@ export class Game {
       if (distance <= best) {
         const heading = Math.atan2(-dx, -dz);
         const offset = Math.atan2(Math.sin(heading - tank.yaw), Math.cos(heading - tank.yaw));
-        if (Math.abs(offset) <= half) {
-          best = distance;
-          target = null;
-          playerTarget = true;
-        }
+        if (Math.abs(offset) <= half) aim = aimPoint(this.player.position);
       }
     }
-    if (!target && !playerTarget) return;
-    const aimPos = target ? target.position : this.player.position;
-    const aimY = target ? target.position.y + 0.8 : this.player.position.y + 0.8;
-    const dx = aimPos.x - tank.position.x;
-    const dz = aimPos.z - tank.position.z;
+    if (!aim) return;
+    const dx = aim.x - tank.position.x;
+    const dz = aim.z - tank.position.z;
     const yaw = Math.atan2(-dx, -dz);
     const flat = Math.hypot(dx, dz);
     const pitch = Math.max(weapon.minPitch, Math.min(weapon.maxPitch,
-      Math.atan2(aimY - (tank.position.y + 1.9), flat)));
+      Math.atan2(aim.y - (tank.position.y + 1.9), flat)));
     if (role === 'driver') { tank.turretYaw = yaw; tank.turretPitch = pitch; }
     else { tank.mgYaw = yaw; tank.mgPitch = pitch; }
     this.fireTankRound(tank, role, yaw, pitch, bot.name);
@@ -5699,82 +5689,6 @@ export class Game {
     };
   }
 
-  /** Coarse grid pathfinder: returns the next waypoint toward `goal` when the
-   *  straight line is blocked, or null when the goal is unreachable or the
-   *  line is clear. Cell size 4 m; height differences above BOT_STEP_UP block
-   *  a cell edge. Cached on bot.pathWaypoint and recomputed only when stale. */
-  private gridPathNextWaypoint(bot: Bot, goal: { x: number; z: number }): { x: number; z: number } | null {
-    const cell = 4;
-    const half = Math.floor(WORLD_SIZE / 2 / cell) - 1;
-    const toCell = (v: number) => Math.max(-half, Math.min(half, Math.round(v / cell)));
-    const sx = toCell(bot.position.x), sz = toCell(bot.position.z);
-    const gx = toCell(goal.x), gz = toCell(goal.z);
-    if (sx === gx && sz === gz) return null;
-    // If the ground along the straight line never rises more than one step, do
-    // not detour. Height, not a voxel probe at the feet, is the wall test: the
-    // feet layer is the ground itself and would mark every step blocked.
-    let blocked = false;
-    const steps = Math.max(1, Math.ceil(Math.hypot(goal.x - bot.position.x, goal.z - bot.position.z)));
-    for (let i = 1; i <= steps; i += 4) {
-      const t = i / steps;
-      const cx = bot.position.x + (goal.x - bot.position.x) * t;
-      const cz = bot.position.z + (goal.z - bot.position.z) * t;
-      if (this.world.getGroundHeight(cx, cz) - bot.position.y > BOT_STEP_UP) {
-        blocked = true; break;
-      }
-    }
-    if (!blocked) { bot.pathWaypoint = null; return null; }
-
-    const key = (x: number, z: number) => x + ',' + z;
-    const groundAt = (x: number, z: number) => this.world.getGroundHeight(x * cell, z * cell);
-    const gScore = new Map<string, number>();
-    const cameFrom = new Map<string, string>();
-    const open: Array<{ x: number; z: number; f: number }> = [];
-    gScore.set(key(sx, sz), 0);
-    open.push({ x: sx, z: sz, f: Math.hypot(gx - sx, gz - sz) });
-    let found = false;
-    let iters = 0;
-    while (open.length > 0 && iters < 2000) {
-      iters++;
-      open.sort((a, b) => a.f - b.f);
-      const cur = open.shift()!;
-      if (cur.x === gx && cur.z === gz) { found = true; break; }
-      const curH = groundAt(cur.x, cur.z);
-      const curG = gScore.get(key(cur.x, cur.z))!;
-      const neighbors = [
-        { x: cur.x + 1, z: cur.z }, { x: cur.x - 1, z: cur.z },
-        { x: cur.x, z: cur.z + 1 }, { x: cur.x, z: cur.z - 1 },
-      ];
-      for (const nb of neighbors) {
-        if (nb.x < -half || nb.x > half || nb.z < -half || nb.z > half) continue;
-        const nh = groundAt(nb.x, nb.z);
-        if (Math.abs(nh - curH) > BOT_STEP_UP) continue;
-        const ng = curG + 1;
-        const k = key(nb.x, nb.z);
-        if (ng < (gScore.get(k) ?? Infinity)) {
-          gScore.set(k, ng);
-          cameFrom.set(k, key(cur.x, cur.z));
-          const h = Math.hypot(gx - nb.x, gz - nb.z);
-          open.push({ x: nb.x, z: nb.z, f: ng + h });
-        }
-      }
-    }
-    if (!found) { bot.pathWaypoint = null; return null; }
-    // Reconstruct path, take first step after start.
-    const path: Array<{ x: number; z: number }> = [];
-    let cur = key(gx, gz);
-    while (cur !== key(sx, sz)) {
-      const [cx, cz] = cur.split(',').map(Number);
-      path.unshift({ x: cx * cell, z: cz * cell });
-      const prev = cameFrom.get(cur);
-      if (!prev) break;
-      cur = prev;
-    }
-    const next = path.length > 0 ? path[0] : null;
-    bot.pathWaypoint = next;
-    return next;
-  }
-
   /** March a bot toward a point, stepping over one voxel and sliding around a
    *  wall. Returns false when both the direct and the slide line are blocked. */
   private walkBotToward(bot: Bot, tx: number, tz: number, speed: number, dt: number): boolean {
@@ -6850,8 +6764,6 @@ export class Game {
         squadId: Math.floor(i / 3),
         isLeading: i % 3 === 0,
         squadRole: (i % 3 === 0 ? 'scout' : (i % 3 === 1 ? 'flanker' : 'assault')),
-        escortTargetName: null,
-        pathWaypoint: null,
         tacticalState: initialTacticalState,
         tacticalStateTimer: 3 + Math.random() * 3,
         buildCooldown: 1.5 + Math.random() * 2,
@@ -12727,9 +12639,9 @@ export class Game {
       awayX /= awayLen;
       awayZ /= awayLen;
     }
-    // Cover-seeking: prefer a direction that puts a solid voxel between the
-    // body and the threat. Try the eight compass directions and pick the first
-    // free one that both moves away and has a solid block nearby to hide behind.
+    // Try a few break directions (away, either side, then diagonals and the
+    // axes). Prefer a free spot with a solid block between the body and the
+    // threat; if none has cover, take the first free one.
     const dirs = [
       { x: awayX, z: awayZ },
       { x: -awayZ, z: awayX },
@@ -12739,9 +12651,26 @@ export class Game {
       { x: 0, z: awayZ > 0 ? 1 : -1 },
       { x: awayX > 0 ? 1 : -1, z: 0 },
     ];
-    const free = dirs.find((option) => !this.checkBotVoxelCollision(
+    const canTestSolid = typeof this.world.isSolid === 'function';
+    const hasCover = (x: number, z: number): boolean => {
+      if (!canTestSolid) return false;
+      const dx = threatX! - x, dz = threatZ - z;
+      const len = Math.hypot(dx, dz);
+      if (len < 0.01) return false;
+      const lowY = Math.round(bot.position.y + 0.45);
+      const highY = Math.round(bot.position.y + 1.65);
+      for (let d = 0.7; d <= Math.min(4, len); d += 0.5) {
+        const px = Math.round(x + (dx / len) * d);
+        const pz = Math.round(z + (dz / len) * d);
+        if (this.world.isSolid(px, lowY, pz) || this.world.isSolid(px, highY, pz)) return true;
+      }
+      return false;
+    };
+    const freeDirs = dirs.filter((option) => !this.checkBotVoxelCollision(
       bot.position.x + option.x * 1.5, bot.position.y, bot.position.z + option.z * 1.5, bot.name));
-    if (!free) return;
+    if (freeDirs.length === 0) return;
+    const free = freeDirs.find((option) => hasCover(
+      bot.position.x + option.x * 1.5, bot.position.z + option.z * 1.5)) ?? freeDirs[0];
     bot.fleeX = free.x;
     bot.fleeZ = free.z;
     bot.fleeUntil = this.localTime + (hpFraction < BOT_WOUNDED_HP_FRACTION ? 2.2 : 1.4);
@@ -13190,15 +13119,7 @@ export class Game {
     bot.targetPos.set(run.x, 0, run.z);
     if (bot.role === 'defender') bot.role = 'attacker';
     // Squad role steers the errand: scouts rush the stand, flankers take the
-    // wide leg, defenders hold their post instead of running.
-    if (bot.squadRole === 'defender' && bot.role !== 'attacker') {
-      const post = this.localBotDefendPost(bot);
-      bot.targetPos.set(post.x, 0, post.z);
-      bot.tacticalState = 'defending';
-      bot.tacticalStateTimer = 6 + Math.random() * 4;
-      this.updateBotNameTag(bot, '🛡️ HOLDING POST', '#2979ff');
-      return;
-    }
+    // wide leg.
     const flankChance = bot.squadRole === 'flanker' ? 0.7 : (bot.squadRole === 'scout' ? 0.1 : 0.35);
     bot.tacticalState = Math.random() < flankChance ? 'flanking' : 'capturing';
     if (bot.tacticalState === 'flanking' && bot.flankSide === 0) {
@@ -13468,7 +13389,6 @@ export class Game {
           bot.flankProgress = 0;
           // A respawn starts a new run, so the leg it died on is dropped too.
           bot.flankPoint = null;
-          bot.pathWaypoint = null;
           bot.pitTimer = 0;
           bot.escapeRim = undefined;
           bot.escapeSwingAt = 0;
@@ -14500,13 +14420,8 @@ export class Game {
             if (bot.carryingFlag) {
               bot.targetPos.set(homeBasePos.x + bot.laneOffset * 0.25, 0, homeBasePos.z);
             } else if (bot.tacticalState === 'capturing') {
-              const wp = this.gridPathNextWaypoint(bot, eFlag.currentPos);
-              if (wp) {
-                bot.targetPos.set(wp.x, 0, wp.z);
-              } else {
-                const run = this.botRunTarget(bot, eFlag.currentPos, 1);
-                bot.targetPos.set(run.x, 0, run.z);
-              }
+              const run = this.botRunTarget(bot, eFlag.currentPos, 1);
+              bot.targetPos.set(run.x, 0, run.z);
             }
           }
           // Stage 3: Destructive breach! Clear obstacles directly in front.

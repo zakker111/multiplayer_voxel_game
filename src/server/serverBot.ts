@@ -1679,6 +1679,13 @@ export class ServerBot extends ServerPlayer {
         this.siteHoldStamp = '';
         this.moveTo({ x: site.x, y: GROUND_LEVEL, z: site.z }, dtOf(ctx), ctx, true);
       } else {
+        // A gun retry falls due while the bot holds its site. Run it here,
+        // not only when the state timer expires: stuck recovery on rough
+        // ground kept resetting that timer and pushed the retry past its wait.
+        if (this.baseStage === 2 && ctx.serverTime >= this.baseGunRetryAt) {
+          this.startBaseWork(ctx, ctx.serverTime);
+          return;
+        }
         // On the site: hold until the next decision starts the build. A
         // planned wait (the gun ladder's next spot, a supply request) changes
         // the stamp below and restarts the clock, so only a wait that keeps
@@ -3297,6 +3304,13 @@ export class ServerBot extends ServerPlayer {
     }
     // checkProgress records movement and live plans; a shot counts here too.
     if (this.lastShotAt > this.lastUsefulAt) this.lastUsefulAt = this.lastShotAt;
+    // A base engineer waiting out its gun retry backoff stands on its site by
+    // design. Waking it sent it off to the stand and delayed the retry past
+    // the wait it had asked for.
+    if (this.baseEngineer && this.baseStage === 2 && t < this.baseGunRetryAt) {
+      this.lastUsefulAt = t;
+      return;
+    }
     if (t - this.lastUsefulAt < BOT_IDLE_WATCHDOG_SECONDS) return;
     this.lastUsefulAt = t;
     if (this.carryingFlag) {
