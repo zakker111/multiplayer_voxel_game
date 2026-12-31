@@ -520,7 +520,7 @@ function localTankHarness({ devMode = true, stock = TANK_COST } = {}) {
     createMuzzleFlash() {},
     markLocalJeepWreck() {},
     releaseLocalJeepCrew() {},
-    sounds: { collapse() {} },
+    sounds: { collapse() {}, collapseAt() {} },
     scene: { add() {} },
     fireNestRound(snapshot, pitch, options) { this.nestShots.push({ snapshot, pitch, options }); },
     spawnLocalVehicle(team, kind) {
@@ -1028,7 +1028,7 @@ function localWreckHarness(vehicles) {
     player: { clearKeys() {} },
     weaponContainer: { visible: true },
     messages: [],
-    sounds: { collapse() {}, jeepHullHit() {} },
+    sounds: { collapse() {}, collapseAt() {}, jeepHullHit() {} },
     showMessage(message) { this.messages.push(message); },
     applyJeeps() {},
     burstHullSparks() {},

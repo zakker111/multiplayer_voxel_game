@@ -25,11 +25,23 @@ const GRENADE_BOUNCE_AUDIBLE_DISTANCE = 35;
 /** The burst carries much further than the clank; it is the warning. */
 const GRENADE_BLAST_AUDIBLE_DISTANCE = 170;
 
-/** Linear falloff shared by world-positioned sounds: full volume at the
- *  listener, silent at and past `maxDistance`. Gunshots already fade this way. */
+/** A rifle shot carries across a trench line, but not across the whole map. */
+const RIFLE_SHOT_AUDIBLE_DISTANCE = 160;
+/** An SMG is shorter-ranged than a rifle, so its shot fades sooner. */
+const SMG_SHOT_AUDIBLE_DISTANCE = 120;
+
+/** Digging and building are close noises: the next trench can hear a spade,
+ *  a position two lines away cannot. */
+const BUILD_PLACE_AUDIBLE_DISTANCE = 40;
+const DIG_AUDIBLE_DISTANCE = 32;
+
+/** Falloff shared by world-positioned sounds: full volume at the listener,
+ *  silent at and past `maxDistance`. The curve is squared, so a sound half way
+ *  out is a quarter as loud, not half: distant events sit well under near ones. */
 export function distanceGain(distance: number, maxDistance: number): number {
   if (!Number.isFinite(distance) || !(maxDistance > 0)) return 0;
-  return Math.max(0, 1 - Math.max(0, distance) / maxDistance);
+  const linear = Math.max(0, 1 - Math.max(0, distance) / maxDistance);
+  return linear * linear;
 }
 
 function clampVolume(value: number): number {
@@ -292,6 +304,7 @@ export class SoundManager {
     source.start(this.audioContext.currentTime, 0, duration);
   }
 
+  /** The local player's own weapon: heard at the ear, full level. */
   rifleShot() {
     this.playNoise(0.1, 0.4);
     this.playTone(150, 0.05, 0.3, 'square');
@@ -311,24 +324,33 @@ export class SoundManager {
     setTimeout(() => this.playTone(800, 0.1, 0.3, 'sine'), 100);
   }
 
-  pickaxeHit() {
-    this.playNoise(0.15, 0.2);
-    this.playTone(300, 0.1, 0.2, 'triangle');
+  /** Another body's pickaxe. At distance 0 (your own swing) it is full level. */
+  pickaxeHit(distance: number = 0, pan: number = 0) {
+    const gain = distanceGain(distance, DIG_AUDIBLE_DISTANCE);
+    if (gain < 0.05) return;
+    this.playNoise(0.15, 0.2 * gain, pan);
+    this.playTone(300, 0.1, 0.2 * gain, 'triangle', pan);
   }
 
-  spadeHit() {
-    this.playNoise(0.1, 0.15);
-    this.playTone(250, 0.08, 0.15, 'triangle');
+  spadeHit(distance: number = 0, pan: number = 0) {
+    const gain = distanceGain(distance, DIG_AUDIBLE_DISTANCE);
+    if (gain < 0.05) return;
+    this.playNoise(0.1, 0.15 * gain, pan);
+    this.playTone(250, 0.08, 0.15 * gain, 'triangle', pan);
   }
 
-  buildPlace() {
-    this.playTone(400, 0.1, 0.2, 'sine');
-    this.playTone(500, 0.1, 0.2, 'sine');
+  buildPlace(distance: number = 0, pan: number = 0) {
+    const gain = distanceGain(distance, BUILD_PLACE_AUDIBLE_DISTANCE);
+    if (gain < 0.05) return;
+    this.playTone(400, 0.1, 0.2 * gain, 'sine', pan);
+    this.playTone(500, 0.1, 0.2 * gain, 'sine', pan);
   }
 
-  voxelBreak() {
-    this.playNoise(0.2, 0.25);
-    this.playTone(200, 0.15, 0.2, 'sawtooth');
+  voxelBreak(distance: number = 0, pan: number = 0) {
+    const gain = distanceGain(distance, BUILD_PLACE_AUDIBLE_DISTANCE);
+    if (gain < 0.05) return;
+    this.playNoise(0.2, 0.25 * gain, pan);
+    this.playTone(200, 0.15, 0.2 * gain, 'sawtooth', pan);
   }
 
   collapse() {
@@ -463,9 +485,10 @@ export class SoundManager {
   playDistantShot(weaponType: 'rifle' | 'smg', distance: number, direction: number) {
     if (!this.enabled || !this.audioContext) return;
     
-    // Volume based on distance (fade out after 100 units)
-    const maxDistance = 100;
-    const volume = Math.max(0, 1 - distance / maxDistance) * 0.6;
+    // Volume falls off with range: a far rifle is a soft thud, a near one is
+    // loud. Used for every shooter other than the local player.
+    const maxDistance = weaponType === 'rifle' ? RIFLE_SHOT_AUDIBLE_DISTANCE : SMG_SHOT_AUDIBLE_DISTANCE;
+    const volume = distanceGain(distance, maxDistance) * 0.6;
     
     if (volume < 0.05) return; // Too far away
     

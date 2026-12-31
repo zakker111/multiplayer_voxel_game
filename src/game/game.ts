@@ -2348,6 +2348,18 @@ export class Game {
     return { distance: Math.hypot(dx, dz), pan: Math.sin(Math.atan2(dx, dz) - this.player.yaw) };
   }
 
+  /** Play a sound for a world event from the player's point of view: its
+   *  loudness and side follow where the event is relative to the listener, so
+   *  a far blast is quiet and a near one is loud. */
+  private soundAt(position: Position, play: (distance: number, pan: number) => void): void {
+    if (!this.player || !this.player.position) {
+      play(0, 0);
+      return;
+    }
+    const at = this.soundsAt(position);
+    play(at.distance, at.pan);
+  }
+
   /** The audible half of the idle rule: through its last seconds an abandoned
    *  jeep hisses and ticks, faster as the fuse burns down, so a player near it
    *  can tell it is about to blow. The server sends the remaining clock with
@@ -2639,7 +2651,7 @@ export class Game {
         kind: 'cannon', team: state.team, owner: ownerId,
         mesh, position, velocity, firedAt: this.localTime,
       });
-      this.sounds.collapse();
+      this.soundAt(state.position, (distance, pan) => this.sounds.collapseAt(distance, pan));
       this.createMuzzleFlash(position, velocity.clone().normalize());
       // Dev Mode's twin of the server rule: the crew's pouch tops up a dry
       // cannon on the spot. A bot crew carries no pouch, so it keeps its load.
@@ -4004,7 +4016,7 @@ export class Game {
     bot.escapeSwingAt = this.localTime + 0.3;
     this.pitLog(bot, `ramp: block at (${ramp.x},${ramp.y},${ramp.z})`);
     this.world.setVoxel(ramp.x, ramp.y, ramp.z, VOXEL_BUILT);
-    this.sounds.buildPlace();
+    this.soundAt(bot.position, (distance, pan) => this.sounds.buildPlace(distance, pan));
     bot.inventoryBlocks--;
     if (bot.bodyParts) {
       bot.bodyParts.blockGroup.visible = true;
@@ -4675,7 +4687,7 @@ export class Game {
       velocity,
       firedAt: this.localTime,
     });
-    this.sounds.collapse();
+    this.soundAt(emplacement.position, (distance, pan) => this.sounds.collapseAt(distance, pan));
     const muzzleMarker = this.emplacementMeshes.get(emplacement.id)
       ?.getObjectByName('emplacementMuzzle');
     const flashAt = muzzleMarker
@@ -4739,7 +4751,7 @@ export class Game {
    *  by `stepOfflineShells`; this path must never damage a body as well. */
   private explodeLocalShell(shell: { kind: 'cannon' | 'mortar'; velocity: Position }, impact: Position, radius: number): void {
     this.spawnBlast(impact, radius);
-    this.sounds.collapse();
+    this.soundAt(impact, (distance, pan) => this.sounds.collapseAt(distance, pan));
     // The same distance-driven crater the server carves, so an offline round
     // digs the hole the online one would and future explosives only have to
     // call the shared helper.
@@ -5205,7 +5217,7 @@ export class Game {
     jeep.driverId = null;
     jeep.passengerId = null;
     this.showMessage(`💥 ${this.wreckName(jeep)} destroyed!`);
-    this.sounds.collapse();
+    this.soundAt(jeep.position, (distance, pan) => this.sounds.collapseAt(distance, pan));
     this.applyJeeps(this.localJeeps);
   }
 
@@ -7680,15 +7692,15 @@ export class Game {
         this.world.updateVoxelColor(x, y, z, type, durability);
       }
 
-      // Audio feedback if within hearing range of the player
-      const dist = this.player.camera.position.distanceTo(new THREE.Vector3(x, y, z));
-      if (dist < 30) {
+      // Audio feedback falls off with the player's distance to the cell.
+      this.soundAt({ x, y, z }, (distance, pan) => {
+        if (distance >= 30) return;
         if (type === 0 && prevVoxel && prevVoxel.type !== 0) {
-          this.sounds.spadeHit();
+          this.sounds.spadeHit(distance, pan);
         } else if (type === 4 && (!prevVoxel || prevVoxel.type === 0)) {
-          this.sounds.buildPlace();
+          this.sounds.buildPlace(distance, pan);
         }
-      }
+      });
     });
 
     // Handle inventory updates from server
@@ -8621,11 +8633,9 @@ export class Game {
     }
     // A belt-fed nest throws brass too, but its receiver is inside the model.
     if (weaponType !== 'mgNest') this.createBulletShell(receiverPos, d, true);
-    if (weaponType === 'smg') {
-      this.sounds.smgShot();
-    } else {
-      this.sounds.rifleShot();
-    }
+    // A remote body's shot is heard from where the gun is, not at the ear.
+    const shotKind = weaponType === 'smg' ? 'smg' : 'rifle';
+    this.soundAt(origin, (distance, pan) => this.sounds.playDistantShot(shotKind, distance, pan));
   }
 
   private onResize(): void {
@@ -10606,7 +10616,7 @@ export class Game {
       if (voxel && this.gameMode !== 'online') {
         const result = this.world.damageVoxel(hit.voxelPos.x, hit.voxelPos.y, hit.voxelPos.z, VOXEL_SHOT_DAMAGE);
         if (result.destroyed) {
-          this.sounds.pickaxeHit();
+          this.soundAt(hit.voxelPos, (distance, pan) => this.sounds.pickaxeHit(distance, pan));
         }
       }
       this.createImpactSparks(actualImpactPoint, hit.normal);
@@ -13137,7 +13147,7 @@ export class Game {
       }
       this.debrisMode = 'none';
       this.world.setVoxel(cell.x, cell.y, cell.z, 0);
-      this.sounds.spadeHit();
+      this.soundAt({ x: cell.x, y: cell.y, z: cell.z }, (distance, pan) => this.sounds.spadeHit(distance, pan));
       work.dig.shift();
       work.pace = 0;
       // The soil pays for the parapet, capped at this life's budget.
@@ -13156,7 +13166,7 @@ export class Game {
     if (this.cellOverlapsBot(cell, bot)) return true; // never bury the body
     if (this.canPlaceBlock(cell.x, cell.y, cell.z, bot)) {
       this.world.setVoxel(cell.x, cell.y, cell.z, VOXEL_BUILT);
-      this.sounds.buildPlace();
+      this.soundAt({ x: cell.x, y: cell.y, z: cell.z }, (distance, pan) => this.sounds.buildPlace(distance, pan));
       bot.inventoryBlocks = Math.max(0, bot.inventoryBlocks - 1);
       this.resolveBotVoxelPenetration(bot);
       work.build.shift();
@@ -13851,7 +13861,7 @@ export class Game {
             const blk = bot.tacticalBlocksQueued.shift()!;
             if (this.canPlaceBlock(blk.x, blk.y, blk.z)) {
               this.world.setVoxel(blk.x, blk.y, blk.z, VOXEL_BUILT);
-              this.sounds.buildPlace();
+              this.soundAt({ x: blk.x, y: blk.y, z: blk.z }, (distance, pan) => this.sounds.buildPlace(distance, pan));
               bot.inventoryBlocks--;
               this.resolveBotVoxelPenetration(bot);
               if (this.gameMode === 'online' && this.networkClient && this.networkClient.isConnected()) {
@@ -13905,7 +13915,7 @@ export class Game {
             if (this.world.canDig(x, y - 1, z)) {
               this.world.setVoxel(x, y - 1, z, 0); // 2-block deep trench
             }
-            this.sounds.spadeHit();
+            this.soundAt({ x, y, z }, (distance, pan) => this.sounds.spadeHit(distance, pan));
             bot.inventoryBlocks += 2;
             bot.trenchDepth += 2;
             bot.isInTrench = true;
@@ -14105,7 +14115,7 @@ export class Game {
           const bridge = bridgeCell(bot.position, moveDir.x, moveDir.z);
           if (this.canPlaceBlock(bridge.x, bridge.y, bridge.z, bot)) {
             this.world.setVoxel(bridge.x, bridge.y, bridge.z, VOXEL_BUILT);
-            this.sounds.buildPlace();
+            this.soundAt(bot.position, (distance, pan) => this.sounds.buildPlace(distance, pan));
             bot.inventoryBlocks--;
             bot.buildCooldown = 1.2;
           }
@@ -14140,7 +14150,7 @@ export class Game {
               }
               if (bot.breachTimer > 0.4) {
                 bot.breachTimer = 0;
-                this.sounds.pickaxeHit();
+                this.soundAt(bot.position, (distance, pan) => this.sounds.pickaxeHit(distance, pan));
                 const res = this.world.damageVoxel(obstX, obstY, obstZ, VOXEL_SHOT_DAMAGE);
                 if (res.destroyed) {
                   bot.isBreaching = false;
@@ -14286,7 +14296,7 @@ export class Game {
               breached = true;
             }
             if (breached) {
-              this.sounds.spadeHit();
+              this.soundAt(bot.position, (distance, pan) => this.sounds.spadeHit(distance, pan));
               if (this.gameMode === 'online' && this.networkClient && this.networkClient.isConnected()) {
                 this.networkClient.sendUseTool('spade', { x: fwdX, y: footY, z: fwdZ });
               }
@@ -14736,7 +14746,7 @@ export class Game {
         if (voxel) {
           const result = this.world.damageVoxel(terrainHit.voxelPos.x, terrainHit.voxelPos.y, terrainHit.voxelPos.z, VOXEL_SHOT_DAMAGE);
           if (result.destroyed) {
-            this.sounds.pickaxeHit();
+            this.soundAt(terrainHit.position, (distance, pan) => this.sounds.pickaxeHit(distance, pan));
           }
         }
         this.createImpactSparks(terrainHit.position, terrainHit.normal);
