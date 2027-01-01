@@ -3534,8 +3534,7 @@ export class Game {
     if (!spec) { this.showBenchMessage('That is not a real blueprint'); return; }
     if (spec.kind === 'ammoCache' && !this.betaRules) { this.showBenchMessage('That is not a real blueprint'); return; }
     const bench = this.workshops ? benchPosition(this.workshops[this.playerTeam].position) : null;
-    if (bench) REACH_SCRATCH.set(bench.x, bench.y, bench.z);
-    if (!bench || this.player.position.distanceTo(REACH_SCRATCH) > BENCH_REACH) {
+    if (!bench || this.distanceToPoint(bench.x, bench.y, bench.z) > BENCH_REACH) {
       this.showBenchMessage('Stand at your blueprint bench to craft');
       return;
     }
@@ -3568,8 +3567,7 @@ export class Game {
     if (emplacement.gunnerId) { this.showMessage('That nest is already manned'); return; }
     if (this.drivingJeepId) return;
     if (this.player.carryingFlag) { this.showMessage('Drop the flag before manning a nest'); return; }
-    REACH_SCRATCH.set(emplacement.position.x, emplacement.position.y, emplacement.position.z);
-    if (this.player.position.distanceTo(REACH_SCRATCH) > EMPLACEMENT_MOUNT_REACH) {
+    if (this.distanceToPoint(emplacement.position.x, emplacement.position.y, emplacement.position.z) > EMPLACEMENT_MOUNT_REACH) {
       this.showMessage('Walk up to the nest to man it');
       return;
     }
@@ -5508,8 +5506,7 @@ export class Game {
    *  from the pad, or back out into the player's build inventory. */
   private useLocalSupplyCrate(crate: EmplacementSnapshot, action: 'deposit' | 'draw'): void {
     if (this.player.isDead) return;
-    REACH_SCRATCH.set(crate.position.x, crate.position.y, crate.position.z);
-    if (this.player.position.distanceTo(REACH_SCRATCH) > EMPLACEMENT_USE_REACH) {
+    if (this.distanceToPoint(crate.position.x, crate.position.y, crate.position.z) > EMPLACEMENT_USE_REACH) {
       this.showMessage('Walk up to the crate to use it');
       return;
     }
@@ -9252,13 +9249,18 @@ export class Game {
     this.showBenchMessage(`🔫 Bought a ${this.equipment.toUpperCase()} magazine (+${stats.magazineSize} rounds) · -${stats.ammoCost} blocks`);
   }
 
+  /** Distance from the player to a world point. Reuses one scratch vector. */
+  private distanceToPoint(x: number, y: number, z: number): number {
+    REACH_SCRATCH.set(x, y, z);
+    return this.player.position.distanceTo(REACH_SCRATCH);
+  }
+
   /** Distance from the player to their team's bench, or null before the
    *  workshop state arrives. The bench is the only place a pouch is refilled. */
   private benchMeters(): number | null {
     if (!this.workshops) return null;
     const bench = benchPosition(this.workshops[this.playerTeam].position);
-    REACH_SCRATCH.set(bench.x, bench.y, bench.z);
-    return this.player.position.distanceTo(REACH_SCRATCH);
+    return this.distanceToPoint(bench.x, bench.y, bench.z);
   }
 
   /** Buy one carried shell pack at the bench; R loads it beside a gun. */
