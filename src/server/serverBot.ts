@@ -255,6 +255,21 @@ const BASE_GUN_ATTEMPTS = [
 // long it waits before it is willing to fall back again.
 const RETREAT_MAX_SECONDS = 6;
 const RETREAT_COOLDOWN_SECONDS = 10;
+/** Readable label for each bot state, shown on remote bot name tags. */
+const BOT_GOAL_LABELS: Record<BotState, string> = {
+  RETREAT: 'Falling back',
+  ENGAGE: 'In a fight',
+  FLANK: 'Flanking',
+  CAMP: 'Holding a spot',
+  DEFEND: 'Defending',
+  ADVANCE: 'Pushing forward',
+  GRABFLAG: 'Going for flag',
+  RETURN: 'Running flag home',
+  ESCORT: 'Escorting carrier',
+  TRENCH: 'Digging trench',
+  BUILD: 'Building',
+  MAN_GUN: 'Manning gun',
+};
 // A bot running for the enemy flag only aborts the run for enemies inside this
 // range. Without it, any visible enemy anywhere on the map cancelled GRABFLAG,
 // so a bot-only match never reached a flag stand at all (measured: zero flag
@@ -659,21 +674,7 @@ export class ServerBot extends ServerPlayer {
   /** Short goal label for the HUD/name tag. */
   goalLabel(): string {
     if (this.carryingFlag) return 'Running flag home';
-    switch (this.botState) {
-      case 'RETREAT': return 'Falling back';
-      case 'ENGAGE': return 'In a fight';
-      case 'FLANK': return 'Flanking';
-      case 'CAMP': return 'Holding a spot';
-      case 'DEFEND': return 'Defending';
-      case 'ADVANCE': return 'Pushing forward';
-      case 'GRABFLAG': return 'Going for flag';
-      case 'RETURN': return 'Running flag home';
-      case 'ESCORT': return 'Escorting carrier';
-      case 'TRENCH': return 'Digging trench';
-      case 'BUILD': return 'Building';
-      case 'MAN_GUN': return 'Manning gun';
-      default: return 'Moving';
-    }
+    return BOT_GOAL_LABELS[this.botState];
   }
 
   /** Real ground speed since the last tick, measured from where the body
@@ -1275,6 +1276,7 @@ export class ServerBot extends ServerPlayer {
       this.trenchDoneAt = null;
       this.buildPlan = null;
     }
+    if (state === 'RETREAT') this.regroupUntil = 0;
     if (this.botState !== state) {
       // The standoff clock belongs to one continuous fight with one gun. A bot
       // that broke off and comes back must get the full window again: leaving
@@ -2614,14 +2616,19 @@ export class ServerBot extends ServerPlayer {
     // low-HP bots sat at the rear for the rest of the round. Rejoin when the
     // retreat window expires, then only fall back again after a cooldown so
     // they don't ping-pong.
-    // Regroup: a bot that just fled does not charge straight back into the same
-    // fight. It holds at the rear rally point until its HP recovers or a short
-    // regroup window passes, so squads re-form instead of trickling back in.
-    const regroupTime = this.hp < this.maxHp * 0.4 ? 6 : 3;
+    // Regroup: a bot that just fled holds at the rear rally point for a short
+    // window so squads re-form instead of trickling back into the same fight.
+    // The first expiry starts the hold; the second leaves it.
     if (t >= this.stateUntil) {
-      this.retreatCooldownUntil = t + RETREAT_COOLDOWN_SECONDS;
-      this.regroupUntil = t + regroupTime;
-      this.transition('ADVANCE', t, 6);
+      if (this.regroupUntil <= 0) {
+        this.retreatCooldownUntil = t + RETREAT_COOLDOWN_SECONDS;
+        const regroupTime = this.hp < this.maxHp * 0.4 ? 6 : 3;
+        this.regroupUntil = t + regroupTime;
+        this.stateUntil = this.regroupUntil;
+      } else {
+        this.regroupUntil = 0;
+        this.transition('ADVANCE', t, 6);
+      }
     }
   }
 

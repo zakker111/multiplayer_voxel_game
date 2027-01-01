@@ -7120,21 +7120,25 @@ export class Game {
    * exactly as it did on the sprite this replaces, and hands the handle back to
    * `nameTags.remove` when the body it belongs to is gone for good.
    */
-  private createNameTag(team: Team, name: string, subtitle?: string): NameTagHandle {
-    const anchor = new THREE.Object3D();
-    const tag = this.nameTags.add(anchor, 2, 0.5, 64);
+  private paintNameTag(tag: NameTagHandle, team: Team, name: string, goal?: string): void {
     const color = team === 'blue' ? '#4488ff' : '#ff4444';
     this.nameTags.paint(tag, (ctx) => {
       ctx.fillStyle = color;
       ctx.font = 'bold 32px Arial';
       ctx.textAlign = 'center';
       ctx.fillText(name, 128, 36);
-      if (subtitle) {
+      if (goal) {
         ctx.fillStyle = '#cbd5e1';
         ctx.font = '16px Arial';
-        ctx.fillText(subtitle, 128, 62);
+        ctx.fillText(goal, 128, 62);
       }
     });
+  }
+
+  private createNameTag(team: Team, name: string, goal?: string): NameTagHandle {
+    const anchor = new THREE.Object3D();
+    const tag = this.nameTags.add(anchor, 2, 0.5, 64);
+    this.paintNameTag(tag, team, name, goal);
     return tag;
   }
 
@@ -7632,18 +7636,7 @@ export class Game {
         const goalChanged = remote.state.botGoal !== nextState.botGoal;
         remote.state = nextState;
         if (nextState.isBot && goalChanged && remote.nameTag) {
-          const color = nextState.team === 'blue' ? '#4488ff' : '#ff4444';
-          this.nameTags.paint(remote.nameTag, (ctx) => {
-            ctx.fillStyle = color;
-            ctx.font = 'bold 32px Arial';
-            ctx.textAlign = 'center';
-            ctx.fillText(this.remoteBodyName(nextState, msg.playerId), 128, 36);
-            if (nextState.botGoal) {
-              ctx.fillStyle = '#cbd5e1';
-              ctx.font = '16px Arial';
-              ctx.fillText(nextState.botGoal, 128, 62);
-            }
-          });
+          this.paintNameTag(remote.nameTag, nextState.team as Team, this.remoteBodyName(nextState, msg.playerId), nextState.botGoal);
         }
         if (!nextState.isDead) {
           remote.corpseSpawned = false;
