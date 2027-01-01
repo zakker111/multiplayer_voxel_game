@@ -53,6 +53,8 @@ const scratchPosition = new THREE.Vector3();
 const scratchRight = new THREE.Vector3();
 const scratchUp = new THREE.Vector3();
 const scratchScale = new THREE.Vector3();
+const scratchCamPos = new THREE.Vector3();
+const MAX_TAG_DISTANCE_SQ = 170 * 170;
 
 export class NameTagBatch {
   readonly texture: THREE.CanvasTexture;
@@ -183,6 +185,7 @@ export class NameTagBatch {
     camera.updateMatrixWorld();
     scratchRight.setFromMatrixColumn(camera.matrixWorld, 0).normalize();
     scratchUp.setFromMatrixColumn(camera.matrixWorld, 1).normalize();
+    camera.getWorldPosition(scratchCamPos);
     // A label whose owner left the scene frees its cell; every removal site
     // would otherwise have to remember to release it.
     for (let i = this.handles.length - 1; i >= 0; i--) {
@@ -194,6 +197,7 @@ export class NameTagBatch {
       if (handle.cell < 0 || !this.anchorVisible(anchor)) continue;
       anchor.updateWorldMatrix(true, false);
       scratchPosition.setFromMatrixPosition(anchor.matrixWorld);
+      if (scratchPosition.distanceToSquared(scratchCamPos) > MAX_TAG_DISTANCE_SQ) continue;
       scratchScale.setFromMatrixScale(anchor.matrixWorld);
       const halfWidth = (handle.width * scratchScale.x) / 2;
       const halfHeight = (handle.height * scratchScale.y) / 2;
