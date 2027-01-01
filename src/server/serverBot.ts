@@ -1276,7 +1276,6 @@ export class ServerBot extends ServerPlayer {
       this.trenchDoneAt = null;
       this.buildPlan = null;
     }
-    if (state === 'RETREAT') this.regroupUntil = 0;
     if (this.botState !== state) {
       // The standoff clock belongs to one continuous fight with one gun. A bot
       // that broke off and comes back must get the full window again: leaving
@@ -2616,19 +2615,14 @@ export class ServerBot extends ServerPlayer {
     // low-HP bots sat at the rear for the rest of the round. Rejoin when the
     // retreat window expires, then only fall back again after a cooldown so
     // they don't ping-pong.
-    // Regroup: a bot that just fled holds at the rear rally point for a short
-    // window so squads re-form instead of trickling back into the same fight.
-    // The first expiry starts the hold; the second leaves it.
+    // Regroup: a bot that just fled does not charge straight back into the
+    // same fight. It holds off re-engaging for a short window so squads
+    // re-form instead of trickling back in.
+    const regroupTime = this.hp < this.maxHp * 0.4 ? 6 : 3;
     if (t >= this.stateUntil) {
-      if (this.regroupUntil <= 0) {
-        this.retreatCooldownUntil = t + RETREAT_COOLDOWN_SECONDS;
-        const regroupTime = this.hp < this.maxHp * 0.4 ? 6 : 3;
-        this.regroupUntil = t + regroupTime;
-        this.stateUntil = this.regroupUntil;
-      } else {
-        this.regroupUntil = 0;
-        this.transition('ADVANCE', t, 6);
-      }
+      this.retreatCooldownUntil = t + RETREAT_COOLDOWN_SECONDS;
+      this.regroupUntil = t + regroupTime;
+      this.transition('ADVANCE', t, 6);
     }
   }
 
@@ -3547,8 +3541,8 @@ export class ServerBot extends ServerPlayer {
         // Head, above the head and the feet: the first two are the clearance
         // cells `stepClear` checks on flat ground. Without the above-head cell a
         // bot in a two-deep trench cleared the bottom of the wall and still
-        // could not step out.
-        for (const y of [bodyY + 1, bodyY, bodyY - 1]) {
+        // could not step out. bodyY+2 clears a lip when the bot is climbing up.
+        for (const y of [bodyY + 2, bodyY + 1, bodyY, bodyY - 1]) {
           if (ctx.world.isSolid(gx, y, gz)) {
             ctx.digBlock(this, { x: gx, y, z: gz });
             this.detourDir *= -1; // try the other side once the block is gone
