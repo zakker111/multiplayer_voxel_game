@@ -8,7 +8,7 @@
  * live here — which guns are worth a detour, and what one carried pack does to
  * a dry gun — so the server, the client AI and the offline round cannot drift.
  */
-import { SHELL_PACK_ROUNDS, emplacementAmmoCap, type EmplacementKind } from './types';
+import { MANNED_EMPLACEMENTS, SHELL_PACK_ROUNDS, emplacementAmmoCap, type EmplacementKind } from './types';
 
 /** How far a bot will detour from its run to top up a dry gun, in metres: a
  *  gun a runner passes on its way out, not a cross-map errand. */
@@ -41,6 +41,21 @@ export function gunWantsShellPack(kind: string, ammo: number): boolean {
   const rounds = packRounds(kind);
   if (!rounds) return false;
   return ammo <= rounds && ammo + rounds <= emplacementAmmoCap(kind as EmplacementKind);
+}
+
+/**
+ * Whether a gun is low enough that a beta ammo cache (100 blocks, refills every
+ * friendly gun within AMMO_CACHE_RADIUS to its cap) is worth placing. A shell
+ * gun needs three packs' worth of missing rounds; a nest has no pack, so half
+ * its belt missing pays for the cache.
+ */
+export function gunNeedsAmmoCache(kind: string, ammo: number): boolean {
+  if (!MANNED_EMPLACEMENTS.includes(kind as EmplacementKind)) return false;
+  const cap = emplacementAmmoCap(kind as EmplacementKind);
+  const missing = Math.max(0, cap - ammo);
+  const rounds = packRounds(kind);
+  if (rounds > 0) return missing >= rounds * 3;
+  return missing >= cap * 0.5;
 }
 
 /** What one carried pack does to a dry gun, and the line the crew reads. */

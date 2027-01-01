@@ -168,9 +168,9 @@ export const BOT_SORTIE = {
 export const BOT_GUNS = {
   buildCooldownSeconds: 10,
   weights: {
-    base: { mgNest: 2.2, spottingPost: 1.2, cannon: 1.6, mortar: 1.5, supplyCrate: 0.6 } as Record<string, number>,
-    support: { mgNest: 2.4, cannon: 1.2, mortar: 1.1, spottingPost: 1.1, supplyCrate: 0.9 } as Record<string, number>,
-    assault: { mgNest: 1.2, cannon: 1.5, mortar: 1.4, spottingPost: 0.7, supplyCrate: 0.8 } as Record<string, number>,
+    base: { mgNest: 2.2, spottingPost: 1.2, cannon: 1.6, mortar: 1.5, supplyCrate: 0.6, ammoCache: 2 } as Record<string, number>,
+    support: { mgNest: 2.4, cannon: 1.2, mortar: 1.1, spottingPost: 1.1, supplyCrate: 0.9, ammoCache: 1.5 } as Record<string, number>,
+    assault: { mgNest: 1.2, cannon: 1.5, mortar: 1.4, spottingPost: 0.7, supplyCrate: 0.8, ammoCache: 1.2 } as Record<string, number>,
   },
 };
 

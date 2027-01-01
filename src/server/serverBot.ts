@@ -159,6 +159,9 @@ export interface BotGunContext {
   /** Load one shell pack into a friendly gun from team stock. False when the
    *  server refused it (reach, team, room, price). */
   load?: (bot: ServerBot, emplacementId: string) => boolean;
+  /** Position of the closest friendly gun that a beta ammo cache would refill
+   *  and that no standing cache already covers. */
+  ammoCacheTarget?: (bot: ServerBot) => Position | null;
 }
 
 export interface BotContext {
@@ -2264,12 +2267,8 @@ export class ServerBot extends ServerPlayer {
       if (repairHomeLine()) return;
       if (this.defendPostLine) {
         if (ready) this.lastTrenchAt = t;
-      } else if (
-        ready &&
-        this.fortifyStage === 0 &&
-        this.remainingBlocks >= 14 &&
-        (this.engineer || this.remainingBlocks >= 20)
-      ) {
+      } else if (ready && this.fortifyStage === 0 && this.remainingBlocks >= 10) {
+        // 10 is the smallest structure plan: build while one still fits.
         this.startStructure(ctx, undefined, center);
         return;
       }
@@ -2917,11 +2916,18 @@ export class ServerBot extends ServerPlayer {
       }
       return false;
     }
+    // A cache is only worth its price beside a gun that needs rounds. The
+    // server offers it only then; without a target, do not spend the cooldown.
+    const ammoTarget = kind === 'ammoCache' ? ctx.guns?.ammoCacheTarget?.(this) ?? null : null;
+    if (kind === 'ammoCache' && !ammoTarget) return false;
     this.lastGunAt = t;
 
+    // An ammo cache goes beside the gun it refills, not at the engineer's own
+    // firebase: its reach is only AMMO_CACHE_RADIUS.
+    const buildCenter = ammoTarget ?? center;
     const enemyFlag = this.team === 'blue' ? RED_FLAG_POS : BLUE_FLAG_POS;
-    const dx = enemyFlag.x - center.x;
-    const dz = enemyFlag.z - center.z;
+    const dx = enemyFlag.x - buildCenter.x;
+    const dz = enemyFlag.z - buildCenter.z;
     const len = Math.hypot(dx, dz) || 1;
     const fx = dx / len;
     const fz = dz / len;
@@ -2933,9 +2939,9 @@ export class ServerBot extends ServerPlayer {
         const cos = Math.cos(turn);
         const sin = Math.sin(turn);
         const spot = {
-          x: Math.round(center.x + (fx * cos - fz * sin) * radius),
-          y: this.position.y,
-          z: Math.round(center.z + (fx * sin + fz * cos) * radius),
+          x: Math.round(buildCenter.x + (fx * cos - fz * sin) * radius),
+          y: ammoTarget ? ammoTarget.y : this.position.y,
+          z: Math.round(buildCenter.z + (fx * sin + fz * cos) * radius),
         };
         if (ctx.placeEmplacement(this, kind, spot, yaw)) {
           this.gunsBuilt++;
@@ -4257,6 +4263,15 @@ export class ServerBot extends ServerPlayer {
   /** The budget this life started with (36 normally, 50 under SERVER_BETA).
    *  Thresholds that mean "most of the budget is left" must scale with it. */
   private botBlockBudget: number = 12;
+
+  /** Draw field-work blocks when this life's stack is at half its budget or
+   *  less. Never goes above the budget. Returns the blocks taken. */
+  drawWorkshopBlocks(available: number): number {
+    if (this.isDead || available <= 0 || this.botBlocks > this.botBlockBudget / 2) return 0;
+    const take = Math.min(this.botBlockBudget - this.botBlocks, available);
+    this.botBlocks += take;
+    return take;
+  }
 
   /** True in the team's rear spawn area, including a buffer in front of the
    *  spawn band. Bots advance out of it before they dig or build. */

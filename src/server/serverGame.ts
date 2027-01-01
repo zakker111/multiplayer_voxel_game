@@ -154,7 +154,7 @@ import { rayVehicleDistance, surfaceGround, vehicleBlocksStep, vehicleClear, veh
 import { fragThreat, shellThreat } from '../shared/incoming';
 import { SpatialGrid } from '../shared/spatialIndex';
 import { BLAST_MAX_STRETCH, CANNON_SHELL_SPEED, MORTAR_SHELL_SPEED, SHELL_IMPACT_SAMPLE, ballisticRange, ballisticVelocity, blastBuildHits, blastDistance, blastFalloff, blastVoxelHits, droppedShotImpact, grenadeThrowFlightSeconds, leadPoint, lobVelocity, mortarImpactPoint, shellHitsObstacle, shellStopsAt, type ShellObstacle } from '../shared/ballistics';
-import { autoShellPack, gunWantsShellPack } from '../shared/gunSupply';
+import { autoShellPack, gunNeedsAmmoCache, gunWantsShellPack } from '../shared/gunSupply';
 import { botGrenadeThrow, botMayThrowGrenade, grenadeThrowClears, stepOfflineGrenades, type OfflineGrenade } from '../game/localGrenades';
 
 export interface GameConnection {
@@ -887,16 +887,74 @@ export class ServerGame {
     ignoreStock = false,
   ): Array<{ kind: string; standing: number }> {
     const options: Array<{ kind: string; standing: number }> = [];
+    // A supply crate and a spotting post only work for a human: bots never
+    // draw from a crate, and the post marks enemies on the team HUD, which
+    // only reaches human clients. On a bot-only team that stock belongs to
+    // guns and the beta ammo cache instead.
+    const hasHuman = this.teamHasHuman(team);
+    const cacheWanted = this.botAmmoCacheNeeded(team);
     for (const kind of Object.keys(EMPLACEMENTS) as EmplacementKind[]) {
       const spec = EMPLACEMENTS[kind];
-      // Bots already carry their ammo; the cache is a human support build.
-      if (kind === 'ammoCache') continue;
+      if ((kind === 'supplyCrate' || kind === 'spottingPost') && !hasHuman) continue;
+      // Bots only place the beta cache when a gun is low and no cache covers it.
+      if (kind === 'ammoCache' && !cacheWanted) continue;
       if (!ignoreStock && this.workshopStock[team] < spec.cost) continue;
       const standing = this.botEmplacementStanding(team, kind);
       if (standing >= emplacementTeamLimit(kind, this.betaDev)) continue;
       options.push({ kind, standing });
     }
     return options;
+  }
+
+  /** A human who is on this team and can use its support builds. A spectator
+   *  is watching instead of playing, so it does not count. */
+  private teamHasHuman(team: 'red' | 'blue'): boolean {
+    for (const player of this.players.values()) {
+      if (player.team !== team || player instanceof ServerBot || player.isSpectating) continue;
+      return true;
+    }
+    return false;
+  }
+
+  /** True when a friendly gun within a cache's reach is covered by a standing
+   *  friendly cache. */
+  private ammoCacheCovers(gun: EmplacementSnapshot): boolean {
+    for (const other of this.emplacements.values()) {
+      if (other.wreck || other.team !== gun.team || other.kind !== 'ammoCache') continue;
+      if (Math.hypot(other.position.x - gun.position.x, other.position.z - gun.position.z) <= AMMO_CACHE_RADIUS) return true;
+    }
+    return false;
+  }
+
+  /** True when any friendly gun is low enough that a beta ammo cache pays for
+   *  itself and no standing cache already refills it. */
+  private botAmmoCacheNeeded(team: 'red' | 'blue'): boolean {
+    if (!this.betaDev) return false;
+    for (const emplacement of this.emplacements.values()) {
+      if (emplacement.wreck || emplacement.team !== team) continue;
+      if (!gunNeedsAmmoCache(emplacement.kind, emplacement.ammo)) continue;
+      if (!this.ammoCacheCovers(emplacement)) return true;
+    }
+    return false;
+  }
+
+  /** Position of the nearest friendly gun a beta ammo cache would refill. */
+  private botAmmoCacheTarget(team: 'red' | 'blue', from: Position): Position | null {
+    if (!this.betaDev) return null;
+    let best: Position | null = null;
+    let bestDist = Infinity;
+    for (const emplacement of this.emplacements.values()) {
+      if (emplacement.wreck || emplacement.team !== team) continue;
+      if (!gunNeedsAmmoCache(emplacement.kind, emplacement.ammo)) continue;
+      if (this.ammoCacheCovers(emplacement)) continue;
+      const d = Math.hypot(emplacement.position.x - from.x, emplacement.position.z - from.z);
+      if (d < bestDist) {
+        bestDist = d;
+        const { x, y, z } = emplacement.position;
+        best = { x, y, z };
+      }
+    }
+    return best;
   }
 
   private botEmplacementStanding(team: 'red' | 'blue', kind: EmplacementKind): number {
@@ -910,8 +968,7 @@ export class ServerGame {
   /** Slot check that ignores stock: mining raises the stock but cannot free a
    *  team-limit slot, so a base engineer needs to tell the two stalls apart. */
   private botEmplacementSlotFree(team: 'red' | 'blue', kind: string): boolean {
-    // Bots already carry their ammo; the cache is a human support build.
-    if (kind === 'ammoCache' || !emplacementSpec(kind)) return false;
+    if (!emplacementSpec(kind)) return false;
     const emplacementKind = kind as EmplacementKind;
     return this.botEmplacementStanding(team, emplacementKind) <
       emplacementTeamLimit(emplacementKind, this.betaDev);
@@ -939,6 +996,9 @@ export class ServerGame {
       && this.workshopStock[bot.team] - spec.cost < vehicleSpec('tank').cost) return false;
     this.workshopStock[bot.team] -= spec.cost;
     this.createEmplacement(bot.team, verdict.spec, verdict.spot, verdict.rotation);
+    // A player's placement refills the guns as it lands; a bot's cache must
+    // do the same or the 100 blocks buy nothing.
+    if (spec.kind === 'ammoCache') this.rearmTeamGuns(bot.team, verdict.spot);
     this.broadcastWorkshops();
     return true;
   }
@@ -3251,6 +3311,7 @@ export class ServerGame {
         return this.botGunSeat(best);
       },
       load: (bot, emplacementId) => this.botShellPack(bot, emplacementId),
+      ammoCacheTarget: (bot) => this.botAmmoCacheTarget(bot.team, bot.position),
     };
   }
 
@@ -4696,6 +4757,17 @@ export class ServerGame {
     return this.botTankWanted(team) ? Math.max(BOT_LOGISTICS_MIN_STOCK, vehicleSpec('tank').cost) : BOT_LOGISTICS_MIN_STOCK;
   }
 
+  /** Field-work blocks can come from team stock once a bot's own stack runs
+   *  low: the workshop keeps its logistics watermark for guns, ammo and the
+   *  tank, and only the surplus above it pays for walls. */
+  private topUpBotBlocks(bot: ServerBot): void {
+    const surplus = this.workshopStock[bot.team] - this.botLogisticsWatermark(bot.team);
+    const taken = bot.drawWorkshopBlocks(surplus);
+    if (taken <= 0) return;
+    this.workshopStock[bot.team] -= taken;
+    this.broadcastWorkshops();
+  }
+
   private assignBotLogisticsTasks(): void {
     if (this.roundPhase !== 'live') return;
     const now = this.world.serverTime;
@@ -4928,6 +5000,7 @@ export class ServerGame {
         this.botTankTasks.delete(id); this.botTankGunners.delete(id);
         continue;
       }
+      this.topUpBotBlocks(player);
       player.hasTicked = true;
       // A bot in a gun is run by the seat, not by the jeep/logistics tasks.
       let inJeep = false;

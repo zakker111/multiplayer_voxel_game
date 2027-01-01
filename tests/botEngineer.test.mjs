@@ -8,6 +8,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert';
 import { createRequire } from 'node:module';
+import { readFileSync } from 'node:fs';
 const require = createRequire(import.meta.url);
 const { ServerWorld } = require('../dist/tests/serverWorld.cjs');
 const { ServerBot } = require('../dist/tests/serverBot.cjs');
@@ -791,4 +792,34 @@ test('the base annex is a firing-port wing joined to the main bunker', () => {
     assert.strictEqual(Math.max(...built.get(x)), mainRoofY,
       `compound front column ${x} reaches the shared roof line`);
   }
+});
+
+test('bots draw workshop surplus into their building stack above the shop reserve', () => {
+  const game = new ServerGame();
+  const bot = game.players.get(game.addBot('blue', 'Sapper'));
+  bot.botBlockBudget = 36;
+  bot.botBlocks = 5;
+  game.workshopStock.blue = 200;
+
+  game.topUpBotBlocks(bot);
+  assert.equal(bot.botBlocks, 36, 'the low building stack is refilled to its budget');
+  assert.equal(game.workshopStock.blue, 200 - 31, 'the workshop paid for the draw');
+
+  bot.botBlocks = 5;
+  game.workshopStock.blue = 110;
+  game.topUpBotBlocks(bot);
+  assert.equal(bot.botBlocks, 5, 'stock at the logistics watermark stays for guns and ammo');
+  assert.equal(game.workshopStock.blue, 110);
+
+  bot.botBlocks = 30;
+  game.workshopStock.blue = 200;
+  game.topUpBotBlocks(bot);
+  assert.equal(bot.botBlocks, 30, 'a stack above half its budget does not draw');
+  assert.equal(game.workshopStock.blue, 200);
+});
+
+test('a server bot with blocks left starts the smallest position that fits', () => {
+  const src = readFileSync(new URL('../src/server/serverBot.ts', import.meta.url), 'utf8');
+  assert.match(src, /ready && this\.fortifyStage === 0 && this\.remainingBlocks >= 10/,
+    'the structure gate waits only for the 10 blocks a smallest plan needs');
 });

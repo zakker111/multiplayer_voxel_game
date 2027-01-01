@@ -44,7 +44,7 @@ import {
 } from '../shared/botGoals';
 import {
   GUN_SUPPLY_COOLDOWN_SECONDS, GUN_SUPPLY_ERRAND_SECONDS, GUN_SUPPLY_FIGHT_RANGE,
-  GUN_SUPPLY_RADIUS, autoShellPack, gunWantsShellPack,
+  GUN_SUPPLY_RADIUS, autoShellPack, gunNeedsAmmoCache, gunWantsShellPack,
 } from '../shared/gunSupply';
 import { liftCameraOverSightLine } from '../shared/spectatorCamera';
 import { shotSpread } from '../shared/accuracy';
@@ -373,7 +373,7 @@ type LocalPurchase = EmplacementKind | 'jeep' | 'tank';
  *  comes first so bots build and drive jeeps sooner in Custom Match, instead
  *  of waiting behind the MG nest, cannon, mortar and spotting post; the guns
  *  and the spotting post follow, and the supply crate is last. */
-const LOCAL_SPEND_ORDER: LocalPurchase[] = ['jeep', 'mgNest', 'cannon', 'mortar', 'spottingPost', 'supplyCrate'];
+const LOCAL_SPEND_ORDER: LocalPurchase[] = ['jeep', 'mgNest', 'cannon', 'mortar', 'ammoCache', 'spottingPost', 'supplyCrate'];
 /** The offline squads only start saving for a tank after the opening minutes.
  *  Early on the shop's 80 blocks belong to the nest and the first jeep, and a
  *  120-block tank at the whistle would starve the line and be waiting at the
@@ -3024,14 +3024,7 @@ export class Game {
     };
     this.localEmplacements.push(snapshot);
     if (kind === 'ammoCache') {
-      let rearmed = 0;
-      for (const other of this.localEmplacements) {
-        if (other === snapshot || other.wreck || other.team !== this.playerTeam) continue;
-        if (!MANNED_EMPLACEMENTS.includes(other.kind)) continue;
-        if (Math.hypot(other.position.x - snapshot.position.x, other.position.z - snapshot.position.z) > AMMO_CACHE_RADIUS) continue;
-        other.ammo = emplacementAmmoCap(other.kind);
-        rearmed++;
-      }
+      const rearmed = this.rearmLocalTeamGuns(this.playerTeam, snapshot.position);
       this.showMessage(rearmed > 0
         ? `📦 Ammo cache resupplied ${rearmed} structure${rearmed === 1 ? '' : 's'}`
         : '📦 Ammo cache placed — no friendly guns in range');
@@ -3040,6 +3033,22 @@ export class Game {
     this.cancelBlueprint();
     // Slot numbers are the HUD keys (5/6/7), never the 0-based array index.
     this.showMessage(`🏗️ ${kind} placed · slot ${slot + 5} spent`);
+  }
+
+  /** Offline mirror of the server's cache: refill each friendly gun within
+   *  AMMO_CACHE_RADIUS to its belt cap and report how many took rounds. */
+  private rearmLocalTeamGuns(team: Team, at: Position): number {
+    let rearmed = 0;
+    for (const other of this.localEmplacements) {
+      if (other.wreck || other.team !== team) continue;
+      if (!MANNED_EMPLACEMENTS.includes(other.kind)) continue;
+      if (Math.hypot(other.position.x - at.x, other.position.z - at.z) > AMMO_CACHE_RADIUS) continue;
+      const cap = emplacementAmmoCap(other.kind);
+      if (other.ammo >= cap) continue;
+      other.ammo = cap;
+      rearmed++;
+    }
+    return rearmed;
   }
 
   /** Offline mirror of the server's HQ trickle. Fractions accumulate per team so
@@ -3099,6 +3108,19 @@ export class Game {
   private logisticsWatermark(team: Team): number {
     const saving = Boolean(this.tankWanted?.(team));
     return saving ? Math.max(BOT_LOGISTICS_MIN_STOCK, vehicleSpec('tank').cost) : BOT_LOGISTICS_MIN_STOCK;
+  }
+
+  /** A bot whose own building stack is low draws from the workshop surplus
+   *  above the stock the shop keeps for its next purchase. This is what lets
+   *  the squad keep raising positions when the workshop holds spare blocks. */
+  private botDrawsWorkshopBlocks(bot: Bot): void {
+    if (!this.workshops || bot.inventoryBlocks > bot.blockBudget / 2) return;
+    const surplus = this.workshops[bot.team].stock - this.logisticsWatermark(bot.team);
+    if (surplus <= 0) return;
+    const take = Math.min(bot.blockBudget - bot.inventoryBlocks, surplus);
+    if (take <= 0) return;
+    this.workshops[bot.team].stock -= take;
+    bot.inventoryBlocks += take;
   }
 
   /** Send an attacker a side to top up a dry cannon or mortar on its way out.
@@ -3420,6 +3442,7 @@ export class Game {
   ): { ok: true; spec: EmplacementSpec; spot: Position; rotation: number } | { ok: false; reason: string } {
     const spec = emplacementSpec(kind);
     if (!spec) return { ok: false, reason: 'Unknown blueprint' };
+    if (spec.kind === 'ammoCache' && !this.betaRules) return { ok: false, reason: 'Unknown blueprint' };
     const extent = Math.hypot(spec.halfWidth, spec.halfLength);
     if (Math.abs(position.x) > WORLD_HALF - extent - 1 || Math.abs(position.z) > WORLD_HALF - extent - 1) {
       return { ok: false, reason: 'Outside the map' };
@@ -4163,10 +4186,11 @@ export class Game {
     // errand pulls a planned position off its plan.
     if (bot.work) return false;
 
-    // A forward engineer equips the line before taking a seat. The offline AI
-    // cannot crew a cannon or mortar, but a supply crate needs no crew: it is
-    // the same 20-block forward store the server's engineers place.
+    // A forward engineer equips the line before taking a seat. The offline
+    // bots mirror the server's support builds: a supply crate for the human
+    // side, and a beta ammo cache beside a gun that needs rounds.
     if (this.botBuildsSupplyCrate(bot)) return true;
+    if (this.botBuildsAmmoCache(bot)) return true;
 
     // A free friendly gun within a few strides is worth climbing into: the
     // same three crewed kinds the server's bots take a seat in.
@@ -4175,19 +4199,17 @@ export class Game {
       && Math.hypot(e.position.x - bot.position.x, e.position.z - bot.position.z) < GUN_RECRUIT_RANGE);
     if (free) { this.mountBotNest(bot, free); return true; }
 
-    // Otherwise a forward bot sets up the team's next piece of hardware on
-    // quiet ground, under the same one-kind-per-turn budget the bench spends.
+    // Otherwise a bot sets up the team's next piece of hardware on quiet
+    // ground, under the same one-kind-per-turn budget the bench spends.
     if (!this.workshops) return false;
     const enemy = this.findNearestEnemy(bot);
     // Only a body cancels a site: a distant build is not a threat walking in.
     if (enemy && !enemy.emplacement
       && Math.hypot(enemy.pos.x - bot.position.x, enemy.pos.z - bot.position.z) < 35) return false;
-    const ownFlag = bot.team === 'blue' ? BLUE_FLAG_POS : RED_FLAG_POS;
     const enemyFlag = bot.team === 'blue' ? RED_FLAG_POS : BLUE_FLAG_POS;
-    // Only on the enemy side of the midpoint: hardware behind your own spawn
-    // never sees a fight.
-    if (Math.hypot(bot.position.x - enemyFlag.x, bot.position.z - enemyFlag.z)
-      > Math.hypot(bot.position.x - ownFlag.x, bot.position.z - ownFlag.z) - 40) return false;
+    // Hardware stays out of the rear spawn area. Anywhere past it, the shared
+    // spot rules judge the site, so base and home-line posts can be armed too.
+    if (this.localInSpawnBuildZone(bot.team, bot.position.z)) return false;
     const kind = this.localHardwareKind(bot.team);
     if (!kind) return false;
     // Beta lets a squad field four of a kind, so bots space them closer and set
@@ -4218,7 +4240,7 @@ export class Game {
   private localHardwareKind(team: Team): EmplacementKind | null {
     this.skipUnusableLocalSpendTurns(team);
     const turn = this.localSpendTurn[team];
-    return turn === 'jeep' || turn === 'tank' || turn === 'supplyCrate' ? null : turn;
+    return turn === 'jeep' || turn === 'tank' || turn === 'supplyCrate' || turn === 'ammoCache' ? null : turn;
   }
 
   /** Put a bot-built emplacement into the offline world, and drop any team
@@ -4285,8 +4307,16 @@ export class Game {
         ? this.tankWanted(team)
         : turn === 'jeep'
           ? this.localJeeps.filter(jeep => !jeep.wreck && jeep.team === team && jeep.kind === 'jeep').length < this.customVehicleLimit('jeep')
-          : this.localEmplacements.filter(e => !e.wreck && e.team === team && e.kind === turn).length
-            < this.customEmplacementLimit(turn);
+          : turn === 'ammoCache'
+            ? this.betaRules && this.localAmmoCacheWanted(team)
+              && this.localEmplacements.filter(e => !e.wreck && e.team === team && e.kind === 'ammoCache').length
+                < this.customEmplacementLimit('ammoCache')
+            // A crate and a spotting post only work for the local human's
+            // team; the other side keeps its blocks for guns and the cache.
+            : (turn === 'supplyCrate' || turn === 'spottingPost') && team !== this.playerTeam
+              ? false
+              : this.localEmplacements.filter(e => !e.wreck && e.team === team && e.kind === turn).length
+                < this.customEmplacementLimit(turn);
       // Tank saves keep the longer original timeout so a team can mine to 120.
       const timeout = turn === 'tank' ? 240 : LOCAL_SPEND_TURN_TIMEOUT_SECONDS;
       const timedOut = this.localTime - this.localSpendTurnAt[team] >= timeout;
@@ -4294,6 +4324,81 @@ export class Game {
       this.localSpendTurn[team] = LOCAL_SPEND_ORDER[(LOCAL_SPEND_ORDER.indexOf(turn) + 1) % LOCAL_SPEND_ORDER.length];
       this.localSpendTurnAt[team] = this.localTime;
     }
+  }
+
+  /** True when a friendly gun is covered by a standing friendly cache. */
+  private localAmmoCovers(gun: EmplacementSnapshot): boolean {
+    return this.localEmplacements.some(e => !e.wreck && e.team === gun.team && e.kind === 'ammoCache'
+      && Math.hypot(e.position.x - gun.position.x, e.position.z - gun.position.z) <= AMMO_CACHE_RADIUS);
+  }
+
+  /** True when a friendly gun is low enough that a beta ammo cache pays for
+   *  itself and no standing cache already refills it. */
+  private localAmmoCacheWanted(team: Team): boolean {
+    return this.localEmplacements.some(e => !e.wreck && e.team === team
+      && gunNeedsAmmoCache(e.kind, e.ammo) && !this.localAmmoCovers(e));
+  }
+
+  /** Nearest friendly gun a beta ammo cache would refill, for the bot to put
+   *  the cache beside. */
+  private localAmmoCacheTarget(team: Team, from: { x: number; z: number }): EmplacementSnapshot | null {
+    let best: EmplacementSnapshot | null = null;
+    let bestDist = Infinity;
+    for (const e of this.localEmplacements) {
+      if (e.wreck || e.team !== team) continue;
+      if (!gunNeedsAmmoCache(e.kind, e.ammo) || this.localAmmoCovers(e)) continue;
+      const d = Math.hypot(e.position.x - from.x, e.position.z - from.z);
+      if (d < bestDist) {
+        bestDist = d;
+        best = e;
+      }
+    }
+    return best;
+  }
+
+  /** Offline counterpart of the server's ammo-cache pick (beta rules): an
+   *  engineer places the cache beside a gun that needs rounds, pays the team
+   *  stock and the landing cache refills the guns in reach. */
+  private botBuildsAmmoCache(bot: Bot): boolean {
+    if (!this.betaRules || !this.workshops) return false;
+    if (bot.archetype !== 'engineer' || bot.buildCooldown > 0) return false;
+    if (this.botFlagRunOwnsBody(bot)) return false;
+    if (bot.isBuilding || bot.isDigging) return false;
+    if (bot.role === 'defender') return false;
+    const spec = EMPLACEMENTS.ammoCache;
+    if (!this.localSpendTurnIs(bot.team, 'ammoCache')) return false;
+    const workshop = this.workshops[bot.team];
+    if (workshop.stock < spec.cost) return false;
+    const target = this.localAmmoCacheTarget(bot.team, bot.position);
+    if (!target) return false;
+
+    const enemyFlag = bot.team === 'blue' ? RED_FLAG_POS : BLUE_FLAG_POS;
+    const yaw = Math.atan2(
+      -(enemyFlag.x - target.position.x),
+      -(enemyFlag.z - target.position.z),
+    );
+    const fx = -Math.sin(yaw);
+    const fz = -Math.cos(yaw);
+    for (const radius of [2, 3, 4, 5, 6]) {
+      for (const turn of [0, 0.4, -0.4, 0.8, -0.8, 1.2, -1.2, 1.6, -1.6]) {
+        const cos = Math.cos(turn);
+        const sin = Math.sin(turn);
+        const x = Math.round(target.position.x + (fx * cos - fz * sin) * radius);
+        const z = Math.round(target.position.z + (fx * sin + fz * cos) * radius);
+        const verdict = this.localEmplacementSpot('ammoCache', { x, y: this.world.getGroundHeight(x, z), z }, yaw, bot.team);
+        if (!verdict.ok) continue;
+        workshop.stock -= spec.cost;
+        this.addLocalEmplacement(spec, bot.team, verdict.spot, verdict.rotation, 0);
+        this.rearmLocalTeamGuns(bot.team, verdict.spot);
+        this.applyEmplacements(this.localEmplacements);
+        this.advanceLocalSpendTurn(bot.team);
+        bot.buildCooldown = 20;
+        this.updateBotNameTag(bot, `🔫 SETTING UP ${EMPLACEMENT_LABELS.ammoCache.toUpperCase()}`, '#ffd166');
+        return true;
+      }
+    }
+    bot.buildCooldown = 4;
+    return false;
   }
 
   /** After a purchase, hand the turn on. A finished tank save goes back to the
@@ -4311,6 +4416,7 @@ export class Game {
    *  team limit and the same spot rules a player's placement gets. */
   private botBuildsSupplyCrate(bot: Bot): boolean {
     // updateBotNest has already skipped dead bots and flag carriers.
+    if (bot.team !== this.playerTeam) return false;
     if (bot.archetype !== 'engineer' || bot.buildCooldown > 0 || !this.workshops) return false;
     if (this.botFlagRunOwnsBody(bot)) return false;
     if (bot.isBuilding || bot.isDigging) return false;
@@ -13447,6 +13553,10 @@ export class Game {
         }
         continue;
       }
+
+      // Spare workshop stock keeps the squad building: a bot with a spent
+      // building stack draws the surplus before its next work plan.
+      this.botDrawsWorkshopBlocks(bot);
 
       // A bot on a jeep errand skips the infantry AI entirely: it is walking to
       // the workshop, boarding, or driving, which is the whole point of it.

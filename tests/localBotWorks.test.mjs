@@ -17,6 +17,15 @@ const require = createRequire(import.meta.url);
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const read = (name) => fs.readFileSync(path.join(root, name), 'utf8');
+
+/** The body of one private method, up to the next method at the same indent. */
+function methodBody(source, signature) {
+  const start = source.indexOf(signature);
+  assert.ok(start >= 0, `${signature} must exist`);
+  const rest = source.slice(start + signature.length);
+  const next = rest.search(/\n  (?:private|public|protected) /);
+  return next < 0 ? rest : rest.slice(0, next);
+}
 const works = require('../dist/tests/botWorks.cjs');
 const { VOXEL_BUILT, BLUE_FLAG_POS } = require('../dist/tests/sharedTypes.cjs');
 const { Game } = require('../dist/tests/gameRound.cjs');
@@ -326,4 +335,40 @@ test('an idle offline bot drops a stale build errand and walks again', () => {
   game.wakeIdleBot(lost);
   assert.ok(lost.tacticalState === 'capturing' || lost.tacticalState === 'flanking');
   assert.deepEqual([lost.targetPos.x, lost.targetPos.z], [4, 200]);
+});
+
+test('offline bots draw spare workshop blocks into their building stack', () => {
+  const game = Object.create(Game.prototype);
+  game.workshops = {
+    blue: { stock: 200, capacity: 200 },
+    red: { stock: 110, capacity: 200 },
+  };
+  game.logisticsWatermark = () => 110;
+  const bot = { team: 'blue', inventoryBlocks: 4, blockBudget: 20 };
+  game.botDrawsWorkshopBlocks(bot);
+  assert.equal(bot.inventoryBlocks, 20, 'the low stack is refilled to its budget');
+  assert.equal(game.workshops.blue.stock, 184, 'the workshop paid for the draw');
+
+  bot.inventoryBlocks = 4;
+  bot.team = 'red';
+  game.botDrawsWorkshopBlocks(bot);
+  assert.equal(bot.inventoryBlocks, 4, 'stock at the watermark stays for shop purchases');
+  assert.equal(game.workshops.red.stock, 110);
+
+  bot.team = 'blue';
+  bot.inventoryBlocks = 15;
+  game.botDrawsWorkshopBlocks(bot);
+  assert.equal(bot.inventoryBlocks, 15, 'a stack above half its budget does not draw');
+  assert.equal(game.workshops.blue.stock, 184);
+});
+
+test('offline bots may arm base and home-line posts, not only the enemy half', () => {
+  const game = read('src/game/game.ts');
+  const nest = methodBody(game, 'private updateBotNest(');
+  assert.match(nest, /if \(this\.localInSpawnBuildZone\(bot\.team, bot\.position\.z\)\) return false;/,
+    'only the rear spawn area is excluded');
+  assert.doesNotMatch(nest, /enemy side of the midpoint/,
+    'a defender with workshop stock can build at its own post');
+  assert.match(game, /this\.botDrawsWorkshopBlocks\(bot\);\n\n\s*\/\/ A bot on a jeep errand/,
+    'the draw runs before the per-bot jobs');
 });

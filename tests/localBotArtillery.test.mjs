@@ -27,13 +27,13 @@ test('offline bots build and crew the whole emplacement catalogue', () => {
   const game = read('src/game/game.ts');
   assert.match(
     game,
-    /const LOCAL_SPEND_ORDER: LocalPurchase\[\] = \['jeep', 'mgNest', 'cannon', 'mortar', 'spottingPost', 'supplyCrate'\]/,
-    'the shop funds the guns and the spotting post, not only nests and crates',
+    /const LOCAL_SPEND_ORDER: LocalPurchase\[\] = \['jeep', 'mgNest', 'cannon', 'mortar', 'ammoCache', 'spottingPost', 'supplyCrate'\]/,
+    'the shop funds the guns, the beta cache and the spotting post, not only nests and crates',
   );
 
   const turn = methodBody(game, 'private localHardwareKind(');
   assert.match(turn, /this\.skipUnusableLocalSpendTurns\(team\)/, 'a capped or stuck kind is skipped');
-  assert.match(turn, /turn === 'jeep' \|\| turn === 'tank' \|\| turn === 'supplyCrate'/, 'jeep, tank and crate turns are not hardware');
+  assert.match(turn, /turn === 'jeep' \|\| turn === 'tank' \|\| turn === 'supplyCrate' \|\| turn === 'ammoCache'/, 'jeep, tank, crate and cache turns are not generic hardware');
 
   const nest = methodBody(game, 'private updateBotNest(');
   assert.match(nest, /MANNED_EMPLACEMENTS\.includes\(e\.kind\)/, 'a bot takes any free manned gun, not just a nest');
@@ -92,4 +92,21 @@ test('a bot cannon and mortar fire shells and stay fed', () => {
   assert.match(load, /SHELL_PACK_ROUNDS\[gun\.kind\]/, 'only shell guns take a pack');
   assert.match(load, /emplacementAmmoCap\(gun\.kind\)/, 'a pack only loads whole');
   assert.match(load, /workshop\.stock -= SHELL_PACK_COST/, 'the team stock pays, like the bench');
+});
+
+// The beta ammo cache is the bots' own support build: a cache only pays for
+// itself beside a gun that needs rounds, so the offline AI mirrors the server
+// and puts it next to that gun, then refills the guns in reach.
+test('offline bots place the beta ammo cache beside a low gun and refill it', () => {
+  const game = read('src/game/game.ts');
+  assert.match(methodBody(game, 'private localEmplacementSpot('),
+    /spec\.kind === 'ammoCache' && !this\.betaRules/, 'the cache stays beta-only offline too');
+  const skip = methodBody(game, 'private skipUnusableLocalSpendTurns(');
+  assert.match(skip, /turn === 'ammoCache'/, 'the cache turn needs a low gun');
+  assert.match(skip, /\(turn === 'supplyCrate' \|\| turn === 'spottingPost'\) && team !== this\.playerTeam/,
+    'the other team does not spend on human-only builds');
+  const build = methodBody(game, 'private botBuildsAmmoCache(');
+  assert.match(build, /this\.localAmmoCacheTarget\(bot\.team, bot\.position\)/, 'it targets the low gun');
+  assert.match(build, /this\.rearmLocalTeamGuns\(bot\.team, verdict\.spot\)/, 'the landing cache refills the guns');
+  assert.match(build, /this\.localSpendTurnIs\(bot\.team, 'ammoCache'\)/, 'it follows the shop turn');
 });

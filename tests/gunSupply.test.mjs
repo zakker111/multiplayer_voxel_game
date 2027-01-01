@@ -13,7 +13,7 @@ process.env.SERVER_BOT_COUNT = '0';
 const { ServerGame } = require('../dist/tests/serverGame.cjs');
 const { Game } = require('../dist/tests/gameRound.cjs');
 const {
-  GUN_SUPPLY_RADIUS, autoShellPack, gunWantsShellPack,
+  GUN_SUPPLY_RADIUS, autoShellPack, gunNeedsAmmoCache, gunWantsShellPack,
 } = require('../dist/tests/gunSupply.cjs');
 const sharedLayout = require('../dist/tests/sharedTypes.cjs');
 // Match the layout ServerGame applies for the default arena.
@@ -39,6 +39,17 @@ test('a gun is a resupply target only when a whole pack fits and the belt is low
   assert.equal(gunWantsShellPack('mgNest', 0), false, 'a nest takes belts, not packs');
   assert.equal(gunWantsShellPack('supplyCrate', 0), false);
   assert.ok(GUN_SUPPLY_RADIUS > EMPLACEMENT_USE_REACH, 'the errand starts further out than loading reach');
+});
+
+test('an ammo cache is worth placing only when a gun is low', () => {
+  assert.equal(gunNeedsAmmoCache('cannon', 0), true, 'a dry cannon needs the cache');
+  assert.equal(gunNeedsAmmoCache('cannon', emplacementAmmoCap('cannon') - 15), true, 'three packs short pays for 100 blocks');
+  assert.equal(gunNeedsAmmoCache('cannon', emplacementAmmoCap('cannon') - 14), false, 'less than three packs is not worth it');
+  assert.equal(gunNeedsAmmoCache('mortar', 9), true, 'nine rounds missing is three mortar packs');
+  assert.equal(gunNeedsAmmoCache('mortar', 10), false, 'eight missing is too little');
+  assert.equal(gunNeedsAmmoCache('mgNest', 100), true, 'half a dry nest belt pays for the cache');
+  assert.equal(gunNeedsAmmoCache('mgNest', 101), false, 'a nearly full nest belt is left alone');
+  assert.equal(gunNeedsAmmoCache('supplyCrate', 0), false, 'a crate does not take rounds');
 });
 
 test('a dry gun takes one whole pack, and only a whole one', () => {

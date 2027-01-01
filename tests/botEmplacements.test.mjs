@@ -197,20 +197,73 @@ test('an engineer only builds what the team can pay for and has room for', () =>
   assert.equal(bot.gunsBuilt, 1);
 });
 
-test('the server offers every affordable blueprint and closes each team limit', () => {
+test('the server offers the blueprints a team can use and closes each team limit', () => {
   const game = new ServerGame();
   const bot = game.players.get(game.addBot('blue', 'Sapper'));
   const spots = findSpots(game, 4);
   game.workshopStock.blue = 5000;
+  const botOnly = game.botEmplacementOptions('blue').map((option) => option.kind);
+  assert.deepEqual([...botOnly].sort(), ['cannon', 'mgNest', 'mortar'].sort(),
+    'a bot-only team gets the guns, not a crate or post that only a human can use');
+
+  // A human on the team makes the support blueprints useful again.
+  const humanId = game.addPlayer({ send: () => {}, isOpen: () => true });
+  game.handleMessage(humanId, { type: 'join', team: 'blue' });
   const offered = game.botEmplacementOptions('blue').map((option) => option.kind);
   assert.deepEqual([...offered].sort(),
     ['cannon', 'mgNest', 'mortar', 'spottingPost', 'supplyCrate'].sort(),
-    'with stock, every blueprint is on the table');
-  assert.equal(game.botPlaceEmplacement(bot, 'mgNest', spots[0], 0), true);
-  assert.equal(game.botPlaceEmplacement(bot, 'mgNest', spots[1], 0), true);
+    'with a human on the team, every standard blueprint is on the table');
+  // The human join retired the first bot to balance the roster; a fresh bot
+  // does the placing.
+  const builder = game.players.get(game.addBot('blue', 'Sapper2'));
+  assert.equal(game.botPlaceEmplacement(builder, 'mgNest', spots[0], 0), true);
+  assert.equal(game.botPlaceEmplacement(builder, 'mgNest', spots[1], 0), true);
   const after = game.botEmplacementOptions('blue');
   assert.ok(!after.some((option) => option.kind === 'mgNest'), 'a full nest cap is not offered');
   assert.ok(after.some((option) => option.kind === 'cannon'), 'the other guns are still offered');
+});
+
+test('a beta ammo cache goes beside a low gun, and the bot build refills it', () => {
+  process.env.SERVER_BETA = '1';
+  try {
+    const game = new ServerGame();
+    const bot = game.players.get(game.addBot('blue', 'Sapper'));
+    const spots = findSpots(game, 1);
+    const gun = game.createEmplacement('blue', emplacementSpec('cannon'), spots[0], 0);
+    gun.ammo = 2;
+    game.workshopStock.blue = emplacementSpec('ammoCache').cost;
+    assert.ok(game.botEmplacementOptions('blue').some((option) => option.kind === 'ammoCache'),
+      'a low gun puts the cache on the table');
+    assert.equal(game.botPlaceEmplacement(bot, 'ammoCache', spots[0], 0), false,
+      'the cache cannot sit on top of its gun');
+    let near = null;
+    for (const [dx, dz] of [[4, 0], [-4, 0], [0, 4], [0, -4], [5, 0], [-5, 0], [0, 5], [0, -5]]) {
+      if (isFlat(game, spots[0].x + dx, spots[0].z + dz)) {
+        near = { x: spots[0].x + dx, y: spots[0].y, z: spots[0].z + dz };
+        break;
+      }
+    }
+    assert.ok(near, 'found flat ground beside the gun');
+    assert.equal(game.botPlaceEmplacement(bot, 'ammoCache', near, 0), true, 'the cache went down beside the gun');
+    assert.equal(gun.ammo, types.emplacementAmmoCap('cannon'), 'the landing cache refilled the gun');
+    assert.ok(!game.botEmplacementOptions('blue').some((option) => option.kind === 'ammoCache'),
+      'one cache covers the gun; no second cache is offered');
+  } finally {
+    process.env.SERVER_BETA = '';
+  }
+});
+
+test('a bot ammo cache build centres on the low gun, not the engineer', () => {
+  const gunPos = { x: 10, y: GROUND_LEVEL, z: -40 };
+  const { bot, ctx, calls } = engineerWith({
+    availableEmplacements: () => [{ kind: 'ammoCache', standing: 0 }],
+    guns: { ammoCacheTarget: () => gunPos },
+  });
+  const placed = bot.tryGunBuild(ctx, { x: -50, z: -100 }, 100);
+  assert.equal(placed, true, 'the cache was placed');
+  assert.equal(calls[0].kind, 'ammoCache');
+  assert.ok(Math.hypot(calls[0].position.x - gunPos.x, calls[0].position.z - gunPos.z) <= 6,
+    'the cache lands within its own refill radius of the gun');
 });
 
 test('bots can crew the heavy guns, not only nests', () => {

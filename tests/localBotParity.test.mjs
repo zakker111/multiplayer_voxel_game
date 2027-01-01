@@ -213,7 +213,7 @@ test('offline bots run the server\u2019s mining logistics and forward crates', (
     'a bot jeep errand buys only on the team\u2019s jeep turn');
   assert.match(nest, /this\.localHardwareKind\(bot\.team\)/,
     'hardware is built only on a hardware turn');
-  assert.match(game, /const LOCAL_SPEND_ORDER: LocalPurchase\[\] = \['jeep', 'mgNest', 'cannon', 'mortar', 'spottingPost', 'supplyCrate'\]/,
+  assert.match(game, /const LOCAL_SPEND_ORDER: LocalPurchase\[\] = \['jeep', 'mgNest', 'cannon', 'mortar', 'ammoCache', 'spottingPost', 'supplyCrate'\]/,
     'the rotation opens on the jeep, then fields the catalogue and ends with the crate');
   assert.match(crate, /advanceLocalSpendTurn\(bot\.team\)/, 'a crate purchase hands the turn on');
   assert.match(nest, /advanceLocalSpendTurn\(bot\.team\)/, 'a nest purchase hands the turn on');
