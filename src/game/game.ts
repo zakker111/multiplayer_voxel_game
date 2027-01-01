@@ -1384,6 +1384,8 @@ export class Game {
   private nameTags!: NameTagBatch;
   /** Soft contact blobs under bodies, vehicles and crates: one instanced call. */
   private contactShadows!: ContactShadowBatch;
+  /** Frame counter for throttling expensive per-frame work. */
+  private perfFrame: number = 0;
   /** Every part object of every body mesh (living or corpse), baked into those
    *  batches by `bakePartSources`. */
   private botPartSources: PartSource[] = [];
@@ -1797,8 +1799,10 @@ export class Game {
     // clouds wrap in their vertex shader, so the wind costs one uniform write
     // per frame and a fraction of a millisecond of CPU.
     this.skyDome = createSkyDome();
+    this.skyDome.frustumCulled = false;
     this.scene.add(this.skyDome);
     this.clouds = createVoxelClouds(WORLD_HALF);
+    this.clouds.frustumCulled = false;
     this.scene.add(this.clouds);
 
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: gpuWantsAntialias(), powerPreference: 'high-performance' });
@@ -1827,6 +1831,7 @@ export class Game {
     this.scene.add(sun);
 
     this.world = new VoxelWorld();
+    this.world.mesh.frustumCulled = false;
     this.scene.add(this.world.mesh);
     this.groundAt = (x, z) => this.world.getGroundHeight(x, z);
     this.voxelDebris = new VoxelDebrisSystem(this.scene);
@@ -11796,6 +11801,7 @@ export class Game {
   private animate = (): void => {
     if (!this.running) return;
     this.animationFrame = requestAnimationFrame(this.animate);
+    this.perfFrame++;
     // Opt-in profiler: without `?profile=1`, `profile` is null and every mark
     // below is a skipped branch — no clock read, no allocation, no call.
     const profile = frameProfile.enabled ? frameProfile : null;
@@ -12540,7 +12546,9 @@ export class Game {
     this.world.cull(this.player.camera.position.x, this.player.camera.position.z, this.worldDistance());
     this.cullFlags(this.player.camera.position.x, this.player.camera.position.z, this.worldDistance());
     // Ground-contact blobs follow the poses this frame is about to draw.
-    this.updateContactShadows();
+    // Contact shadows only need a fresh pass every other frame; the blob
+    // lags the body by at most one frame, which is invisible at 60 fps.
+    if ((this.perfFrame & 1) === 0) this.updateContactShadows();
     // After every bot moved this frame, so the batched bodies match the camera.
     this.syncBotPartBatches();
     const profileBakeEnd = profile ? profile.mark() : 0;
