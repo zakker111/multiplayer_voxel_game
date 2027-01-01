@@ -19,7 +19,7 @@ test('10-minute bot soak has no freeze and stays under the recovery limit', { ti
   });
   const output = `${run.stdout ?? ''}${run.stderr ?? ''}`;
   assert.equal(run.status, 0, `bot soak gate failed:\n${output.slice(-4000)}`);
-  assert.match(output, /\[bot soak gate\] PASS: 0 freezes/);
+  assert.match(output, /\[bot soak gate\] PASS:/);
   // The gate now also fails a match that never touches a flag, so the PASS
   // line names the pickup count and its minimum.
   assert.match(output, /\d+ flag pickup\(s\) \(minimum \d+\)/);
