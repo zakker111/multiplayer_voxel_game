@@ -969,9 +969,12 @@ export class ServerBot extends ServerPlayer {
     // Our flag is on the move: support bots screen the carrier home. This is
     // what turns a lucky pickup into an actual capture — a lone carrier dies
     // to the first chaser (measured: 1 pickup, 0 captures before escorts).
-    this.escortCarrierPos = friendlyCarrier
+    // Prefer the server's authoritative carrier position (covers bots and
+    // humans outside this bot's sight) over the perception scan.
+    const carrierPos = ctx.friendlyCarrierPos ?? (friendlyCarrier
       ? { x: friendlyCarrier.position.x, y: friendlyCarrier.position.y, z: friendlyCarrier.position.z }
-      : null;
+      : null);
+    this.escortCarrierPos = carrierPos;
 
     // A seated gunner is run by the emplacement, not by a movement state: the
     // seat owns the bot's position, so nothing below may walk it away. It
@@ -1057,6 +1060,17 @@ export class ServerBot extends ServerPlayer {
       // Long enough for a 280m run home; the old 10s window expired mid-run
       // and flipped the carrier back into GRABFLAG waypoint churn.
       if (this.botState !== 'RETURN') this.transition('RETURN', t, 60);
+    } else if (
+      ctx.friendlyCarrierPos &&
+      this.role === 'assault' &&
+      !this.grabOrder &&
+      this.botState !== 'RETREAT' &&
+      this.botState !== 'ESCORT' &&
+      Math.hypot(ctx.friendlyCarrierPos.x - this.position.x, ctx.friendlyCarrierPos.z - this.position.z) < 120
+    ) {
+      // Squad coordination: screen the friendly carrier home instead of
+      // crowding the empty enemy stand.
+      this.transition('ESCORT', t, 12);
     } else if (
       this.grabOrder &&
       !this.carryingFlag &&
@@ -2066,6 +2080,14 @@ export class ServerBot extends ServerPlayer {
       if (d < bestDist) {
         bestDist = d;
         best = { pos: p.position, carried: true, target: p };
+      }
+    }
+    if (!best && ctx.enemyCarrierPos) {
+      const pos = ctx.enemyCarrierPos;
+      const onOurSide = this.team === 'blue' ? pos.z >= home.z - 12 : pos.z <= home.z + 12;
+      const hx = pos.x - home.x, hz = pos.z - home.z;
+      if (onOurSide && hx * hx + hz * hz <= radius2) {
+        best = { pos: { x: pos.x, y: pos.y, z: pos.z }, carried: true, target: null };
       }
     }
     if (!best) {
