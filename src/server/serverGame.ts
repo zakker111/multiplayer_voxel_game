@@ -7059,6 +7059,7 @@ export class ServerGame {
       carryingFlag: player.carryingFlag,
       spawnProtected: player.spawnProtected,
       isBot: player.isBotFlag || undefined,
+      botGoal: player instanceof ServerBot ? player.goalLabel() : undefined,
     };
   }
 

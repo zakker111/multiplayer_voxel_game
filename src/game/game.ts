@@ -753,6 +753,9 @@ export interface GameState {
    *  it. Null when the client cannot tell (a live round, or an online result
    *  whose deciding tally the server did not send). */
   roundWinnerNote: string | null;
+  /** Round tiebreak tallies for the after-match report. */
+  roundTouches: { red: number; blue: number };
+  roundReturns: { red: number; blue: number };
   blueFlagStatus?: 'at_base' | 'carried' | 'dropped' | 'captured';
   redFlagStatus?: 'at_base' | 'carried' | 'dropped' | 'captured';
   blueFlagTimer?: number;
@@ -1673,6 +1676,8 @@ export class Game {
   devClockSpeed: number = 1;
   roundWinner: RoundWinner | null = null;
   roundWinnerNote: string | null = null;
+  roundTouches: { red: number; blue: number } = { red: 0, blue: 0 };
+  roundReturns: { red: number; blue: number } = { red: 0, blue: 0 };
   /** Per-round scoring tallies for the winner chain, mirroring the server's
    *  `captures`/`flagTouches`/`flagReturns`/`roundKills`, which all start over
    *  every round. The team kill totals are not in here: like the server's
@@ -7115,7 +7120,7 @@ export class Game {
    * exactly as it did on the sprite this replaces, and hands the handle back to
    * `nameTags.remove` when the body it belongs to is gone for good.
    */
-  private createNameTag(team: Team, name: string): NameTagHandle {
+  private createNameTag(team: Team, name: string, subtitle?: string): NameTagHandle {
     const anchor = new THREE.Object3D();
     const tag = this.nameTags.add(anchor, 2, 0.5, 64);
     const color = team === 'blue' ? '#4488ff' : '#ff4444';
@@ -7123,7 +7128,12 @@ export class Game {
       ctx.fillStyle = color;
       ctx.font = 'bold 32px Arial';
       ctx.textAlign = 'center';
-      ctx.fillText(name, 128, 40);
+      ctx.fillText(name, 128, 36);
+      if (subtitle) {
+        ctx.fillStyle = '#cbd5e1';
+        ctx.font = '16px Arial';
+        ctx.fillText(subtitle, 128, 62);
+      }
     });
     return tag;
   }
@@ -7607,7 +7617,7 @@ export class Game {
           this.scene.remove(remote.mesh);
           this.nameTags.remove(remote.nameTag);
           const { group: mesh } = this.createBotMesh(nextState.team as Team);
-          const nameTag = this.createNameTag(nextState.team as Team, this.remoteBodyName(nextState, msg.playerId));
+          const nameTag = this.createNameTag(nextState.team as Team, this.remoteBodyName(nextState, msg.playerId), nextState.isBot ? nextState.botGoal : undefined);
           nameTag.anchor.position.y = 2.6;
           mesh.add(nameTag.anchor);
           // Keep the body where it was: a new mesh starts at the origin and
@@ -7619,7 +7629,22 @@ export class Game {
           remote.nameTag = nameTag;
         }
         const wasDead = remote.state.isDead;
+        const goalChanged = remote.state.botGoal !== nextState.botGoal;
         remote.state = nextState;
+        if (nextState.isBot && goalChanged && remote.nameTag) {
+          const color = nextState.team === 'blue' ? '#4488ff' : '#ff4444';
+          this.nameTags.paint(remote.nameTag, (ctx) => {
+            ctx.fillStyle = color;
+            ctx.font = 'bold 32px Arial';
+            ctx.textAlign = 'center';
+            ctx.fillText(this.remoteBodyName(nextState, msg.playerId), 128, 36);
+            if (nextState.botGoal) {
+              ctx.fillStyle = '#cbd5e1';
+              ctx.font = '16px Arial';
+              ctx.fillText(nextState.botGoal, 128, 62);
+            }
+          });
+        }
         if (!nextState.isDead) {
           remote.corpseSpawned = false;
           // Death holes stay on the body until it respawns. Restoring on every
@@ -8205,14 +8230,16 @@ export class Game {
       }
       if (msg.wins) this.roundWins = { red: msg.wins.red || 0, blue: msg.wins.blue || 0 };
       this.roundWinner = (msg.winner || 'draw') as RoundWinner;
+      this.roundTouches = { red: msg.touches?.red ?? 0, blue: msg.touches?.blue ?? 0 };
+      this.roundReturns = { red: msg.returns?.red ?? 0, blue: msg.returns?.blue ?? 0 };
       // `roundEnded` carries captures, touches and returns but not the round's
       // kills: name the first rung it can verify and stop short of a margin it
       // was not told, rather than guessing.
       this.roundWinnerNote = roundResultNote(explainRound({
         winner: this.roundWinner,
         captures: { red: this.redCaptures, blue: this.blueCaptures },
-        touches: msg.touches,
-        returns: msg.returns,
+        touches: this.roundTouches,
+        returns: this.roundReturns,
       }));
       const label = this.roundWinner === 'draw'
         ? 'ROUND DRAWN'
@@ -8409,6 +8436,8 @@ export class Game {
     this.roundIntermission = INTERMISSION_SECONDS;
     this.roundWinner = winner;
     this.roundWinnerNote = roundResultNote(result);
+    this.roundTouches = { ...this.localFlagTouches };
+    this.roundReturns = { ...this.localFlagReturns };
     if (this.blueFlag) this.resetFlagToBase(this.blueFlag);
     if (this.redFlag) this.resetFlagToBase(this.redFlag);
     const label = winner === 'draw' ? 'Round drawn' : `${winner.toUpperCase()} took the round`;
@@ -8432,6 +8461,8 @@ export class Game {
     this.roundIntermission = 0;
     this.roundWinner = null;
     this.roundWinnerNote = null;
+    this.roundTouches = { red: 0, blue: 0 };
+    this.roundReturns = { red: 0, blue: 0 };
     this.blueCaptures = 0;
     this.redCaptures = 0;
     // Team kills stay cumulative, exactly as the server's `scores` do; only the
@@ -8557,7 +8588,7 @@ export class Game {
     const initialYaw = state.rotation?.yaw ?? 0;
     if (mesh.rotation) mesh.rotation.y = initialYaw;
 
-    const nameTag = this.createNameTag(state.team as Team, this.remoteBodyName(state, id));
+    const nameTag = this.createNameTag(state.team as Team, this.remoteBodyName(state, id), state.isBot ? state.botGoal : undefined);
     nameTag.anchor.position.y = 2.6;
     mesh.add(nameTag.anchor);
 
@@ -15366,6 +15397,8 @@ export class Game {
         roundWins: this.roundWins,
         roundWinner: this.roundWinner,
         roundWinnerNote: this.roundWinnerNote,
+        roundTouches: this.roundTouches,
+        roundReturns: this.roundReturns,
         killfeed: this.killfeed,
         damageIndicators,
         spotContacts: this.spotContactsForHud(spotContacts),

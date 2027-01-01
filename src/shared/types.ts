@@ -48,6 +48,8 @@ export interface PlayerState {
   grenades?: number;
   isBot?: boolean; // Server-authoritative: true for AI combatants (scoreboard)
   name?: string;   // Display name shown on the Tab scoreboard / nametags
+  /** Short label for the bot's current goal, shown on its name tag online. */
+  botGoal?: string;
 }
 
 /** Per-combatant scoreboard tallies (kills/deaths/flag captures). Broadcast

@@ -393,6 +393,7 @@ export class ServerBot extends ServerPlayer {
   private lastLineFillAt: number = -100;
   private pinnedDownUntil: number = -100; // recently shot at -> dig/roof cover
   private retreatCooldownUntil: number = -100; // don't withdraw again immediately
+  private regroupUntil: number = 0; // hold off re-engaging after a retreat
   // Engineer blueprint: ordered list of remaining build cells (bastion/ramp)
   private buildPlan: TrenchCell[] | null = null;
   /** Cells to excavate before the parapet goes up (a dug-in position, not a
@@ -653,6 +654,26 @@ export class ServerBot extends ServerPlayer {
 
   get stateName(): BotState {
     return this.botState;
+  }
+
+  /** Short goal label for the HUD/name tag. */
+  goalLabel(): string {
+    if (this.carryingFlag) return 'Running flag home';
+    switch (this.botState) {
+      case 'RETREAT': return 'Falling back';
+      case 'ENGAGE': return 'In a fight';
+      case 'FLANK': return 'Flanking';
+      case 'CAMP': return 'Holding a spot';
+      case 'DEFEND': return 'Defending';
+      case 'ADVANCE': return 'Pushing forward';
+      case 'GRABFLAG': return 'Going for flag';
+      case 'RETURN': return 'Running flag home';
+      case 'ESCORT': return 'Escorting carrier';
+      case 'TRENCH': return 'Digging trench';
+      case 'BUILD': return 'Building';
+      case 'MAN_GUN': return 'Manning gun';
+      default: return 'Moving';
+    }
   }
 
   /** Real ground speed since the last tick, measured from where the body
@@ -1141,7 +1162,7 @@ export class ServerBot extends ServerPlayer {
         // objective. It still shoots back from inside doGrabFlag.
         const committedToRun =
           this.botState === 'GRABFLAG' && nearestDist > OBJECTIVE_COMMIT_RANGE;
-        if (!committedToRun) this.combatReaction(nearest, nearestDist, ctx, t);
+        if (!committedToRun && t >= this.regroupUntil) this.combatReaction(nearest, nearestDist, ctx, t);
       }
     } else if (
       enemyCarrier &&
@@ -2593,8 +2614,13 @@ export class ServerBot extends ServerPlayer {
     // low-HP bots sat at the rear for the rest of the round. Rejoin when the
     // retreat window expires, then only fall back again after a cooldown so
     // they don't ping-pong.
+    // Regroup: a bot that just fled does not charge straight back into the same
+    // fight. It holds at the rear rally point until its HP recovers or a short
+    // regroup window passes, so squads re-form instead of trickling back in.
+    const regroupTime = this.hp < this.maxHp * 0.4 ? 6 : 3;
     if (t >= this.stateUntil) {
       this.retreatCooldownUntil = t + RETREAT_COOLDOWN_SECONDS;
+      this.regroupUntil = t + regroupTime;
       this.transition('ADVANCE', t, 6);
     }
   }

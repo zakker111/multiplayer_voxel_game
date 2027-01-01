@@ -796,6 +796,8 @@ function App() {
     roundWins: { red: 0, blue: 0 },
     roundWinner: null,
     roundWinnerNote: null,
+    roundTouches: { red: 0, blue: 0 },
+    roundReturns: { red: 0, blue: 0 },
     killfeed: [],
     damageIndicators: [],
     spotContacts: [],
@@ -1942,11 +1944,6 @@ function App() {
                 <span className="font-semibold">
                   {gameState.isNetworkConnected ? `Live: ${gameState.connectedPlayersCount || 1}` : 'Connecting...'}
                 </span>
-                {gameState.transportName && (
-                  <span className="rounded bg-gray-800 px-1.5 py-0.5 font-mono text-[10px] font-bold text-purple-300">
-                    {gameState.transportName}
-                  </span>
-                )}
                 <span className={`rounded px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider ${selectedTeam === 'blue' ? 'border border-blue-800 bg-blue-950 text-blue-300' : 'border border-red-800 bg-red-950 text-red-300'}`}>
                   {selectedTeam}
                 </span>
@@ -2231,6 +2228,9 @@ function App() {
                     )}
                     <span className="font-mono text-[10px] font-bold text-amber-300/90">
                       BLUE {gameState.blueCaptures} – {gameState.redCaptures} RED
+                    </span>
+                    <span className="text-[9px] text-amber-200/80">
+                      touches {gameState.roundTouches?.blue ?? 0}–{gameState.roundTouches?.red ?? 0} · returns {gameState.roundReturns?.blue ?? 0}–{gameState.roundReturns?.red ?? 0}
                     </span>
                   </div>
                 )}

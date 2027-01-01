@@ -478,6 +478,10 @@ export class VoxelWorld {
     this.generatingColumn = false;
   }
 
+  private preparedDeepX = Number.NaN;
+  private preparedDeepZ = Number.NaN;
+  private preparedDeepRadius = -1;
+
   /** Generate the deep stone around a point. Called from the game loop for the
    *  player (and local bots), so digging always has real blocks under it while
    *  the rest of the underground stays ungenerated and free. Never triggered
@@ -486,6 +490,10 @@ export class VoxelWorld {
   prepareDeepAt(x: number, z: number, radius: number = 2): void {
     const cx = Math.round(x);
     const cz = Math.round(z);
+    if (cx === this.preparedDeepX && cz === this.preparedDeepZ && radius === this.preparedDeepRadius) return;
+    this.preparedDeepX = cx;
+    this.preparedDeepZ = cz;
+    this.preparedDeepRadius = radius;
     for (let dx = -radius; dx <= radius; dx++) {
       for (let dz = -radius; dz <= radius; dz++) {
         this.ensureColumn(cx + dx, cz + dz);
