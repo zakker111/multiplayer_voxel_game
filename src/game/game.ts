@@ -6277,8 +6277,8 @@ export class Game {
       slot => (slot === 'backpackPole' ? 0x222222 : cloth),
     );
     // Hold the flag in the right hand area, not on the back.
-    group.position.set(0.42, 0.55, -0.15);
-    group.rotation.z = -0.15;
+    group.position.set(0.48, 0.35, -0.12);
+    group.rotation.set(0.08, 0, -0.28);
     return group;
   }
 
