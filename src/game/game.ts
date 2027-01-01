@@ -1634,6 +1634,8 @@ export class Game {
     /** This death already threw its corpse. The server's dead `playerUpdated`
      *  can arrive before `playerDied`, so `state.isDead` cannot be the guard. */
     corpseSpawned: boolean;
+    /** Recent position samples for interpolation (render a little behind). */
+    snapshots: Array<{ t: number; x: number; y: number; z: number; yaw: number }>;
   }> = new Map();
   /** Every body in the server's match, by id, whether or not interest streaming
    *  currently draws it. The Tab scoreboard and the "Live" count read this:
@@ -7648,6 +7650,11 @@ export class Game {
           && !this.remoteBodySeated(msg.playerId);
         remote.targetPosition.set(nextState.position.x, nextState.position.y, nextState.position.z);
         remote.targetRotation.set(0, nextState.rotation.yaw, 0, 'YXZ');
+        // Keep a short history of samples so the renderer can blend between
+        // them instead of chasing the latest single snapshot.
+        if (!remote.snapshots) remote.snapshots = [];
+        remote.snapshots.push({ t: performance.now(), x: nextState.position.x, y: nextState.position.y, z: nextState.position.z, yaw: nextState.rotation.yaw });
+        if (remote.snapshots.length > 4) remote.snapshots.shift();
         // Interest streaming, not just a join: an old server's `playerLeft` can
         // now be told apart from its cull (see isLegacyInterestCull).
         remote.lastViewerDistance = Math.hypot(
@@ -8157,6 +8164,7 @@ export class Game {
       }
       if (flag) {
         this.resetFlagToBase(flag);
+        this.sounds.flagReturn();
         this.showMessage(`🛡️ ${msg.flagTeam.toUpperCase()} FLAG RETURNED TO BASE!`);
       }
     });
@@ -8567,6 +8575,9 @@ export class Game {
       existing.state = { ...existing.state, ...state };
       existing.targetPosition.set(state.position.x, state.position.y, state.position.z);
       existing.targetRotation.set(0, state.rotation.yaw, 0, 'YXZ');
+      if (!existing.snapshots) existing.snapshots = [];
+      existing.snapshots.push({ t: performance.now(), x: state.position.x, y: state.position.y, z: state.position.z, yaw: state.rotation.yaw });
+      if (existing.snapshots.length > 4) existing.snapshots.shift();
       existing.hiddenByInterest = this.remoteBodyOutOfRange(state.position);
       if (!state.isDead) {
         if (wasDead) this.restoreHitVoxelParts(existing.mesh);
@@ -8597,6 +8608,7 @@ export class Game {
       lastViewerDistance: null,
       hiddenByInterest: this.remoteBodyOutOfRange(state.position),
       corpseSpawned: false,
+      snapshots: [{ t: performance.now(), x: state.position.x, y: state.position.y, z: state.position.z, yaw: initialYaw }],
     });
     this.showMessage(`🎮 ${this.remoteBodyName(state, id)} (${state.team.toUpperCase()}) joined!`);
   }
@@ -12180,16 +12192,44 @@ export class Game {
     // Smoothly interpolate remote players. Exponential blending is the same at
     // any frame rate, and the yaw takes the shortest turn instead of snapping.
     const remoteBlend = 1 - Math.exp(-15 * dt);
+    const renderNow = performance.now();
+    // Render slightly behind real time so two samples can be blended.
+    const renderT = renderNow - 100;
     for (const [, remote] of this.remotePlayers) {
-      remote.mesh.position.lerp(remote.targetPosition, remoteBlend);
-      const yawDelta = Math.atan2(
-        Math.sin(remote.targetRotation.y - remote.mesh.rotation.y),
-        Math.cos(remote.targetRotation.y - remote.mesh.rotation.y),
-      );
-      remote.mesh.rotation.y += yawDelta * remoteBlend;
+      const snaps = remote.snapshots;
+      if (snaps.length >= 2) {
+        // Find the two samples around renderT.
+        let a = snaps[0];
+        let b = snaps[snaps.length - 1];
+        for (let i = 0; i < snaps.length - 1; i++) {
+          if (snaps[i].t <= renderT && snaps[i + 1].t >= renderT) {
+            a = snaps[i]; b = snaps[i + 1]; break;
+          }
+        }
+        if (renderT <= snaps[0].t) { a = snaps[0]; b = snaps[0]; }
+        if (renderT >= snaps[snaps.length - 1].t) { a = snaps[snaps.length - 2]; b = snaps[snaps.length - 1]; }
+        const span = Math.max(1, b.t - a.t);
+        const t = Math.max(0, Math.min(1, (renderT - a.t) / span));
+        remote.mesh.position.set(
+          a.x + (b.x - a.x) * t,
+          a.y + (b.y - a.y) * t,
+          a.z + (b.z - a.z) * t,
+        );
+        const yawDelta = Math.atan2(Math.sin(b.yaw - a.yaw), Math.cos(b.yaw - a.yaw));
+        remote.mesh.rotation.y = a.yaw + yawDelta * t;
+      } else {
+        remote.mesh.position.lerp(remote.targetPosition, remoteBlend);
+        const yawDelta = Math.atan2(
+          Math.sin(remote.targetRotation.y - remote.mesh.rotation.y),
+          Math.cos(remote.targetRotation.y - remote.mesh.rotation.y),
+        );
+        remote.mesh.rotation.y += yawDelta * remoteBlend;
+      }
 
-      const dist = remote.mesh.position.distanceTo(remote.targetPosition);
-      const isMoving = dist > 0.05;
+      const snapList = remote.snapshots;
+      const isMoving = snapList.length >= 2
+        ? Math.hypot(snapList[snapList.length-1].x - snapList[snapList.length-2].x, snapList[snapList.length-1].z - snapList[snapList.length-2].z) > 0.02
+        : remote.mesh.position.distanceTo(remote.targetPosition) > 0.05;
       // Bot mesh children: 0: body, 1: head, 2: helmet, 3: leftArm, 4: rightArm, 5: leftLeg, 6: rightLeg
       const leftArm = remote.mesh.children[3] as THREE.Mesh;
       const rightArm = remote.mesh.children[4] as THREE.Mesh;

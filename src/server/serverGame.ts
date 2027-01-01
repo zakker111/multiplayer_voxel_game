@@ -4992,6 +4992,13 @@ export class ServerGame {
       if (flag.team === 'blue') blueDrop = flag.position;
       else redDrop = flag.position;
     }
+    let blueCarrierPos: Position | null = null;
+    let redCarrierPos: Position | null = null;
+    for (const p of this.players.values()) {
+      if (p.isDead || p.isSpectating || !p.carryingFlag) continue;
+      const pos = { x: p.position.x, y: p.position.y, z: p.position.z };
+      if (p.team === 'blue') blueCarrierPos = pos; else redCarrierPos = pos;
+    }
     const grenadeTick = Math.round(this.world.serverTime * 20);
     for (const [id, player] of this.players) {
       if (!(player instanceof ServerBot)) continue;
@@ -5025,6 +5032,8 @@ export class ServerGame {
       // Per-bot view of dropped flags: our own (to return) and theirs (to steal)
       ctx.friendlyDroppedFlagPos = player.team === 'blue' ? blueDrop : redDrop;
       ctx.enemyFlagDropPos = player.team === 'blue' ? redDrop : blueDrop;
+      ctx.friendlyCarrierPos = player.team === 'blue' ? blueCarrierPos : redCarrierPos;
+      ctx.enemyCarrierPos = player.team === 'blue' ? redCarrierPos : blueCarrierPos;
       player.botUpdate(this.tickDt, ctx);
       // A frag chance changes over tenths of a second, not every 50 ms tick.
       // Spread the aim scans over four ticks per bot (at most 0.15 s later);
@@ -5037,6 +5046,8 @@ export class ServerGame {
       if (!inJeep) this.pushBotOutOfVehicles(player);
       ctx.friendlyDroppedFlagPos = null;
       ctx.enemyFlagDropPos = null;
+      ctx.friendlyCarrierPos = null;
+      ctx.enemyCarrierPos = null;
     }
   }
 

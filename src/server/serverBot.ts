@@ -172,6 +172,10 @@ export interface BotContext {
   /** Enemy flag lying on the ground: the one we are attacking, dropped by a
    *  carrier who died. Filled per bot by the server each tick. */
   enemyFlagDropPos?: Position | null;
+  /** Live position of the friendly bot/player carrying the enemy flag. */
+  friendlyCarrierPos?: Position | null;
+  /** Live position of the enemy carrying our flag. */
+  enemyCarrierPos?: Position | null;
   /** Optional: hardware this team can still pay for and legally place. The AI
    *  picks from this list, so a squad fields the whole blueprint catalogue
    *  (guns, eyes, forward store) instead of stacking one kind. */

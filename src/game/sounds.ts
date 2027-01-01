@@ -553,6 +553,12 @@ export class SoundManager {
     this.capture();
   }
 
+  flagReturn() {
+    // A short descending chime: the flag is safe again.
+    this.playTone(700, 0.12, 0.25, 'sine');
+    setTimeout(() => this.playTone(500, 0.15, 0.25, 'sine'), 120);
+  }
+
   bulletWhiz(pan: number = 0) {
     if (!this.enabled || !this.audioContext) return;
     const panner = this.audioContext.createStereoPanner();
