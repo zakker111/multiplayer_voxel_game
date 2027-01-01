@@ -457,6 +457,8 @@ export class ServerBot extends ServerPlayer {
   private lastSortieAt: number = 0;
   /** Latest position of our own flag carrier, refreshed each tick for ESCORT. */
   private escortCarrierPos: Position | null = null;
+  /** Cooldown so a bot that just left an escort does not re-enter ESCORT every tick. */
+  private escortCooldownUntil: number = 0;
   /** Where this support bot holds the line (in front of our own flag). */
   private defendPost: Position | null = null;
   /** True when the post was pulled out toward a nearby fight (BOT_ADAPT). */
@@ -1066,6 +1068,7 @@ export class ServerBot extends ServerPlayer {
       !this.grabOrder &&
       this.botState !== 'RETREAT' &&
       this.botState !== 'ESCORT' &&
+      t >= this.escortCooldownUntil &&
       Math.hypot(ctx.friendlyCarrierPos.x - this.position.x, ctx.friendlyCarrierPos.z - this.position.z) < 120
     ) {
       // Squad coordination: screen the friendly carrier home instead of
@@ -2054,7 +2057,10 @@ export class ServerBot extends ServerPlayer {
     }
 
     const carrierDist = Math.hypot(carrier.x - this.position.x, carrier.z - this.position.z);
-    if (carrierDist > 110) this.transition(this.role === 'assault' ? 'GRABFLAG' : 'ADVANCE', t, 5);
+    if (carrierDist > 110) {
+      this.escortCooldownUntil = t + 3;
+      this.transition(this.role === 'assault' ? 'GRABFLAG' : 'ADVANCE', t, 5);
+    }
   }
 
   /** Our flag is out and answerable: an enemy carries it, or it lies on our
