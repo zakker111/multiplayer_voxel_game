@@ -4483,6 +4483,8 @@ export class ServerBot extends ServerPlayer {
     this.progressPos = { x: this.position.x, y: this.position.y, z: this.position.z };
     this.detourUntil = -1;
     this.gunSupplyCooldownUntil = -100;
+    this.escortCooldownUntil = -100;
+    this.escortCarrierPos = null;
   }
 }
 
