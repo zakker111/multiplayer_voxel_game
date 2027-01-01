@@ -254,9 +254,16 @@ const TRACER_DIR = new THREE.Vector3();
 const TRACER_TO_PLAYER = new THREE.Vector3();
 const TRACER_CLOSEST = new THREE.Vector3();
 const TRACER_HEAD = new THREE.Vector3();
+const REACH_SCRATCH = new THREE.Vector3();
 /** Where a vehicle mesh is lerped to each frame. Written before every lerp, so
  *  a 24-vehicle match no longer allocates a Vector3 per vehicle per frame. */
 const VEHICLE_LERP_TARGET = new THREE.Vector3();
+const SPECTATOR_DESIRED = new THREE.Vector3();
+const SPECTATOR_FORWARD = new THREE.Vector3();
+const SPECTATOR_RIGHT = new THREE.Vector3();
+const TANK_BACK = new THREE.Vector3();
+const TANK_SEAT = new THREE.Vector3();
+const TANK_UP = new THREE.Vector3(0, 1, 0);
 /** Where the first-person weapon is pulled each frame (hip / ADS / reload). */
 const WEAPON_TARGET = new THREE.Vector3();
 
@@ -3527,7 +3534,8 @@ export class Game {
     if (!spec) { this.showBenchMessage('That is not a real blueprint'); return; }
     if (spec.kind === 'ammoCache' && !this.betaRules) { this.showBenchMessage('That is not a real blueprint'); return; }
     const bench = this.workshops ? benchPosition(this.workshops[this.playerTeam].position) : null;
-    if (!bench || this.player.position.distanceTo(new THREE.Vector3(bench.x, bench.y, bench.z)) > BENCH_REACH) {
+    if (bench) REACH_SCRATCH.set(bench.x, bench.y, bench.z);
+    if (!bench || this.player.position.distanceTo(REACH_SCRATCH) > BENCH_REACH) {
       this.showBenchMessage('Stand at your blueprint bench to craft');
       return;
     }
@@ -3560,7 +3568,8 @@ export class Game {
     if (emplacement.gunnerId) { this.showMessage('That nest is already manned'); return; }
     if (this.drivingJeepId) return;
     if (this.player.carryingFlag) { this.showMessage('Drop the flag before manning a nest'); return; }
-    if (this.player.position.distanceTo(new THREE.Vector3(emplacement.position.x, emplacement.position.y, emplacement.position.z)) > EMPLACEMENT_MOUNT_REACH) {
+    REACH_SCRATCH.set(emplacement.position.x, emplacement.position.y, emplacement.position.z);
+    if (this.player.position.distanceTo(REACH_SCRATCH) > EMPLACEMENT_MOUNT_REACH) {
       this.showMessage('Walk up to the nest to man it');
       return;
     }
@@ -5499,7 +5508,8 @@ export class Game {
    *  from the pad, or back out into the player's build inventory. */
   private useLocalSupplyCrate(crate: EmplacementSnapshot, action: 'deposit' | 'draw'): void {
     if (this.player.isDead) return;
-    if (this.player.position.distanceTo(new THREE.Vector3(crate.position.x, crate.position.y, crate.position.z)) > EMPLACEMENT_USE_REACH) {
+    REACH_SCRATCH.set(crate.position.x, crate.position.y, crate.position.z);
+    if (this.player.position.distanceTo(REACH_SCRATCH) > EMPLACEMENT_USE_REACH) {
       this.showMessage('Walk up to the crate to use it');
       return;
     }
@@ -9247,7 +9257,8 @@ export class Game {
   private benchMeters(): number | null {
     if (!this.workshops) return null;
     const bench = benchPosition(this.workshops[this.playerTeam].position);
-    return this.player.position.distanceTo(new THREE.Vector3(bench.x, bench.y, bench.z));
+    REACH_SCRATCH.set(bench.x, bench.y, bench.z);
+    return this.player.position.distanceTo(REACH_SCRATCH);
   }
 
   /** Buy one carried shell pack at the bench; R loads it beside a gun. */
@@ -12323,32 +12334,32 @@ export class Game {
         // Auto-orbit around the active action center
         this.spectatorAngle += dt * 0.28;
 
-        let desiredTarget = new THREE.Vector3(0, this.world.getOriginalGroundLevel() + 2, 0);
+        SPECTATOR_DESIRED.set(0, this.world.getOriginalGroundLevel() + 2, 0);
         let targetLabel = 'Midfield Overview';
 
         // 1. Prioritize tracking any active flag carrier
         if (this.redFlag?.carrier) {
           const carrierPos = this.redFlag.carrier.isPlayer ? this.player.position : this.redFlag.carrier.bot?.position;
           if (carrierPos) {
-            desiredTarget = carrierPos.clone();
+            SPECTATOR_DESIRED.copy(carrierPos);
             targetLabel = `Carrier: ${this.redFlag.carrier.name} (RED FLAG)`;
           }
         } else if (this.blueFlag?.carrier) {
           const carrierPos = this.blueFlag.carrier.isPlayer ? this.player.position : this.blueFlag.carrier.bot?.position;
           if (carrierPos) {
-            desiredTarget = carrierPos.clone();
+            SPECTATOR_DESIRED.copy(carrierPos);
             targetLabel = `Carrier: ${this.blueFlag.carrier.name} (BLUE FLAG)`;
           }
         } else {
           // 2. Track actively dueling bots or frontline vanguard
           const activeCombatBot = this.bots.find(b => !b.isDead && (b.burstRemaining > 0 || b.shootTimer < 0.3 || b.isBuilding || b.isDigging));
           if (activeCombatBot) {
-            desiredTarget = activeCombatBot.position.clone();
+            SPECTATOR_DESIRED.copy(activeCombatBot.position);
             targetLabel = `${activeCombatBot.name} (${activeCombatBot.role.toUpperCase()} • ${activeCombatBot.weapon.toUpperCase()})`;
           } else {
             const livingBot = this.bots.find(b => !b.isDead);
             if (livingBot) {
-              desiredTarget = livingBot.position.clone();
+              SPECTATOR_DESIRED.copy(livingBot.position);
               targetLabel = `${livingBot.name} (${livingBot.role.toUpperCase()})`;
             } else {
               // Online matches keep every other body in remotePlayers, not in
@@ -12368,7 +12379,7 @@ export class Game {
                 }
               }
               if (bestRemote) {
-                desiredTarget = bestRemote.targetPosition.clone();
+                SPECTATOR_DESIRED.copy(bestRemote.targetPosition);
                 targetLabel = `${bestRemote.state.name ?? 'Player'} (${bestRemote.state.team.toUpperCase()} • ONLINE)`;
               }
             }
@@ -12376,7 +12387,7 @@ export class Game {
         }
 
         this.spectatorTrackedName = targetLabel;
-        this.spectatorTarget.lerp(desiredTarget, Math.min(dt * 3.5, 1));
+        this.spectatorTarget.lerp(SPECTATOR_DESIRED, Math.min(dt * 3.5, 1));
 
         const camDist = 24;
         const camHeight = 13;
@@ -12425,7 +12436,7 @@ export class Game {
         const moveSpeed = effectiveSpeed * dt;
 
         // View direction from yaw & pitch
-        const forward = new THREE.Vector3(
+        const forward = SPECTATOR_FORWARD.set(
           Math.sin(this.spectatorAngle) * Math.cos(this.spectatorPitch),
           Math.sin(this.spectatorPitch),
           Math.cos(this.spectatorAngle) * Math.cos(this.spectatorPitch)
@@ -12434,7 +12445,7 @@ export class Game {
         // Screen-right is forward x world-up: with forward = (sin a, 0, cos a),
         // right is (-cos a, 0, sin a). The old (+cos, 0, -sin) vector pointed
         // left, so A/D strafing felt mirrored in free-fly mode.
-        const right = new THREE.Vector3(
+        const right = SPECTATOR_RIGHT.set(
           -Math.cos(this.spectatorAngle),
           0,
           Math.sin(this.spectatorAngle)
@@ -12480,7 +12491,7 @@ export class Game {
       // the hull glided. The mesh is also what the screen shows, so camera and
       // body stay locked together over block steps and around corners.
       const mesh = seatedJeep.mesh;
-      const back = new THREE.Vector3(Math.sin(mesh.rotation.y), 0, Math.cos(mesh.rotation.y));
+      const back = TANK_BACK.set(Math.sin(mesh.rotation.y), 0, Math.cos(mesh.rotation.y));
       this.player.camera.position.set(mesh.position.x + back.x * 7, mesh.position.y + 4, mesh.position.z + back.z * 7);
       this.player.camera.lookAt(mesh.position.x - back.x * 3, mesh.position.y + 1.4, mesh.position.z - back.z * 3);
     } else if (seatedPassenger && seatedPassenger.state.kind === 'tank') {
@@ -12501,7 +12512,7 @@ export class Game {
       // against the body it was meant to be inside. The seat's hull is hidden
       // above, so nothing of the jeep itself covers the cockpit view.
       const mesh = seatedPassenger.mesh;
-      const seat = new THREE.Vector3(0.45, 1.5, 0.15).applyAxisAngle(new THREE.Vector3(0, 1, 0), mesh.rotation.y);
+      const seat = TANK_SEAT.set(0.45, 1.5, 0.15).applyAxisAngle(TANK_UP, mesh.rotation.y);
       this.player.camera.position.set(mesh.position.x + seat.x, mesh.position.y + seat.y, mesh.position.z + seat.z);
       this.player.camera.rotation.set(this.player.pitch, this.player.yaw, 0, 'YXZ');
     } else if (!playerCameraSynced) {
