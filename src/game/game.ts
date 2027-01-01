@@ -7126,7 +7126,7 @@ export class Game {
       ctx.fillStyle = color;
       ctx.font = 'bold 32px Arial';
       ctx.textAlign = 'center';
-      ctx.fillText(name, 128, 36);
+      ctx.fillText(name, 128, goal ? 36 : 40);
       if (goal) {
         ctx.fillStyle = '#cbd5e1';
         ctx.font = '16px Arial';
