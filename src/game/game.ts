@@ -12197,7 +12197,11 @@ export class Game {
     const renderT = renderNow - 100;
     for (const [, remote] of this.remotePlayers) {
       const snaps = remote.snapshots;
-      if (snaps.length >= 2) {
+      const lastT = snaps.length ? snaps[snaps.length - 1].t : 0;
+      // When updates arrive late, renderT runs past the buffer: there is no
+      // fresh pair to blend, so fall back to smooth blending toward the
+      // latest target instead of freezing on a stale sample.
+      if (snaps.length >= 2 && renderT <= lastT) {
         // Find the two samples around renderT.
         let a = snaps[0];
         let b = snaps[snaps.length - 1];
@@ -12207,7 +12211,6 @@ export class Game {
           }
         }
         if (renderT <= snaps[0].t) { a = snaps[0]; b = snaps[0]; }
-        if (renderT >= snaps[snaps.length - 1].t) { a = snaps[snaps.length - 2]; b = snaps[snaps.length - 1]; }
         const span = Math.max(1, b.t - a.t);
         const t = Math.max(0, Math.min(1, (renderT - a.t) / span));
         remote.mesh.position.set(
