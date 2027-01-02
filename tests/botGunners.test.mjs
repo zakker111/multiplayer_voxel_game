@@ -193,6 +193,23 @@ test('a dry nest sends its gunner back to the post', () => {
   assert.notEqual(bot.stateName, 'MAN_GUN');
 });
 
+test('a bot leaves a gun and switches to attack when the gun has no rounds left', () => {
+  const game = new ServerGame();
+  const bot = supportBot(game);
+  const [spot] = findSpots(game, 1);
+  const gun = placeNest(game, bot, spot);
+  seedHomeLane(game, bot);
+  bot.position = { x: gun.position.x + 1, y: gun.position.y, z: gun.position.z };
+
+  for (let i = 0; i < 60 && gun.gunnerId !== bot.id; i++) game.update(1 / 20);
+  assert.equal(gun.gunnerId, bot.id, 'manned the nest');
+
+  gun.ammo = 0;
+  game.update(1 / 20);
+  assert.equal(gun.gunnerId, null, 'a dry gun is abandoned');
+  assert.equal(bot.stateName, 'ADVANCE', 'bot switches to attack when rounds are done');
+});
+
 test('a bot leaves a nest alone while a human is manning it', () => {
   const game = new ServerGame();
   const frames = [];

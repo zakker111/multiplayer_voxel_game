@@ -2392,9 +2392,8 @@ export class ServerBot extends ServerPlayer {
       return;
     }
 
-    // A dry belt, a wrecked nest or a losing fight sends the bot back to its
-    // post; the seat stays ready for the next defender. A dry shell gun sends
-    // the bot to ADVANCE so the supply errand can refill it.
+    // Leave a dry gun or a losing fight. A dry gun sends the crew to attack.
+    // A hurt gunner falls back by role.
     if (botShouldLeaveGun({ ammo: seat.ammo, hp: this.hp, maxHp: this.maxHp })) {
       if (seated) guns.leave(this);
       this.gunCooldownUntil = t + 10;

@@ -12557,11 +12557,11 @@ export class Game {
     this.cloudClock += dt;
     updateCloudDrift(this.cloudClock);
     this.world.cull(this.player.camera.position.x, this.player.camera.position.z, this.worldDistance());
-    if ((this.perfFrame % 3) === 0) this.cullFlags(this.player.camera.position.x, this.player.camera.position.z, this.worldDistance());
-    // Ground-contact blobs follow the poses this frame is about to draw.
-    // Contact shadows only need a fresh pass every other frame; the blob
-    // lags the body by at most one frame, which is invisible at 60 fps.
-    if ((this.perfFrame % 3) === 0) this.updateContactShadows();
+    // Flags and contact shadows change slowly; update them every 3 frames.
+    if ((this.perfFrame % 3) === 0) {
+      this.cullFlags(this.player.camera.position.x, this.player.camera.position.z, this.worldDistance());
+      this.updateContactShadows();
+    }
     // After every bot moved this frame, so the batched bodies match the camera.
     this.syncBotPartBatches();
     const profileBakeEnd = profile ? profile.mark() : 0;
